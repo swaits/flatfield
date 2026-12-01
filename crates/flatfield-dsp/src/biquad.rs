@@ -60,10 +60,41 @@ pub struct Biquad {
     pub fs: f64,
 }
 
-impl Biquad {
-    /// Design a section from the cookbook formulas.
-    pub fn new(spec: FilterSpec, fs: f64) -> Self {
-        let (f0, q) = match spec {
+/// Why a [`FilterSpec`] cannot be realized at a sample rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BiquadError {
+    /// `fs` is not finite and positive.
+    SampleRate(f64),
+    /// `f0` is not strictly between 0 and `fs / 2` (at or above Nyquist the section is
+    /// unstable or degenerate).
+    Frequency { f0: f64, fs: f64 },
+    /// `q` is not finite and positive.
+    Q(f64),
+    /// `gain_db` is not finite.
+    Gain(f64),
+}
+
+impl std::fmt::Display for BiquadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BiquadError::SampleRate(fs) => write!(f, "sample rate {fs} Hz must be finite and > 0"),
+            BiquadError::Frequency { f0, fs } => write!(
+                f,
+                "center frequency {f0} Hz must be > 0 and below Nyquist ({} Hz)",
+                fs / 2.0
+            ),
+            BiquadError::Q(q) => write!(f, "Q {q} must be finite and > 0"),
+            BiquadError::Gain(g) => write!(f, "gain {g} dB must be finite"),
+        }
+    }
+}
+
+impl std::error::Error for BiquadError {}
+
+impl FilterSpec {
+    /// Center/corner frequency and Q of any filter type.
+    pub fn f0_q(&self) -> (f64, f64) {
+        match *self {
             FilterSpec::Peaking { f0, q, .. }
             | FilterSpec::LowShelf { f0, q, .. }
             | FilterSpec::HighShelf { f0, q, .. }
@@ -72,7 +103,51 @@ impl Biquad {
             | FilterSpec::Allpass { f0, q }
             | FilterSpec::Bandpass { f0, q }
             | FilterSpec::Notch { f0, q } => (f0, q),
-        };
+        }
+    }
+
+    /// Gain in dB (0 for types without one).
+    pub fn gain_db(&self) -> f64 {
+        match *self {
+            FilterSpec::Peaking { gain_db, .. }
+            | FilterSpec::LowShelf { gain_db, .. }
+            | FilterSpec::HighShelf { gain_db, .. } => gain_db,
+            _ => 0.0,
+        }
+    }
+}
+
+impl Biquad {
+    /// Design a section from the cookbook formulas.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the [`BiquadError`] message if the spec is invalid at `fs` (see
+    /// [`Biquad::try_new`]).
+    pub fn new(spec: FilterSpec, fs: f64) -> Self {
+        Self::try_new(spec, fs).unwrap_or_else(|e| panic!("invalid biquad {spec:?}: {e}"))
+    }
+
+    /// Design a section, rejecting `fs ≤ 0`, `f0` outside `(0, fs/2)`, `q ≤ 0` and
+    /// non-finite values.
+    pub fn try_new(spec: FilterSpec, fs: f64) -> Result<Self, BiquadError> {
+        if !(fs.is_finite() && fs > 0.0) {
+            return Err(BiquadError::SampleRate(fs));
+        }
+        let (f0, q) = spec.f0_q();
+        if !(f0.is_finite() && f0 > 0.0 && f0 < fs / 2.0) {
+            return Err(BiquadError::Frequency { f0, fs });
+        }
+        if !(q.is_finite() && q > 0.0) {
+            return Err(BiquadError::Q(q));
+        }
+        if !spec.gain_db().is_finite() {
+            return Err(BiquadError::Gain(spec.gain_db()));
+        }
+        Ok(Self::design(spec, fs, f0, q))
+    }
+
+    fn design(spec: FilterSpec, fs: f64, f0: f64, q: f64) -> Self {
         let w0 = 2.0 * PI * f0 / fs;
         let (sw, cw) = w0.sin_cos();
         let alpha = sw / (2.0 * q);
@@ -227,7 +302,7 @@ mod tests {
 
     #[test]
     fn properties_hold_at_every_rate() {
-        for fs in [44_100.0, 48_000.0, 96_000.0] {
+        for fs in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0] {
             let f0 = 1_000.0;
             let pk = Biquad::new(
                 FilterSpec::Peaking {
@@ -276,6 +351,46 @@ mod tests {
             let n = Biquad::new(FilterSpec::Notch { f0, q: 3.0 }, fs);
             assert!(n.response(f0).norm() < 1e-9);
         }
+    }
+
+    #[test]
+    fn rejects_specs_that_cannot_be_realized() {
+        let fs = 48_000.0;
+        let lp = |f0, q| FilterSpec::Lowpass { f0, q };
+        assert_eq!(
+            Biquad::try_new(lp(25_000.0, 0.7), fs),
+            Err(BiquadError::Frequency { f0: 25_000.0, fs })
+        );
+        assert!(Biquad::try_new(lp(24_000.0, 0.7), fs).is_err());
+        assert!(Biquad::try_new(lp(0.0, 0.7), fs).is_err());
+        assert_eq!(
+            Biquad::try_new(lp(1_000.0, 0.0), fs),
+            Err(BiquadError::Q(0.0))
+        );
+        assert!(Biquad::try_new(lp(1_000.0, f64::NAN), fs).is_err());
+        assert_eq!(
+            Biquad::try_new(lp(1_000.0, 0.7), 0.0),
+            Err(BiquadError::SampleRate(0.0))
+        );
+        let pk = FilterSpec::Peaking {
+            f0: 1_000.0,
+            q: 1.0,
+            gain_db: f64::INFINITY,
+        };
+        assert!(Biquad::try_new(pk, fs).is_err());
+        assert!(Biquad::try_new(lp(23_999.0, 0.7), fs).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "below Nyquist")]
+    fn new_panics_with_a_clear_message_above_nyquist() {
+        let _ = Biquad::new(
+            FilterSpec::Lowpass {
+                f0: 25_000.0,
+                q: 0.7,
+            },
+            48_000.0,
+        );
     }
 
     #[test]

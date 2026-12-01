@@ -226,7 +226,8 @@ pub struct ChannelMeasurement {
 }
 
 /// Arrival (fractional sample index into `x`) of `reference` within `[lo, hi)` (start
-/// indices searched), by matched filter with sinc-interpolated peak refinement.
+/// indices searched), by matched filter with sinc-interpolated peak refinement
+/// ([`resample::refine_peak`]).
 pub fn find_ref(x: &[f64], reference: &[f64], lo: usize, hi: usize) -> Option<f64> {
     let l = reference.len();
     let hi = hi.min(x.len().saturating_sub(l));
@@ -244,29 +245,7 @@ pub fn find_ref(x: &[f64], reference: &[f64], lo: usize, hi: usize) -> Option<f6
     if !(peak > 0.0 && peak.is_finite()) {
         return None;
     }
-    let sign = c[im].signum();
-    let f = |t: f64| sign * resample::interpolate(c, t);
-    // Golden-section search for the maximum on [im − 1, im + 1].
-    let g = (5f64.sqrt() - 1.0) / 2.0;
-    let (mut a, mut b) = (im as f64 - 1.0, im as f64 + 1.0);
-    let (mut x1, mut x2) = (b - g * (b - a), a + g * (b - a));
-    let (mut f1, mut f2) = (f(x1), f(x2));
-    for _ in 0..48 {
-        if f1 > f2 {
-            b = x2;
-            x2 = x1;
-            f2 = f1;
-            x1 = b - g * (b - a);
-            f1 = f(x1);
-        } else {
-            a = x1;
-            x1 = x2;
-            f1 = f2;
-            x2 = a + g * (b - a);
-            f2 = f(x2);
-        }
-    }
-    Some(lo as f64 + 0.5 * (a + b))
+    Some(lo as f64 + resample::refine_peak(c, im))
 }
 
 /// Drift in ppm from two reference arrivals `a0`, `a1` (capture samples) that were played

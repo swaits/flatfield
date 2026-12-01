@@ -67,9 +67,19 @@ pub fn mag_db(r: &[Complex64]) -> Vec<f64> {
 }
 
 /// Band-limited RMS level of an IR in dB: `10·log10(mean |H(f)|²)` over the FFT bins in
-/// `[f_lo, f_hi]` (e.g. 500 Hz–2 kHz for mains, 40–120 Hz for subs).
+/// `[f_lo, f_hi]` (e.g. 500 Hz–2 kHz for mains, 40–120 Hz for subs). The FFT is padded
+/// so at least 16 bins fall in the band at any sample rate.
+///
+/// # Panics
+///
+/// Panics unless `0 ≤ f_lo < f_hi ≤ fs/2`.
 pub fn band_level_db(h: &[f64], fs: f64, f_lo: f64, f_hi: f64) -> f64 {
-    let n = fft::next_pow2(h.len()).max(1 << 12);
+    assert!(
+        fs > 0.0 && f_lo >= 0.0 && f_lo < f_hi && f_hi <= fs / 2.0,
+        "band_level_db: need 0 <= f_lo < f_hi <= fs/2 (got {f_lo}–{f_hi} Hz at {fs} Hz)"
+    );
+    let for_band = (16.0 * fs / (f_hi - f_lo)).ceil() as usize;
+    let n = fft::next_pow2(h.len().max(for_band)).max(1 << 12);
     let spec = fft::rfft(h, n);
     let (mut sum, mut cnt) = (0.0, 0usize);
     for (i, c) in spec.iter().enumerate() {
@@ -111,6 +121,16 @@ mod tests {
         let mut h = vec![0.0; 100];
         h[3] = 0.1;
         assert!((band_level_db(&h, 48_000.0, 500.0, 2_000.0) + 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn band_level_of_narrow_sub_band_at_192_khz() {
+        let mut h = vec![0.0; 100];
+        h[3] = 0.1;
+        for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            let l = band_level_db(&h, fs, 50.0, 80.0);
+            assert!((l + 20.0).abs() < 1e-9, "{fs}: {l}");
+        }
     }
 
     #[test]

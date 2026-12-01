@@ -7,11 +7,18 @@ const FS: f64 = 48_000.0;
 
 #[test]
 fn impulses_land_where_100_ppm_puts_them() {
+    // 481 000·ratio lands on the same fraction as 1 000·ratio; 483 000·ratio does not.
+    for p2 in [481_000usize, 483_000] {
+        impulses_land(p2);
+    }
+}
+
+fn impulses_land(p2: usize) {
     let ppm = 100.0;
     let ratio = 1.0 + ppm * 1e-6;
     let mut sim = SimSystem::flat(FS);
     sim.drift_ppm = ppm;
-    let (p1, p2) = (1_000usize, 481_000usize);
+    let p1 = 1_000usize;
     let mut x = vec![0.0; 490_000];
     x[p1] = 1.0;
     x[p2] = 1.0;
@@ -25,11 +32,20 @@ fn impulses_land_where_100_ppm_puts_them() {
         "drift: peaks at {got1:.3}/{got2:.3}, expected {e1:.3}/{e2:.3} (spacing stretched by {:.3} samples)",
         (got2 - got1) - (p2 - p1) as f64
     );
-    // The spacing is the drift measure; parabolic peak interpolation on a sinc pulse has a
-    // small bias (~0.1 sample) that cancels in the spacing.
+    // The spacing is the drift measure. Both peaks sit at different fractional positions
+    // (p·ratio), so this only holds if the peak estimator is unbiased at every fraction.
+    // The residual (≤ ~0.01 sample) is the drift resampler's Kaiser kernel, which is not
+    // band-limited below the interpolator's passband; a three-point parabola was biased
+    // by up to ~0.2 sample and only cancelled when both peaks shared a fraction.
     let spacing_err = (got2 - got1) - (e2 - e1);
-    assert!(spacing_err.abs() < 0.01, "spacing error {spacing_err}");
-    assert!((got1 - e1).abs() < 0.15 && (got2 - e2).abs() < 0.15);
+    assert!(
+        spacing_err.abs() < 0.02,
+        "p2 {p2}: spacing error {spacing_err}"
+    );
+    assert!(
+        (got1 - e1).abs() < 0.02 && (got2 - e2).abs() < 0.02,
+        "p2 {p2}"
+    );
 }
 
 #[test]
