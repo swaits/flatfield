@@ -45,7 +45,7 @@ impl StepKind {
 
     #[must_use]
     pub const fn enabled_in_m1(self) -> bool {
-        matches!(self, Self::Devices | Self::Measure)
+        matches!(self, Self::Devices | Self::Level | Self::Measure)
     }
 }
 

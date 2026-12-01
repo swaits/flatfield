@@ -16,6 +16,7 @@ pub mod backend;
 pub mod cpal_backend;
 pub mod device;
 pub mod fake;
+pub mod level;
 pub mod measure;
 pub mod safety;
 pub mod signal;
@@ -24,6 +25,10 @@ pub use backend::{Backend, Capture, PlayRecordRequest, RecordRequest};
 pub use cpal_backend::CpalBackend;
 pub use device::{DeviceInfo, StreamConfigDesc, enumerate_devices, is_measurement_mic};
 pub use fake::FakeBackend;
+pub use level::{
+    Instruction, LEVEL_DIGITAL_DBFS, LevelAssessment, LevelOutcome, LevelRequest, LevelTargets,
+    LevelUpdate, NOMINAL_SENSITIVITY_DBFS, run_level,
+};
 pub use measure::{
     DEFAULT_LEVEL_DBFS, DEFAULT_PLAN_TAIL_S, MeasureError, MeasureRequest, MeasureResult,
     SweepPreset, measure, snr_estimate_db,

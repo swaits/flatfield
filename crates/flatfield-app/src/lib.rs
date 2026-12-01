@@ -5,7 +5,7 @@ pub mod icons;
 pub mod plot;
 pub mod theme;
 
-pub use app::{CompletedMeasurement, FlatfieldApp};
+pub use app::{CompletedMeasurement, FlatfieldApp, Screen};
 pub use theme::ThemeMode;
 
 use flatfield_audio::{Backend, FakeBackend};
