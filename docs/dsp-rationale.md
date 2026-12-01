@@ -8,11 +8,27 @@ An exponential sine sweep spends equal time per octave rather than per hertz, wh
 
 ## Inverse-filter deconvolution and harmonic separation
 
-Deconvolution with the time-reversed, amplitude-compensated exponential sweep removes the stimulus from the recording and estimates the linear impulse response. The amplitude compensation accounts for the sweep's frequency-dependent energy; FFT convolution makes the operation practical for long captures. With an exponential sweep, harmonic responses map to distinct time offsets, so the harmonic impulse responses can be windowed separately for distortion-versus-frequency estimates [1, 2].
+Deconvolution with the time-reversed, amplitude-compensated exponential sweep removes the stimulus from the recording and estimates the linear impulse response. The amplitude compensation accounts for the sweep's frequency-dependent energy; FFT convolution makes the operation practical for long captures. With an exponential sweep, harmonic responses map to distinct time offsets, so the harmonic impulse responses can be windowed separately for distortion-versus-frequency estimates [1, 2]. Flatfield's default inverse filter is the regularized frequency-domain form described next; the classic time-domain form remains available as an alternative.
+
+## Regularized frequency-domain inverse
+
+The time-domain inverse is an approximation: its exponential envelope matches the inverse spectrum inside the band, but near the band edges it leaves ripple, and holding that ripple below ±0.1 dB requires sweeping from roughly two octaves below the lowest frequency of interest, which a 50 Hz sweep cannot do. The default deconvolution therefore divides by the sweep's measured spectrum instead, tapered by a band target that is unity across the swept band and falls with a raised-cosine roll-off in log frequency over one octave below and a quarter octave above it [9]. Dividing by the actual spectrum removes the fade-in and band-edge ripple exactly, so the response is flat down to the sweep's low limit, and the inverse keeps the time-reversed sweep's phase, so harmonic responses still separate at their usual offsets. In band the regularization is held at −30 dB of the sweep's nominal power rather than zero, because exact division would also invert the sweep's fine in-band ripple and leave faint copies of each harmonic response inside its neighbours' windows; outside the band the regularization grows to the nominal band-edge power, capping the inverse's gain so noise and distortion products are never amplified into those windows.
 
 ## Onset-based timing and separate device clocks
 
 The largest impulse-response peak is not necessarily the first arrival: crossover behavior, driver construction, and room energy can move it later. A threshold relative to the peak finds the initial onset more consistently, and interpolation reduces sample-quantization error in distance and delay estimates. A fixed acoustic timing reference handles playback latency and inter-channel arrival differences without assuming that a USB microphone and playback DAC share a clock; measured drift determines whether resampling is needed before phase-sensitive work [3, 5].
+
+## Acoustic timing reference
+
+Every capture opens and closes with a 10 ms chirp sweeping 2–16 kHz, played from a fixed reference channel while the measurement sweep plays from the channel under test; the band keeps the chirp clear of the sweep's low-frequency energy and of the roll-off of small tweeters. Each reference's arrival is detected by matched filtering the capture against the known chirp, with the correlation peak interpolated band-limited to a fraction of a sample [12]. Subtracting the reference arrival from the deconvolved onset cancels the OS latency, which is unknown but constant within one capture, and leaves the measured channel's acoustic delay relative to the reference channel; because every channel is measured against the same reference, the reference's own delay and any matched-filter bias cancel as well. The inter-channel delay is therefore simply the difference of two channels' onset times.
+
+## Clock-drift estimation and correction
+
+The two references travel the same acoustic path and are played a known number of playback samples apart, so the ratio of their measured spacing to the planned spacing estimates how much faster or slower the capture clock ran than the playback clock. The estimate belongs to one capture rather than to the session, because OS latency differs between captures, and the several-second spacing resolves it to a few hundredths of a part per million. When the estimated drift exceeds 10 ppm the capture is resampled onto the playback clock before deconvolution; below that threshold the drift accumulated over one capture is small enough to leave uncorrected.
+
+## Windowed-sinc resampling
+
+Fractional delays and rate changes use a windowed-sinc kernel with 64 taps per side and a Kaiser window of β = 12, which keeps interpolation band-limited so timing estimates and resampled captures are not colored [10, 11]. The Kaiser window is tabulated once and reused, so the kernel is cheap enough to apply over whole captures. The same kernel serves both directions of drift handling: the simulator stretches a capture to imitate a fast microphone clock, and the timing pipeline applies the inverse mapping to put a drifted capture back on the playback clock. It also refines the matched-filter peak, which is what makes reference arrivals fractional rather than quantized to whole samples.
 
 ## Frequency-dependent windowing
 
@@ -56,3 +72,7 @@ At low frequencies, room modes create large seat-to-seat level differences that 
 6. P. D. Hatziantoniou and J. N. Mourjopoulos, “Generalized Fractional-Octave Smoothing of Audio and Acoustic Responses,” *Journal of the Audio Engineering Society*, 48(4), 2000.
 7. Jens Blauert and Peter Laws, “Group Delay Distortions in Electroacoustical Systems,” *Journal of the Acoustical Society of America*, 63(5), 1978.
 8. Todd Welti and Allan Devantier, “Low-Frequency Optimization Using Multiple Subwoofers,” *Journal of the Audio Engineering Society*, 54(5), 2006.
+9. O. Kirkeby and P. A. Nelson, "Digital Filter Design for Inversion Problems in Sound Reproduction," J. Audio Eng. Soc. 47(7/8), 1999.
+10. J. F. Kaiser, "Nonrecursive Digital Filter Design Using the I0-sinh Window Function," Proc. IEEE ISCAS, 1974.
+11. J. O. Smith and P. Gossett, "A Flexible Sampling-Rate Conversion Method," Proc. IEEE ICASSP, 1984.
+12. G. L. Turin, "An Introduction to Matched Filters," IRE Trans. Information Theory, 1960.
