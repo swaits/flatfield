@@ -313,6 +313,8 @@ crates/
 
 Candidate crates (all permissively licensed, checked by `cargo-deny`): `eframe`/`egui`/`egui_plot`, `cpal`, `realfft`/`rustfft`, `rubato`, `hound`, `serde` + `toml`/`serde_json`/`serde_yaml`, `minijinja`, `argmin` or hand-rolled LM, `thiserror`/`anyhow`.
 
+Performance: every milestone includes profiling and optimizing its hot paths with **gungraun** (deterministic, Valgrind-based instruction counts), not wall-clock benchmarks. Benchmarks live in `crates/*/benches/`, and CI fails on a large instruction-count regression against the stored baseline.
+
 Threading: audio callbacks never allocate or lock; the UI thread never blocks on DSP (analysis runs on a worker, results posted back).
 
 ## 10. Testing strategy
