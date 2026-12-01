@@ -1,0 +1,1 @@
+- Before writing any step that publishes or names something publicly (public repos, packages, domains), check the spec's open decisions; if one would be locked in, raise it first instead of using the placeholder [retro 2026-12-01]

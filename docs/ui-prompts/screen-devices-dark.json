@@ -1,0 +1,61 @@
+{
+  "canvas_settings": {
+    "aspect_ratio": "16:9, 2560 × 1440 px",
+    "ambient_lighting": "None; flat screen UI with even, neutral rendering.",
+    "image_style": "Flat desktop application UI screenshot, pixel-crisp, viewed straight on, no device frame, no browser chrome, no OS title bar, no hands, no perspective. Built only from flat filled rectangles with 8 px rounded corners and 1 px hairline strokes. Absolutely no gradients, no blur, no glass or frosted transparency, no textures, no noise, no photos, no 3D, no illustrations, no glow. Icons are simple monochrome line icons. One clean sans-serif UI typeface (Inter-like); all numbers in a monospace typeface with tabular figures. Generous, even spacing on an 8 px grid. Render all text exactly as written, spelled exactly, each string once, and do not invent any other text. Visual direction 'Studio graphite', dark theme: near-black charcoal app background #171619, navigation rail #1F1E21, cards #1C1B1E with 1 px borders #3A383C, primary text #F4F2EE, muted text #8C898C, a single warm amber accent #F5B52E used sparingly for the current step, selected states, the predicted curve and the primary button (primary button text #171619), current-step background #3E331C, success green #4ADE80, warning amber #F5B52E, stop red #EF4444, secondary data color cyan #5AB8F0. Restrained, precise, like a mastering engineer's tool but friendly and uncluttered. STRICT COLOR USAGE: every primary button (the main action at the bottom right) is filled amber, never red, never green. Red appears ONLY on the 'Stop sound' button and nowhere else. Green appears ONLY as small status dots and small check icons, never as button fills, row fills or slider fills. Selected options in segmented controls are filled amber and all unselected options are neutral; never use multiple colors in one control. All slider fills are amber. Highlighted rows use a subtle dark amber tint, never a bright fill. Everything else is neutral grays. Check spelling carefully."
+  },
+  "layers": [
+    {
+      "description": "Application background filling the whole canvas, one flat solid color, no pattern.",
+      "coordinates": "cx: 0.500, cy: 0.500, w: 1.000, h: 1.000",
+      "hierarchy_and_relation": "Bottom-most layer behind every other element.",
+      "color_specs": [
+        "#171619",
+        "#1F1E21",
+        "#1C1B1E",
+        "#3A383C",
+        "#F4F2EE",
+        "#8C898C",
+        "#F5B52E",
+        "#4ADE80",
+        "#EF4444"
+      ]
+    },
+    {
+      "description": "Left navigation rail, a full-height flat vertical panel slightly different in tone from the background, separated by a 1 px hairline on its right edge. At the top, a small speaker line icon followed by the app name \"Speaker Profiler\" in semibold sans-serif. Below it EXACTLY eight rows, evenly spaced, each label appearing exactly once and in exactly this order: row 1 \"Scenario\" (completed: small circle-check icon, normal text); row 2 \"Devices\" (CURRENT: amber circle marker, bold amber text, subtle dark amber rounded highlight behind the row); row 3 \"Check\" (future: hollow gray circle, dimmed gray text); row 4 \"Level\" (future: hollow gray circle, dimmed gray text); row 5 \"Measure\" (future: hollow gray circle, dimmed gray text); row 6 \"Review\" (future: hollow gray circle, dimmed gray text); row 7 \"Export\" (future: hollow gray circle, dimmed gray text); row 8 \"Verify\" (future: hollow gray circle, dimmed gray text). No other rows, no icons other than the circle markers, no duplicates.",
+      "coordinates": "cx: 0.085, cy: 0.500, w: 0.170, h: 1.000",
+      "hierarchy_and_relation": "Fixed panel flush with the canvas left edge, top and bottom.",
+      "color_specs": []
+    },
+    {
+      "description": "Page header. Large title \"Connect your gear\" in 28 px semibold sans-serif, with a one-line muted subtitle beneath it: \"Choose where sound plays and which microphone listens.\".",
+      "coordinates": "cx: 0.585, cy: 0.075, w: 0.790, h: 0.090",
+      "hierarchy_and_relation": "Top of the main content area to the right of the navigation rail.",
+      "color_specs": []
+    },
+    {
+      "description": "Card titled \"Output\": a dropdown showing \"Built-in Audio · Speakers\" and to its right two small pill chips \"L\" and \"R\" representing the channel map, plus a small text button \"Play test\".",
+      "coordinates": "cx: 0.585, cy: 0.225, w: 0.790, h: 0.150",
+      "hierarchy_and_relation": "First of three stacked full-width cards.",
+      "color_specs": []
+    },
+    {
+      "description": "Card titled \"Microphone\": a dropdown showing \"UMIK-2\" with a green status dot and the small green text \"Detected\" next to it, and below a muted one-line note \"Using 0° calibration · point the mic at the screen\".",
+      "coordinates": "cx: 0.585, cy: 0.420, w: 0.790, h: 0.170",
+      "hierarchy_and_relation": "Second stacked card.",
+      "color_specs": []
+    },
+    {
+      "description": "Card titled \"Calibration file\" in its loaded state: a file row with a document line icon, the monospace filename \"8102345_0deg.txt\", a small outlined \"Replace\" button, and a monospace readout \"Sensitivity −1.378 dB\". To the right, a small flat line plot of the microphone calibration curve, nearly flat with a slight rise at the far right, with no axis labels. Below the file row, a small accent text link \"Where do I get this file?\".",
+      "coordinates": "cx: 0.585, cy: 0.680, w: 0.790, h: 0.290",
+      "hierarchy_and_relation": "Third stacked card.",
+      "color_specs": []
+    },
+    {
+      "description": "Bottom action bar separated from content by a hairline. On the left a secondary outlined button \"Back\". In the middle a small green status dot and muted text \"UMIK-2 · 48 kHz\". On the right a prominent filled accent primary button \"Continue\" with a right arrow icon.",
+      "coordinates": "cx: 0.585, cy: 0.955, w: 0.830, h: 0.070",
+      "hierarchy_and_relation": "Bottom of the main content area, right of the navigation rail.",
+      "color_specs": []
+    }
+  ]
+}

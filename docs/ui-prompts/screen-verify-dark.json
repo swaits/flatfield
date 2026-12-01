@@ -1,0 +1,61 @@
+{
+  "canvas_settings": {
+    "aspect_ratio": "16:9, 2560 × 1440 px",
+    "ambient_lighting": "None; flat screen UI with even, neutral rendering.",
+    "image_style": "Flat desktop application UI screenshot, pixel-crisp, viewed straight on, no device frame, no browser chrome, no OS title bar, no hands, no perspective. Built only from flat filled rectangles with 8 px rounded corners and 1 px hairline strokes. Absolutely no gradients, no blur, no glass or frosted transparency, no textures, no noise, no photos, no 3D, no illustrations, no glow. Icons are simple monochrome line icons. One clean sans-serif UI typeface (Inter-like); all numbers in a monospace typeface with tabular figures. Generous, even spacing on an 8 px grid. Render all text exactly as written, spelled exactly, each string once, and do not invent any other text. Visual direction 'Studio graphite', dark theme: near-black charcoal app background #171619, navigation rail #1F1E21, cards #1C1B1E with 1 px borders #3A383C, primary text #F4F2EE, muted text #8C898C, a single warm amber accent #F5B52E used sparingly for the current step, selected states, the predicted curve and the primary button (primary button text #171619), current-step background #3E331C, success green #4ADE80, warning amber #F5B52E, stop red #EF4444, secondary data color cyan #5AB8F0. Restrained, precise, like a mastering engineer's tool but friendly and uncluttered. STRICT COLOR USAGE: every primary button (the main action at the bottom right) is filled amber, never red, never green. Red appears ONLY on the 'Stop sound' button and nowhere else. Green appears ONLY as small status dots and small check icons, never as button fills, row fills or slider fills. Selected options in segmented controls are filled amber and all unselected options are neutral; never use multiple colors in one control. All slider fills are amber. Highlighted rows use a subtle dark amber tint, never a bright fill. Everything else is neutral grays. Check spelling carefully."
+  },
+  "layers": [
+    {
+      "description": "Application background filling the whole canvas, one flat solid color, no pattern.",
+      "coordinates": "cx: 0.500, cy: 0.500, w: 1.000, h: 1.000",
+      "hierarchy_and_relation": "Bottom-most layer behind every other element.",
+      "color_specs": [
+        "#171619",
+        "#1F1E21",
+        "#1C1B1E",
+        "#3A383C",
+        "#F4F2EE",
+        "#8C898C",
+        "#F5B52E",
+        "#4ADE80",
+        "#EF4444"
+      ]
+    },
+    {
+      "description": "Left navigation rail, a full-height flat vertical panel slightly different in tone from the background, separated by a 1 px hairline on its right edge. At the top, a small speaker line icon followed by the app name \"Speaker Profiler\" in semibold sans-serif. Below it EXACTLY eight rows, evenly spaced, each label appearing exactly once and in exactly this order: row 1 \"Scenario\" (completed: small circle-check icon, normal text); row 2 \"Devices\" (completed: small circle-check icon, normal text); row 3 \"Check\" (completed: small circle-check icon, normal text); row 4 \"Level\" (completed: small circle-check icon, normal text); row 5 \"Measure\" (completed: small circle-check icon, normal text); row 6 \"Review\" (completed: small circle-check icon, normal text); row 7 \"Export\" (completed: small circle-check icon, normal text); row 8 \"Verify\" (CURRENT: amber circle marker, bold amber text, subtle dark amber rounded highlight behind the row). No other rows, no icons other than the circle markers, no duplicates.",
+      "coordinates": "cx: 0.085, cy: 0.500, w: 0.170, h: 1.000",
+      "hierarchy_and_relation": "Fixed panel flush with the canvas left edge, top and bottom.",
+      "color_specs": []
+    },
+    {
+      "description": "Page header. Large title \"Did it work?\" in 28 px semibold sans-serif, with a one-line muted subtitle beneath it: \"We re-measured with your correction turned on.\".",
+      "coordinates": "cx: 0.585, cy: 0.075, w: 0.790, h: 0.090",
+      "hierarchy_and_relation": "Top of the main content area to the right of the navigation rail.",
+      "color_specs": []
+    },
+    {
+      "description": "Verdict banner card: a large green circle check icon, the bold text \"Matches the prediction within 0.6 dB\" and a muted line \"Your correction is active and doing what we expected.\"",
+      "coordinates": "cx: 0.585, cy: 0.200, w: 0.790, h: 0.130",
+      "hierarchy_and_relation": "Full-width banner directly below the header.",
+      "color_specs": []
+    },
+    {
+      "description": "Frequency-response plot card. Legend at the top right with three entries: a thick muted gray line \"Before\", a dashed amber line \"Predicted\", and a solid cyan-blue line \"Verified\". The graph has a fine grid, a logarithmic frequency x-axis with tick labels \"20\", \"50\", \"100\", \"200\", \"500\", \"1k\", \"2k\", \"5k\", \"10k\", \"20k\" each appearing once in increasing order left to right, the axis title \"Frequency (Hz)\", and a decibel y-axis with tick labels \"+10\", \"0\", \"−10\", \"−20\" each appearing once from top to bottom, and the axis title \"dB\". Plotted data: the gray before curve is uneven with a bump around 300 Hz and jagged peaks above 5 kHz; the dashed amber predicted curve is nearly flat; the solid cyan-blue verified curve sits almost exactly on the predicted curve with tiny wiggles.",
+      "coordinates": "cx: 0.585, cy: 0.540, w: 0.790, h: 0.500",
+      "hierarchy_and_relation": "Below the verdict banner, full content width.",
+      "color_specs": []
+    },
+    {
+      "description": "Summary readout strip with three evenly spaced readouts, each a small muted label above a monospace value: \"Before\" with \"±4.8 dB\", \"After\" with \"±1.0 dB\", \"Positions checked\" with \"2\".",
+      "coordinates": "cx: 0.585, cy: 0.860, w: 0.790, h: 0.070",
+      "hierarchy_and_relation": "Below the plot card.",
+      "color_specs": []
+    },
+    {
+      "description": "Bottom action bar separated from content by a hairline. On the left a secondary outlined button \"Back\". In the middle a small green status dot and muted text \"UMIK-2 · 48 kHz\". On the right a prominent filled accent primary button \"Done\" with a right arrow icon.",
+      "coordinates": "cx: 0.585, cy: 0.955, w: 0.830, h: 0.070",
+      "hierarchy_and_relation": "Bottom of the main content area, right of the navigation rail.",
+      "color_specs": []
+    }
+  ]
+}
