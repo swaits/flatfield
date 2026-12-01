@@ -3,6 +3,7 @@
 //! `measure` PLAYS SOUND. It clamps the requested level to the safety
 //! ceiling, ramps up from silence, and stops immediately on Ctrl-C or Esc.
 
+use flatfield_audio::device::resolve_device_name;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
     Backend, CpalBackend, MeasureError, MeasureRequest, RecordRequest, StopHandle, SweepPreset,
@@ -150,7 +151,12 @@ pub fn record_noise(args: &[String]) -> ExitCode {
     let backend = CpalBackend::new();
     let mut req = RecordRequest::seconds(seconds, rate);
     req.allow_rate_mismatch = allow;
-    println!("recording {seconds:.1} s from {input:?} (no output)…");
+    let input = match resolve_device_name(&input, true) {
+        Ok(name) => name,
+        Err(e) => return fail(e.to_string()),
+    };
+    println!("using input: {input}");
+    println!("recording {seconds:.1} s (no output)…");
     match backend.record(&input, req) {
         Ok(cap) => {
             let m = measure_meters(&cap.samples);
@@ -290,9 +296,21 @@ pub fn measure(args: &[String]) -> ExitCode {
         );
     }
 
+    let backend = CpalBackend::new();
+    let output = match resolve_device_name(&m.output, false) {
+        Ok(name) => name,
+        Err(e) => return fail(e.to_string()),
+    };
+    let input = match resolve_device_name(&m.input, true) {
+        Ok(name) => name,
+        Err(e) => return fail(e.to_string()),
+    };
+    println!("using output: {output}");
+    println!("using input: {input}");
+
     let stop = StopHandle::new();
     let raw = arm_stop_keys(stop.clone());
-    let mut req = MeasureRequest::new(&m.output, &m.input);
+    let mut req = MeasureRequest::new(&output, &input);
     req.output_channel = m.channel;
     req.ref_channel = m.channel;
     req.level_dbfs = level;
@@ -304,9 +322,8 @@ pub fn measure(args: &[String]) -> ExitCode {
 
     println!(
         "playing ESS sweep 50 Hz–20 kHz with timing ref at {level:.1} dBFS on {:?} channel {}, recording from {:?} — Esc/Ctrl-C stops",
-        m.output, m.channel, m.input
+        output, m.channel, input
     );
-    let backend = CpalBackend::new();
     let res = flatfield_audio::measure(&backend, req);
     drop(raw);
     let res = match res {
