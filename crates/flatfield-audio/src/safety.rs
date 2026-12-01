@@ -1,0 +1,192 @@
+//! Output safety (SPEC §11): a hard peak ceiling enforced on every output
+//! sample, a ramp-up from silence, and a stop handle that silences output
+//! within one callback period with a short fade.
+//!
+//! [`SafetyProcessor`] lives inside the playback callback (or the fake
+//! backend's render loop). `process` never allocates or locks.
+
+use crate::dbfs_to_linear;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Default hard output ceiling, dBFS peak (SPEC §11).
+pub const DEFAULT_CEILING_DBFS: f64 = -10.0;
+/// Default ramp-up from silence at the start of a run, samples at 48 kHz.
+pub const DEFAULT_RAMP_UP_SAMPLES: usize = 480; // 10 ms
+/// Default stop fade length, samples at 48 kHz.
+pub const DEFAULT_FADE_OUT_SAMPLES: usize = 240; // 5 ms
+
+/// Cloneable panic-stop flag, usable from a UI (or signal-handler) thread.
+///
+/// Calling [`StopHandle::stop`] makes the playback path fade to silence
+/// within one callback period and ends the run.
+#[derive(Clone, Debug, Default)]
+pub struct StopHandle {
+    flag: Arc<AtomicBool>,
+}
+
+impl StopHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request an immediate stop.
+    pub fn stop(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Per-sample output safety: ramp-up, hard ceiling clamp, stop fade.
+///
+/// State is plain counters; no allocation or locking in [`Self::process`].
+#[derive(Clone, Debug)]
+pub struct SafetyProcessor {
+    ceiling: f32,
+    ramp_up: usize,
+    fade_out: usize,
+    pos: usize,
+    fade_left: Option<usize>,
+    stop: StopHandle,
+}
+
+impl SafetyProcessor {
+    /// New processor with the given peak ceiling (dBFS) and default
+    /// ramp/fade lengths. The ceiling is clamped to at most 0 dBFS.
+    pub fn new(ceiling_dbfs: f64, stop: StopHandle) -> Self {
+        Self::with_ramps(
+            ceiling_dbfs,
+            stop,
+            DEFAULT_RAMP_UP_SAMPLES,
+            DEFAULT_FADE_OUT_SAMPLES,
+        )
+    }
+
+    pub fn with_ramps(
+        ceiling_dbfs: f64,
+        stop: StopHandle,
+        ramp_up_samples: usize,
+        fade_out_samples: usize,
+    ) -> Self {
+        Self {
+            ceiling: dbfs_to_linear(ceiling_dbfs.min(0.0)) as f32,
+            ramp_up: ramp_up_samples.max(1),
+            fade_out: fade_out_samples.max(1),
+            pos: 0,
+            fade_left: None,
+            stop,
+        }
+    }
+
+    /// Linear peak ceiling.
+    pub fn ceiling(&self) -> f32 {
+        self.ceiling
+    }
+
+    /// Apply ramp-up, ceiling and stop fade to `buf` in place.
+    ///
+    /// The stop flag is checked once per call (per callback period); once
+    /// set, this and following buffers fade to silence over the fade length
+    /// and stay silent.
+    pub fn process(&mut self, buf: &mut [f32]) {
+        if self.fade_left.is_none() && self.stop.is_stopped() {
+            self.fade_left = Some(self.fade_out);
+        }
+        for s in buf.iter_mut() {
+            let ramp = if self.pos < self.ramp_up {
+                // Raised-cosine ramp from silence.
+                let x = self.pos as f32 / self.ramp_up as f32;
+                0.5 - 0.5 * (std::f32::consts::PI * x).cos()
+            } else {
+                1.0
+            };
+            self.pos = self.pos.saturating_add(1);
+            let fade = match self.fade_left {
+                None => 1.0,
+                Some(0) => 0.0,
+                Some(n) => {
+                    let g = n as f32 / self.fade_out as f32;
+                    self.fade_left = Some(n - 1);
+                    g * g
+                }
+            };
+            let v = *s * ramp * fade;
+            *s = v.clamp(-self.ceiling, self.ceiling);
+        }
+    }
+
+    /// True once the stop fade has fully decayed to silence.
+    pub fn is_silent_after_stop(&self) -> bool {
+        self.fade_left == Some(0)
+    }
+}
+
+/// Hard-clamp `samples` (f64) to the peak ceiling in dBFS. Convenience for
+/// preparing a stimulus offline; the live path uses [`SafetyProcessor`].
+pub fn apply_ceiling(samples: &mut [f64], ceiling_dbfs: f64) {
+    let c = dbfs_to_linear(ceiling_dbfs.min(0.0));
+    for s in samples.iter_mut() {
+        *s = s.clamp(-c, c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ceiling_clamps_every_sample() {
+        let stop = StopHandle::new();
+        let mut p = SafetyProcessor::with_ramps(-10.0, stop, 1, 4);
+        let mut buf = [1.0f32, -1.0, 0.5, -2.0];
+        p.process(&mut buf);
+        p.process(&mut buf); // past ramp
+        let c = dbfs_to_linear(-10.0) as f32;
+        assert!(buf.iter().all(|s| s.abs() <= c + 1e-7), "{buf:?}");
+    }
+
+    #[test]
+    fn ramp_up_starts_from_silence() {
+        let stop = StopHandle::new();
+        let mut p = SafetyProcessor::with_ramps(0.0, stop, 100, 4);
+        let mut buf = [0.5f32; 100];
+        p.process(&mut buf);
+        assert!(buf[0].abs() < 1e-6);
+        assert!(buf[99] < 0.5 && buf[99] > 0.49);
+        let mut buf2 = [0.5f32; 4];
+        p.process(&mut buf2);
+        assert!(buf2.iter().all(|&s| (s - 0.5).abs() < 1e-7));
+    }
+
+    #[test]
+    fn stop_fades_to_silence_and_stays() {
+        let stop = StopHandle::new();
+        let mut p = SafetyProcessor::with_ramps(0.0, stop.clone(), 1, 8);
+        let mut buf = [0.5f32; 4];
+        p.process(&mut buf);
+        buf = [0.5f32; 4];
+        p.process(&mut buf);
+        assert!(buf.iter().all(|&s| s == 0.5));
+        stop.stop();
+        let mut all = Vec::new();
+        for _ in 0..4 {
+            let mut b = [0.5f32; 4];
+            p.process(&mut b);
+            all.extend(b);
+        }
+        assert!(all[0] <= 0.5);
+        assert!(all.windows(2).all(|w| w[1] <= w[0] + 1e-7), "{all:?}");
+        assert!(all[8..].iter().all(|&s| s == 0.0));
+        assert!(p.is_silent_after_stop());
+    }
+
+    #[test]
+    fn apply_ceiling_f64() {
+        let mut v = vec![-1.0, 0.1, 1.0];
+        apply_ceiling(&mut v, -20.0);
+        assert!(v.iter().all(|s| s.abs() <= 0.1 + 1e-12));
+    }
+}

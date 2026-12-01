@@ -1,0 +1,280 @@
+//! Fake in-memory backend for tests: the (safety-processed) stimulus is
+//! looped back through a caller closure modelling speaker+room+mic
+//! (e.g. a delay + gain). Never touches real audio hardware.
+
+use crate::backend::{Backend, Capture, PlayRecordRequest, RecordRequest, check_rates};
+use crate::safety::SafetyProcessor;
+use crate::{DeviceInfo, Result};
+
+/// Render chunk size, modelling a callback period.
+const CHUNK: usize = 256;
+
+type Loopback = Box<dyn Fn(&[f64]) -> Vec<f64> + Send + Sync>;
+
+/// A [`Backend`] that runs entirely in memory.
+pub struct FakeBackend {
+    loopback: Loopback,
+    input_rate: Option<u32>,
+    output_rate: Option<u32>,
+    /// If set, the (simulated) user hits stop after this many played
+    /// samples — the request's own [`crate::StopHandle`] is triggered.
+    pub stop_after_samples: Option<usize>,
+    /// Samples returned by record-only runs (ambient noise model).
+    pub ambient: Vec<f64>,
+}
+
+impl FakeBackend {
+    /// Identity loopback with a pure delay and gain: models latency and a
+    /// flat speaker/mic chain.
+    pub fn delay_gain(delay_samples: usize, gain: f64) -> Self {
+        Self::with_closure(move |played| {
+            let mut out = vec![0.0; played.len() + delay_samples];
+            for (i, &s) in played.iter().enumerate() {
+                out[i + delay_samples] = s * gain;
+            }
+            out
+        })
+    }
+
+    /// Loopback through an arbitrary closure. The closure receives the
+    /// exact samples that would reach the DAC (after ramp-up, ceiling and
+    /// stop fade) and returns what the mic "hears".
+    pub fn with_closure<F>(f: F) -> Self
+    where
+        F: Fn(&[f64]) -> Vec<f64> + Send + Sync + 'static,
+    {
+        Self {
+            loopback: Box::new(f),
+            input_rate: None,
+            output_rate: None,
+            stop_after_samples: None,
+            ambient: Vec::new(),
+        }
+    }
+
+    /// Force negotiated rates (to test the mismatch error path).
+    pub fn with_rates(mut self, input: u32, output: u32) -> Self {
+        self.input_rate = Some(input);
+        self.output_rate = Some(output);
+        self
+    }
+}
+
+impl Backend for FakeBackend {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(vec![
+            DeviceInfo {
+                name: "Fake Output".into(),
+                is_input: false,
+                is_output: true,
+                is_default_input: false,
+                is_default_output: true,
+                is_measurement_mic: false,
+                default_input_config: None,
+                default_output_config: Some(crate::StreamConfigDesc {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    sample_format: "F32".into(),
+                }),
+                supported_sample_rates: vec![44_100, 48_000],
+                max_channels: 2,
+            },
+            DeviceInfo {
+                name: "Fake UMIK-1".into(),
+                is_input: true,
+                is_output: false,
+                is_default_input: true,
+                is_default_output: false,
+                is_measurement_mic: true,
+                default_input_config: Some(crate::StreamConfigDesc {
+                    channels: 1,
+                    sample_rate: 48_000,
+                    sample_format: "F32".into(),
+                }),
+                default_output_config: None,
+                supported_sample_rates: vec![44_100, 48_000],
+                max_channels: 1,
+            },
+        ])
+    }
+
+    fn play_record(
+        &self,
+        _output_name: &str,
+        _input_name: &str,
+        req: PlayRecordRequest,
+    ) -> Result<Capture> {
+        let in_rate = self.input_rate.unwrap_or(req.sample_rate);
+        let out_rate = self.output_rate.unwrap_or(req.sample_rate);
+        check_rates(req.sample_rate, in_rate, out_rate, req.allow_rate_mismatch)?;
+        if req.output_channel >= 2 {
+            return Err(crate::AudioError::ChannelOutOfRange {
+                channel: req.output_channel,
+                channels: 2,
+            });
+        }
+
+        // Render playback in chunks through the safety processor, exactly
+        // as the real callback path does.
+        let mut safety = SafetyProcessor::new(req.ceiling_dbfs, req.stop.clone());
+        let mut played: Vec<f64> = Vec::with_capacity(req.stimulus.len());
+        let mut stopped = false;
+        let mut idx = 0;
+        while idx < req.stimulus.len() {
+            if let Some(at) = self.stop_after_samples
+                && idx >= at
+            {
+                req.stop.stop();
+            }
+            let end = (idx + CHUNK).min(req.stimulus.len());
+            let mut chunk: Vec<f32> = req.stimulus[idx..end].iter().map(|&s| s as f32).collect();
+            safety.process(&mut chunk);
+            played.extend(chunk.iter().map(|&s| s as f64));
+            idx = end;
+            if safety.is_silent_after_stop() {
+                stopped = true;
+                break;
+            }
+        }
+        if req.stop.is_stopped() {
+            stopped = true;
+        }
+
+        let heard = (self.loopback)(&played);
+        let total = req.pre_roll_samples + req.stimulus.len() + req.tail_samples;
+        let mut samples = vec![0.0f64; total];
+        for (i, &s) in heard.iter().enumerate() {
+            let at = req.pre_roll_samples + i;
+            if at < total {
+                samples[at] += s;
+            }
+        }
+        // Ambient noise under everything, if modelled.
+        for (i, s) in samples.iter_mut().enumerate() {
+            if !self.ambient.is_empty() {
+                *s += self.ambient[i % self.ambient.len()];
+            }
+        }
+        Ok(Capture {
+            samples,
+            input_sample_rate: in_rate,
+            output_sample_rate: out_rate,
+            playback_start: req.pre_roll_samples,
+            stopped,
+        })
+    }
+
+    fn record(&self, _input_name: &str, req: RecordRequest) -> Result<Capture> {
+        let rate = self.input_rate.unwrap_or(req.sample_rate);
+        check_rates(req.sample_rate, rate, rate, req.allow_rate_mismatch)?;
+        let samples: Vec<f64> = (0..req.samples)
+            .map(|i| {
+                if self.ambient.is_empty() {
+                    0.0
+                } else {
+                    self.ambient[i % self.ambient.len()]
+                }
+            })
+            .collect();
+        Ok(Capture {
+            samples,
+            input_sample_rate: rate,
+            output_sample_rate: rate,
+            playback_start: 0,
+            stopped: req.stop.is_stopped(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::measure_meters;
+
+    fn tone(amp: f64, n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| amp * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect()
+    }
+
+    #[test]
+    fn loopback_delay_and_gain() {
+        let be = FakeBackend::delay_gain(480, 0.5);
+        let mut req = PlayRecordRequest::new(tone(0.1, 4800), 48_000);
+        req.ceiling_dbfs = 0.0; // don't let the ceiling change the tone
+        let cap = be.play_record("o", "i", req.clone()).unwrap();
+        assert_eq!(cap.input_sample_rate, 48_000);
+        assert_eq!(cap.playback_start, req.pre_roll_samples);
+        // Pre-roll + delay region is silent; signal present after delay.
+        let start = cap.playback_start + 480;
+        assert!(cap.samples[..cap.playback_start].iter().all(|s| *s == 0.0));
+        let seg = &cap.samples[start + 1000..start + 3000];
+        let m = measure_meters(seg);
+        // 0.1 amp * 0.5 gain sine -> peak -26 dBFS (after ramp-up settles).
+        assert!((m.peak_dbfs - (-26.0)).abs() < 0.5, "{}", m.peak_dbfs);
+    }
+
+    #[test]
+    fn ceiling_enforced_on_fake_backend() {
+        let be = FakeBackend::delay_gain(0, 1.0);
+        let req = PlayRecordRequest::new(tone(1.0, 48_000), 48_000); // 0 dBFS tone
+        let cap = be.play_record("o", "i", req).unwrap();
+        let m = measure_meters(cap.trimmed_to_playback());
+        assert!(
+            m.peak_dbfs <= crate::safety::DEFAULT_CEILING_DBFS + 0.01,
+            "peak {}",
+            m.peak_dbfs
+        );
+    }
+
+    #[test]
+    fn stop_fades_and_ends_run_on_fake_backend() {
+        let mut be = FakeBackend::delay_gain(0, 1.0);
+        be.stop_after_samples = Some(2_000);
+        let mut req = PlayRecordRequest::new(tone(0.1, 48_000), 48_000);
+        req.ceiling_dbfs = 0.0;
+        let cap = be.play_record("o", "i", req).unwrap();
+        assert!(cap.stopped);
+        let played = cap.trimmed_to_playback();
+        // Well past stop + fade (240 samples) + one chunk, output is silent.
+        assert!(played[4_000..].iter().all(|s| *s == 0.0));
+        // But it was audible before the stop.
+        assert!(played[..2_000].iter().any(|s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn ramp_up_from_silence_on_fake_backend() {
+        let be = FakeBackend::delay_gain(0, 1.0);
+        let mut stim = vec![0.0; 4800];
+        stim.iter_mut().for_each(|s| *s = 0.1);
+        let mut req = PlayRecordRequest::new(stim, 48_000);
+        req.ceiling_dbfs = 0.0;
+        let cap = be.play_record("o", "i", req).unwrap();
+        let p = cap.trimmed_to_playback();
+        assert!(p[0].abs() < 1e-6);
+        assert!(p[479] < 0.1 && p[479] > 0.09, "{}", p[479]);
+        assert!((p[1000] - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rate_mismatch_errors_unless_allowed() {
+        let be = FakeBackend::delay_gain(0, 1.0).with_rates(44_100, 48_000);
+        let req = PlayRecordRequest::new(tone(0.1, 100), 48_000);
+        assert!(matches!(
+            be.play_record("o", "i", req),
+            Err(crate::AudioError::SampleRateMismatch { .. })
+        ));
+        let mut req = PlayRecordRequest::new(tone(0.1, 100), 48_000);
+        req.allow_rate_mismatch = true;
+        let cap = be.play_record("o", "i", req).unwrap();
+        assert_eq!(cap.input_sample_rate, 44_100);
+        assert_eq!(cap.output_sample_rate, 48_000);
+    }
+
+    #[test]
+    fn fake_devices_flag_umik() {
+        let be = FakeBackend::delay_gain(0, 1.0);
+        let devs = be.devices().unwrap();
+        assert!(devs.iter().any(|d| d.is_measurement_mic));
+    }
+}

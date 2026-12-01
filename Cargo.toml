@@ -17,6 +17,11 @@ flatfield-session = { path = "crates/flatfield-session", version = "0.0.1" }
 num-complex = "0.4.6"
 realfft = "3.5.1"
 thiserror = "2.0.21"
+cpal = "0.15"
+rtrb = "0.3"
+hound = "3.5"
+ctrlc = "3.4"
+libc = "0.2"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
