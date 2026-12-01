@@ -51,35 +51,6 @@ pub fn variable_octave_width(freq_hz: f64) -> f64 {
     LOW_WIDTH * WIDTH_RATIO.powf(smoothstep)
 }
 
-/// Construct an inclusive, uniformly log-spaced frequency grid.
-///
-/// The number of intervals is the ceiling of the span in octaves multiplied by
-/// `points_per_octave`, so the requested density is a lower bound and `f_hi` is
-/// included exactly. Equal endpoints produce a one-element grid.
-#[must_use]
-pub fn log_grid(f_lo: f64, f_hi: f64, points_per_octave: usize) -> Vec<f64> {
-    assert!(
-        f_lo.is_finite() && f_hi.is_finite() && f_lo > 0.0 && f_hi >= f_lo,
-        "grid endpoints must be finite, positive, and ordered"
-    );
-    assert!(points_per_octave > 0, "points_per_octave must be nonzero");
-    if f_lo == f_hi {
-        return vec![f_lo];
-    }
-
-    let octaves = (f_hi / f_lo).log2();
-    let intervals = (octaves * points_per_octave as f64).ceil() as usize;
-    (0..=intervals)
-        .map(|index| {
-            if index == intervals {
-                f_hi
-            } else {
-                f_lo * (f_hi / f_lo).powf(index as f64 / intervals as f64)
-            }
-        })
-        .collect()
-}
-
 fn validate_inputs(freqs: &[f64], power: &[f64]) {
     assert_eq!(
         freqs.len(),
@@ -131,6 +102,7 @@ fn smooth_with_width(freqs: &[f64], power: &[f64], width_at: impl Fn(f64) -> f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::response::log_grid;
 
     #[test]
     fn flat_spectrum_stays_flat_including_edges() {
@@ -185,17 +157,5 @@ mod tests {
         assert!(bass_width < treble_width);
         assert!((bass_width - 1.0 / 48.0).abs() <= 1e-15);
         assert!((treble_width - 1.0 / 6.0).abs() <= 1e-15);
-    }
-
-    #[test]
-    fn log_grid_has_inclusive_endpoints_and_uniform_octave_steps() {
-        let grid = log_grid(20.0, 20_000.0, 48);
-        assert_eq!(grid.first(), Some(&20.0));
-        assert_eq!(grid.last(), Some(&20_000.0));
-        let step = grid[1] / grid[0];
-        assert!(
-            grid.windows(2)
-                .all(|pair| ((pair[1] / pair[0]) - step).abs() < 1e-12)
-        );
     }
 }

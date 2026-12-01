@@ -10,6 +10,9 @@
 //! 5. optional clock drift: the mic clock runs `ppm` fast, so the capture is resampled with
 //!    a Kaiser-windowed sinc interpolator;
 //! 6. optional additive white Gaussian noise at a given SNR.
+//!
+//! [`SimRig`] combines several [`SimSystem`] paths (one per playback channel) into one
+//! capture with a shared OS latency, drift and noise.
 
 use crate::biquad::{Cascade, FilterSpec};
 use crate::fft;
@@ -205,93 +208,53 @@ impl SimSystem {
     }
 }
 
-/// Half-width (taps per side) of the drift resampler's windowed-sinc kernel.
-pub const RESAMPLE_HALF_WIDTH: isize = 48;
-const KAISER_BETA: f64 = 10.0;
+pub use crate::resample::{apply_drift, interpolate};
 
-fn bessel_i0(x: f64) -> f64 {
-    let (mut sum, mut term, q) = (1.0, 1.0, x * x / 4.0);
-    for k in 1..64 {
-        term *= q / (k * k) as f64;
-        sum += term;
-        if term < sum * 1e-17 {
-            break;
+/// Several playback channels into one mic: each channel has its own acoustic path
+/// ([`SimSystem`], whose `latency_s` is that channel's acoustic delay), then a common OS
+/// latency (different every run in reality), mic clock drift and noise.
+#[derive(Clone, Debug)]
+pub struct SimRig {
+    /// Per-channel paths. Their own `drift_ppm` and `snr_db` are ignored.
+    pub channels: Vec<SimSystem>,
+    /// Playback-to-capture latency added by the OS/driver, seconds.
+    pub os_latency_s: f64,
+    pub drift_ppm: f64,
+    pub snr_db: Option<f64>,
+    pub seed: u64,
+}
+
+impl SimRig {
+    /// Play one buffer per channel (equal lengths) and return the mic capture: the
+    /// playback length plus `tail` samples (stretched by drift).
+    pub fn run(&self, playback: &[Vec<f64>], tail: usize) -> Vec<f64> {
+        assert_eq!(playback.len(), self.channels.len());
+        let len = playback.iter().map(Vec::len).max().unwrap_or(0) + tail;
+        let mut y = vec![0.0; len];
+        for (sys, buf) in self.channels.iter().zip(playback) {
+            if buf.iter().all(|&v| v == 0.0) {
+                continue;
+            }
+            let mut s = sys.clone();
+            s.latency_s += self.os_latency_s;
+            s.drift_ppm = 0.0;
+            s.snr_db = None;
+            let out = s.run(buf, len - buf.len());
+            y.iter_mut().zip(&out).for_each(|(a, b)| *a += b);
         }
-    }
-    sum
-}
-
-/// Kaiser window `w(r)` for `r ∈ [0, 1]`, tabulated on `r²` (linear interpolation).
-struct KaiserTable(Vec<f64>);
-
-impl KaiserTable {
-    const N: usize = 1 << 16;
-
-    fn new() -> Self {
-        let norm = bessel_i0(KAISER_BETA);
-        KaiserTable(
-            (0..=Self::N)
-                .map(|i| {
-                    let r2 = i as f64 / Self::N as f64;
-                    bessel_i0(KAISER_BETA * (1.0 - r2).max(0.0).sqrt()) / norm
-                })
-                .collect(),
-        )
-    }
-
-    fn at_r2(&self, r2: f64) -> f64 {
-        let p = r2 * Self::N as f64;
-        let i = p.floor() as usize;
-        if i >= Self::N {
-            return self.0[Self::N];
+        if self.drift_ppm != 0.0 {
+            y = apply_drift(&y, self.drift_ppm);
         }
-        let fr = p - i as f64;
-        self.0[i] * (1.0 - fr) + self.0[i + 1] * fr
-    }
-}
-
-fn interpolate_with(x: &[f64], t: f64, table: &KaiserTable) -> f64 {
-    let base = t.floor() as isize;
-    let frac = t - base as f64;
-    let hw = RESAMPLE_HALF_WIDTH;
-    if frac == 0.0 {
-        return if base >= 0 && (base as usize) < x.len() {
-            x[base as usize]
-        } else {
-            0.0
-        };
-    }
-    // sin(π(t − k)) = sin(π·frac) · (−1)^(base − k)
-    let s0 = (PI * frac).sin();
-    let mut acc = 0.0;
-    for k in (base - hw + 1)..=(base + hw) {
-        if k < 0 || k as usize >= x.len() {
-            continue;
+        if let Some(snr) = self.snr_db {
+            let active: Vec<f64> = y.iter().copied().filter(|v| v.abs() > 0.0).collect();
+            let m = active.len().max(1);
+            let rms = (active.iter().map(|v| v * v).sum::<f64>() / m as f64).sqrt();
+            let sigma = rms * 10f64.powf(-snr / 20.0);
+            let mut rng = Rng::new(self.seed);
+            y.iter_mut().for_each(|v| *v += sigma * rng.gaussian());
         }
-        let d = t - k as f64;
-        let r = d / hw as f64;
-        let sign = if (base - k) % 2 == 0 { 1.0 } else { -1.0 };
-        acc += x[k as usize] * sign * s0 / (PI * d) * table.at_r2(r * r);
+        y
     }
-    acc
-}
-
-/// Band-limited value of `x` at fractional index `t` (Kaiser-windowed sinc, β = 10,
-/// 48 taps per side).
-pub fn interpolate(x: &[f64], t: f64) -> f64 {
-    interpolate_with(x, t, &KaiserTable::new())
-}
-
-/// Simulate a mic clock running `ppm` fast relative to the playback clock: output sample
-/// `n` is the input signal at index `n / (1 + ppm·1e-6)`. Output length is
-/// `round(len · (1 + ppm·1e-6))`.
-pub fn apply_drift(x: &[f64], ppm: f64) -> Vec<f64> {
-    let ratio = 1.0 + ppm * 1e-6;
-    let out_len = (x.len() as f64 * ratio).round() as usize;
-    let table = KaiserTable::new();
-    (0..out_len)
-        .map(|n| interpolate_with(x, n as f64 / ratio, &table))
-        .collect()
 }
 
 /// Deterministic SplitMix64 generator with Box–Muller Gaussian samples.

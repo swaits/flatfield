@@ -7,9 +7,11 @@ pub mod deconv;
 pub mod fdw;
 pub mod fft;
 pub mod onset;
+pub mod resample;
 pub mod response;
 pub mod sim;
 pub mod smoothing;
 pub mod sweep;
+pub mod timing;
 
 pub use num_complex::Complex64;

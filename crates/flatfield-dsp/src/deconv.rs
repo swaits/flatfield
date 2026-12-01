@@ -38,16 +38,40 @@ pub struct ThdPoint {
     pub thd: f64,
 }
 
-/// Deconvolve `capture` with the sweep's inverse filter.
+/// Which inverse filter to deconvolve with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Method {
+    /// Frequency-domain regularized inverse ([`crate::sweep::regularized_inverse`]):
+    /// flat to the sweep's band edges. The default.
+    #[default]
+    Regularized,
+    /// Farina's time-domain inverse (time-reversed, amplitude-compensated sweep). Needs
+    /// the sweep to start ~2 octaves below the lowest frequency of interest for ±0.1 dB.
+    Farina,
+}
+
+/// Deconvolve `capture` with the sweep's default (regularized) inverse filter. Time zero
+/// corresponds to capture sample 0 aligned with sweep sample 0.
 pub fn deconvolve(capture: &[f64], sweep: &Sweep) -> FullIr {
+    deconvolve_with(capture, sweep, Method::default())
+}
+
+/// Deconvolve `capture` with the chosen inverse filter.
+pub fn deconvolve_with(capture: &[f64], sweep: &Sweep, method: Method) -> FullIr {
+    let (inv, zero) = match method {
+        Method::Regularized => (&sweep.regularized, sweep.regularized_zero),
+        Method::Farina => (&sweep.inverse, sweep.zero_index()),
+    };
     FullIr {
-        data: fft::convolve(capture, &sweep.inverse),
-        zero_index: sweep.zero_index(),
+        data: fft::convolve(capture, inv),
+        zero_index: zero,
         fs: sweep.params.fs,
     }
 }
 
-fn slice_window(full: &FullIr, center: f64, pre: usize, len: usize) -> Ir {
+/// Rectangular window of `len` samples starting `pre` samples before the (fractional)
+/// index `center` of `full`; the returned IR's time zero is `center`.
+pub fn slice_window(full: &FullIr, center: f64, pre: usize, len: usize) -> Ir {
     let start = center.floor() as isize - pre as isize;
     let samples = (0..len)
         .map(|i| {
