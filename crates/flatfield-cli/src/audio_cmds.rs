@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 pub const USAGE: &str = "\
 usage:
-  flatfield-cli simulate [--seed N] [--snr-db X] [--drift-ppm X]
+  flatfield-cli simulate [--seed N] [--snr-db X] [--drift-ppm X] [--channels 1|2] [--sweep laptop|room]
   flatfield-cli devices
   flatfield-cli record-noise --input NAME [--seconds 3] [--sample-rate 48000] [--allow-rate-mismatch]
   flatfield-cli measure --output NAME --input NAME [--channel N] [--level-dbfs -30]

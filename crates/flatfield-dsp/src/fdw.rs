@@ -169,7 +169,7 @@ fn window_seconds(frequency: f64, params: &FdwParams) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::smoothing::log_grid;
+    use crate::response::log_grid;
 
     fn magnitude_db(value: Complex<f64>) -> f64 {
         20.0 * value.norm().log10()

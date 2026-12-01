@@ -1,4 +1,4 @@
-//! The simulator's clock-drift injection is right (drift *correction* is milestone M1).
+//! The simulator's clock-drift injection is right (correction is tested in `timing.rs`).
 use flatfield_dsp::onset::peak_index;
 use flatfield_dsp::sim::{SimSystem, apply_drift};
 use std::f64::consts::PI;

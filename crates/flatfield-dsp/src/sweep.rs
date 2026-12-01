@@ -46,18 +46,129 @@ impl SweepParams {
         self.harmonic_offset_s(k) * self.fs
     }
 
+    /// SPEC §5.1 laptop/nearfield sweep: 50 Hz–20 kHz, 2^18 samples (≈5.5 s at 48 kHz),
+    /// 50 ms fade-in, 2 ms fade-out (a longer fade-out starves the last few hundred Hz
+    /// below `f2` and costs ~1 dB at exactly 20 kHz), −6 dBFS peak.
+    pub fn laptop(fs: f64) -> Self {
+        Self::preset(50.0, fs)
+    }
+
+    /// SPEC §5.1 room sweep: 15 Hz–20 kHz, otherwise as [`Self::laptop`].
+    pub fn room(fs: f64) -> Self {
+        Self::preset(15.0, fs)
+    }
+
+    fn preset(f1: f64, fs: f64) -> Self {
+        SweepParams {
+            f1,
+            f2: 20_000.0,
+            len: 1 << 18,
+            fs,
+            fade_in: (0.05 * fs) as usize,
+            fade_out: (0.002 * fs) as usize,
+            amplitude: 0.5,
+        }
+    }
+
     /// Instantaneous frequency (Hz) at sample `n`.
     pub fn freq_at(&self, n: f64) -> f64 {
         self.f1 * (n / (self.fs * self.rate())).exp()
     }
 }
 
-/// A generated sweep and its inverse filter.
+/// A generated sweep and its two inverse filters.
 #[derive(Clone, Debug)]
 pub struct Sweep {
     pub params: SweepParams,
     pub signal: Vec<f64>,
+    /// Farina time-domain inverse (time-reversed sweep with −6 dB/oct envelope).
+    /// Time zero of `signal ⊛ inverse` is at [`Sweep::zero_index`].
     pub inverse: Vec<f64>,
+    /// Frequency-domain regularized inverse (see [`regularized_inverse`]); the default
+    /// for deconvolution. Time zero of `signal ⊛ regularized` is at `regularized_zero`.
+    pub regularized: Vec<f64>,
+    pub regularized_zero: usize,
+}
+
+/// Octave span of the raised-cosine (in log frequency) band-edge roll-off of the
+/// regularized inverse, below `f1` and above `f2`.
+pub const EDGE_OCTAVES_LO: f64 = 1.0;
+pub const EDGE_OCTAVES_HI: f64 = 0.25;
+/// In-band regularization relative to the sweep's nominal `|X|²` (−30 dB). Exact division
+/// (≈0) also inverts the sweep's fine in-band Fresnel ripple, which puts faint echoes of
+/// each harmonic IR into its neighbours' windows (±0.5 dB H3 error observed at −80 dB);
+/// −30 dB suppresses that while still flattening the band edges. The uniform
+/// `1/(1 + REG_IN_BAND)` gain it leaves is compensated.
+pub const REG_IN_BAND: f64 = 1e-3;
+/// Out-of-band regularization relative to the sweep's nominal `|X|²` at the nearer band
+/// edge (0 dB): the inverse's gain outside the band never exceeds its gain at the edge,
+/// so noise and distortion products there (e.g. the slow envelope of `x²`) are not
+/// amplified into the harmonic windows.
+pub const REG_OUT_OF_BAND: f64 = 1.0;
+
+/// Target band of the regularized inverse: 1 on `[f1, f2]`, raised-cosine roll-off in
+/// log frequency to 0 over `EDGE_OCTAVES_LO` below `f1` and `EDGE_OCTAVES_HI` above
+/// `f2` (capped below Nyquist).
+pub fn band_target(p: &SweepParams, f: f64) -> f64 {
+    let lo0 = p.f1 * 2f64.powf(-EDGE_OCTAVES_LO);
+    let hi1 = (p.f2 * 2f64.powf(EDGE_OCTAVES_HI)).min(p.fs / 2.0);
+    let rc = |x: f64| 0.5 - 0.5 * (PI * x.clamp(0.0, 1.0)).cos();
+    if f <= lo0 || f >= hi1 {
+        0.0
+    } else if f < p.f1 {
+        rc((f / lo0).ln() / (p.f1 / lo0).ln())
+    } else if f <= p.f2 || hi1 <= p.f2 {
+        1.0
+    } else {
+        rc((hi1 / f).ln() / (hi1 / p.f2).ln())
+    }
+}
+
+/// Frequency-domain regularized inverse of `signal`:
+/// `Inv(f) = D(f) · X*(f) / (|X(f)|² + β(f))`, with `D` = [`band_target`] and a
+/// frequency-dependent regularization `β(f) = S(f)·(REG_IN_BAND + REG_OUT_OF_BAND·(1 − D(f)))`
+/// (Kirkeby & Nelson style). `S(f) = c / clamp(f, f1, f2)` is the sweep's nominal pink
+/// power spectrum, with `c` the median of `|X(f)|²·f` over `[2·f1, f2/2]`. Because it divides by the actual sweep spectrum, the
+/// fade-in and the Fresnel ripple at the sweep's band edges are removed exactly, so the
+/// response is flat right down to `f1`; the Farina inverse only approximates `1/X`. Its
+/// phase is that of `X*`, so harmonic IRs still land at `−L·ln k` as with Farina.
+///
+/// Returns the filter (length `4·next_pow2(len)`, the time-reversed sweep placed one
+/// quarter in so band-edge ringing on both sides fits without circular wrap) and its
+/// time-zero index.
+pub fn regularized_inverse(p: &SweepParams, signal: &[f64]) -> (Vec<f64>, usize) {
+    let n = 4 * fft::next_pow2(p.len);
+    let pad = n / 4;
+    let xs = fft::rfft(signal, n);
+    let bin = |f: f64| ((f * n as f64 / p.fs) as usize).min(xs.len() - 1);
+    let (b_lo, b_hi) = (bin(2.0 * p.f1), bin(p.f2 / 2.0).max(bin(2.0 * p.f1) + 1));
+    let mut pf: Vec<f64> = (b_lo..b_hi)
+        .map(|i| xs[i].norm_sqr() * (i as f64 * p.fs / n as f64))
+        .collect();
+    pf.sort_by(f64::total_cmp);
+    let c = pf[pf.len() / 2];
+    // Time-reversed sweep delayed by `pad`: R(f) = X*(f)·e^{−jω(len−1+pad)}.
+    let shift = (p.len - 1 + pad) as f64;
+    let spec: Vec<_> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let f = i as f64 * p.fs / n as f64;
+            let w = 2.0 * PI * i as f64 / n as f64;
+            let d = band_target(p, f);
+            if d == 0.0 {
+                return num_complex::Complex64::new(0.0, 0.0);
+            }
+            let beta = c / f.clamp(p.f1, p.f2) * (REG_IN_BAND + REG_OUT_OF_BAND * (1.0 - d));
+            x.conj()
+                * num_complex::Complex64::from_polar(
+                    d * (1.0 + REG_IN_BAND) / (x.norm_sqr() + beta),
+                    -w * shift,
+                )
+        })
+        .collect();
+    // signal ⊛ inv has its zero at (len−1+pad).
+    (fft::irfft(&spec, n), p.len - 1 + pad)
 }
 
 fn fade(n: usize, len: usize, fade_in: usize, fade_out: usize) -> f64 {
@@ -113,14 +224,17 @@ impl Sweep {
         }
         let scale = cnt as f64 / sum;
         inverse.iter_mut().for_each(|v| *v *= scale);
+        let (regularized, regularized_zero) = regularized_inverse(&p, &signal);
         Sweep {
             params,
             signal,
             inverse,
+            regularized,
+            regularized_zero,
         }
     }
 
-    /// Index of time zero (the linear IR) in the full deconvolution output.
+    /// Index of time zero (the linear IR) in the full Farina deconvolution output.
     pub fn zero_index(&self) -> usize {
         self.params.len - 1
     }
