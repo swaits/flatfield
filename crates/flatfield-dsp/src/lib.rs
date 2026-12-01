@@ -2,6 +2,9 @@
 //! min-phase, excess-phase/timing correction, biquads, PEQ optimizer, FIR design and
 //! sub integration. Fully unit-testable.
 
+pub mod fdw;
+pub mod smoothing;
+
 /// Crate name, used as a trivial smoke value.
 pub const NAME: &str = "flatfield-dsp";
 

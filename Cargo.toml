@@ -9,6 +9,7 @@ license = "MIT"
 repository = "https://github.com/swaits/flatfield"
 
 [workspace.dependencies]
+num-complex = "0.4"
 flatfield-dsp = { path = "crates/flatfield-dsp" }
 flatfield-audio = { path = "crates/flatfield-audio" }
 flatfield-cal = { path = "crates/flatfield-cal" }
