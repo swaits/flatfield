@@ -22,6 +22,11 @@ rtrb = "0.3"
 hound = "3.5"
 ctrlc = "3.4"
 libc = "0.2"
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "links", "wayland", "wgpu", "x11"] }
+egui = { version = "0.37.0", default-features = false }
+egui_plot = "0.38.0"
+egui_kittest = "0.37.0"
+rfd = "0.18.0"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

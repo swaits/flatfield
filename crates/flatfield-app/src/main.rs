@@ -1,13 +1,35 @@
-//! Flatfield app: egui/eframe wizard UI and egui_plot graphs. Binary: `flatfield`.
-//! Placeholder until the UI milestone.
-fn main() {
-    println!("flatfield: placeholder (milestone 0 skeleton)");
+//! Flatfield binary entry point (`flatfield`).
+
+use flatfield_app::{FlatfieldApp, synthetic_laptop_backend};
+use flatfield_audio::{Backend, CpalBackend};
+use std::sync::Arc;
+
+fn use_fake_audio() -> bool {
+    std::env::args().any(|arg| arg == "--fake-audio")
+        || std::env::var("FLATFIELD_FAKE_AUDIO")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(2 + 2, 4);
-    }
+fn main() -> eframe::Result {
+    let fake = use_fake_audio();
+    let backend: Arc<dyn Backend> = if fake {
+        synthetic_laptop_backend()
+    } else {
+        Arc::new(CpalBackend::new())
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([960.0, 600.0])
+            .with_title("Flatfield"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Flatfield",
+        options,
+        Box::new(move |cc| Ok(Box::new(FlatfieldApp::new(cc, backend, fake)))),
+    )
 }

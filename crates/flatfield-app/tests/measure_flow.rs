@@ -1,0 +1,345 @@
+//! Integration tests for Flatfield M1 UI via `egui_kittest`.
+
+use egui::Vec2;
+use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
+use flatfield_app::{FlatfieldApp, ThemeMode, synthetic_laptop_backend};
+use flatfield_audio::{
+    Backend, Capture, DeviceInfo, FakeBackend, PlayRecordRequest, RecordRequest, Result,
+    StreamConfigDesc,
+};
+use flatfield_dsp::sim::SimSystem;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+struct GatedFakeBackend {
+    inner: FakeBackend,
+    started_tx: Mutex<Option<mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    wait_for_stop: bool,
+}
+
+impl GatedFakeBackend {
+    fn for_release() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner = FakeBackend::with_closure(|played| {
+            let mut sys = SimSystem::laptop(48_000.0);
+            sys.drift_ppm = 25.0;
+            sys.run(played, 48_000)
+        });
+        let backend = Arc::new(Self {
+            inner,
+            started_tx: Mutex::new(Some(started_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            wait_for_stop: false,
+        });
+        (backend, started_rx, release_tx)
+    }
+
+    fn for_stop() -> (Arc<Self>, mpsc::Receiver<()>) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let backend = Arc::new(Self {
+            inner: FakeBackend::delay_gain(480, 0.5),
+            started_tx: Mutex::new(Some(started_tx)),
+            release_rx: Mutex::new(None),
+            wait_for_stop: true,
+        });
+        (backend, started_rx)
+    }
+}
+
+impl Backend for GatedFakeBackend {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.inner.devices()
+    }
+
+    fn play_record(
+        &self,
+        output_name: &str,
+        input_name: &str,
+        req: PlayRecordRequest,
+    ) -> Result<Capture> {
+        if let Some(tx) = self.started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if self.wait_for_stop {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !req.stop.is_stopped() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(Capture {
+                samples: vec![0.0; req.pre_roll_samples + 1024],
+                input_sample_rate: req.sample_rate,
+                output_sample_rate: req.sample_rate,
+                playback_start: req.pre_roll_samples,
+                stopped: req.stop.is_stopped(),
+            });
+        }
+        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        self.inner.play_record(output_name, input_name, req)
+    }
+
+    fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
+        self.inner.record(input_name, req)
+    }
+}
+
+struct NoMicBackend;
+
+impl Backend for NoMicBackend {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(vec![DeviceInfo {
+            name: "Built-in Output".into(),
+            is_input: false,
+            is_output: true,
+            is_default_input: false,
+            is_default_output: true,
+            is_measurement_mic: false,
+            default_input_config: None,
+            default_output_config: Some(StreamConfigDesc {
+                channels: 2,
+                sample_rate: 48_000,
+                sample_format: "F32".into(),
+            }),
+            supported_sample_rates: vec![48_000],
+            max_channels: 2,
+        }])
+    }
+
+    fn play_record(&self, _: &str, _: &str, req: PlayRecordRequest) -> Result<Capture> {
+        FakeBackend::delay_gain(0, 1.0).play_record("o", "i", req)
+    }
+
+    fn record(&self, _: &str, req: RecordRequest) -> Result<Capture> {
+        FakeBackend::delay_gain(0, 1.0).record("i", req)
+    }
+}
+
+#[derive(Debug)]
+struct MemoryDroppedFile {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl egui::DroppedFile for MemoryDroppedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> std::result::Result<Vec<u8>, String> {
+        Ok(self.bytes.clone())
+    }
+}
+
+fn drop_cal_file(harness: &mut Harness<'_, FlatfieldApp>, name: &str, bytes: &[u8]) {
+    harness
+        .input_mut()
+        .dropped_files
+        .push(Arc::new(MemoryDroppedFile {
+            path: PathBuf::from(name),
+            bytes: bytes.to_vec(),
+        }));
+}
+
+fn click_measure(harness: &mut Harness<'_, FlatfieldApp>) {
+    let btn = harness
+        .get_all_by_label("Measure")
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .expect("Measure button");
+    btn.click();
+}
+
+fn step_until(harness: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        harness.step();
+        if cond(harness.state()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for app state condition");
+}
+
+#[test]
+fn measure_flow_shows_stop_while_playing_then_plot_and_summary() {
+    let (backend, started_rx, release_tx) = GatedFakeBackend::for_release();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+
+    // UMIK auto-selected; Stop sound hidden before measurement.
+    assert!(harness.query_by_label_contains("UMIK detected").is_some());
+    assert!(harness.query_by_label("Stop sound").is_none());
+
+    // Drop a calibration file onto the window.
+    let cal_bytes = b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n1000 0.5\n20000 -1.0\n";
+    drop_cal_file(&mut harness, "umik1_cal.txt", cal_bytes);
+    harness.step();
+    assert!(harness.query_by_label_contains("S/N 7103946").is_some());
+
+    // Start measurement.
+    click_measure(&mut harness);
+    harness.step();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker thread started play_record");
+    harness.step();
+
+    // Stop sound must be visible while playing.
+    assert!(harness.state().is_measuring());
+    assert!(harness.query_by_label("Stop sound").is_some());
+
+    // Release backend and wait for plot + summary strip.
+    release_tx.send(()).unwrap();
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.step();
+
+    assert!(harness.query_by_label("Stop sound").is_none());
+    let m = harness
+        .state()
+        .last_measurement()
+        .expect("measurement completed");
+    assert!(m.curve.calibrated);
+    assert!((m.result.drift_ppm - 25.0).abs() < 2.0);
+
+    assert!(harness.query_by_label("Frequency response").is_some());
+    assert!(harness.query_by_label("Arrival").is_some());
+    assert!(harness.query_by_label("Clock drift").is_some());
+    assert!(harness.query_by_label("SNR").is_some());
+    assert!(harness.query_by_label("Peak").is_some());
+}
+
+#[test]
+fn stop_button_and_escape_halt_measurement() {
+    let (backend, started_rx) = GatedFakeBackend::for_stop();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+
+    click_measure(&mut harness);
+    harness.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    harness.step();
+    harness.get_by_label("Stop sound").click();
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.step();
+    assert_eq!(
+        harness.state().error_message(),
+        Some("Measurement stopped.")
+    );
+    assert!(harness.state().last_measurement().is_none());
+
+    // Also verify Esc stops playback.
+    let (backend2, started_rx2) = GatedFakeBackend::for_stop();
+    let mut harness2 = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend2, true));
+    click_measure(&mut harness2);
+    harness2.step();
+    started_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    harness2.step();
+    harness2.key_press(egui::Key::Escape);
+    step_until(&mut harness2, |s| !s.is_measuring());
+    harness2.step();
+    assert_eq!(
+        harness2.state().error_message(),
+        Some("Measurement stopped.")
+    );
+}
+
+#[test]
+fn error_states_render_in_plain_words() {
+    // Missing mic state.
+    let mut harness_no_mic = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(|cc| FlatfieldApp::new(cc, Arc::new(NoMicBackend), false));
+    harness_no_mic.step();
+    assert!(harness_no_mic.query_by_label("Not plugged in").is_some());
+
+    // Sample rate mismatch state.
+    let mismatch = Arc::new(FakeBackend::delay_gain(0, 1.0).with_rates(44_100, 48_000));
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, mismatch, true));
+    click_measure(&mut harness);
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.step();
+    let err = harness.state().error_message().unwrap_or_default();
+    assert!(err.contains("Sample rates differ"), "got {err}");
+    assert!(
+        harness
+            .query_by_label_contains("Sample rates differ")
+            .is_some()
+    );
+}
+
+/// Offscreen wgpu screenshots (dark 1280x800, light 1280x800, dark 960x600)
+/// and release frame-time measurement. Run with `--release -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots and benchmarks frame time"]
+fn render_screenshots_and_bench_frame_time() {
+    let out_dir = PathBuf::from("/tmp/claude-1000/flatfield-shots");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let cal_bytes =
+        b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_render_cursor(false)
+        .wgpu()
+        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
+
+    drop_cal_file(&mut harness, "umik1_7103946.txt", cal_bytes);
+    harness.step();
+    click_measure(&mut harness);
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.run_steps(3);
+
+    // 1. Dark 1280x800
+    harness.state_mut().set_theme_mode(ThemeMode::Dark);
+    harness.run_steps(2);
+    harness
+        .render()
+        .expect("render dark 1280x800")
+        .save(out_dir.join("dark-1280x800.png"))
+        .unwrap();
+
+    // Benchmark 60 CPU+UI frames on the results screen (before/after wgpu frame).
+    let mut times_ms = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let t0 = Instant::now();
+        harness.step();
+        times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    times_ms.sort_by(f64::total_cmp);
+    let avg_ms = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
+    let p95_ms = times_ms[(times_ms.len() * 95) / 100];
+    let max_ms = *times_ms.last().unwrap();
+    println!(
+        "FRAME_TIME_RESULTS_60_FRAMES: avg={avg_ms:.3} ms, p95={p95_ms:.3} ms, max={max_ms:.3} ms"
+    );
+
+    // 2. Light 1280x800
+    harness.state_mut().set_theme_mode(ThemeMode::Light);
+    harness.run_steps(2);
+    harness
+        .render()
+        .expect("render light 1280x800")
+        .save(out_dir.join("light-1280x800.png"))
+        .unwrap();
+
+    // 3. Dark 960x600 (collapsed rail)
+    harness.state_mut().set_theme_mode(ThemeMode::Dark);
+    harness.set_size(Vec2::new(960.0, 600.0));
+    harness.run_steps(2);
+    harness
+        .render()
+        .expect("render dark 960x600")
+        .save(out_dir.join("dark-960x600.png"))
+        .unwrap();
+}

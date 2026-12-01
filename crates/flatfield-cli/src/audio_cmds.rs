@@ -5,12 +5,9 @@
 
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
-    Backend, CpalBackend, PlayRecordRequest, RecordRequest, StopHandle, dbfs_to_linear,
-    linear_to_dbfs, measure_meters, noise_floor,
+    Backend, CpalBackend, MeasureError, MeasureRequest, RecordRequest, StopHandle, SweepPreset,
+    measure_meters, noise_floor,
 };
-use flatfield_dsp::deconv;
-use flatfield_dsp::onset::{DEFAULT_THRESHOLD_DB, arrival_s};
-use flatfield_dsp::sweep::{Sweep, SweepParams};
 use std::process::ExitCode;
 
 pub const USAGE: &str = "\
@@ -292,48 +289,42 @@ pub fn measure(args: &[String]) -> ExitCode {
             m.level_dbfs, m.ceiling_dbfs
         );
     }
-    // Laptop sweep (SPEC §5.1): 50 Hz–20 kHz at 48 kHz, 2^18 samples.
-    let sweep = Sweep::new(SweepParams {
-        f1: 50.0,
-        f2: 20_000.0,
-        len: 1 << 18,
-        fs: m.sample_rate as f64,
-        fade_in: 12_000,
-        fade_out: 2_400,
-        amplitude: dbfs_to_linear(level),
-    });
 
     let stop = StopHandle::new();
     let raw = arm_stop_keys(stop.clone());
-    let mut req = PlayRecordRequest::new(sweep.signal.clone(), m.sample_rate);
+    let mut req = MeasureRequest::new(&m.output, &m.input);
     req.output_channel = m.channel;
+    req.ref_channel = m.channel;
+    req.level_dbfs = level;
     req.ceiling_dbfs = m.ceiling_dbfs;
+    req.sample_rate = m.sample_rate;
+    req.preset = SweepPreset::Laptop;
     req.allow_rate_mismatch = m.allow_rate_mismatch;
     req.stop = stop;
 
     println!(
-        "playing ESS sweep 50 Hz–20 kHz at {level:.1} dBFS on {:?} channel {}, recording from {:?} — Esc/Ctrl-C stops",
+        "playing ESS sweep 50 Hz–20 kHz with timing ref at {level:.1} dBFS on {:?} channel {}, recording from {:?} — Esc/Ctrl-C stops",
         m.output, m.channel, m.input
     );
     let backend = CpalBackend::new();
-    let cap = backend.play_record(&m.output, &m.input, req);
+    let res = flatfield_audio::measure(&backend, req);
     drop(raw);
-    let cap = match cap {
-        Ok(c) => c,
+    let res = match res {
+        Ok(r) => r,
+        Err(MeasureError::Stopped) => {
+            println!("stopped by user");
+            return ExitCode::SUCCESS;
+        }
         Err(e) => return fail(e.to_string()),
     };
-    if cap.stopped {
-        println!("stopped by user");
-    }
     println!(
         "  negotiated rates: in {} Hz, out {} Hz",
-        cap.input_sample_rate, cap.output_sample_rate
+        res.input_sample_rate, res.output_sample_rate
     );
-    let meters = measure_meters(&cap.samples);
     println!(
         "  capture peak: {:.2} dBFS{}",
-        meters.peak_dbfs,
-        if meters.clipping {
+        res.peak_dbfs,
+        if res.clipping {
             "  (CLIPPING — re-take at a lower level)"
         } else {
             ""
@@ -341,19 +332,23 @@ pub fn measure(args: &[String]) -> ExitCode {
     );
 
     if let Some(path) = &m.out {
-        match write_wav(path, &cap.samples, cap.input_sample_rate) {
+        match write_wav(path, &res.capture.samples, res.input_sample_rate) {
             Ok(()) => println!("  raw capture written to {path}"),
             Err(e) => return fail(e),
         }
     }
 
-    // Deconvolve and report arrival + SNR estimate.
-    let trimmed = cap.trimmed_to_playback().to_vec();
-    let full = deconv::deconvolve(&trimmed, &sweep);
-    let ir = deconv::linear_ir(&full, 12_000, 1 << 16);
-    let arrival = arrival_s(&ir.samples, ir.fs, ir.t0, DEFAULT_THRESHOLD_DB);
-    println!("  arrival time: {:.3} ms", arrival * 1e3);
-    println!("  SNR estimate: {:.1} dB", snr_estimate_db(&ir.samples));
+    println!(
+        "  clock drift: {:+.2} ppm{}",
+        res.drift_ppm,
+        if res.drift_corrected {
+            " (resampled)"
+        } else {
+            ""
+        }
+    );
+    println!("  arrival time: {:.3} ms", res.arrival_s * 1e3);
+    println!("  SNR estimate: {:.1} dB", res.snr_db);
     ExitCode::SUCCESS
 }
 
@@ -366,29 +361,6 @@ struct MeasureArgs {
     sample_rate: u32,
     ceiling_dbfs: f64,
     allow_rate_mismatch: bool,
-}
-
-/// Crude in-band SNR: IR peak vs the quietest of 8 IR segments (excluding
-/// the segment holding the peak), in dB.
-fn snr_estimate_db(ir: &[f64]) -> f64 {
-    if ir.is_empty() {
-        return 0.0;
-    }
-    let peak = ir.iter().fold(0.0f64, |m, s| m.max(s.abs()));
-    let seg = (ir.len() / 8).max(1);
-    let peak_seg = ir.iter().position(|s| s.abs() >= peak).unwrap_or(0) / seg;
-    let mut noise = f64::INFINITY;
-    for (i, chunk) in ir.chunks(seg).enumerate() {
-        if i == peak_seg {
-            continue;
-        }
-        let rms = (chunk.iter().map(|s| s * s).sum::<f64>() / chunk.len() as f64).sqrt();
-        noise = noise.min(rms);
-    }
-    if !noise.is_finite() || noise <= 0.0 {
-        return linear_to_dbfs(peak) + 120.0;
-    }
-    20.0 * (peak / noise).log10()
 }
 
 fn write_wav(path: &str, samples: &[f64], sample_rate: u32) -> Result<(), String> {
@@ -423,13 +395,5 @@ mod tests {
                 .is_ok()
         );
         assert!(a.check_known(&[], &[]).is_err());
-    }
-
-    #[test]
-    fn snr_estimate_on_impulse() {
-        let mut ir = vec![0.001; 8000];
-        ir[4500] = 1.0;
-        let snr = snr_estimate_db(&ir);
-        assert!(snr > 55.0 && snr < 65.0, "{snr}");
     }
 }
