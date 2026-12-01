@@ -15,7 +15,7 @@ Status: **draft, spec phase**. Decisions so far are logged in §13.
 2. **Correct by default.** The app makes the decisions an expert would: spatial averaging, frequency-dependent windowing, boost limits, no null-filling, clip-safe preamp, per-channel delay and level alignment, and minimum-phase correction plus timing correction within a user-chosen latency budget (§7.4.1).
 3. **Portable output.** One measurement session exports to many DSP hosts (Equalizer APO, CamillaDSP, PipeWire, EasyEffects, convolution engines, hardware DSPs) with each target's constraints respected *during* optimization, not by rounding afterward.
 4. **Native.** Single binary, fast startup, no JVM. **Linux first**, then Windows, then macOS. Code is cross-platform from day one; the order only sets testing and polish priority.
-5. **Export only.** The app never modifies system audio configuration. It writes files and clear instructions; the user installs them. One exception: during the Level step it may raise the system output volume temporarily (never above 100%), and it always restores the exact previous value afterwards, including after Stop, an error, quitting, or a crash (restored on next start).
+5. **Export only.** The app never modifies system audio configuration. It writes files and clear instructions; the user installs them.
 
 ## 2. Non-goals (explicitly out of scope)
 
@@ -358,7 +358,6 @@ We should be able to show where every algorithm and line of code came from. Rule
 | 8 | Boost cap | **6 dB nearfield / 3 dB rooms**, adjustable. |
 | 9 | License | **MIT.** |
 | 10 | Name | **Flatfield** (2026-12-01). Binary `flatfield`, crates `flatfield-*`, session files `.flatfield`, repos `swaits/flatfield`. |
-| 11 | System volume during measurement | **Temporary raise allowed**: auto-level may raise the output volume for the test (≤100%) and must restore the exact previous value on finish, Stop, error, quit, or next start after a crash (2026-12-01). |
 
 ### Still open
 - Nothing blocking. Trademark search for "Flatfield" in audio/software classes before any commercial use.
