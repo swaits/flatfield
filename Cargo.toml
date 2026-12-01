@@ -9,12 +9,17 @@ license = "MIT"
 repository = "https://github.com/swaits/flatfield"
 
 [workspace.dependencies]
-num-complex = "0.4"
-flatfield-dsp = { path = "crates/flatfield-dsp" }
-flatfield-audio = { path = "crates/flatfield-audio" }
-flatfield-cal = { path = "crates/flatfield-cal" }
-flatfield-export = { path = "crates/flatfield-export" }
-flatfield-session = { path = "crates/flatfield-session" }
+flatfield-dsp = { path = "crates/flatfield-dsp", version = "0.0.1" }
+flatfield-audio = { path = "crates/flatfield-audio", version = "0.0.1" }
+flatfield-cal = { path = "crates/flatfield-cal", version = "0.0.1" }
+flatfield-export = { path = "crates/flatfield-export", version = "0.0.1" }
+flatfield-session = { path = "crates/flatfield-session", version = "0.0.1" }
+num-complex = "0.4.6"
+realfft = "3.5.1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# DSP-heavy tests run in seconds instead of minutes.
+[profile.test]
+opt-level = 2
