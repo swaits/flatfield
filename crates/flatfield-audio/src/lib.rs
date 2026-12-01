@@ -21,7 +21,9 @@ pub mod measure;
 pub mod safety;
 pub mod signal;
 
-pub use backend::{Backend, Capture, LoopStreamRequest, PlayRecordRequest, RecordRequest};
+pub use backend::{
+    Backend, Capture, Exclusive, LoopStreamRequest, PlayRecordRequest, RecordRequest,
+};
 pub use cpal_backend::CpalBackend;
 pub use device::{DeviceInfo, StreamConfigDesc, enumerate_devices, is_measurement_mic};
 pub use fake::FakeBackend;

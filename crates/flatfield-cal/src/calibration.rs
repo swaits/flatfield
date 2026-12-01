@@ -39,6 +39,9 @@ impl CalPoint {
     }
 }
 
+/// Nominal UMIK-1 sensitivity: RMS dBFS at 94 dB SPL, 1 kHz.
+pub const UMIK1_NOMINAL_DBFS_AT_94: f64 = -18.0;
+
 /// A parsed microphone calibration file.
 ///
 /// `raw_text` is the file exactly as supplied (BOM and CRLF included), so a
@@ -179,6 +182,24 @@ impl Calibration {
         Some(interp_log_linear(&phased, freq_hz, |point| {
             point.phase_deg.unwrap_or_default()
         }))
+    }
+
+    /// The mic's sensitivity: RMS dBFS at 94 dB SPL, 1 kHz, from the header.
+    ///
+    /// UMIK-2 files carry `AGain`; their `Sens Factor` is the sensitivity
+    /// itself at that gain (miniDSP's UMIK-2 brief: -31.9 dBFS at 0 dB gain,
+    /// so about -14 dBFS at the 18 dB the files state; serial 8107550 says
+    /// -10.73). UMIK-1 files have no `AGain`; their `Sens Factor` is the offset
+    /// from the nominal [`UMIK1_NOMINAL_DBFS_AT_94`]. Reading a UMIK-2 figure
+    /// as a UMIK-1 offset made every level 18 dB too loud.
+    #[must_use]
+    pub fn sensitivity_dbfs_at_94(&self) -> Option<f64> {
+        let sens = self.sens_factor_db?;
+        Some(if self.again_db.is_some() {
+            sens
+        } else {
+            UMIK1_NOMINAL_DBFS_AT_94 + sens
+        })
     }
 
     /// Applies this calibration to a measured level: `measured_db - correction_db(f)`.
@@ -350,6 +371,18 @@ mod tests {
         close(c.again_db.unwrap(), 18.0);
         close(c.sens_factor_db.unwrap(), -1.378);
         assert_eq!(c.serial.as_deref(), Some("7103946"));
+    }
+
+    /// UMIK-2 (`AGain` present): Sens Factor is the sensitivity itself.
+    /// UMIK-1: it is the offset from -18 dBFS.
+    #[test]
+    fn sensitivity_follows_the_umik_model() {
+        let umik2 = cal("\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0\n20000 0\n");
+        close(umik2.sensitivity_dbfs_at_94().unwrap(), -10.73);
+        let umik1 = cal("\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0\n20000 0\n");
+        close(umik1.sensitivity_dbfs_at_94().unwrap(), -19.378);
+        let generic = cal("20 0\n20000 0\n");
+        assert_eq!(generic.sensitivity_dbfs_at_94(), None);
     }
 
     #[test]

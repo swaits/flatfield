@@ -122,6 +122,7 @@ impl Backend for NoMicBackend {
             }),
             supported_sample_rates: vec![48_000],
             max_channels: 2,
+            card_desc: None,
         }])
     }
 

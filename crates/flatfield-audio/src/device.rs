@@ -80,9 +80,20 @@ pub struct DeviceInfo {
     pub supported_sample_rates: Vec<u32>,
     /// Maximum channel count across supported configs.
     pub max_channels: u16,
+    /// The sound card's own description (`/proc/asound/cards`, e.g.
+    /// "UMIK-2"), when known. Used by [`DeviceInfo::plain_name`].
+    pub card_desc: Option<String>,
 }
 
 impl DeviceInfo {
+    /// The name a person reads: "UMIK-2 measurement microphone", "Built-in
+    /// speakers", "HDMI / DisplayPort output 1". The technical `name` opens
+    /// the device and is shown only on request.
+    #[must_use]
+    pub fn plain_name(&self, input: bool) -> String {
+        plain_name(&self.name, self.card_desc.as_deref(), input)
+    }
+
     /// The default config relevant to direction, for display.
     pub fn default_config(&self, input: bool) -> Option<&StreamConfigDesc> {
         if input {
@@ -182,9 +193,149 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
             default_output_config: default_out,
             supported_sample_rates: rates,
             max_channels: max_ch,
+            card_desc: None,
         });
     }
-    Ok(out)
+    Ok(collapse_devices(out, &sound_cards()))
+}
+
+/// `(card id, description)` of every ALSA card, from `/proc/asound/cards`
+/// (empty elsewhere).
+fn sound_cards() -> Vec<(String, String)> {
+    std::fs::read_to_string("/proc/asound/cards")
+        .map(|t| parse_sound_cards(&t))
+        .unwrap_or_default()
+}
+
+/// Parse `/proc/asound/cards` lines such as
+/// ` 2 [UMIK2          ]: USB-Audio - UMIK-2`.
+#[must_use]
+pub fn parse_sound_cards(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once('[')?;
+            let (id, rest) = rest.split_once(']')?;
+            let desc = rest.split_once(" - ").map_or(rest, |(_, d)| d).trim();
+            Some((id.trim().to_string(), desc.to_string()))
+        })
+        .collect()
+}
+
+/// `(prefix, card id, DEV)` of an ALSA name such as `front:CARD=UMIK2,DEV=0`.
+fn alsa_parts(name: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (prefix, args) = name.split_once(':').unwrap_or((name, ""));
+    let mut card = None;
+    let mut dev = None;
+    for kv in args.split(',') {
+        if let Some(v) = kv.strip_prefix("CARD=") {
+            card = Some(v);
+        } else if let Some(v) = kv.strip_prefix("DEV=") {
+            dev = Some(v);
+        }
+    }
+    (prefix, card, dev)
+}
+
+/// Plain label for a device name; see [`DeviceInfo::plain_name`].
+#[must_use]
+pub fn plain_name(name: &str, card_desc: Option<&str>, input: bool) -> String {
+    let (prefix, card, dev) = alsa_parts(name);
+    let Some(card) = card else {
+        return if matches!(prefix, "default" | "pipewire" | "pulse" | "sysdefault") {
+            if input {
+                "System default microphone"
+            } else {
+                "System default output"
+            }
+            .to_string()
+        } else {
+            name.to_string()
+        };
+    };
+    let desc = card_desc.unwrap_or(card);
+    let both = format!("{card} {desc}").to_ascii_lowercase();
+    if prefix == "hdmi" {
+        let n = dev.and_then(|d| d.parse::<u32>().ok()).unwrap_or(0) + 1;
+        return format!("HDMI / DisplayPort output {n}");
+    }
+    if both.contains("umik") {
+        let model = if both.contains("umik-2") || both.contains("umik2") {
+            "UMIK-2"
+        } else if both.contains("umik-1") || both.contains("umik1") {
+            "UMIK-1"
+        } else {
+            "UMIK"
+        };
+        return format!("{model} measurement microphone");
+    }
+    let built_in = card == "PCH"
+        || both.contains("hda intel")
+        || both.contains("hda-intel")
+        || both.contains("sof-")
+        || both.contains("built-in");
+    match (built_in, input) {
+        (true, false) => "Built-in speakers".to_string(),
+        (true, true) => "Built-in microphone".to_string(),
+        (false, true) if both.contains("camera") || both.contains("webcam") => {
+            "Webcam microphone".to_string()
+        }
+        (false, true) => format!("{desc} microphone"),
+        (false, false) => desc.to_string(),
+    }
+}
+
+/// One entry per physical device: the ALSA aliases of a card (`sysdefault`,
+/// `front`, `hw`, `plughw`, `surround*`, `iec958`, ...) collapse into the one
+/// that opens the card directly (`front:` first, then `hw:`). HDMI outputs
+/// stay one per port. `default` stays (as "System default"); `pipewire`,
+/// `pulse` and card-less `sysdefault` are the same route and are dropped.
+#[must_use]
+pub fn collapse_devices(devs: Vec<DeviceInfo>, cards: &[(String, String)]) -> Vec<DeviceInfo> {
+    fn rank(prefix: &str) -> Option<u8> {
+        match prefix {
+            "front" | "hdmi" => Some(0),
+            "hw" => Some(1),
+            "plughw" => Some(2),
+            "sysdefault" => Some(3),
+            _ => None,
+        }
+    }
+    let mut kept: Vec<(String, u8, DeviceInfo)> = Vec::new();
+    for mut d in devs {
+        let (prefix, card, dev) = alsa_parts(&d.name);
+        let (key, r) = match card {
+            None if matches!(prefix, "pipewire" | "pulse" | "sysdefault") => continue,
+            None => (d.name.clone(), 0),
+            Some(card) => {
+                let Some(r) = rank(prefix) else { continue };
+                d.card_desc = cards
+                    .iter()
+                    .find(|(id, _)| id == card)
+                    .map(|(_, desc)| desc.clone());
+                if prefix == "hdmi" {
+                    (format!("{card}/hdmi/{}", dev.unwrap_or("0")), r)
+                } else {
+                    (card.to_string(), r)
+                }
+            }
+        };
+        match kept.iter_mut().find(|(k, _, _)| *k == key) {
+            Some(slot) if r < slot.1 => {
+                d.is_input |= slot.2.is_input;
+                d.is_output |= slot.2.is_output;
+                d.is_measurement_mic |= slot.2.is_measurement_mic;
+                slot.1 = r;
+                slot.2 = d;
+            }
+            Some(slot) => {
+                slot.2.is_input |= d.is_input;
+                slot.2.is_output |= d.is_output;
+                slot.2.is_measurement_mic |= d.is_measurement_mic;
+            }
+            None => kept.push((key, r, d)),
+        }
+    }
+    kept.into_iter().map(|(_, _, d)| d).collect()
 }
 
 /// Resolve a device `query` to its full name, in the requested direction,
@@ -388,6 +539,94 @@ mod tests {
         "sysdefault:CARD=UMIK2",
         "front:CARD=UMIK2,DEV=0",
     ];
+
+    /// This laptop's `/proc/asound/cards`.
+    const OWNER_CARDS: &str = " 0 [HyUXGAB201Camer]: USB-Audio - Hy-UXGA(B201)-Camera\n\
+        \x20                     HYGD-230224-H Hy-UXGA(B201)-Camera at usb-0000:00:14.0-5, high speed\n\
+        \x201 [PCH            ]: HDA-Intel - HDA Intel PCH\n\
+        \x20                     HDA Intel PCH at 0x6001130000 irq 151\n\
+        \x202 [UMIK2          ]: USB-Audio - UMIK-2\n\
+        \x20                     miniDSP UMIK-2 at usb-0000:00:14.0-1.1, high speed\n";
+
+    fn info(name: &str) -> DeviceInfo {
+        let (prefix, card, _) = alsa_parts(name);
+        let input = prefix != "hdmi" && !prefix.starts_with("surround");
+        DeviceInfo {
+            name: name.to_string(),
+            is_input: input,
+            is_output: card != Some("UMIK2") && card != Some("HyUXGAB201Camer"),
+            is_default_input: name == "default",
+            is_default_output: name == "default",
+            is_measurement_mic: input && is_measurement_mic(name),
+            default_input_config: None,
+            default_output_config: None,
+            supported_sample_rates: vec![48_000],
+            max_channels: 2,
+            card_desc: None,
+        }
+    }
+
+    /// The owner's real device list collapses to one plain entry per
+    /// physical device, with the direct-hardware id kept for opening.
+    #[test]
+    fn owner_devices_collapse_to_plain_names() {
+        let cards = parse_sound_cards(OWNER_CARDS);
+        assert_eq!(cards.len(), 3, "{cards:?}");
+        let devs = collapse_devices(OWNER_DEVICES.iter().map(|n| info(n)).collect(), &cards);
+        let outs: Vec<(String, String)> = devs
+            .iter()
+            .filter(|d| d.is_output)
+            .map(|d| (d.plain_name(false), d.name.clone()))
+            .collect();
+        let ins: Vec<(String, String)> = devs
+            .iter()
+            .filter(|d| d.is_input)
+            .map(|d| (d.plain_name(true), d.name.clone()))
+            .collect();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            outs,
+            vec![
+                pair("System default output", "default"),
+                pair("Built-in speakers", "front:CARD=PCH,DEV=0"),
+                pair("HDMI / DisplayPort output 1", "hdmi:CARD=PCH,DEV=0"),
+                pair("HDMI / DisplayPort output 2", "hdmi:CARD=PCH,DEV=1"),
+                pair("HDMI / DisplayPort output 3", "hdmi:CARD=PCH,DEV=2"),
+                pair("HDMI / DisplayPort output 4", "hdmi:CARD=PCH,DEV=3"),
+            ]
+        );
+        assert_eq!(
+            ins,
+            vec![
+                pair("System default microphone", "default"),
+                pair("Webcam microphone", "front:CARD=HyUXGAB201Camer,DEV=0"),
+                pair("Built-in microphone", "front:CARD=PCH,DEV=0"),
+                pair("UMIK-2 measurement microphone", "front:CARD=UMIK2,DEV=0"),
+            ]
+        );
+        let umik = devs.iter().find(|d| d.is_measurement_mic).unwrap();
+        assert_eq!(umik.name, "front:CARD=UMIK2,DEV=0");
+    }
+
+    #[test]
+    fn plain_names_for_other_cards() {
+        assert_eq!(
+            plain_name("hw:CARD=U192k,DEV=0", Some("UMC204HD 192k"), false),
+            "UMC204HD 192k"
+        );
+        assert_eq!(
+            plain_name("front:CARD=Device,DEV=0", Some("USB Audio Device"), true),
+            "USB Audio Device microphone"
+        );
+        assert_eq!(
+            plain_name("front:CARD=sofhdadsp,DEV=0", Some("sof-hda-dsp"), false),
+            "Built-in speakers"
+        );
+        assert_eq!(
+            plain_name("hw:CARD=U18dB,DEV=0", Some("UMIK-1"), true),
+            "UMIK-1 measurement microphone"
+        );
+    }
 
     #[test]
     fn umik_detection() {
