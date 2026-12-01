@@ -50,9 +50,9 @@ At low frequencies, room modes create large seat-to-seat level differences that 
 
 1. Angelo Farina, “Simultaneous Measurement of Impulse Response and Distortion with a Swept-Sine Technique,” *108th Audio Engineering Society Convention*, 2000.
 2. Swen Müller and Paulo Massarani, “Transfer-Function Measurement with Sweeps,” *Journal of the Audio Engineering Society*, 49(6), 2001.
-3. Alan V. Oppenheim and Ronald W. Schafer, *Discrete-Time Signal Processing*, 3rd edition, Pearson, 2009.
-4. Dennis Gabor, “Theory of Communication,” *Journal of the Institution of Electrical Engineers*, 93(26), 1946.
-5. Floyd E. Toole, *Sound Reproduction: The Acoustics and Psychoacoustics of Loudspeakers and Rooms*, 3rd edition, Routledge, 2018.
+3. Alan V. Oppenheim and Ronald W. Schafer, *Discrete-Time Signal Processing*, 3rd edition, Pearson, 2010 (published August 2009, © 2010).
+4. Dennis Gabor, “Theory of Communication. Part 1: The Analysis of Information,” *Journal of the Institution of Electrical Engineers – Part III: Radio and Communication Engineering*, 93(26), pp. 429–441, 1946. doi:10.1049/ji-3-2.1946.0074.
+5. Floyd E. Toole, *Sound Reproduction: The Acoustics and Psychoacoustics of Loudspeakers and Rooms*, 3rd edition, Routledge, 2018 (© 2018; paperback released August 2017).
 6. P. D. Hatziantoniou and J. N. Mourjopoulos, “Generalized Fractional-Octave Smoothing of Audio and Acoustic Responses,” *Journal of the Audio Engineering Society*, 48(4), 2000.
 7. Jens Blauert and Peter Laws, “Group Delay Distortions in Electroacoustical Systems,” *Journal of the Acoustical Society of America*, 63(5), 1978.
 8. Todd Welti and Allan Devantier, “Low-Frequency Optimization Using Multiple Subwoofers,” *Journal of the Audio Engineering Society*, 54(5), 2006.
