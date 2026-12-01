@@ -1,0 +1,24 @@
+//! Flatfield GUI library: theme, icons, response plotting, and `FlatfieldApp`.
+
+pub mod app;
+pub mod icons;
+pub mod plot;
+pub mod theme;
+
+pub use app::{CompletedMeasurement, FlatfieldApp};
+pub use theme::ThemeMode;
+
+use flatfield_audio::{Backend, FakeBackend};
+use flatfield_dsp::sim::SimSystem;
+use std::sync::Arc;
+
+/// Construct a [`FakeBackend`] modelling a realistic laptop speaker + room + mic
+/// chain for hardware-free testing and `--fake-audio` runs (`flatfield_dsp::sim`).
+#[must_use]
+pub fn synthetic_laptop_backend() -> Arc<dyn Backend> {
+    Arc::new(FakeBackend::with_closure(|played| {
+        let mut sys = SimSystem::laptop(48_000.0);
+        sys.drift_ppm = 25.0;
+        sys.run(played, 48_000)
+    }))
+}

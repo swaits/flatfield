@@ -101,7 +101,7 @@ impl Capture {
 
 /// Audio backend: real hardware ([`crate::CpalBackend`]) or fake
 /// ([`crate::FakeBackend`]).
-pub trait Backend {
+pub trait Backend: Send + Sync {
     fn devices(&self) -> Result<Vec<DeviceInfo>>;
 
     /// Play `req.stimulus` on `output_name` while recording from
