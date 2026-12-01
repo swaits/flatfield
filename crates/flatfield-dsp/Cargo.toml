@@ -1,0 +1,10 @@
+[package]
+name = "flatfield-dsp"
+description = "Flatfield pure DSP, no I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

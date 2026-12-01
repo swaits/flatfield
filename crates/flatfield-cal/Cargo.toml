@@ -1,0 +1,10 @@
+[package]
+name = "flatfield-cal"
+description = "Flatfield mic calibration file parsing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
