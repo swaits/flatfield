@@ -362,7 +362,7 @@ pub fn build_style(t: &Tokens) -> Style {
     style.spacing.interact_size = Vec2::new(MIN_HIT_TARGET, MIN_HIT_TARGET);
     style.spacing.window_margin = Margin::same(CARD_PADDING as i8);
     style.spacing.combo_height = 240.0;
-    style.interaction.selectable_labels = true;
+    style.interaction.selectable_labels = false;
 
     style
 }
@@ -414,6 +414,17 @@ mod tests {
         assert_eq!(light.bg, Color32::from_rgb(0xFB, 0xFA, 0xF8));
         assert_eq!(light.accent_text, Color32::from_rgb(0xB7, 0x79, 0x0F));
         assert_eq!(light.danger, Color32::from_rgb(0xDC, 0x26, 0x26));
+    }
+
+    #[test]
+    fn labels_are_not_text_selectable_in_any_theme() {
+        assert!(!build_style(&Tokens::dark()).interaction.selectable_labels);
+        assert!(!build_style(&Tokens::light()).interaction.selectable_labels);
+        let ctx = egui::Context::default();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            apply_theme(&ctx, mode);
+            assert!(!ctx.global_style().interaction.selectable_labels);
+        }
     }
 
     #[test]

@@ -12,7 +12,9 @@
 //! captured, so capture always leads playback. Capture continues past the
 //! stimulus end plus the tail.
 
-use crate::backend::{Backend, Capture, PlayRecordRequest, RecordRequest, check_rates};
+use crate::backend::{
+    Backend, Capture, LoopStreamRequest, PlayRecordRequest, RecordRequest, check_rates,
+};
 use crate::device::{enumerate_devices, find_device, pick_config};
 use crate::safety::SafetyProcessor;
 use crate::{AudioError, DeviceInfo, Result};
@@ -314,6 +316,118 @@ impl Backend for CpalBackend {
             playback_start: playback_start.unwrap_or(0),
             stopped,
         })
+    }
+
+    fn play_loop(
+        &self,
+        output_name: &str,
+        input_name: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        let host = cpal::default_host();
+        let in_dev = find_device(&host, input_name, true)?;
+        let out_dev = find_device(&host, output_name, false)?;
+        let (in_sup, in_rate) = pick_config(&in_dev, true, req.sample_rate, 1)?;
+        let (out_sup, out_rate) = pick_config(
+            &out_dev,
+            false,
+            req.sample_rate,
+            (req.output_channel + 1).min(u16::MAX as usize) as u16,
+        )?;
+        check_rates(req.sample_rate, in_rate, out_rate, req.allow_rate_mismatch)?;
+        if req.output_channel >= out_sup.channels() as usize {
+            return Err(AudioError::ChannelOutOfRange {
+                channel: req.output_channel,
+                channels: out_sup.channels() as usize,
+            });
+        }
+        if req.loop_samples.is_empty() {
+            return Ok(());
+        }
+
+        let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
+        let (mut out_prod, out_cons) = rtrb::RingBuffer::<f32>::new(OUTPUT_RING);
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let errored = Arc::new(AtomicBool::new(false));
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
+        let in_cfg: cpal::StreamConfig = in_sup.clone().into();
+        let in_stream = build_stream_for_format!(
+            input,
+            in_sup.sample_format(),
+            &in_dev,
+            &in_cfg,
+            in_prod,
+            req.input_channel,
+            pushed.clone(),
+            errored.clone(),
+            overflowed.clone()
+        )?;
+        let out_state = OutputState {
+            consumer: out_cons,
+            safety: SafetyProcessor::new(req.ceiling_dbfs, req.stop.clone()),
+            scratch: vec![0.0; SCRATCH],
+            silent: silent.clone(),
+        };
+        let out_cfg: cpal::StreamConfig = out_sup.clone().into();
+        let out_stream = build_stream_for_format!(
+            output,
+            out_sup.sample_format(),
+            &out_dev,
+            &out_cfg,
+            out_state,
+            req.output_channel,
+            errored.clone()
+        )?;
+        // Prime the ring so the first callback never underruns, then start
+        // capture and playback together.
+        let loop_f32: Vec<f32> = req.loop_samples.iter().map(|&s| s as f32).collect();
+        let mut at = 0usize;
+        while out_prod.push(loop_f32[at]).is_ok() {
+            at = (at + 1) % loop_f32.len();
+        }
+        in_stream
+            .play()
+            .map_err(|e| AudioError::Backend(e.to_string()))?;
+        out_stream
+            .play()
+            .map_err(|e| AudioError::Backend(e.to_string()))?;
+
+        let mut chunk: Vec<f64> = Vec::with_capacity(8192);
+        let result = loop {
+            if errored.load(Ordering::Relaxed) {
+                break Err(AudioError::Backend("audio stream reported an error".into()));
+            }
+            chunk.clear();
+            drain(&mut in_cons, &mut chunk);
+            if !chunk.is_empty() {
+                on_chunk(&chunk);
+            }
+            if req.stop.is_stopped() {
+                if silent.load(Ordering::Relaxed) {
+                    break Ok(());
+                }
+            } else {
+                // Keep the loop topped up: gapless as long as we refill
+                // faster than the output drains.
+                while out_prod.push(loop_f32[at]).is_ok() {
+                    at = (at + 1) % loop_f32.len();
+                }
+            }
+            std::thread::sleep(CONTROLLER_POLL);
+        };
+        let _ = out_stream.pause();
+        let _ = in_stream.pause();
+        drop(out_stream);
+        drop(in_stream);
+        result?;
+        if overflowed.load(Ordering::Relaxed) {
+            return Err(AudioError::Backend(
+                "capture ring buffer overflowed (samples dropped)".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {

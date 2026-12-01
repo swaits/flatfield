@@ -69,6 +69,35 @@ impl RecordRequest {
     }
 }
 
+/// A continuous looped-playback request with live capture (level setting).
+#[derive(Clone, Debug)]
+pub struct LoopStreamRequest {
+    /// Mono loop, f64, played seamlessly over and over from sample 0.
+    pub loop_samples: Vec<f64>,
+    pub output_channel: usize,
+    pub input_channel: usize,
+    pub sample_rate: u32,
+    /// Hard output peak ceiling, dBFS (SPEC §11).
+    pub ceiling_dbfs: f64,
+    pub allow_rate_mismatch: bool,
+    /// Ends the stream (after the safety fade-out).
+    pub stop: StopHandle,
+}
+
+impl LoopStreamRequest {
+    pub fn new(loop_samples: Vec<f64>, sample_rate: u32) -> Self {
+        Self {
+            loop_samples,
+            output_channel: 0,
+            input_channel: 0,
+            sample_rate,
+            ceiling_dbfs: DEFAULT_CEILING_DBFS,
+            allow_rate_mismatch: false,
+            stop: StopHandle::new(),
+        }
+    }
+}
+
 /// Result of a play/record or record-only run.
 #[derive(Clone, Debug)]
 pub struct Capture {
@@ -116,6 +145,24 @@ pub trait Backend: Send + Sync {
 
     /// Record only. Must not open any output stream.
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture>;
+
+    /// Play `req.loop_samples` as a gapless loop (through the safety
+    /// processor) while capturing. `on_chunk` receives each block of captured
+    /// mono samples as it arrives, starting with the first sample captured
+    /// when playback starts. Runs until `req.stop` is set and the output has
+    /// faded to silence, or an error occurs.
+    fn play_loop(
+        &self,
+        output_name: &str,
+        input_name: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        let _ = (output_name, input_name, req, on_chunk);
+        Err(crate::AudioError::Backend(
+            "this backend cannot play a continuous loop".into(),
+        ))
+    }
 }
 
 /// Shared negotiated-rate check used by both backends.

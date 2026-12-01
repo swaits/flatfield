@@ -51,6 +51,7 @@ struct ActiveMeasure {
 /// Which wizard screen is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    Devices,
     Level,
     Measure,
 }
@@ -68,11 +69,30 @@ struct ActiveLevel {
     continue_after: bool,
 }
 
+/// "Good" means the reading is within this many dB of the target. The drawn
+/// target window and the Good decision both use it (no hysteresis band that
+/// makes a reading inside the window say "turn it up").
+const LEVEL_GOOD_DB: f64 = 1.0;
 /// Level-step targets for the M1 (laptop) scenario.
-const LEVEL_TARGETS: LevelTargets = LevelTargets::nearfield();
+const LEVEL_TARGETS: LevelTargets = LevelTargets {
+    good_enter_db: LEVEL_GOOD_DB,
+    good_exit_db: LEVEL_GOOD_DB,
+    ..LevelTargets::nearfield()
+};
+
+/// The target window drawn on the meter: exactly where the app says Good.
+fn level_window() -> (f64, f64) {
+    (
+        LEVEL_TARGETS.target_spl - LEVEL_GOOD_DB,
+        LEVEL_TARGETS.target_spl + LEVEL_GOOD_DB,
+    )
+}
 /// Meter scale (dB SPL per band).
 const METER_MIN: f64 = 40.0;
 const METER_MAX: f64 = 100.0;
+
+/// Hand-over slot for a background device enumeration.
+type DeviceSlot = Arc<Mutex<Option<Result<Vec<DeviceInfo>, AudioError>>>>;
 
 type FilePickFuture = Pin<Box<dyn Future<Output = Option<(String, Vec<u8>)>>>>;
 
@@ -128,6 +148,9 @@ pub struct FlatfieldApp {
     level_view: Option<LevelUpdate>,
     level_setting: Option<LevelUpdate>,
     level_note: Option<String>,
+    /// Result slot of a device enumeration running on a background thread.
+    pending_devices: Option<DeviceSlot>,
+    repaint_ctx: egui::Context,
 }
 
 impl FlatfieldApp {
@@ -158,6 +181,8 @@ impl FlatfieldApp {
             level_view: None,
             level_setting: None,
             level_note: None,
+            pending_devices: None,
+            repaint_ctx: cc.egui_ctx.clone(),
         };
         app.refresh_devices();
         app
@@ -166,6 +191,12 @@ impl FlatfieldApp {
     /// Force dark or light theme (used by tests/screenshots and manual toggle).
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
+    }
+
+    /// Whether a device enumeration is still running in the background.
+    #[must_use]
+    pub fn devices_loading(&self) -> bool {
+        self.pending_devices.is_some()
     }
 
     /// Whether a measurement is currently playing/recording.
@@ -229,9 +260,36 @@ impl FlatfieldApp {
         self.error_message.as_deref()
     }
 
-    /// Re-enumerate audio devices and auto-select default output and UMIK input.
+    /// Re-enumerate audio devices on a background thread (cpal/ALSA
+    /// enumeration can take seconds; it must never block a frame), then
+    /// auto-select default output and UMIK input when it finishes.
     pub fn refresh_devices(&mut self) {
-        match self.backend.devices() {
+        if self.pending_devices.is_some() {
+            return;
+        }
+        let slot = Arc::new(Mutex::new(None));
+        self.pending_devices = Some(Arc::clone(&slot));
+        let backend = Arc::clone(&self.backend);
+        let ctx = self.repaint_ctx.clone();
+        std::thread::spawn(move || {
+            let res = backend.devices();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_devices(&mut self) {
+        let Some(slot) = &self.pending_devices else {
+            return;
+        };
+        let done = slot.lock().ok().and_then(|mut g| g.take());
+        let Some(res) = done else {
+            return;
+        };
+        self.pending_devices = None;
+        match res {
             Ok(devs) => {
                 self.devices = devs;
                 self.reconcile_selected_devices();
@@ -486,6 +544,7 @@ impl FlatfieldApp {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_devices();
         self.poll_level(ctx);
         if let Some(active) = &self.active_measure {
             let finished = active
@@ -617,6 +676,7 @@ impl FlatfieldApp {
                 for step in StepKind::ALL {
                     let enabled = step.enabled_in_m1();
                     let target_screen = match step {
+                        StepKind::Devices => Some(Screen::Devices),
                         StepKind::Level => Some(Screen::Level),
                         StepKind::Measure => Some(Screen::Measure),
                         _ => None,
@@ -645,28 +705,55 @@ impl FlatfieldApp {
                         tokens.text_muted.gamma_multiply(0.6)
                     };
 
-                    let frame = Frame::new()
-                        .fill(row_fill)
-                        .stroke(row_stroke)
-                        .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::symmetric(if collapsed { 8 } else { 12 }, 8));
-
-                    let resp = frame
-                        .show(ui, |ui| {
-                            ui.set_min_height(24.0);
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                paint_step_indicator(ui, 18.0, active, completed, enabled, tokens);
-                                if !collapsed {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(step.label()).color(text_color));
-                                }
-                            });
-                        })
-                        .response;
+                    // The whole row is the click target, registered up front so
+                    // the very first click lands (no one-frame sense delay).
+                    let row_h = 40.0;
+                    let row_w = ui.available_width();
+                    let sense = if target_screen.is_some() {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), sense);
+                    if collapsed {
+                        // Expanded rows are named by their visible label.
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, enabled, step.label())
+                        });
+                    }
+                    let fill = if active {
+                        row_fill
+                    } else if resp.hovered() && target_screen.is_some() {
+                        tokens.border.gamma_multiply(0.25)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(RADIUS_CARD),
+                        fill,
+                        row_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let pad_x = if collapsed { 8.0 } else { 12.0 };
+                    let inner = egui::Rect::from_min_max(
+                        rect.min + vec2(pad_x, 0.0),
+                        rect.max - vec2(pad_x, 0.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(inner)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            paint_step_indicator(ui, 18.0, active, completed, enabled, tokens);
+                            if !collapsed {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(step.label()).color(text_color));
+                            }
+                        },
+                    );
 
                     if let Some(target) = target_screen {
-                        let resp = resp.interact(egui::Sense::click());
                         if resp.clicked() {
                             self.set_screen(target);
                         }
@@ -757,6 +844,11 @@ impl FlatfieldApp {
 
     fn draw_header(&self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let (title, subtitle) = match self.screen {
+            Screen::Devices => (
+                "Choose devices",
+                "Pick the speaker output and the microphone, and load the mic's calibration file."
+                    .to_string(),
+            ),
             Screen::Level => (
                 "Set the volume",
                 "Turn your own volume control while the test sound plays. The app never changes it."
@@ -864,7 +956,10 @@ impl FlatfieldApp {
                             .color(tokens.text),
                     )
                     .min_size(vec2(72.0, MIN_HIT_TARGET));
-                    if ui.add_enabled(!is_measuring, refresh).clicked() {
+                    if ui
+                        .add_enabled(!is_measuring && !self.devices_loading(), refresh)
+                        .clicked()
+                    {
                         self.refresh_devices();
                     }
                 });
@@ -1064,7 +1159,33 @@ impl FlatfieldApp {
             });
 
             ui.add_space(if compact { 4.0 } else { SPACE_SM });
+        });
+    }
 
+    fn draw_measure_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+        compact: bool,
+    ) {
+        let pad = if compact { 12 } else { CARD_PADDING as i8 };
+        let is_measuring = self.is_measuring();
+        let summary = format!(
+            "{} → {}",
+            self.selected_output
+                .as_deref()
+                .unwrap_or("no speaker output"),
+            self.selected_input.as_deref().unwrap_or("no microphone"),
+        );
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(summary)
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
+            ui.add_space(if compact { 4.0 } else { SPACE_SM });
             // Level field + Primary Measure CTA row.
             ui.horizontal(|ui| {
                 ui.label(
@@ -1273,7 +1394,7 @@ impl FlatfieldApp {
             return note.clone();
         }
         match &view.assessment {
-            None => "Playing each band once…".to_string(),
+            None => "Listening to the test sound…".to_string(),
             Some(a) => match &a.instruction {
                 Instruction::TurnUp { .. } if a.reading_spl.is_none() => {
                     "Turn it up — the mic can't hear the speaker yet".to_string()
@@ -1299,7 +1420,7 @@ impl FlatfieldApp {
         let running = self.is_level_running();
         let assessment = self.level_view.as_ref().and_then(|v| v.assessment.clone());
         let reading = assessment.as_ref().and_then(|a| a.reading_spl);
-        let (win_lo, win_hi) = LEVEL_TARGETS.window();
+        let (win_lo, win_hi) = level_window();
         let instruction = self.level_instruction_text();
 
         // Meter card: huge readout, segmented meter, one instruction line.
@@ -1436,19 +1557,11 @@ impl FlatfieldApp {
         for (i, &fc) in bands.iter().enumerate() {
             let x = rect.left() + i as f32 * (tile_w + gap);
             let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(tile_w, tile_h));
-            let playing = self.is_level_running() && view.and_then(|v| v.last_band) == Some(i);
             painter.rect(
                 r,
                 CornerRadius::same(RADIUS_CHIP),
                 tokens.surface_input,
-                Stroke::new(
-                    1.0,
-                    if playing {
-                        tokens.accent
-                    } else {
-                        tokens.border
-                    },
-                ),
+                Stroke::new(1.0, tokens.border),
                 egui::StrokeKind::Inside,
             );
             let label = if fc >= 1_000.0 {
@@ -1564,8 +1677,11 @@ impl eframe::App for FlatfieldApp {
                                     Screen::Level => {
                                         self.draw_level_screen(ui, &ctx, &tokens, compact)
                                     }
-                                    Screen::Measure => {
+                                    Screen::Devices => {
                                         self.draw_devices_card(ui, &ctx, &tokens, compact);
+                                    }
+                                    Screen::Measure => {
+                                        self.draw_measure_card(ui, &ctx, &tokens, compact);
                                         ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
                                         self.draw_results_area(ui, &tokens, compact);
                                     }
@@ -1695,5 +1811,38 @@ fn draw_level_meter(
             tokens.text_muted,
         );
         db += 10.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flatfield_audio::level::{BandReading, LevelJudge};
+
+    /// Flat speaker reading `level` dB SPL in every band over a quiet room.
+    fn judge_flat(level: f64) -> Instruction {
+        let readings: Vec<BandReading> = band_centers(50.0, 20_000.0)
+            .into_iter()
+            .map(|fc| BandReading {
+                center_hz: fc,
+                level_spl: level,
+                noise_spl: 25.0,
+            })
+            .collect();
+        LevelJudge::new(LEVEL_TARGETS).assess(&readings).instruction
+    }
+
+    /// The window drawn on the meter and the Good decision are the same
+    /// thing: every reading inside it says Good, none outside does.
+    #[test]
+    fn drawn_target_window_is_exactly_the_good_range() {
+        let (lo, hi) = level_window();
+        assert!((hi - lo - 2.0 * LEVEL_GOOD_DB).abs() < 1e-9);
+        for k in 0..=200 {
+            let level = 60.03 + f64::from(k) * 0.1;
+            let good = judge_flat(level) == Instruction::Good;
+            let inside = level >= lo && level <= hi;
+            assert_eq!(good, inside, "{level} dB: good={good} inside={inside}");
+        }
     }
 }

@@ -4,13 +4,13 @@ use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::{FlatfieldApp, Screen, ThemeMode, synthetic_laptop_backend};
 use flatfield_audio::{
-    Backend, Capture, DeviceInfo, FakeBackend, Instruction, LEVEL_DIGITAL_DBFS, PlayRecordRequest,
-    RecordRequest, Result, StreamConfigDesc,
+    Backend, Capture, DeviceInfo, FakeBackend, Instruction, LEVEL_DIGITAL_DBFS, LoopStreamRequest,
+    PlayRecordRequest, RecordRequest, Result, StreamConfigDesc,
 };
 use flatfield_dsp::sim::SimSystem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct GatedFakeBackend {
     inner: FakeBackend,
@@ -64,9 +64,8 @@ impl Backend for GatedFakeBackend {
             let _ = tx.send(());
         }
         if self.wait_for_stop {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !req.stop.is_stopped() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
+            while !req.stop.is_stopped() {
+                std::thread::sleep(Duration::from_millis(1));
             }
             return Ok(Capture {
                 samples: vec![0.0; req.pre_roll_samples + 1024],
@@ -77,13 +76,30 @@ impl Backend for GatedFakeBackend {
             });
         }
         if let Some(rx) = self.release_rx.lock().unwrap().take() {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
+            // Returns when the test releases us (or drops the sender).
+            let _ = rx.recv();
         }
         self.inner.play_record(output_name, input_name, req)
     }
 
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
         self.inner.record(input_name, req)
+    }
+
+    fn play_loop(
+        &self,
+        _output_name: &str,
+        _input_name: &str,
+        req: LoopStreamRequest,
+        _on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        if let Some(tx) = self.started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        while !req.stop.is_stopped() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
 }
 
@@ -152,16 +168,51 @@ fn click_measure(harness: &mut Harness<'_, FlatfieldApp>) {
     btn.click();
 }
 
+/// Frames a wait may take before it is declared stuck. Deliberately huge: it
+/// only bounds a genuine hang, and is counted in frames, never wall-clock
+/// time, so a loaded machine cannot make a correct run fail.
+const FRAME_CAP: usize = 2_000_000;
+
+/// Step frames until `cond` holds.
 fn step_until(harness: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
+    for _ in 0..FRAME_CAP {
         harness.step();
         if cond(harness.state()) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::yield_now();
     }
-    panic!("timed out waiting for app state condition");
+    panic!("app state condition never became true within {FRAME_CAP} frames");
+}
+
+/// Click a rail item (the first node carrying that label; the rail is drawn
+/// first).
+fn click_rail(harness: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    harness
+        .get_all_by_label(label)
+        .next()
+        .unwrap_or_else(|| panic!("rail item {label}"))
+        .click();
+    harness.step();
+    harness.step();
+}
+
+/// Wait (stepping frames) for the first device enumeration to finish.
+fn settle(harness: &mut Harness<'_, FlatfieldApp>) {
+    step_until(harness, |s| !s.devices_loading());
+    harness.step();
+}
+
+/// Step frames until the backend signals `rx`.
+fn wait_signal(harness: &mut Harness<'_, FlatfieldApp>, rx: &mpsc::Receiver<()>) {
+    for _ in 0..FRAME_CAP {
+        harness.step();
+        if rx.try_recv().is_ok() {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("backend never signalled within {FRAME_CAP} frames");
 }
 
 #[test]
@@ -170,23 +221,26 @@ fn measure_flow_shows_stop_while_playing_then_plot_and_summary() {
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
 
-    // UMIK auto-selected; Stop sound hidden before measurement.
+    // UMIK auto-selected (shown on the Devices page); Stop sound hidden
+    // before measurement.
+    click_rail(&mut harness, "Devices");
     assert!(harness.query_by_label_contains("UMIK detected").is_some());
+    click_rail(&mut harness, "Measure");
     assert!(harness.query_by_label("Stop sound").is_none());
 
     // Drop a calibration file onto the window.
     let cal_bytes = b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n1000 0.5\n20000 -1.0\n";
     drop_cal_file(&mut harness, "umik1_cal.txt", cal_bytes);
     harness.step();
+    click_rail(&mut harness, "Devices");
     assert!(harness.query_by_label_contains("S/N 7103946").is_some());
+    click_rail(&mut harness, "Measure");
 
     // Start measurement.
     click_measure(&mut harness);
-    harness.step();
-    started_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("worker thread started play_record");
+    wait_signal(&mut harness, &started_rx);
     harness.step();
 
     // Stop sound must be visible while playing.
@@ -219,10 +273,11 @@ fn stop_button_and_escape_halt_measurement() {
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
 
     click_measure(&mut harness);
     harness.step();
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_signal(&mut harness, &started_rx);
     harness.step();
     harness.get_by_label("Stop sound").click();
     step_until(&mut harness, |s| !s.is_measuring());
@@ -238,9 +293,10 @@ fn stop_button_and_escape_halt_measurement() {
     let mut harness2 = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend2, true));
+    settle(&mut harness2);
     click_measure(&mut harness2);
     harness2.step();
-    started_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_signal(&mut harness2, &started_rx2);
     harness2.step();
     harness2.key_press(egui::Key::Escape);
     step_until(&mut harness2, |s| !s.is_measuring());
@@ -257,14 +313,19 @@ fn error_states_render_in_plain_words() {
     let mut harness_no_mic = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(|cc| FlatfieldApp::new(cc, Arc::new(NoMicBackend), false));
+    settle(&mut harness_no_mic);
+    harness_no_mic.state_mut().set_screen(Screen::Devices);
     harness_no_mic.step();
     assert!(harness_no_mic.query_by_label("Not plugged in").is_some());
+    harness_no_mic.state_mut().set_screen(Screen::Measure);
+    harness_no_mic.step();
 
     // Sample rate mismatch state.
     let mismatch = Arc::new(FakeBackend::delay_gain(0, 1.0).with_rates(44_100, 48_000));
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, mismatch, true));
+    settle(&mut harness);
     click_measure(&mut harness);
     step_until(&mut harness, |s| !s.is_measuring());
     harness.step();
@@ -311,6 +372,7 @@ fn level_screen_shows_stop_while_playing_and_escape_stops() {
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
     harness.state_mut().set_screen(Screen::Level);
     harness.step();
     assert!(harness.query_by_label("Set the volume").is_some());
@@ -318,7 +380,7 @@ fn level_screen_shows_stop_while_playing_and_escape_stops() {
 
     click_button(&mut harness, "Start test sound");
     harness.step();
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_signal(&mut harness, &started_rx);
     harness.step();
     assert!(harness.state().is_level_running());
     assert!(harness.query_by_label("Stop sound").is_some());
@@ -335,11 +397,12 @@ fn level_screen_shows_stop_while_playing_and_escape_stops() {
     let mut harness2 = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend2, true));
+    settle(&mut harness2);
     harness2.state_mut().set_screen(Screen::Level);
     harness2.step();
     click_button(&mut harness2, "Start test sound");
     harness2.step();
-    started_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_signal(&mut harness2, &started_rx2);
     harness2.step();
     harness2.get_by_label("Stop sound").click();
     step_until(&mut harness2, |s| !s.is_level_running());
@@ -352,6 +415,7 @@ fn level_good_then_continue_uses_same_digital_level_for_measure() {
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
     harness.state_mut().set_screen(Screen::Level);
     harness.step();
     click_button(&mut harness, "Start test sound");
@@ -389,6 +453,7 @@ fn render_screenshots_and_bench_frame_time() {
         .with_render_cursor(false)
         .wgpu()
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
     harness.state_mut().set_theme_mode(ThemeMode::Dark);
     harness.state_mut().set_screen(Screen::Level);
     harness.step();
@@ -406,7 +471,7 @@ fn render_screenshots_and_bench_frame_time() {
     // Frame time on the live Level screen (UI + layout + tessellation, CPU).
     let mut times_ms = Vec::with_capacity(120);
     for _ in 0..120 {
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         harness.step();
         times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -436,6 +501,7 @@ fn render_screenshots_and_bench_frame_time() {
         .with_render_cursor(false)
         .wgpu()
         .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
+    settle(&mut harness);
     harness.state_mut().set_theme_mode(ThemeMode::Dark);
     drop_cal_file(&mut harness, "umik1_7103946.txt", cal_bytes);
     harness.step();
@@ -447,4 +513,40 @@ fn render_screenshots_and_bench_frame_time() {
         .expect("render measure 1280x800")
         .save(out_dir.join("measure-dark-1280x800.png"))
         .unwrap();
+}
+
+#[test]
+fn clicking_devices_in_the_rail_opens_the_devices_page() {
+    let backend = level_backend(0.04);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
+    assert_eq!(harness.state().screen(), Screen::Measure);
+    assert!(harness.query_by_label("Devices & calibration").is_none());
+    click_rail(&mut harness, "Devices");
+    assert_eq!(harness.state().screen(), Screen::Devices);
+    assert!(harness.query_by_label("Devices & calibration").is_some());
+    assert!(harness.query_by_label("Choose devices").is_some());
+    // And back again through the rail.
+    click_rail(&mut harness, "Measure");
+    assert_eq!(harness.state().screen(), Screen::Measure);
+    assert!(harness.query_by_label("Devices & calibration").is_none());
+}
+
+#[test]
+fn rail_navigation_works_on_the_first_click_for_every_page() {
+    let backend = level_backend(0.04);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    settle(&mut harness);
+    for (label, screen) in [
+        ("Level", Screen::Level),
+        ("Devices", Screen::Devices),
+        ("Measure", Screen::Measure),
+    ] {
+        click_rail(&mut harness, label);
+        assert_eq!(harness.state().screen(), screen, "after clicking {label}");
+    }
 }
