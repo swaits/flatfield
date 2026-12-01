@@ -8,7 +8,9 @@ use flatfield_dsp::sim::{Nonlinearity, SimSystem};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: flatfield-cli simulate [--seed N] [--snr-db X] [--drift-ppm X]";
+mod audio_cmds;
+
+const USAGE: &str = audio_cmds::USAGE;
 
 struct SimArgs {
     seed: u64,
@@ -155,6 +157,9 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("devices") => audio_cmds::devices(),
+        Some("record-noise") => audio_cmds::record_noise(&args[1..]),
+        Some("measure") => audio_cmds::measure(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
