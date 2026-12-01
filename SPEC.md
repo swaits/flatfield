@@ -36,12 +36,12 @@ The first wizard screen picks a scenario. Each scenario is a bundle of defaults 
 
 | # | Scenario | Example | Positions | Correction range | Default target | Default latency |
 |---|---|---|---|---|---|---|
-| 1 | **Laptop** *(MVP)* | Built-in laptop speakers | 3–5 around head (±15 cm) | ~LF cutoff → 16 kHz | Flat, slight HF tilt | 0 ms |
-| 2 | **Desktop** | Computer speakers / monitors on a desk | 3–5 around head | ~LF cutoff → 16 kHz | Flat, slight HF tilt | Medium |
-| 3 | **Desktop gaming / audio workstation** | Gaming setup, DAW nearfield monitoring | 3–5 around head | as Desktop | Flat | 0 ms (latency-critical) |
+| 1 | **Laptop** *(MVP)* | Built-in laptop speakers | 8–12: a small grid around **each ear** (left and right), ±10–15 cm, covering your normal head positions | ~LF cutoff → 16 kHz | Flat, slight HF tilt | 0 ms |
+| 2 | **Desktop** | Computer speakers / monitors on a desk | 8–12: grid around each ear | ~LF cutoff → 16 kHz | Flat, slight HF tilt | Medium |
+| 3 | **Desktop gaming / audio workstation** | Gaming setup, DAW nearfield monitoring | 8–12: grid around each ear | as Desktop | Flat | 0 ms (latency-critical) |
 | 4 | **Stereo room** | Bookshelf/floorstanding pair in a living room | 5–9 around listening seat | 20 Hz → ~500 Hz full; gentle broadband above | Room curve (bass shelf + tilt) | Max |
-| 5 | **Home theater** | 5.1 / 7.1 / 5.1.4, per channel + sub(s) | 5–9 around main seat | Per channel, as Stereo room | Room curve; channel level/delay match; full sub integration (§7.7) | Medium |
-| 6 | **Car / van** | Head unit, stock or aftermarket | 5–7 around driver's head (optionally passenger) | Whatever the head unit exposes | Car curve (big LF rise from cabin gain, gentle HF tilt) | 0 ms |
+| 5 | **Home theater** | 5.1 / 7.1 / 5.1.4, per channel + sub(s) | Several around **every seat** (seats can be weighted, main seat highest) | Per channel, as Stereo room | Room curve; channel level/delay match; full sub integration (§7.7) | Medium |
+| 6 | **Car / van** | Head unit, stock or aftermarket | Several around each chosen seat's head (driver only, or driver + passengers, weighted) | Whatever the head unit exposes | Car curve (big LF rise from cabin gain, gentle HF tilt) | 0 ms |
 
 ### 3.1 Laptop scenario (MVP)
 - Laptop speakers are tiny drivers in a fixed, known geometry: the speakers and the screen don't move relative to each other. Measure at the user's normal head position with the lid at its usual angle.
@@ -118,7 +118,7 @@ Sessions save to disk (raw captures included), so users can re-analyze and re-ex
 - **Exponential (log) sine sweep** (Farina). Default 48 kHz, 2^18–2^20 samples (≈5–22 s), with fade-in/out.
 - Sweep band per scenario: laptop/nearfield 50 Hz–20 kHz (protect tiny drivers), room 15 Hz–20 kHz, sub 10–300 Hz.
 - Deconvolution via precomputed inverse filter (time-reversed, amplitude-compensated sweep), FFT convolution. Yields the linear IR plus separated harmonic IRs → THD vs frequency for free.
-- Optional N repeats per position, averaged in the complex domain after alignment (default 1; auto-repeat if SNR is marginal).
+- **N repeats per position, default 2**, averaged in the complex domain after alignment. If two repeats disagree (noise burst, bumped mic), a third is taken automatically and the outlier dropped. Auto-repeat more if SNR is marginal).
 
 ### 5.2 Timing and clock domains
 The mic (USB) and the playback DAC run on **different clocks**. No shared loopback exists. Consequences and mitigations:
@@ -176,8 +176,8 @@ EQ cannot remove reflections: a reflection is a delayed copy of the sound, and t
 - **Channel matching**: level trims to match the quietest channel (or a reference); delays to align arrival at the main position.
 
 ### 7.3 PEQ optimizer
-- Error metric: weighted squared dB error on a log-spaced grid (e.g., 48 pts/octave) between the smoothed response × filters and the target, with weights from §6 variance and §7.2 rules.
-- Algorithm: greedy initialization (place a filter at the largest weighted deviation, repeat) → joint refinement of (f, gain, Q) via bounded Levenberg–Marquardt (or `argmin`) → prune filters that contribute < ~0.25 dB.
+- **Objective = the whole listening region, not one averaged curve.** Error = weighted sum over every measured position (and seat weight) of the squared dB error between that position's smoothed response × correction and the target, on a log grid (48 pts/octave), with §7.2 limits as hard constraints. Positions are never collapsed into one average before optimizing. A dip that moves between positions cannot be fixed at all of them, so the joint optimum leaves it alone by itself; variance weighting (§6) stays only as a safeguard.
+- Algorithm: greedy initialization (place a filter at the largest region-wide deviation, repeat) → joint refinement of all (f, gain, Q) by bounded Levenberg–Marquardt → **multi-start** (several initializations, keep the best) so it does not stop in a poor local minimum → prune filters that contribute < ~0.25 dB, then re-refine.
 - **Constraint-aware**: the export target's *profile* (§8) supplies max filter count, allowed filter types, Q range, gain range, frequency quantization, sample rate. Optimize directly under those constraints; when exporting to several targets with different constraints, optimize once per distinct profile.
 
 ### 7.4 FIR design (for convolution targets)
@@ -201,7 +201,7 @@ Minimum-phase EQ fixes loudness errors and the timing errors tied to them. It ca
 - **Verification:** the verify step checks the step response / group delay, not just magnitude, when timing correction is active.
 
 ### 7.5 One correction, many representations
-The optimizer first solves for an ideal correction per channel, then *realizes* it in whatever form the target accepts. Each realization is evaluated against the ideal and reported with an error figure, e.g. "10-band PEQ: ±0.8 dB from ideal; 31-band graphic: ±1.4 dB; 65k FIR: ±0.1 dB". Realizations:
+**Perfection pipeline, for every output type:** (1) solve the **ideal** correction per channel: unconstrained, high resolution, optimized over all positions (§7.3); this is the best any device could do for that room and those seats. (2) For each output, **initialize** its parameters from the ideal (fit the ideal with that output's filter shapes, band centers, tap count). (3) **Re-optimize those parameters directly against the per-position measurements**, under the output's exact constraints and quantization (filter count, fixed band centers and their real overlapping shapes, gain steps, Q limits, coefficient format, tap count). Sampling the ideal is only the starting point; the final values are the best that output can physically do. (4) Round-trip check the emitted values (§8.1) and report the remaining error vs the ideal and vs the target. The optimizer first solves for an ideal correction per channel, then *realizes* it in whatever form the target accepts. Each realization is evaluated against the ideal and reported with an error figure, e.g. "10-band PEQ: ±0.8 dB from ideal; 31-band graphic: ±1.4 dB; 65k FIR: ±0.1 dB". Realizations:
 - Parametric EQ (any filter count, Q range, gain step, frequency grid)
 - Fixed-band graphic EQ (ISO 1/3-octave 31-band, 1/1-octave 10-band, arbitrary band sets): band gains are solved jointly with each band's real filter shape and overlap, not just sampled from the curve
 - Shelf/tilt-only (for devices with just bass/treble/tilt controls)
@@ -277,6 +277,7 @@ The goal is that *any* software or hardware that accepts a correction profile is
 | Quantity | Requirement | How verified |
 |---|---|---|
 | Magnitude response (synthetic loopback, known system) | ±0.1 dB, 20 Hz–20 kHz | §10 synthetic harness |
+| Optimizer recovers a known optimum (synthetic system that N in-range PK filters can exactly flatten; and a fixed-band graphic EQ case with a brute-force reference) | within 0.05 dB of the known optimum, every seed | synthetic |
 | Magnitude vs REW on same mic/speaker/position | ±0.5 dB, 50 Hz–16 kHz (smoothed 1/12 oct) | hardware cross-check |
 | Inter-channel delay | ±0.05 ms (±1.7 cm) with drift up to 100 ppm | synthetic + loopback cable |
 | Channel level match | ±0.1 dB | synthetic |
@@ -364,6 +365,7 @@ We should be able to show where every algorithm and line of code came from. Rule
 | 9 | License | **MIT.** |
 | 10 | Name | **Flatfield** (2026-12-01). Binary `flatfield`, crates `flatfield-*`, session files `.flatfield`, repos `swaits/flatfield`. |
 | 11 | Setting the level | **Guided manual volume** (2026-12-01): the person turns their own volume control while the app guides by live per-band readings; the app never changes system volume. Level is judged per frequency band (loudest band capped, quietest in-range band must clear the noise). |
+| 12 | Positions, repeats, optimizer goal | **Perfection over the listening region** (2026-12-01): laptop/desktop measure a grid around each ear; rooms several positions; home theater every seat; car each chosen seat. 2 sweeps per position by default. The optimizer minimizes error across all positions jointly (no pre-averaging), multi-start; each output type is re-optimized under its own exact constraints starting from the ideal, never just sampled from it. |
 
 ### Still open
 - Nothing blocking. Trademark search for "Flatfield" in audio/software classes before any commercial use.
