@@ -4,3 +4,4 @@
 - Before killing a process a worker started, check whether its output is still wanted and kill by exact PID, never by a broad pkill pattern [retro 2026-12-01]
 - Every brief states: run long builds/tests/benches in the foreground with a long timeout, and never end the turn while a job you started is still running; report only after it finishes [retro 2026-12-01]
 - Before handing a UI to the owner, a kittest clicks every nav item and primary button and asserts its result, and each live loop (meters, level) has a measured update-rate and first-response check [retro 2026-12-01]
+- Before the owner tests on hardware, a worker runs his whole path on the real device here (capture-only if he is near), with a recorded fixture test; any assumption marked unverified is verified or blocks the handover [retro 2026-12-01]
