@@ -68,7 +68,12 @@ Cars are the hardest acoustic space (tiny cabin, glass reflections, off-center s
    - Output sample rate ≠ input sample rate, or OS resampling in the path
    - Existing EQ/effects active (EasyEffects running, APO config non-empty, PipeWire filter-chain loaded, Windows "enhancements") → "bypass it, or you'll correct a correction"
    - Channel identification: play a short burst per channel, user confirms "heard it from Front Left" (catches swapped wiring)
-4. **Level** — play band-limited pink noise, ramp up from very quiet until the mic reads the target SPL (default ~75 dB for rooms, ~70 dB at head for nearfield). Hard output-level ceiling. Measure the noise floor; refuse to continue if SNR is inadequate.
+4. **Level** — guided, with the person turning the real volume control. The app never changes system volume; the person uses whatever controls the level in their setup (system volume on a laptop, the dials on powered speakers and sub, the AVR or head-unit volume).
+   - **Noise floor first**: record silence, per band. If the room is too loud for a usable result at a safe level, say so in plain words before playing anything.
+   - **Digital level**: the app plays its test signal at a fixed, safe digital level just below the hard output ceiling, so the person's volume control is the only variable.
+   - **Live guidance**: the app plays a repeating test signal and shows one big live reading and a plain instruction ("Turn it up a little", "Good, leave it there", "Too loud, turn it down"), with a target window. Stop is always reachable.
+   - **Smart about frequency**: loudness differs by frequency (driver physics, crossovers, a sub vs the mains, a tiny laptop with no bass). The check plays band-limited signals (roughly octave bands across the scenario's sweep range) and reads each band through the cal file. The level is judged on the bands the speaker actually produces (bands far below the loudest are treated as outside its range, not as "too quiet"): the **loudest** band must stay under the scenario's maximum (protects drivers and keeps distortion low), and the **quietest in-range** band must clear the noise floor by enough for a clean sweep. If both can't be met, the app says which limit wins and why.
+   - Targets: ~75 dB SPL for rooms, ~70 dB at head for nearfield, as starting points per scenario. The chosen setting is noted so the person can return to it for Verify.
 5. **Measure** — for each position, for each channel: timing reference + sweep. Guided: "Move the mic to position 3 of 7 (see diagram)." Live QA per sweep: clipping, SNR, coherence with previous positions (flag a sweep that looks wildly different → likely bumped mic or noise event → offer a re-take).
 6. **Review** — one graph per channel: measured (spatially averaged), target, predicted corrected. Four user-facing knobs only:
    - Target curve preset + bass level (±dB) + tilt
@@ -358,6 +363,7 @@ We should be able to show where every algorithm and line of code came from. Rule
 | 8 | Boost cap | **6 dB nearfield / 3 dB rooms**, adjustable. |
 | 9 | License | **MIT.** |
 | 10 | Name | **Flatfield** (2026-12-01). Binary `flatfield`, crates `flatfield-*`, session files `.flatfield`, repos `swaits/flatfield`. |
+| 11 | Setting the level | **Guided manual volume** (2026-12-01): the person turns their own volume control while the app guides by live per-band readings; the app never changes system volume. Level is judged per frequency band (loudest band capped, quietest in-range band must clear the noise). |
 
 ### Still open
 - Nothing blocking. Trademark search for "Flatfield" in audio/software classes before any commercial use.
