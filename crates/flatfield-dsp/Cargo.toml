@@ -12,3 +12,10 @@ workspace = true
 [dependencies]
 num-complex.workspace = true
 realfft.workspace = true
+
+[dev-dependencies]
+gungraun.workspace = true
+
+[[bench]]
+name = "dsp"
+harness = false

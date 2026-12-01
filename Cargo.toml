@@ -27,6 +27,7 @@ egui = { version = "0.37.0", default-features = false }
 egui_plot = "0.38.0"
 egui_kittest = "0.37.0"
 rfd = "0.18.0"
+gungraun = "0.20.1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
