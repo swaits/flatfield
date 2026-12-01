@@ -1575,16 +1575,10 @@ impl FlatfieldApp {
                 Instruction::TurnUp { .. } if a.reading_spl.is_none() => {
                     "Turn it up — the mic can't hear the speaker yet".to_string()
                 }
-                // The live judge also says "room too loud" when a noise burst
-                // or a weak band buries part of the test sound. Only blame
-                // the room when its measured noise is over the limit.
-                Instruction::RoomTooLoud if room_noise_over_limit(view) => format!(
+                Instruction::RoomTooLoud => format!(
                     "{}. Turn off fans or wait for quiet, then press Start again.",
                     room_noise_text(view)
                 ),
-                Instruction::RoomTooLoud => "Part of the test sound is buried in noise. Keep \
-                     the room quiet for a moment; if this stays, turn it up a little."
-                    .to_string(),
                 Instruction::TurnUp { .. } if a.usable => format!(
                     "{}. If it's already all the way up, that's fine — continue.",
                     a.instruction.plain()
@@ -1885,11 +1879,6 @@ fn room_noise_text(view: &LevelUpdate) -> String {
     }
     let verdict = if noise > limit { "too loud" } else { "fine" };
     format!("Room noise {noise:.0} dB — {verdict} (limit {limit:.0} dB)")
-}
-
-fn room_noise_over_limit(view: &LevelUpdate) -> bool {
-    let (noise, limit) = room_noise(view);
-    noise > limit
 }
 
 /// Loudest core-band room noise and its limit, dB SPL.
