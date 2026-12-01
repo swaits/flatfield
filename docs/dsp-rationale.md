@@ -62,6 +62,10 @@ Minimum-phase equalization addresses the timing behavior tied to magnitude error
 
 At low frequencies, room modes create large seat-to-seat level differences that a single-seat equalizer cannot solve. Independently adjusted subwoofers provide additional degrees of freedom: joint gain, delay, polarity, and equalization choices can reduce spatial variance before a shared equalizer shapes the combined response. Optimizing both the average response and its variation across seats follows the published multi-subwoofer approach and is preferable to equalizing each sub independently without considering their acoustic sum [5, 8].
 
+## Level setting with periodic pink noise
+
+The level step plays a single continuous loop of pink noise (power per hertz proportional to 1/f, fixed random phases, band-limited to roughly 35 Hz to 20 kHz) and reads the microphone with overlapping FFT frames. The loop is exactly one analysis-FFT long, so it is periodic over the frame: the Hann-windowed frames see no leakage from the signal itself, the wrap from the last sample to the first is as smooth as any other step (no click, no gap), and every frame carries energy in every octave band at once. That is what allows about ten readings per second with no dead time between per-band tones. Band powers are summed from the FFT bins, smoothed with a short exponential average, and expressed as the level a full-level sine would reach in that band, because that is what the sweep in Measure delivers; room noise is subtracted before and added back after that scaling so the noise floor keeps its true meaning. Pink noise has equal energy per octave, which suits octave-band reading (octave bands as in ISO 266 preferred frequencies).
+
 ## References
 
 1. Angelo Farina, “Simultaneous Measurement of Impulse Response and Distortion with a Swept-Sine Technique,” *108th Audio Engineering Society Convention*, 2000.

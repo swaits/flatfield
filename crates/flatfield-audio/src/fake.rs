@@ -2,12 +2,16 @@
 //! looped back through a caller closure modelling speaker+room+mic
 //! (e.g. a delay + gain). Never touches real audio hardware.
 
-use crate::backend::{Backend, Capture, PlayRecordRequest, RecordRequest, check_rates};
+use crate::backend::{
+    Backend, Capture, LoopStreamRequest, PlayRecordRequest, RecordRequest, check_rates,
+};
 use crate::safety::SafetyProcessor;
 use crate::{DeviceInfo, Result};
 
 /// Render chunk size, modelling a callback period.
 const CHUNK: usize = 256;
+/// Block size of the fake continuous loop (about 43 ms at 48 kHz).
+const LOOP_BLOCK: usize = 2048;
 
 type Loopback = Box<dyn Fn(&[f64]) -> Vec<f64> + Send + Sync>;
 
@@ -21,6 +25,9 @@ pub struct FakeBackend {
     pub stop_after_samples: Option<usize>,
     /// Samples returned by record-only runs (ambient noise model).
     pub ambient: Vec<f64>,
+    /// How much faster than real time [`Backend::play_loop`] runs (0 = as
+    /// fast as possible). Keeps GUI tests quick without spinning a core.
+    pub loop_speedup: f64,
 }
 
 impl FakeBackend {
@@ -49,6 +56,7 @@ impl FakeBackend {
             output_rate: None,
             stop_after_samples: None,
             ambient: Vec::new(),
+            loop_speedup: 10.0,
         }
     }
 
@@ -162,6 +170,69 @@ impl Backend for FakeBackend {
             playback_start: req.pre_roll_samples,
             stopped,
         })
+    }
+
+    fn play_loop(
+        &self,
+        _output_name: &str,
+        _input_name: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        let in_rate = self.input_rate.unwrap_or(req.sample_rate);
+        let out_rate = self.output_rate.unwrap_or(req.sample_rate);
+        check_rates(req.sample_rate, in_rate, out_rate, req.allow_rate_mismatch)?;
+        if req.output_channel >= 2 {
+            return Err(crate::AudioError::ChannelOutOfRange {
+                channel: req.output_channel,
+                channels: 2,
+            });
+        }
+        if req.loop_samples.is_empty() {
+            return Ok(());
+        }
+        let mut safety = SafetyProcessor::new(req.ceiling_dbfs, req.stop.clone());
+        // Mic signal still ringing from earlier blocks (loopback latency).
+        let mut carry: Vec<f64> = Vec::new();
+        let mut pos = 0usize;
+        let mut captured = 0usize;
+        loop {
+            if let Some(at) = self.stop_after_samples
+                && captured >= at
+            {
+                req.stop.stop();
+            }
+            let mut chunk: Vec<f32> = (0..LOOP_BLOCK)
+                .map(|k| req.loop_samples[(pos + k) % req.loop_samples.len()] as f32)
+                .collect();
+            pos = (pos + LOOP_BLOCK) % req.loop_samples.len();
+            safety.process(&mut chunk);
+            let played: Vec<f64> = chunk.iter().map(|&s| f64::from(s)).collect();
+            let heard = (self.loopback)(&played);
+            if carry.len() < heard.len() {
+                carry.resize(heard.len(), 0.0);
+            }
+            for (c, h) in carry.iter_mut().zip(&heard) {
+                *c += h;
+            }
+            let mut block: Vec<f64> = carry.drain(..LOOP_BLOCK.min(carry.len())).collect();
+            block.resize(LOOP_BLOCK, 0.0);
+            if !self.ambient.is_empty() {
+                for (k, s) in block.iter_mut().enumerate() {
+                    *s += self.ambient[(captured + k) % self.ambient.len()];
+                }
+            }
+            captured += LOOP_BLOCK;
+            on_chunk(&block);
+            if safety.is_silent_after_stop() {
+                return Ok(());
+            }
+            if self.loop_speedup > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(
+                    LOOP_BLOCK as f64 / f64::from(req.sample_rate) / self.loop_speedup,
+                ));
+            }
+        }
     }
 
     fn record(&self, _input_name: &str, req: RecordRequest) -> Result<Capture> {

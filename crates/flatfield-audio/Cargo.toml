@@ -10,6 +10,7 @@ repository.workspace = true
 flatfield-dsp.workspace = true
 cpal.workspace = true
 rtrb.workspace = true
+num-complex.workspace = true
 
 [lints]
 workspace = true
