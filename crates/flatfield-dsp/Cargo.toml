@@ -8,3 +8,7 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+num-complex.workspace = true
+realfft.workspace = true

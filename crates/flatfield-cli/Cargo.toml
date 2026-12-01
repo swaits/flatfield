@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+flatfield-dsp.workspace = true
+
 [lints]
 workspace = true
 

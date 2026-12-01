@@ -1,0 +1,52 @@
+//! The simulator's clock-drift injection is right (drift *correction* is milestone M1).
+use flatfield_dsp::onset::peak_index;
+use flatfield_dsp::sim::{SimSystem, apply_drift};
+use std::f64::consts::PI;
+
+const FS: f64 = 48_000.0;
+
+#[test]
+fn impulses_land_where_100_ppm_puts_them() {
+    let ppm = 100.0;
+    let ratio = 1.0 + ppm * 1e-6;
+    let mut sim = SimSystem::flat(FS);
+    sim.drift_ppm = ppm;
+    let (p1, p2) = (1_000usize, 481_000usize);
+    let mut x = vec![0.0; 490_000];
+    x[p1] = 1.0;
+    x[p2] = 1.0;
+    let y = sim.run(&x, 0);
+    assert_eq!(y.len(), (x.len() as f64 * ratio).round() as usize);
+    let half = y.len() / 2;
+    let got1 = peak_index(&y[..half]);
+    let got2 = half as f64 + peak_index(&y[half..]);
+    let (e1, e2) = (p1 as f64 * ratio, p2 as f64 * ratio);
+    println!(
+        "drift: peaks at {got1:.3}/{got2:.3}, expected {e1:.3}/{e2:.3} (spacing stretched by {:.3} samples)",
+        (got2 - got1) - (p2 - p1) as f64
+    );
+    // The spacing is the drift measure; parabolic peak interpolation on a sinc pulse has a
+    // small bias (~0.1 sample) that cancels in the spacing.
+    let spacing_err = (got2 - got1) - (e2 - e1);
+    assert!(spacing_err.abs() < 0.01, "spacing error {spacing_err}");
+    assert!((got1 - e1).abs() < 0.15 && (got2 - e2).abs() < 0.15);
+}
+
+#[test]
+fn resampled_sine_is_accurate() {
+    let ppm = 100.0;
+    let ratio = 1.0 + ppm * 1e-6;
+    let f = 1_000.0;
+    let x: Vec<f64> = (0..48_000)
+        .map(|n| (2.0 * PI * f * n as f64 / FS).sin())
+        .collect();
+    let y = apply_drift(&x, ppm);
+    // Away from the edges, y[n] = sin(2π f n / (fs·ratio)).
+    let mut err = 0.0f64;
+    for (n, &v) in y.iter().enumerate().take(40_000).skip(1_000) {
+        let expect = (2.0 * PI * f * (n as f64 / ratio) / FS).sin();
+        err = err.max((v - expect).abs());
+    }
+    println!("drift: sine max error {:.1} dB", 20.0 * err.log10());
+    assert!(err < 1e-4, "{err}");
+}
