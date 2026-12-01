@@ -6,7 +6,9 @@
 
 use crate::theme::Tokens;
 use egui::{Color32, FontId, RichText, Stroke};
-use egui_plot::{AxisHints, GridInput, GridMark, HoverPosition, Line, Plot, PlotPoint, PlotPoints};
+use egui_plot::{
+    AxisHints, GridInput, GridMark, HoverPosition, Line, Plot, PlotPoint, PlotPoints, Span,
+};
 use flatfield_cal::Calibration;
 use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::fdw::{FdwParams, fdw_response_with_params};
@@ -31,7 +33,12 @@ pub struct MeasuredCurve {
     pub y_min: f64,
     pub y_max: f64,
     pub calibrated: bool,
+    /// Lowest valid frequency (the sweep's f1). Nothing is drawn below it.
+    pub f_lo: f64,
 }
+
+/// Lower sweep edge of the laptop/nearfield preset (SPEC §5.1).
+pub const NEARFIELD_F1_HZ: f64 = 50.0;
 
 impl MeasuredCurve {
     /// Compute the nearfield-windowed, variable-smoothed response from `ir`,
@@ -41,6 +48,13 @@ impl MeasuredCurve {
     /// update the cached curve on the UI thread when a cal file is loaded/cleared.
     #[must_use]
     pub fn from_ir(ir: &Ir, cal: Option<&Calibration>) -> Self {
+        Self::from_ir_band(ir, cal, NEARFIELD_F1_HZ)
+    }
+
+    /// As [`Self::from_ir`], with the sweep's lower edge `f_lo`: the curve and
+    /// its y-range only cover `f_lo..20 kHz`, where there is valid data.
+    #[must_use]
+    pub fn from_ir_band(ir: &Ir, cal: Option<&Calibration>, f_lo: f64) -> Self {
         let freqs_hz = log_grid(20.0, 20_000.0, 48);
         let resp = fdw_response_with_params(
             &ir.samples,
@@ -63,6 +77,7 @@ impl MeasuredCurve {
             y_min: -30.0,
             y_max: 10.0,
             calibrated: false,
+            f_lo,
         };
         curve.apply_calibration(cal);
         curve
@@ -81,8 +96,8 @@ impl MeasuredCurve {
                 Some(c) => c.apply_db(f, raw),
                 None => raw,
             };
-            self.points.push(PlotPoint::new(f.log10(), db));
-            if f >= 50.0 {
+            if f >= self.f_lo {
+                self.points.push(PlotPoint::new(f.log10(), db));
                 lo = lo.min(db);
                 hi = hi.max(db);
             }
@@ -93,12 +108,13 @@ impl MeasuredCurve {
     }
 }
 
+/// Fit the y-axis to the curve: 5 dB padding, rounded out to 5 dB, at least 30 dB span.
 fn auto_y_bounds(lo: f64, hi: f64) -> (f64, f64) {
     if !lo.is_finite() || !hi.is_finite() {
         return (-30.0, 10.0);
     }
-    let mut y_min = ((lo - 6.0) / 5.0).floor() * 5.0;
-    let mut y_max = ((hi + 6.0) / 5.0).ceil() * 5.0;
+    let mut y_min = ((lo - 5.0) / 5.0).floor() * 5.0;
+    let mut y_max = ((hi + 5.0) / 5.0).ceil() * 5.0;
     let span = y_max - y_min;
     if span < 30.0 {
         let pad = ((30.0 - span) * 0.5 / 5.0).ceil() * 5.0;
@@ -215,11 +231,11 @@ pub fn draw_response_plot(ui: &mut egui::Ui, tokens: &Tokens, curve: &MeasuredCu
             .y_grid_spacer(db_y_spacer)
             .custom_x_axes(vec![x_axis])
             .custom_y_axes(vec![y_axis])
-            .include_x(x_lo)
-            .include_x(x_hi)
-            .include_y(curve.y_min)
-            .include_y(curve.y_max)
             .allow_scroll(false)
+            .allow_drag(false)
+            .allow_zoom(false)
+            .allow_boxed_zoom(false)
+            .allow_double_click_reset(false)
             .label_formatter(|pos| {
                 let value = match pos {
                     HoverPosition::NearDataPoint { position, .. }
@@ -233,6 +249,15 @@ pub fn draw_response_plot(ui: &mut egui::Ui, tokens: &Tokens, curve: &MeasuredCu
                 }
             })
             .show(ui, |plot_ui| {
+                plot_ui.set_plot_bounds_x(x_lo..=x_hi);
+                plot_ui.set_plot_bounds_y(curve.y_min..=curve.y_max);
+                if curve.f_lo > 20.0 {
+                    plot_ui.span(
+                        Span::new("", x_lo..=curve.f_lo.log10())
+                            .fill(tokens.data_excluded)
+                            .border_width(0.0),
+                    );
+                }
                 plot_ui.line(
                     Line::new("Measured", PlotPoints::Borrowed(&curve.points))
                         .color(tokens.data_measured)
@@ -249,7 +274,7 @@ mod tests {
     use flatfield_dsp::deconv::Ir;
 
     #[test]
-    fn curve_applies_calibration_and_covers_20_to_20k() {
+    fn curve_applies_calibration_and_covers_f1_to_20k() {
         let mut h = vec![0.0; 48_000];
         h[4800] = 1.0;
         let ir = Ir {
@@ -259,7 +284,9 @@ mod tests {
         };
         let mut curve = MeasuredCurve::from_ir(&ir, None);
         assert!(!curve.calibrated);
-        assert!((10.0_f64.powf(curve.points.first().unwrap().x) - 20.0).abs() < 1e-6);
+        // Nothing is drawn below the sweep's f1.
+        let first = 10.0_f64.powf(curve.points.first().unwrap().x);
+        assert!((50.0..52.0).contains(&first), "{first}");
         assert!((10.0_f64.powf(curve.points.last().unwrap().x) - 20_000.0).abs() < 1e-3);
 
         let y_uncal_1k = curve
@@ -287,5 +314,21 @@ mod tests {
             .unwrap()
             .y;
         assert!(((y_uncal_1k - 3.0) - y_cal_1k).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::auto_y_bounds;
+
+    #[test]
+    fn y_axis_fits_curve_with_padding_and_min_span() {
+        // A 12 dB-wide curve gets the 30 dB minimum span around it.
+        let (lo, hi) = auto_y_bounds(-10.0, 2.0);
+        assert!(hi - lo >= 30.0 && lo <= -15.0 && hi >= 7.0, "{lo} {hi}");
+        assert!(hi - lo <= 40.0, "{lo} {hi}");
+        // A wide curve is padded by 5 dB, not squashed into -80..+20.
+        let (lo, hi) = auto_y_bounds(-42.0, 3.0);
+        assert_eq!((lo, hi), (-50.0, 10.0));
     }
 }

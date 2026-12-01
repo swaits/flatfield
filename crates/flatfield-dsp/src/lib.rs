@@ -6,6 +6,7 @@ pub mod biquad;
 pub mod deconv;
 pub mod fdw;
 pub mod fft;
+pub mod level;
 pub mod onset;
 pub mod resample;
 pub mod response;

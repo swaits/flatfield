@@ -9,16 +9,18 @@ use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
     RADIUS_CARD, RADIUS_CHIP, RAIL_COLLAPSE_BREAKPOINT, RAIL_COLLAPSED_WIDTH, RAIL_WIDTH, SPACE_MD,
     SPACE_SM, SPACE_XS, ThemeMode, Tokens, apply_theme, apply_theme_to_ui, heading_style,
-    install_fonts, readout_style,
+    install_fonts, readout_style, readout_xl_style,
 };
 use egui::{
     Align, Color32, ComboBox, CornerRadius, DragValue, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Stroke, TextStyle, Vec2, vec2,
 };
+use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
-    Backend, DEFAULT_LEVEL_DBFS, DeviceInfo, MeasureError, MeasureRequest, MeasureResult,
-    StopHandle, SweepPreset, measure,
+    AudioError, Backend, DEFAULT_LEVEL_DBFS, DeviceInfo, Instruction, LevelOutcome, LevelRequest,
+    LevelTargets, LevelUpdate, MeasureError, MeasureRequest, MeasureResult,
+    NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, measure, run_level,
 };
 use flatfield_cal::Calibration;
 use std::future::Future;
@@ -45,6 +47,32 @@ struct ActiveMeasure {
     stop: StopHandle,
     outcome: Arc<Mutex<Option<Result<CompletedMeasurement, MeasureError>>>>,
 }
+
+/// Which wizard screen is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Level,
+    Measure,
+}
+
+#[derive(Default)]
+struct LevelShared {
+    latest: Option<LevelUpdate>,
+    done: Option<Result<LevelOutcome, AudioError>>,
+}
+
+struct ActiveLevel {
+    stop: StopHandle,
+    shared: Arc<Mutex<LevelShared>>,
+    /// Stopped because the person pressed Continue (not Stop / Esc).
+    continue_after: bool,
+}
+
+/// Level-step targets for the M1 (laptop) scenario.
+const LEVEL_TARGETS: LevelTargets = LevelTargets::nearfield();
+/// Meter scale (dB SPL per band).
+const METER_MIN: f64 = 40.0;
+const METER_MAX: f64 = 100.0;
 
 type FilePickFuture = Pin<Box<dyn Future<Output = Option<(String, Vec<u8>)>>>>;
 
@@ -95,6 +123,11 @@ pub struct FlatfieldApp {
     last_measurement: Option<CompletedMeasurement>,
     error_message: Option<String>,
     pending_file_pick: Option<FilePickFuture>,
+    screen: Screen,
+    active_level: Option<ActiveLevel>,
+    level_view: Option<LevelUpdate>,
+    level_setting: Option<LevelUpdate>,
+    level_note: Option<String>,
 }
 
 impl FlatfieldApp {
@@ -120,6 +153,11 @@ impl FlatfieldApp {
             last_measurement: None,
             error_message: None,
             pending_file_pick: None,
+            screen: Screen::Measure,
+            active_level: None,
+            level_view: None,
+            level_setting: None,
+            level_note: None,
         };
         app.refresh_devices();
         app
@@ -134,6 +172,49 @@ impl FlatfieldApp {
     #[must_use]
     pub fn is_measuring(&self) -> bool {
         self.active_measure.is_some()
+    }
+
+    /// Current wizard screen.
+    #[must_use]
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// Switch screens (ignored while sound is playing).
+    pub fn set_screen(&mut self, screen: Screen) {
+        if !self.is_playing() {
+            self.screen = screen;
+        }
+    }
+
+    /// Whether the level test sound is playing.
+    #[must_use]
+    pub fn is_level_running(&self) -> bool {
+        self.active_level.is_some()
+    }
+
+    /// Whether any sound is playing (measurement or level test).
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.is_measuring() || self.is_level_running()
+    }
+
+    /// Latest live level reading, if any.
+    #[must_use]
+    pub fn level_view(&self) -> Option<&LevelUpdate> {
+        self.level_view.as_ref()
+    }
+
+    /// The level setting noted when the person pressed Continue (for Verify).
+    #[must_use]
+    pub fn level_setting(&self) -> Option<&LevelUpdate> {
+        self.level_setting.as_ref()
+    }
+
+    /// Digital playback level Measure will use (dBFS).
+    #[must_use]
+    pub fn level_dbfs(&self) -> f64 {
+        self.level_dbfs
     }
 
     /// Most recent completed measurement, if any.
@@ -300,9 +381,112 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_measure {
             active.stop.stop();
         }
+        if let Some(active) = &self.active_level {
+            active.stop.stop();
+        }
+    }
+
+    fn start_level(&mut self, ctx: &egui::Context) {
+        if self.is_playing() {
+            return;
+        }
+        let Some(output_device) = self.selected_output.clone() else {
+            self.error_message = Some("No speaker output device is selected.".to_string());
+            return;
+        };
+        let Some(input_device) = self.selected_input.clone() else {
+            self.error_message = Some("The mic isn't plugged in.".to_string());
+            return;
+        };
+        self.error_message = None;
+        self.level_note = None;
+        self.level_view = None;
+
+        let mut req = LevelRequest::new(output_device, input_device);
+        req.output_channel = self.output_channel;
+        req.bands = band_centers(50.0, 20_000.0);
+        req.targets = LEVEL_TARGETS;
+        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        // miniDSP "Sens Factor" read as the deviation from the nominal UMIK
+        // sensitivity (-18 dBFS at 94 dB SPL). Informational only (SPEC §5.3).
+        req.sensitivity_dbfs_at_94 =
+            NOMINAL_SENSITIVITY_DBFS + cal.and_then(|c| c.sens_factor_db).unwrap_or(0.0);
+        req.cal_db = req
+            .bands
+            .iter()
+            .map(|&f| cal.map_or(0.0, |c| c.correction_db(f)))
+            .collect();
+        let stop = req.stop.clone();
+        let shared = Arc::new(Mutex::new(LevelShared::default()));
+        let tx = Arc::clone(&shared);
+        let backend = Arc::clone(&self.backend);
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let res = run_level(&*backend, req, &mut |u| {
+                if let Ok(mut g) = tx.lock() {
+                    g.latest = Some(u.clone());
+                }
+                ctx_clone.request_repaint();
+            });
+            if let Ok(mut g) = tx.lock() {
+                g.done = Some(res);
+            }
+            ctx_clone.request_repaint();
+        });
+        self.active_level = Some(ActiveLevel {
+            stop,
+            shared,
+            continue_after: false,
+        });
+        ctx.request_repaint();
+    }
+
+    /// Note the current setting and move on to Measure at the same digital level.
+    fn continue_to_measure(&mut self) {
+        if let Some(active) = &mut self.active_level {
+            active.continue_after = true;
+            active.stop.stop();
+        } else if let Some(view) = self.level_view.clone() {
+            self.level_dbfs = view.digital_dbfs;
+            self.level_setting = Some(view);
+            self.screen = Screen::Measure;
+        }
+    }
+
+    fn poll_level(&mut self, ctx: &egui::Context) {
+        let Some(active) = &self.active_level else {
+            return;
+        };
+        let (latest, done) = match active.shared.lock() {
+            Ok(mut g) => (g.latest.take(), g.done.take()),
+            Err(_) => (None, None),
+        };
+        let continue_after = active.continue_after;
+        if let Some(u) = latest {
+            self.level_view = Some(u);
+        }
+        let Some(res) = done else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        };
+        self.active_level = None;
+        match res {
+            Ok(out) => {
+                self.level_view = Some(out.last.clone());
+                if continue_after {
+                    self.level_dbfs = out.last.digital_dbfs;
+                    self.level_setting = Some(out.last);
+                    self.screen = Screen::Measure;
+                } else if out.stopped {
+                    self.level_note = Some("Test sound stopped.".to_string());
+                }
+            }
+            Err(err) => self.error_message = Some(MeasureError::from(err).plain_message()),
+        }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_level(ctx);
         if let Some(active) = &self.active_measure {
             let finished = active
                 .outcome
@@ -432,9 +616,15 @@ impl FlatfieldApp {
 
                 for step in StepKind::ALL {
                     let enabled = step.enabled_in_m1();
-                    let active = step == StepKind::Measure;
+                    let target_screen = match step {
+                        StepKind::Level => Some(Screen::Level),
+                        StepKind::Measure => Some(Screen::Measure),
+                        _ => None,
+                    };
+                    let active = target_screen == Some(self.screen);
                     let completed = match step {
                         StepKind::Devices => has_devices && has_measurement,
+                        StepKind::Level => self.level_setting.is_some(),
                         StepKind::Measure => has_measurement && !self.is_measuring(),
                         _ => false,
                     };
@@ -475,7 +665,12 @@ impl FlatfieldApp {
                         })
                         .response;
 
-                    if !enabled {
+                    if let Some(target) = target_screen {
+                        let resp = resp.interact(egui::Sense::click());
+                        if resp.clicked() {
+                            self.set_screen(target);
+                        }
+                    } else if !enabled {
                         resp.on_hover_text("Available in a later milestone");
                     }
                     ui.add_space(4.0);
@@ -561,18 +756,24 @@ impl FlatfieldApp {
     }
 
     fn draw_header(&self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Measure response")
-                        .heading()
-                        .color(tokens.text),
-                );
-                let subtitle = if let Some(rate_info) = self.selected_input_rate_text() {
+        let (title, subtitle) = match self.screen {
+            Screen::Level => (
+                "Set the volume",
+                "Turn your own volume control while the test sound plays. The app never changes it."
+                    .to_string(),
+            ),
+            Screen::Measure => (
+                "Measure response",
+                if let Some(rate_info) = self.selected_input_rate_text() {
                     format!("Nearfield sweep · 50 Hz–20 kHz · {rate_info}")
                 } else {
                     "Single-channel nearfield sweep · 50 Hz–20 kHz".to_string()
-                };
+                },
+            ),
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).heading().color(tokens.text));
                 ui.label(
                     RichText::new(subtitle)
                         .text_style(if compact {
@@ -585,7 +786,7 @@ impl FlatfieldApp {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.is_measuring() {
+                if self.is_playing() {
                     let resp = ui.allocate_response(vec2(140.0, 38.0), egui::Sense::click());
                     resp.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop sound")
@@ -648,6 +849,7 @@ impl FlatfieldApp {
         let input_is_umik = self.selected_input_is_umik();
 
         card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             // Card title row.
             ui.horizontal(|ui| {
                 ui.label(
@@ -881,6 +1083,17 @@ impl FlatfieldApp {
                         .text_style(TextStyle::Small)
                         .color(tokens.text_muted),
                 );
+                let set_label = if self.level_setting.is_some() {
+                    "Level set ✓"
+                } else {
+                    "Set level…"
+                };
+                let set_btn =
+                    egui::Button::new(RichText::new(set_label).text_style(TextStyle::Small))
+                        .min_size(vec2(88.0, MIN_HIT_TARGET));
+                if ui.add_enabled(!is_measuring, set_btn).clicked() {
+                    self.screen = Screen::Level;
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let measure_label = if is_measuring {
@@ -955,13 +1168,12 @@ impl FlatfieldApp {
             return;
         };
 
-        // Plot card.
-        let avail_h = ui.available_height();
-        let summary_reserve = if compact { 84.0 } else { 98.0 };
-        let card_chrome = if compact { 58.0 } else { 88.0 };
-        let plot_height = (avail_h - summary_reserve - card_chrome - gutter).clamp(72.0, 260.0);
+        // Plot card. Fixed height per layout so content height never depends
+        // on the window's height; the content area scrolls instead.
+        let plot_height = if compact { 200.0 } else { 260.0 };
 
         card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Frequency response")
@@ -999,6 +1211,7 @@ impl FlatfieldApp {
 
         // Summary strip (monospace `readout` 18 px).
         card_frame(tokens, if compact { 10 } else { 16 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.columns(4, |cols| {
                 draw_readout_tile(
                     &mut cols[0],
@@ -1045,6 +1258,253 @@ impl FlatfieldApp {
             });
         });
     }
+    /// The plain instruction line for the Level screen.
+    fn level_instruction_text(&self) -> String {
+        let running = self.is_level_running();
+        let Some(view) = &self.level_view else {
+            if running {
+                return "Listening to the room — keep it quiet for a moment…".to_string();
+            }
+            return self.level_note.clone().unwrap_or_else(|| {
+                "Press Start test sound, then turn your volume control while it plays.".to_string()
+            });
+        };
+        if !running && let Some(note) = &self.level_note {
+            return note.clone();
+        }
+        match &view.assessment {
+            None => "Playing each band once…".to_string(),
+            Some(a) => match &a.instruction {
+                Instruction::TurnUp { .. } if a.reading_spl.is_none() => {
+                    "Turn it up — the mic can't hear the speaker yet".to_string()
+                }
+                Instruction::TurnUp { .. } if a.usable => format!(
+                    "{}. If it's already all the way up, that's fine — continue.",
+                    a.instruction.plain()
+                ),
+                other => other.plain(),
+            },
+        }
+    }
+
+    fn draw_level_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+        compact: bool,
+    ) {
+        let pad = if compact { 16 } else { CARD_PADDING as i8 };
+        let gutter = if compact { 12.0 } else { CARD_GUTTER };
+        let running = self.is_level_running();
+        let assessment = self.level_view.as_ref().and_then(|v| v.assessment.clone());
+        let reading = assessment.as_ref().and_then(|a| a.reading_spl);
+        let (win_lo, win_hi) = LEVEL_TARGETS.window();
+        let instruction = self.level_instruction_text();
+
+        // Meter card: huge readout, segmented meter, one instruction line.
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Fixed-height row: a bottom-aligned row would otherwise take all
+            // the height it is offered.
+            let row_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                vec2(row_w, 116.0),
+                Layout::left_to_right(Align::Max),
+                |ui| {
+                    ui.set_min_size(vec2(row_w, 116.0));
+                    let txt = reading.map_or_else(|| "--.-".to_string(), |r| format!("{r:.1}"));
+                    ui.label(
+                        RichText::new(txt)
+                            .text_style(readout_xl_style())
+                            .color(tokens.text),
+                    );
+                    ui.add_space(SPACE_XS);
+                    ui.add(egui::Label::new(
+                        RichText::new("dB SPL")
+                            .text_style(heading_style())
+                            .color(tokens.text_muted),
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
+                        ui.label(
+                            RichText::new("typical band level")
+                                .text_style(TextStyle::Small)
+                                .color(tokens.text_muted),
+                        );
+                    });
+                },
+            );
+            ui.add_space(SPACE_SM);
+            draw_level_meter(ui, tokens, reading, (win_lo, win_hi), compact);
+            ui.add_space(SPACE_SM);
+            // Fixed two-line slot so the card height never changes with the text.
+            let w = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_size(vec2(w, 52.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&instruction)
+                            .text_style(heading_style())
+                            .color(tokens.text),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+
+        ui.add_space(gutter);
+
+        // Per-band tiles.
+        card_frame(tokens, if compact { 12 } else { 16 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Each band, through your mic")
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
+            ui.add_space(SPACE_XS);
+            self.draw_band_tiles(ui, tokens);
+        });
+
+        ui.add_space(gutter);
+
+        // Action row.
+        ui.horizontal(|ui| {
+            let info = match &self.level_view {
+                Some(v) => {
+                    let mut noise = v.noise_spl.clone();
+                    noise.sort_by(f64::total_cmp);
+                    let median = noise.get(noise.len() / 2).copied().unwrap_or(0.0);
+                    format!(
+                        "Test sound {:.0} dBFS · room noise ~{median:.0} dB per band · target {win_lo:.0}–{win_hi:.0} dB",
+                        v.digital_dbfs
+                    )
+                }
+                None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
+            };
+            ui.label(
+                RichText::new(info)
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_continue = assessment
+                    .as_ref()
+                    .is_some_and(|a| a.instruction.is_settled() || a.usable);
+                let (label, enabled) = if running || can_continue {
+                    ("Continue to Measure", can_continue)
+                } else if self.level_view.is_some() {
+                    ("Start again", true)
+                } else {
+                    ("Start test sound", true)
+                };
+                let btn = egui::Button::new(RichText::new(label).color(tokens.accent_on).strong())
+                    .fill(tokens.accent)
+                    .corner_radius(CornerRadius::same(RADIUS_CARD))
+                    .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
+                if ui.add_enabled(enabled, btn).clicked() {
+                    if label == "Continue to Measure" {
+                        self.continue_to_measure();
+                    } else {
+                        self.start_level(ctx);
+                    }
+                }
+                if !running && can_continue {
+                    let again = egui::Button::new("Start again")
+                        .min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                    if ui.add(again).clicked() {
+                        self.start_level(ctx);
+                    }
+                }
+            });
+        });
+    }
+
+    fn draw_band_tiles(&self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let bands = band_centers(50.0, 20_000.0);
+        let n = bands.len().max(1);
+        let gap = SPACE_XS;
+        let w = ui.available_width();
+        let tile_w = ((w - gap * (n as f32 - 1.0)) / n as f32).max(40.0);
+        let tile_h = 76.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(w, tile_h), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let view = self.level_view.as_ref();
+        let assessment = view.and_then(|v| v.assessment.as_ref());
+        let mono = egui::FontId::new(18.0, egui::FontFamily::Monospace);
+        let small = egui::FontId::proportional(12.0);
+        for (i, &fc) in bands.iter().enumerate() {
+            let x = rect.left() + i as f32 * (tile_w + gap);
+            let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(tile_w, tile_h));
+            let playing = self.is_level_running() && view.and_then(|v| v.last_band) == Some(i);
+            painter.rect(
+                r,
+                CornerRadius::same(RADIUS_CHIP),
+                tokens.surface_input,
+                Stroke::new(
+                    1.0,
+                    if playing {
+                        tokens.accent
+                    } else {
+                        tokens.border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let label = if fc >= 1_000.0 {
+                format!("{}k", fc / 1_000.0)
+            } else {
+                format!("{fc:.0}")
+            };
+            painter.text(
+                r.left_top() + vec2(10.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                small.clone(),
+                tokens.text_muted,
+            );
+            let status = assessment.and_then(|a| a.bands.get(i));
+            let level = view.and_then(|v| v.level_spl.get(i).copied().flatten());
+            let shown = status.and_then(|b| b.signal_spl).or(level);
+            let value = match (status, shown) {
+                (Some(b), _) if b.signal_spl.is_none() => "—".to_string(),
+                (_, Some(v)) => format!("{v:.0}"),
+                _ => "—".to_string(),
+            };
+            painter.text(
+                r.left_center() + vec2(10.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                value,
+                mono.clone(),
+                tokens.text,
+            );
+            let (dot, text) = match status {
+                None => (None, ""),
+                Some(b) if !b.in_range => (None, "out of range"),
+                Some(b)
+                    if b.loudest && b.signal_spl.unwrap_or(0.0) > LEVEL_TARGETS.max_band_spl =>
+                {
+                    (Some(tokens.warn), "too loud")
+                }
+                Some(b) if b.snr_db.unwrap_or(0.0) < LEVEL_TARGETS.min_snr_db => {
+                    (Some(tokens.warn), "noisy")
+                }
+                Some(_) => (Some(tokens.ok), "ok"),
+            };
+            let mut tx = r.left_bottom() + vec2(10.0, -14.0);
+            if let Some(c) = dot {
+                painter.circle_filled(tx + vec2(3.0, 0.0), 3.0, c);
+                tx.x += 10.0;
+            }
+            painter.text(
+                tx,
+                egui::Align2::LEFT_CENTER,
+                text,
+                small.clone(),
+                tokens.text_muted,
+            );
+        }
+    }
 }
 
 impl eframe::App for FlatfieldApp {
@@ -1053,7 +1513,7 @@ impl eframe::App for FlatfieldApp {
         let ctx = ui.ctx().clone();
 
         // Esc stops any playing sound immediately (SPEC §11).
-        if self.is_measuring() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.is_playing() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.trigger_stop();
         }
 
@@ -1065,29 +1525,52 @@ impl eframe::App for FlatfieldApp {
 
         self.draw_rail(ui, &tokens, window_size.x);
 
-        let content_margin = if compact { 12 } else { 24 };
+        // Content: 24 px margins on every side. The scroll area runs to the
+        // window's right and bottom edges (scrollbar at the edge) and carries
+        // the right/bottom margin inside, so cards are never clipped.
+        const M: i8 = 24;
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(tokens.bg)
-                    .inner_margin(Margin::same(content_margin)),
-            )
+            .frame(Frame::new().fill(tokens.bg).inner_margin(Margin {
+                left: M,
+                right: 0,
+                top: if compact { 16 } else { M },
+                bottom: 0,
+            }))
             .show(ui, |ui| {
-                self.draw_header(ui, &tokens, compact);
-                ui.add_space(if compact { 6.0 } else { SPACE_MD });
+                Frame::new()
+                    .inner_margin(Margin {
+                        right: M,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| self.draw_header(ui, &tokens, compact));
+                ui.add_space(if compact { 8.0 } else { SPACE_MD });
 
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.draw_devices_card(ui, &ctx, &tokens, compact);
-
-                        if let Some(msg) = &self.error_message {
-                            ui.add_space(SPACE_SM);
-                            self.draw_error_banner(ui, &tokens, msg);
-                        }
-
-                        ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
-                        self.draw_results_area(ui, &tokens, compact);
+                        Frame::new()
+                            .inner_margin(Margin {
+                                right: M,
+                                bottom: M,
+                                ..Margin::ZERO
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if let Some(msg) = self.error_message.clone() {
+                                    self.draw_error_banner(ui, &tokens, &msg);
+                                    ui.add_space(SPACE_SM);
+                                }
+                                match self.screen {
+                                    Screen::Level => {
+                                        self.draw_level_screen(ui, &ctx, &tokens, compact)
+                                    }
+                                    Screen::Measure => {
+                                        self.draw_devices_card(ui, &ctx, &tokens, compact);
+                                        ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
+                                        self.draw_results_area(ui, &tokens, compact);
+                                    }
+                                }
+                            });
                     });
             });
     }
@@ -1145,4 +1628,72 @@ fn draw_readout_tile(
             }
         });
     });
+}
+
+/// Segmented level meter: one segment per dB from `METER_MIN` to `METER_MAX`,
+/// the target window marked with an amber tint, a tick label every 10 dB.
+fn draw_level_meter(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    reading: Option<f64>,
+    window: (f64, f64),
+    compact: bool,
+) {
+    let w = ui.available_width();
+    let bar_h = if compact { 24.0 } else { 32.0 };
+    let label_h = 16.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, label_h + bar_h + 20.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let bar = egui::Rect::from_min_size(rect.left_top() + vec2(0.0, label_h + 4.0), vec2(w, bar_h));
+    let segs = (METER_MAX - METER_MIN) as usize;
+    let gap = 2.0;
+    let seg_w = (w - gap * (segs as f32 - 1.0)) / segs as f32;
+    let x_of = |db: f64| bar.left() + ((db - METER_MIN) / (METER_MAX - METER_MIN)) as f32 * w;
+    let small = egui::FontId::proportional(12.0);
+    for k in 0..segs {
+        let lo = METER_MIN + k as f64;
+        let in_window = lo >= window.0 && lo < window.1;
+        let lit = reading.is_some_and(|r| r >= lo + 0.5);
+        let color = match (lit, in_window) {
+            (true, true) => tokens.accent,
+            (true, false) if lo >= window.1 => tokens.text,
+            (true, false) => tokens.data_measured,
+            (false, true) => tokens.accent_tint,
+            (false, false) => tokens.surface_input,
+        };
+        let x = bar.left() + k as f32 * (seg_w + gap);
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, bar.top()), vec2(seg_w, bar_h)),
+            CornerRadius::same(2),
+            color,
+        );
+    }
+    // Target window label above the meter.
+    let mid = x_of(0.5 * (window.0 + window.1));
+    painter.text(
+        egui::pos2(mid, rect.top()),
+        egui::Align2::CENTER_TOP,
+        format!("Target {:.0}–{:.0}", window.0, window.1),
+        small.clone(),
+        tokens.accent_text,
+    );
+    // Scale.
+    let mut db = METER_MIN;
+    while db <= METER_MAX {
+        let align = if db <= METER_MIN {
+            egui::Align2::LEFT_TOP
+        } else if db >= METER_MAX {
+            egui::Align2::RIGHT_TOP
+        } else {
+            egui::Align2::CENTER_TOP
+        };
+        painter.text(
+            egui::pos2(x_of(db), bar.bottom() + 4.0),
+            align,
+            format!("{db:.0}"),
+            small.clone(),
+            tokens.text_muted,
+        );
+        db += 10.0;
+    }
 }

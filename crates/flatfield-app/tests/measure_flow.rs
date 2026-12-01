@@ -2,10 +2,10 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
-use flatfield_app::{FlatfieldApp, ThemeMode, synthetic_laptop_backend};
+use flatfield_app::{FlatfieldApp, Screen, ThemeMode, synthetic_laptop_backend};
 use flatfield_audio::{
-    Backend, Capture, DeviceInfo, FakeBackend, PlayRecordRequest, RecordRequest, Result,
-    StreamConfigDesc,
+    Backend, Capture, DeviceInfo, FakeBackend, Instruction, LEVEL_DIGITAL_DBFS, PlayRecordRequest,
+    RecordRequest, Result, StreamConfigDesc,
 };
 use flatfield_dsp::sim::SimSystem;
 use std::path::PathBuf;
@@ -277,41 +277,135 @@ fn error_states_render_in_plain_words() {
     );
 }
 
-/// Offscreen wgpu screenshots (dark 1280x800, light 1280x800, dark 960x600)
-/// and release frame-time measurement. Run with `--release -- --ignored --nocapture`.
+fn click_button(harness: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    harness
+        .get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("{label} button"))
+        .click();
+}
+
+/// Deterministic low-level white noise (room ambience for the fake mic).
+fn ambience(rms: f64) -> Vec<f64> {
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    (0..48_000)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * rms * 3f64.sqrt()
+        })
+        .collect()
+}
+
+/// Flat fake speaker: per-band level = 98 + 20·log10(gain) dB SPL.
+fn level_backend(gain: f64) -> Arc<FakeBackend> {
+    let mut be = FakeBackend::delay_gain(240, gain);
+    be.ambient = ambience(1e-4);
+    Arc::new(be)
+}
+
+#[test]
+fn level_screen_shows_stop_while_playing_and_escape_stops() {
+    let (backend, started_rx) = GatedFakeBackend::for_stop();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    harness.state_mut().set_screen(Screen::Level);
+    harness.step();
+    assert!(harness.query_by_label("Set the volume").is_some());
+    assert!(harness.query_by_label("Stop sound").is_none());
+
+    click_button(&mut harness, "Start test sound");
+    harness.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    harness.step();
+    assert!(harness.state().is_level_running());
+    assert!(harness.query_by_label("Stop sound").is_some());
+
+    harness.key_press(egui::Key::Escape);
+    step_until(&mut harness, |s| !s.is_level_running());
+    harness.step();
+    assert!(harness.query_by_label("Stop sound").is_none());
+    assert!(harness.query_by_label("Test sound stopped.").is_some());
+    assert_eq!(harness.state().screen(), Screen::Level);
+
+    // The Stop button stops it too.
+    let (backend2, started_rx2) = GatedFakeBackend::for_stop();
+    let mut harness2 = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend2, true));
+    harness2.state_mut().set_screen(Screen::Level);
+    harness2.step();
+    click_button(&mut harness2, "Start test sound");
+    harness2.step();
+    started_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    harness2.step();
+    harness2.get_by_label("Stop sound").click();
+    step_until(&mut harness2, |s| !s.is_level_running());
+}
+
+#[test]
+fn level_good_then_continue_uses_same_digital_level_for_measure() {
+    // Gain 0.04: ~70 dB per band, the nearfield target.
+    let backend = level_backend(0.04);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    harness.state_mut().set_screen(Screen::Level);
+    harness.step();
+    click_button(&mut harness, "Start test sound");
+    step_until(&mut harness, |s| {
+        s.level_view()
+            .and_then(|v| v.assessment.as_ref())
+            .is_some_and(|a| a.instruction == Instruction::Good)
+    });
+    harness.step();
+    assert!(harness.query_by_label("Good — leave it there").is_some());
+    click_button(&mut harness, "Continue to Measure");
+    step_until(&mut harness, |s| s.screen() == Screen::Measure);
+    harness.step();
+    let st = harness.state();
+    assert!(!st.is_level_running());
+    assert_eq!(st.level_dbfs(), LEVEL_DIGITAL_DBFS);
+    let setting = st.level_setting().expect("level setting noted for Verify");
+    let reading = setting.assessment.as_ref().unwrap().reading_spl.unwrap();
+    assert!((reading - 70.0).abs() < 1.5, "{reading}");
+}
+
+/// Offscreen wgpu screenshots (dark 1280x800 Level mid-guidance, dark
+/// 1280x800 measure results, dark 960x600 Level) and release frame time on
+/// the live Level screen. Run with `--release -- --ignored --nocapture`.
 #[test]
 #[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots and benchmarks frame time"]
 fn render_screenshots_and_bench_frame_time() {
     let out_dir = PathBuf::from("/tmp/claude-1000/flatfield-shots");
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    let cal_bytes =
-        b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
-
+    // Level screen, live: gain 0.032 is ~68 dB per band -> "turn it up a little".
+    let backend = level_backend(0.032);
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .with_render_cursor(false)
         .wgpu()
-        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
-
-    drop_cal_file(&mut harness, "umik1_7103946.txt", cal_bytes);
-    harness.step();
-    click_measure(&mut harness);
-    step_until(&mut harness, |s| !s.is_measuring());
-    harness.run_steps(3);
-
-    // 1. Dark 1280x800
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     harness.state_mut().set_theme_mode(ThemeMode::Dark);
+    harness.state_mut().set_screen(Screen::Level);
+    harness.step();
+    click_button(&mut harness, "Start test sound");
+    step_until(&mut harness, |s| {
+        s.level_view().and_then(|v| v.assessment.as_ref()).is_some()
+    });
     harness.run_steps(2);
     harness
         .render()
-        .expect("render dark 1280x800")
-        .save(out_dir.join("dark-1280x800.png"))
+        .expect("render level 1280x800")
+        .save(out_dir.join("level-dark-1280x800.png"))
         .unwrap();
 
-    // Benchmark 60 CPU+UI frames on the results screen (before/after wgpu frame).
-    let mut times_ms = Vec::with_capacity(60);
-    for _ in 0..60 {
+    // Frame time on the live Level screen (UI + layout + tessellation, CPU).
+    let mut times_ms = Vec::with_capacity(120);
+    for _ in 0..120 {
         let t0 = Instant::now();
         harness.step();
         times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -321,25 +415,36 @@ fn render_screenshots_and_bench_frame_time() {
     let p95_ms = times_ms[(times_ms.len() * 95) / 100];
     let max_ms = *times_ms.last().unwrap();
     println!(
-        "FRAME_TIME_RESULTS_60_FRAMES: avg={avg_ms:.3} ms, p95={p95_ms:.3} ms, max={max_ms:.3} ms"
+        "LEVEL_FRAME_TIME_120_FRAMES: avg={avg_ms:.3} ms, p95={p95_ms:.3} ms, max={max_ms:.3} ms"
     );
 
-    // 2. Light 1280x800
-    harness.state_mut().set_theme_mode(ThemeMode::Light);
-    harness.run_steps(2);
-    harness
-        .render()
-        .expect("render light 1280x800")
-        .save(out_dir.join("light-1280x800.png"))
-        .unwrap();
-
-    // 3. Dark 960x600 (collapsed rail)
-    harness.state_mut().set_theme_mode(ThemeMode::Dark);
     harness.set_size(Vec2::new(960.0, 600.0));
-    harness.run_steps(2);
+    harness.run_steps(3);
     harness
         .render()
-        .expect("render dark 960x600")
-        .save(out_dir.join("dark-960x600.png"))
+        .expect("render level 960x600")
+        .save(out_dir.join("level-dark-960x600.png"))
+        .unwrap();
+    harness.key_press(egui::Key::Escape);
+    step_until(&mut harness, |s| !s.is_level_running());
+
+    // Measure results, dark 1280x800.
+    let cal_bytes =
+        b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_render_cursor(false)
+        .wgpu()
+        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
+    harness.state_mut().set_theme_mode(ThemeMode::Dark);
+    drop_cal_file(&mut harness, "umik1_7103946.txt", cal_bytes);
+    harness.step();
+    click_measure(&mut harness);
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.run_steps(3);
+    harness
+        .render()
+        .expect("render measure 1280x800")
+        .save(out_dir.join("measure-dark-1280x800.png"))
         .unwrap();
 }
