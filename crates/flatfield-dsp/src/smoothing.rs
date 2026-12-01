@@ -3,9 +3,11 @@
 /// Average power over a fractional-octave band centered on each grid point.
 ///
 /// `fraction` is the denominator in the octave width: `3.0` means 1/3 octave,
-/// so the averaging limits are `f * 2^±1/6`. Points are included by their center
-/// frequencies. At the ends of the grid, only the available points are averaged;
-/// no artificial data is padded. The input grid must be strictly increasing.
+/// so the averaging limits are `f * 2^±1/6`. Power is taken as piecewise linear in
+/// log frequency between grid points and integrated over the band, so partial
+/// segments count by the fraction inside it. At the ends of the grid, the band is
+/// clipped to the grid; no artificial data is padded. The input grid must be
+/// strictly increasing.
 #[must_use]
 pub fn fractional_octave(freqs: &[f64], power: &[f64], fraction: f64) -> Vec<f64> {
     validate_inputs(freqs, power);
@@ -71,30 +73,37 @@ fn validate_inputs(freqs: &[f64], power: &[f64]) {
     );
 }
 
+/// Mean over `[c·2^−w/2, c·2^+w/2]` (clipped to the grid) of the power curve taken as
+/// piecewise linear in log2 frequency between grid points. Integrating with fractional
+/// segment weights smooths even when the band is narrower than a grid step, is exactly
+/// symmetric about each point, and sums only the segments in the band (no running
+/// prefix sum, so a quiet region next to one 150 dB louder keeps full precision).
 fn smooth_with_width(freqs: &[f64], power: &[f64], width_at: impl Fn(f64) -> f64) -> Vec<f64> {
-    if freqs.is_empty() {
-        return Vec::new();
+    let n = freqs.len();
+    if n < 2 {
+        return power.to_vec();
     }
-
-    let mut prefix = Vec::with_capacity(power.len() + 1);
-    prefix.push(0.0);
-    let mut cumulative = 0.0;
-    for &value in power {
-        cumulative += value;
-        prefix.push(cumulative);
-    }
-
-    freqs
-        .iter()
-        .map(|&center| {
-            let half_width = width_at(center) * 0.5;
-            let low = center * 2.0_f64.powf(-half_width);
-            let high = center * 2.0_f64.powf(half_width);
-            let left = freqs.partition_point(|&f| f < low);
-            let right = freqs.partition_point(|&f| f <= high);
-            let count = right - left;
-            debug_assert!(count > 0, "the center point must be in its own band");
-            (prefix[right] - prefix[left]) / count as f64
+    let u: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+    (0..n)
+        .map(|c| {
+            let half_width = width_at(freqs[c]) * 0.5;
+            let a = (u[c] - half_width).max(u[0]);
+            let b = (u[c] + half_width).min(u[n - 1]);
+            if b <= a {
+                return power[c];
+            }
+            let mut i = u.partition_point(|&x| x <= a).clamp(1, n - 1) - 1;
+            let mut area = 0.0;
+            while i < n - 1 && u[i] < b {
+                let (lo, hi) = (a.max(u[i]), b.min(u[i + 1]));
+                if hi > lo {
+                    let slope = (power[i + 1] - power[i]) / (u[i + 1] - u[i]);
+                    let at = |x: f64| power[i] + slope * (x - u[i]);
+                    area += 0.5 * (at(lo) + at(hi)) * (hi - lo);
+                }
+                i += 1;
+            }
+            area / (b - a)
         })
         .collect()
 }
@@ -121,6 +130,40 @@ mod tests {
         }
     }
 
+    /// Brute-force reference: mean of the piecewise-linear (in log2 f) interpolant of
+    /// `power` over `[c·2^−w/2, c·2^+w/2]` clipped to the grid, by dense sampling.
+    fn reference(freqs: &[f64], power: &[f64], width_at: impl Fn(f64) -> f64) -> Vec<f64> {
+        let u: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+        let interp = |x: f64| {
+            let i = u.partition_point(|&v| v <= x).clamp(1, u.len() - 1) - 1;
+            let t = (x - u[i]) / (u[i + 1] - u[i]);
+            power[i] + (power[i + 1] - power[i]) * t
+        };
+        freqs
+            .iter()
+            .map(|&c| {
+                let hw = width_at(c) * 0.5;
+                let (a, b) = (
+                    (c.log2() - hw).max(u[0]),
+                    (c.log2() + hw).min(u[u.len() - 1]),
+                );
+                let m = 20_000;
+                (0..m)
+                    .map(|k| interp(a + (b - a) * (k as f64 + 0.5) / m as f64))
+                    .sum::<f64>()
+                    / m as f64
+            })
+            .collect()
+    }
+
+    fn bumpy(freqs: &[f64]) -> Vec<f64> {
+        freqs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| 1.0 + 0.8 * (i as f64 * 1.7).sin() + 0.1 * f.log10())
+            .collect()
+    }
+
     #[test]
     fn narrow_notch_is_averaged_in_power_not_db() {
         let freqs = log_grid(20.0, 20_000.0, 48);
@@ -132,21 +175,85 @@ mod tests {
         power[notch] = 0.0;
 
         let smoothed = fractional_octave(&freqs, &power, 3.0);
-        let low = freqs[notch] * 2.0_f64.powf(-1.0 / 6.0);
-        let high = freqs[notch] * 2.0_f64.powf(1.0 / 6.0);
-        let points_in_band = freqs.iter().filter(|&&f| f >= low && f <= high).count();
-        let expected_power = (points_in_band - 1) as f64 / points_in_band as f64;
-
+        // The notch is a triangle (in log f) one grid step wide at its base on each side,
+        // so it removes one step of area from a 1/3-octave band.
+        let step = (freqs[notch + 1] / freqs[notch - 1]).log2() / 2.0;
+        let expected_power = 1.0 - step * 3.0;
         println!(
             "notch power at {:.3} Hz: expected {expected_power:.12}, got {:.12}",
             freqs[notch], smoothed[notch]
         );
         assert!(
-            (smoothed[notch] - expected_power).abs() <= 1e-12,
+            (smoothed[notch] - expected_power).abs() <= 1e-9,
             "expected power {expected_power}, got {}",
             smoothed[notch]
         );
-        assert!(smoothed[notch] > 0.85);
+    }
+
+    #[test]
+    fn variable_matches_integral_reference_on_a_bumpy_spectrum() {
+        let freqs = log_grid(20.0, 20_000.0, 48);
+        let power = bumpy(&freqs);
+        let got = variable(&freqs, &power);
+        let want = reference(&freqs, &power, variable_octave_width);
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs() / w)
+            .fold(0.0, f64::max);
+        let moved = got
+            .iter()
+            .zip(&power)
+            .map(|(g, p)| (g - p).abs())
+            .fold(0.0, f64::max);
+        println!(
+            "variable vs integral reference: worst relative error {worst:.2e}; max change {moved:.3}"
+        );
+        assert!(worst < 1e-6, "{worst}");
+        assert!(moved > 0.1, "variable() did not smooth");
+        let frac = fractional_octave(&freqs, &power, 6.0);
+        let want = reference(&freqs, &power, |_| 1.0 / 6.0);
+        assert!(
+            frac.iter()
+                .zip(&want)
+                .all(|(g, w)| (g - w).abs() / w < 1e-6)
+        );
+    }
+
+    #[test]
+    fn variable_smooths_a_bass_notch_on_a_48_ppo_grid() {
+        // At 200 Hz the width is just over 1/48 octave, one grid step: a notch there must
+        // still be partly filled in from its neighbours (whole-bin averaging left it at 0).
+        let freqs = log_grid(20.0, 20_000.0, 48);
+        let i = freqs.iter().position(|&f| f >= 200.0).unwrap();
+        let mut power = vec![1.0; freqs.len()];
+        power[i] = 0.0;
+        let s = variable(&freqs, &power);
+        println!(
+            "variable at a 200 Hz notch: {:.4} (neighbours {:.4}, {:.4})",
+            s[i],
+            s[i - 1],
+            s[i + 1]
+        );
+        assert!(s[i] > 0.2 && s[i] < 0.5, "{}", s[i]);
+        assert!(s[i - 1] < 1.0 && s[i + 1] < 1.0);
+    }
+
+    #[test]
+    fn smoothing_is_accurate_across_a_wide_dynamic_range() {
+        // 150 dB between the two halves: a running prefix sum loses the quiet half.
+        let freqs = log_grid(20.0, 20_000.0, 48);
+        let half = freqs.len() / 2;
+        let power: Vec<f64> = (0..freqs.len())
+            .map(|i| if i < half { 1e12 } else { 1e-3 })
+            .collect();
+        let s = fractional_octave(&freqs, &power, 3.0);
+        let worst = s[half + 20..]
+            .iter()
+            .map(|v| (v / 1e-3 - 1.0).abs())
+            .fold(0.0, f64::max);
+        println!("wide range: worst relative error in the quiet half {worst:.2e}");
+        assert!(worst < 1e-9, "{worst}");
     }
 
     #[test]

@@ -188,8 +188,13 @@ impl Sweep {
     pub fn new(params: SweepParams) -> Self {
         let p = params;
         assert!(
-            p.f1 > 0.0 && p.f2 > p.f1 && p.f2 <= p.fs / 2.0,
-            "bad sweep band"
+            p.fs.is_finite() && p.fs > 0.0 && p.f1 > 0.0 && p.f2 > p.f1 && p.f2 <= p.fs / 2.0,
+            "bad sweep band: need 0 < f1 < f2 <= fs/2"
+        );
+        assert!(
+            p.amplitude.is_finite() && p.amplitude > 0.0,
+            "bad sweep amplitude {}: must be finite and > 0",
+            p.amplitude
         );
         assert!(
             p.len >= 16 && p.fade_in + p.fade_out <= p.len,
@@ -208,19 +213,29 @@ impl Sweep {
         let mut inverse: Vec<f64> = (0..p.len)
             .map(|n| signal[p.len - 1 - n] * (-(n as f64) / (p.fs * l)).exp())
             .collect();
-        // Normalize: mean |X·Inv| over a band well inside [f1, f2] is set to 1.
+        // Normalize: mean |X·Inv| over the middle half (in log f) of the part of the band
+        // swept at full level (fades excluded) is set to 1. Defined for any band, however
+        // narrow or close to Nyquist; if no FFT bin falls inside, the nearest bin is used.
         let nfft = fft::next_pow2(2 * p.len);
         let xs = fft::rfft(&signal, nfft);
         let is = fft::rfft(&inverse, nfft);
-        let lo = (p.f1 * 4.0).max(p.f1);
-        let hi = (p.f2 / 4.0).max(lo * 2.0);
+        let f_a = p.freq_at(p.fade_in as f64);
+        let f_b = p.freq_at((p.len - p.fade_out) as f64).min(0.45 * p.fs);
+        let quarter = (f_b / f_a).max(1.0).powf(0.25);
+        let (lo, hi) = (f_a * quarter, f_b / quarter);
+        let bin_hz = p.fs / nfft as f64;
         let (mut sum, mut cnt) = (0.0, 0usize);
         for (i, (a, b)) in xs.iter().zip(&is).enumerate() {
-            let f = i as f64 * p.fs / nfft as f64;
+            let f = i as f64 * bin_hz;
             if f >= lo && f <= hi {
                 sum += (a * b).norm();
                 cnt += 1;
             }
+        }
+        if cnt == 0 {
+            let i = (((lo * hi).sqrt() / bin_hz).round() as usize).min(xs.len() - 1);
+            sum = (xs[i] * is[i]).norm();
+            cnt = 1;
         }
         let scale = cnt as f64 / sum;
         inverse.iter_mut().for_each(|v| *v *= scale);
@@ -281,6 +296,64 @@ mod tests {
         assert!(peak <= 0.5 + 1e-12 && peak > 0.49);
         assert_eq!(s.signal[0], 0.0);
         assert!(s.signal[s.signal.len() - 1].abs() < 1e-3);
+    }
+
+    fn narrow(f1: f64, f2: f64) -> SweepParams {
+        SweepParams {
+            f1,
+            f2,
+            len: 65_536,
+            fs: 48_000.0,
+            fade_in: 256,
+            fade_out: 256,
+            amplitude: 0.5,
+        }
+    }
+
+    /// Mean gain (dB) of `signal ⊛ inv` over the middle third (in log f) of the band.
+    fn mid_band_gain_db(s: &Sweep, inv: &[f64]) -> f64 {
+        let p = s.params;
+        let n = fft::next_pow2(s.signal.len() + inv.len());
+        let (xs, is) = (fft::rfft(&s.signal, n), fft::rfft(inv, n));
+        let r = (p.f2 / p.f1).powf(1.0 / 3.0);
+        let (lo, hi) = (p.f1 * r, p.f2 / r);
+        let (mut sum, mut cnt) = (0.0, 0);
+        for (i, (a, b)) in xs.iter().zip(&is).enumerate() {
+            let f = i as f64 * p.fs / n as f64;
+            if f >= lo && f <= hi {
+                sum += (a * b).norm();
+                cnt += 1;
+            }
+        }
+        20.0 * (sum / cnt as f64).log10()
+    }
+
+    #[test]
+    fn inverses_have_unity_gain_for_narrow_and_high_bands() {
+        // Includes the SPEC §5.1 sub sweep (10–300 Hz).
+        for (f1, f2) in [
+            (50.0, 300.0),
+            (100.0, 300.0),
+            (8_000.0, 20_000.0),
+            (10.0, 300.0),
+            (20.0, 20_000.0),
+        ] {
+            let s = Sweep::new(narrow(f1, f2));
+            let farina = mid_band_gain_db(&s, &s.inverse);
+            let reg = mid_band_gain_db(&s, &s.regularized);
+            println!("{f1}–{f2} Hz: Farina {farina:+.4} dB, regularized {reg:+.4} dB");
+            assert!(farina.abs() < 0.1, "{f1}–{f2}: Farina gain {farina} dB");
+            assert!(reg.abs() < 0.02, "{f1}–{f2}: regularized gain {reg} dB");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "amplitude")]
+    fn rejects_non_positive_amplitude() {
+        let _ = Sweep::new(SweepParams {
+            amplitude: 0.0,
+            ..narrow(50.0, 300.0)
+        });
     }
 
     #[test]

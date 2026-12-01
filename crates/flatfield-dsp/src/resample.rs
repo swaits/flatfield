@@ -82,6 +82,35 @@ pub fn interpolate(x: &[f64], t: f64) -> f64 {
     interpolate_with(x, t, table())
 }
 
+/// Sub-sample position of the extremum of `x` next to sample `i`: maximizes the
+/// band-limited interpolation of `sign(x[i])·x(t)` on `[i − 1, i + 1]` by golden-section
+/// search. Unbiased at every fractional position for band-limited signals (unlike a
+/// parabola through three samples, which is biased by up to ~0.2 sample on a sinc).
+pub fn refine_peak(x: &[f64], i: usize) -> f64 {
+    let sign = x[i].signum();
+    let f = |t: f64| sign * interpolate(x, t);
+    let g = (5f64.sqrt() - 1.0) / 2.0;
+    let (mut a, mut b) = (i as f64 - 1.0, i as f64 + 1.0);
+    let (mut x1, mut x2) = (b - g * (b - a), a + g * (b - a));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..48 {
+        if f1 > f2 {
+            b = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = b - g * (b - a);
+            f1 = f(x1);
+        } else {
+            a = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = a + g * (b - a);
+            f2 = f(x2);
+        }
+    }
+    0.5 * (a + b)
+}
+
 /// Simulate a mic clock running `ppm` fast relative to the playback clock: output sample
 /// `n` is the input signal at index `n / (1 + ppm·1e-6)`. Output length is
 /// `round(len · (1 + ppm·1e-6))`.
