@@ -18,8 +18,8 @@ use egui::{
 use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
-    AudioError, Backend, DEFAULT_LEVEL_DBFS, DeviceInfo, Instruction, LevelOutcome, LevelRequest,
-    LevelTargets, LevelUpdate, MeasureError, MeasureRequest, MeasureResult,
+    AudioError, Backend, DEFAULT_LEVEL_DBFS, DeviceInfo, Exclusive, Instruction, LevelOutcome,
+    LevelRequest, LevelTargets, LevelUpdate, MeasureError, MeasureRequest, MeasureResult,
     NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, measure, run_level,
 };
 use flatfield_cal::Calibration;
@@ -79,6 +79,30 @@ const LEVEL_TARGETS: LevelTargets = LevelTargets {
     good_exit_db: LEVEL_GOOD_DB,
     ..LevelTargets::nearfield()
 };
+
+/// The Level step's request for these devices and calibration: bands,
+/// targets, mic sensitivity and per-band mic correction.
+#[must_use]
+pub fn level_request(
+    output_device: String,
+    input_device: String,
+    output_channel: usize,
+    cal: Option<&Calibration>,
+) -> LevelRequest {
+    let mut req = LevelRequest::new(output_device, input_device);
+    req.output_channel = output_channel;
+    req.bands = band_centers(50.0, 20_000.0);
+    req.targets = LEVEL_TARGETS;
+    req.sensitivity_dbfs_at_94 = cal
+        .and_then(Calibration::sensitivity_dbfs_at_94)
+        .unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+    req.cal_db = req
+        .bands
+        .iter()
+        .map(|&f| cal.map_or(0.0, |c| c.correction_db(f)))
+        .collect();
+    req
+}
 
 /// The target window drawn on the meter: exactly where the app says Good.
 fn level_window() -> (f64, f64) {
@@ -151,6 +175,16 @@ pub struct FlatfieldApp {
     /// Result slot of a device enumeration running on a background thread.
     pending_devices: Option<DeviceSlot>,
     repaint_ctx: egui::Context,
+    /// What the error banner's "Try again" button repeats.
+    retry: Option<Retry>,
+}
+
+/// The action an error banner's "Try again" button repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Devices,
+    Level,
+    Measure,
 }
 
 impl FlatfieldApp {
@@ -163,7 +197,10 @@ impl FlatfieldApp {
         install_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, ThemeMode::Auto);
         let mut app = Self {
-            backend,
+            // One device operation at a time (see `Exclusive`): a background
+            // device refresh never collides with a recording.
+            backend: Arc::new(Exclusive::new(backend)),
+            retry: None,
             is_fake_audio,
             theme_mode: ThemeMode::Auto,
             devices: Vec::new(),
@@ -260,6 +297,92 @@ impl FlatfieldApp {
         self.error_message.as_deref()
     }
 
+    fn show_error(&mut self, msg: String, retry: Option<Retry>) {
+        self.error_message = Some(msg);
+        self.retry = retry;
+    }
+
+    /// Repeat what failed (the error banner's "Try again").
+    fn try_again(&mut self, ctx: &egui::Context) {
+        let Some(retry) = self.retry.take() else {
+            return;
+        };
+        self.error_message = None;
+        match retry {
+            Retry::Devices => self.refresh_devices(),
+            Retry::Level => {
+                self.screen = Screen::Level;
+                self.start_level(ctx);
+            }
+            Retry::Measure => {
+                self.screen = Screen::Measure;
+                self.start_measurement(ctx);
+            }
+        }
+    }
+
+    /// The plain name of a device, by its technical id.
+    fn label_of(&self, name: &str, input: bool) -> String {
+        self.devices
+            .iter()
+            .find(|d| d.name == name && (if input { d.is_input } else { d.is_output }))
+            .map_or_else(
+                || flatfield_audio::device::plain_name(name, None, input),
+                |d| d.plain_name(input),
+            )
+    }
+
+    /// One line under the device pickers saying why these were chosen and
+    /// what is next.
+    fn device_hint(&self) -> String {
+        if self.devices_loading() && self.devices.is_empty() {
+            return "Looking for your speakers and microphone…".to_string();
+        }
+        let Some(input) = self.selected_input.as_deref() else {
+            return "No microphone found. Plug in your UMIK, then press Refresh.".to_string();
+        };
+        let mic = self.label_of(input, true);
+        if !self.selected_input_is_umik() {
+            return format!(
+                "Using the {mic}. For accurate results plug in a UMIK measurement microphone \
+                 and press Refresh."
+            );
+        }
+        let model = mic.trim_end_matches(" measurement microphone");
+        if self.calibration.is_some() {
+            format!("Found your {model} — calibration loaded. Next: Level.")
+        } else {
+            format!("Found your {model} — load its calibration file below.")
+        }
+    }
+
+    /// What happened and what to do next, in plain words, for a failed
+    /// Level or Measure run.
+    fn plain_error(&self, err: &MeasureError) -> String {
+        match err {
+            MeasureError::Audio(AudioError::DeviceNotFound(name)) => {
+                let is_mic = self.selected_input.as_deref() == Some(name.as_str());
+                let what = self.label_of(name, is_mic);
+                if is_mic {
+                    format!(
+                        "The {what} isn't answering. Check it is plugged in and that no other \
+                         app is recording from it, then press Try again."
+                    )
+                } else {
+                    format!(
+                        "The sound output \"{what}\" isn't answering. Check it is connected and \
+                         that no other app has it to itself, then press Try again."
+                    )
+                }
+            }
+            MeasureError::Audio(AudioError::Backend(msg)) => format!(
+                "The sound device stopped working ({msg}). Press Try again. If it happens \
+                 again, unplug the microphone, plug it back in and press Try again."
+            ),
+            other => format!("{} Press Try again.", other.plain_message()),
+        }
+    }
+
     /// Re-enumerate audio devices on a background thread (cpal/ALSA
     /// enumeration can take seconds; it must never block a frame), then
     /// auto-select default output and UMIK input when it finishes.
@@ -295,7 +418,10 @@ impl FlatfieldApp {
                 self.reconcile_selected_devices();
             }
             Err(err) => {
-                self.error_message = Some(format!("Could not list audio devices: {err}"));
+                self.show_error(
+                    format!("Couldn't list the sound devices ({err}). Press Try again."),
+                    Some(Retry::Devices),
+                );
             }
         }
     }
@@ -309,9 +435,11 @@ impl FlatfieldApp {
             .as_ref()
             .is_some_and(|name| outputs.iter().any(|d| &d.name == name));
         if !keep_out {
+            // The laptop's own speakers are the obvious first choice (M1).
             self.selected_output = outputs
                 .iter()
-                .find(|d| d.is_default_output)
+                .find(|d| d.plain_name(false) == "Built-in speakers")
+                .or_else(|| outputs.iter().find(|d| d.is_default_output))
                 .or_else(|| outputs.first())
                 .map(|d| d.name.clone());
         }
@@ -354,9 +482,13 @@ impl FlatfieldApp {
     fn selected_input_rate_text(&self) -> Option<String> {
         let name = self.selected_input.as_deref()?;
         let dev = self.devices.iter().find(|d| d.is_input && d.name == name)?;
-        dev.default_input_config
-            .as_ref()
-            .map(|c| format!("{name} · {} kHz", c.sample_rate as f64 / 1000.0))
+        dev.default_input_config.as_ref().map(|c| {
+            format!(
+                "{} · {} kHz",
+                dev.plain_name(true),
+                c.sample_rate as f64 / 1000.0
+            )
+        })
     }
 
     /// Load and parse a calibration file from raw bytes (used by drag-drop, picker, and tests).
@@ -393,15 +525,22 @@ impl FlatfieldApp {
             return;
         }
         let Some(output_device) = self.selected_output.clone() else {
-            self.error_message = Some("No speaker output device is selected.".to_string());
+            self.show_error(
+                "No speaker output is selected. Pick one on the Devices page.".to_string(),
+                None,
+            );
             return;
         };
         let Some(input_device) = self.selected_input.clone() else {
-            self.error_message = Some("The mic isn't plugged in.".to_string());
+            self.show_error(
+                "No microphone found. Plug in the UMIK, then press Try again.".to_string(),
+                Some(Retry::Devices),
+            );
             return;
         };
 
         self.error_message = None;
+        self.retry = None;
         let stop = StopHandle::new();
         let clamped_level = self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
         self.level_dbfs = clamped_level;
@@ -449,31 +588,30 @@ impl FlatfieldApp {
             return;
         }
         let Some(output_device) = self.selected_output.clone() else {
-            self.error_message = Some("No speaker output device is selected.".to_string());
+            self.show_error(
+                "No speaker output is selected. Pick one on the Devices page.".to_string(),
+                None,
+            );
             return;
         };
         let Some(input_device) = self.selected_input.clone() else {
-            self.error_message = Some("The mic isn't plugged in.".to_string());
+            self.show_error(
+                "No microphone found. Plug in the UMIK, then press Try again.".to_string(),
+                Some(Retry::Devices),
+            );
             return;
         };
         self.error_message = None;
+        self.retry = None;
         self.level_note = None;
         self.level_view = None;
 
-        let mut req = LevelRequest::new(output_device, input_device);
-        req.output_channel = self.output_channel;
-        req.bands = band_centers(50.0, 20_000.0);
-        req.targets = LEVEL_TARGETS;
-        let cal = self.calibration.as_ref().map(|c| &c.cal);
-        // miniDSP "Sens Factor" read as the deviation from the nominal UMIK
-        // sensitivity (-18 dBFS at 94 dB SPL). Informational only (SPEC §5.3).
-        req.sensitivity_dbfs_at_94 =
-            NOMINAL_SENSITIVITY_DBFS + cal.and_then(|c| c.sens_factor_db).unwrap_or(0.0);
-        req.cal_db = req
-            .bands
-            .iter()
-            .map(|&f| cal.map_or(0.0, |c| c.correction_db(f)))
-            .collect();
+        let req = level_request(
+            output_device,
+            input_device,
+            self.output_channel,
+            self.calibration.as_ref().map(|c| &c.cal),
+        );
         let stop = req.stop.clone();
         let shared = Arc::new(Mutex::new(LevelShared::default()));
         let tx = Arc::clone(&shared);
@@ -539,7 +677,10 @@ impl FlatfieldApp {
                     self.level_note = Some("Test sound stopped.".to_string());
                 }
             }
-            Err(err) => self.error_message = Some(MeasureError::from(err).plain_message()),
+            Err(err) => {
+                let msg = self.plain_error(&MeasureError::from(err));
+                self.show_error(msg, Some(Retry::Level));
+            }
         }
     }
 
@@ -563,7 +704,8 @@ impl FlatfieldApp {
                         self.error_message = Some("Measurement stopped.".to_string());
                     }
                     Err(err) => {
-                        self.error_message = Some(err.plain_message());
+                        let msg = self.plain_error(&err);
+                        self.show_error(msg, Some(Retry::Measure));
                     }
                 }
             } else {
@@ -987,11 +1129,10 @@ impl FlatfieldApp {
                             },
                         )
                         .inner;
-                    let out_label = self
-                        .selected_output
-                        .as_deref()
-                        .unwrap_or("No output device")
-                        .to_string();
+                    let out_label = self.selected_output.as_deref().map_or_else(
+                        || "No output device".to_string(),
+                        |n| self.label_of(n, false),
+                    );
                     ui.add_enabled_ui(!is_measuring, |ui| {
                         ComboBox::from_id_salt("output_device_combo")
                             .width(combo_w)
@@ -1000,7 +1141,11 @@ impl FlatfieldApp {
                                 for dev in &outputs {
                                     let selected =
                                         self.selected_output.as_deref() == Some(dev.name.as_str());
-                                    if ui.selectable_label(selected, &dev.name).clicked() {
+                                    if ui
+                                        .selectable_label(selected, dev.plain_name(false))
+                                        .on_hover_text(format!("Details: {}", dev.name))
+                                        .clicked()
+                                    {
                                         self.selected_output = Some(dev.name.clone());
                                         let new_max = dev.max_channels.max(1) as usize;
                                         if self.output_channel >= new_max {
@@ -1079,11 +1224,10 @@ impl FlatfieldApp {
                             },
                         )
                         .inner;
-                    let in_label = self
-                        .selected_input
-                        .as_deref()
-                        .unwrap_or("No microphone found")
-                        .to_string();
+                    let in_label = self.selected_input.as_deref().map_or_else(
+                        || "No microphone found".to_string(),
+                        |n| self.label_of(n, true),
+                    );
                     ui.add_enabled_ui(!is_measuring, |ui| {
                         ComboBox::from_id_salt("input_device_combo")
                             .width(combo_w)
@@ -1092,7 +1236,11 @@ impl FlatfieldApp {
                                 for dev in &inputs {
                                     let selected =
                                         self.selected_input.as_deref() == Some(dev.name.as_str());
-                                    if ui.selectable_label(selected, &dev.name).clicked() {
+                                    if ui
+                                        .selectable_label(selected, dev.plain_name(true))
+                                        .on_hover_text(format!("Details: {}", dev.name))
+                                        .clicked()
+                                    {
                                         self.selected_input = Some(dev.name.clone());
                                     }
                                 }
@@ -1103,6 +1251,12 @@ impl FlatfieldApp {
                 });
             });
 
+            ui.add_space(SPACE_XS);
+            ui.label(
+                RichText::new(self.device_hint())
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
             ui.add_space(if compact { 4.0 } else { SPACE_SM });
             ui.painter().line_segment(
                 [
@@ -1173,10 +1327,13 @@ impl FlatfieldApp {
         let is_measuring = self.is_measuring();
         let summary = format!(
             "{} → {}",
-            self.selected_output
+            self.selected_output.as_deref().map_or_else(
+                || "no speaker output".to_string(),
+                |n| self.label_of(n, false)
+            ),
+            self.selected_input
                 .as_deref()
-                .unwrap_or("no speaker output"),
-            self.selected_input.as_deref().unwrap_or("no microphone"),
+                .map_or_else(|| "no microphone".to_string(), |n| self.label_of(n, true)),
         );
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1255,7 +1412,9 @@ impl FlatfieldApp {
         });
     }
 
-    fn draw_error_banner(&self, ui: &mut egui::Ui, tokens: &Tokens, msg: &str) {
+    /// Draws the banner; returns true when "Try again" was pressed.
+    fn draw_error_banner(&self, ui: &mut egui::Ui, tokens: &Tokens, msg: &str) -> bool {
+        let busy = self.is_playing() || self.devices_loading();
         Frame::new()
             .fill(tokens.accent_tint)
             .stroke(Stroke::new(1.0, tokens.border))
@@ -1265,9 +1424,26 @@ impl FlatfieldApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     paint_warn_glyph(ui, 16.0, tokens.warn);
-                    ui.label(RichText::new(msg).color(tokens.text));
-                });
-            });
+                    let mut pressed = false;
+                    if self.retry.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let btn =
+                                egui::Button::new("Try again").min_size(vec2(96.0, MIN_HIT_TARGET));
+                            pressed = ui.add_enabled(!busy, btn).clicked();
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).color(tokens.text)).wrap(),
+                                );
+                            });
+                        });
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(msg).color(tokens.text)).wrap());
+                    }
+                    pressed
+                })
+                .inner
+            })
+            .inner
     }
 
     fn draw_results_area(&self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
@@ -1399,6 +1575,16 @@ impl FlatfieldApp {
                 Instruction::TurnUp { .. } if a.reading_spl.is_none() => {
                     "Turn it up — the mic can't hear the speaker yet".to_string()
                 }
+                // The live judge also says "room too loud" when a noise burst
+                // or a weak band buries part of the test sound. Only blame
+                // the room when its measured noise is over the limit.
+                Instruction::RoomTooLoud if room_noise_over_limit(view) => format!(
+                    "{}. Turn off fans or wait for quiet, then press Start again.",
+                    room_noise_text(view)
+                ),
+                Instruction::RoomTooLoud => "Part of the test sound is buried in noise. Keep \
+                     the room quiet for a moment; if this stays, turn it up a little."
+                    .to_string(),
                 Instruction::TurnUp { .. } if a.usable => format!(
                     "{}. If it's already all the way up, that's fine — continue.",
                     a.instruction.plain()
@@ -1492,15 +1678,10 @@ impl FlatfieldApp {
         // Action row.
         ui.horizontal(|ui| {
             let info = match &self.level_view {
-                Some(v) => {
-                    let mut noise = v.noise_spl.clone();
-                    noise.sort_by(f64::total_cmp);
-                    let median = noise.get(noise.len() / 2).copied().unwrap_or(0.0);
-                    format!(
-                        "Test sound {:.0} dBFS · room noise ~{median:.0} dB per band · target {win_lo:.0}–{win_hi:.0} dB",
-                        v.digital_dbfs
-                    )
-                }
+                Some(v) => format!(
+                    "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
+                    room_noise_text(v)
+                ),
                 None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
             };
             ui.label(
@@ -1531,8 +1712,8 @@ impl FlatfieldApp {
                     }
                 }
                 if !running && can_continue {
-                    let again = egui::Button::new("Start again")
-                        .min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                    let again =
+                        egui::Button::new("Start again").min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
                     if ui.add(again).clicked() {
                         self.start_level(ctx);
                     }
@@ -1670,7 +1851,9 @@ impl eframe::App for FlatfieldApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if let Some(msg) = self.error_message.clone() {
-                                    self.draw_error_banner(ui, &tokens, &msg);
+                                    if self.draw_error_banner(ui, &tokens, &msg) {
+                                        self.try_again(&ctx);
+                                    }
                                     ui.add_space(SPACE_SM);
                                 }
                                 match self.screen {
@@ -1690,6 +1873,37 @@ impl eframe::App for FlatfieldApp {
                     });
             });
     }
+}
+
+/// The room-noise check in plain words, with the number and the limit:
+/// "Room noise 38 dB — fine (limit 46 dB)". The number is the loudest core
+/// band (250 Hz–4 kHz), the bands the too-loud rule judges.
+fn room_noise_text(view: &LevelUpdate) -> String {
+    let (noise, limit) = room_noise(view);
+    if !noise.is_finite() {
+        return "Room noise not measured yet".to_string();
+    }
+    let verdict = if noise > limit { "too loud" } else { "fine" };
+    format!("Room noise {noise:.0} dB — {verdict} (limit {limit:.0} dB)")
+}
+
+fn room_noise_over_limit(view: &LevelUpdate) -> bool {
+    let (noise, limit) = room_noise(view);
+    noise > limit
+}
+
+/// Loudest core-band room noise and its limit, dB SPL.
+fn room_noise(view: &LevelUpdate) -> (f64, f64) {
+    let limit = LEVEL_TARGETS.max_band_spl - LEVEL_TARGETS.min_snr_db;
+    let (lo, hi) = flatfield_audio::level::CORE_BAND_HZ;
+    let noise = view
+        .bands
+        .iter()
+        .zip(&view.noise_spl)
+        .filter(|(f, _)| (lo..=hi).contains(*f))
+        .map(|(_, n)| *n)
+        .fold(f64::NEG_INFINITY, f64::max);
+    (noise, limit)
 }
 
 fn card_frame(tokens: &Tokens, pad: i8) -> Frame {

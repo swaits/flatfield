@@ -176,3 +176,172 @@ pub(crate) fn check_rates(requested: u32, input: u32, output: u32, allow: bool) 
     }
     Ok(())
 }
+
+/// Wraps a backend so that at most one device operation runs at a time:
+/// enumeration, record, play-record and play-loop each hold one lock from
+/// the first device open to the last handle dropped. ALSA `hw:`/`front:`
+/// devices are exclusive, and cpal's enumeration silently skips a device
+/// that is busy, so an enumeration running beside a recording (or two
+/// recordings) made the mic "not found". Callers that overlap now wait.
+pub struct Exclusive {
+    lock: std::sync::Mutex<()>,
+    inner: std::sync::Arc<dyn Backend>,
+}
+
+impl Exclusive {
+    /// Serialize every device operation of `inner`.
+    pub fn new(inner: std::sync::Arc<dyn Backend>) -> Self {
+        Self {
+            lock: std::sync::Mutex::new(()),
+            inner,
+        }
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        // A panic inside one operation must not block every later one.
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Backend for Exclusive {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        let _g = self.guard();
+        self.inner.devices()
+    }
+
+    fn play_record(
+        &self,
+        output_name: &str,
+        input_name: &str,
+        req: PlayRecordRequest,
+    ) -> Result<Capture> {
+        let _g = self.guard();
+        self.inner.play_record(output_name, input_name, req)
+    }
+
+    fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
+        let _g = self.guard();
+        self.inner.record(input_name, req)
+    }
+
+    fn play_loop(
+        &self,
+        output_name: &str,
+        input_name: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        let _g = self.guard();
+        self.inner.play_loop(output_name, input_name, req, on_chunk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FakeBackend;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Counts device operations in flight; each holds its "device" for a
+    /// few milliseconds, as a real open does.
+    struct Counting {
+        inner: FakeBackend,
+        now: AtomicUsize,
+        max: AtomicUsize,
+    }
+
+    impl Counting {
+        fn new() -> Self {
+            Self {
+                inner: FakeBackend::delay_gain(10, 0.5),
+                now: AtomicUsize::new(0),
+                max: AtomicUsize::new(0),
+            }
+        }
+        fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+            let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(3));
+            let r = f();
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            r
+        }
+    }
+
+    impl Backend for Counting {
+        fn devices(&self) -> Result<Vec<DeviceInfo>> {
+            self.run(|| self.inner.devices())
+        }
+        fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+            self.run(|| self.inner.play_record(o, i, req))
+        }
+        fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+            self.run(|| self.inner.record(i, req))
+        }
+        fn play_loop(
+            &self,
+            o: &str,
+            i: &str,
+            req: LoopStreamRequest,
+            on_chunk: &mut dyn FnMut(&[f64]),
+        ) -> Result<()> {
+            self.run(|| self.inner.play_loop(o, i, req, on_chunk))
+        }
+    }
+
+    fn hammer(be: &Arc<dyn Backend>) {
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let be = Arc::clone(be);
+                std::thread::spawn(move || {
+                    for k in 0..20 {
+                        match (t + k) % 4 {
+                            0 => {
+                                be.devices().unwrap();
+                            }
+                            1 => {
+                                be.record("i", RecordRequest::seconds(0.01, 48_000))
+                                    .unwrap();
+                            }
+                            2 => {
+                                let req = PlayRecordRequest::new(vec![0.1; 480], 48_000);
+                                be.play_record("o", "i", req).unwrap();
+                            }
+                            _ => {
+                                let req = LoopStreamRequest::new(vec![0.1; 480], 48_000);
+                                let stop = req.stop.clone();
+                                be.play_loop("o", "i", req, &mut |_| stop.stop()).unwrap();
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    /// Enumeration, noise capture, measurement and the level loop started
+    /// from four threads at once never hold a device at the same time.
+    #[test]
+    fn exclusive_never_overlaps_device_operations() {
+        let counting = Arc::new(Counting::new());
+        let be: Arc<dyn Backend> = Arc::new(Exclusive::new(counting.clone()));
+        hammer(&be);
+        assert_eq!(
+            counting.max.load(Ordering::SeqCst),
+            1,
+            "operations overlapped"
+        );
+        // The same load without the wrapper does overlap: the check can fail.
+        let raw = Arc::new(Counting::new());
+        let raw_dyn: Arc<dyn Backend> = raw.clone();
+        hammer(&raw_dyn);
+        assert!(raw.max.load(Ordering::SeqCst) > 1);
+    }
+}

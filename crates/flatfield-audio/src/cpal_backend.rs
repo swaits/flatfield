@@ -167,6 +167,22 @@ macro_rules! build_stream_for_format {
     };
 }
 
+/// [`find_device`], retried for up to 2 s while the device is missing:
+/// cpal's enumeration skips a device that another process (e.g. the sound
+/// server releasing it) holds for a moment, and that is not "unplugged".
+fn find_retry(host: &cpal::Host, name: &str, input: bool) -> Result<cpal::Device> {
+    let mut tries = 0;
+    loop {
+        match find_device(host, name, input) {
+            Err(AudioError::DeviceNotFound(_)) if tries < 8 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn drain(consumer: &mut rtrb::Consumer<f32>, out: &mut Vec<f64>) {
     while let Ok(s) = consumer.pop() {
         out.push(s as f64);
@@ -185,8 +201,8 @@ impl Backend for CpalBackend {
         req: PlayRecordRequest,
     ) -> Result<Capture> {
         let host = cpal::default_host();
-        let in_dev = find_device(&host, input_name, true)?;
-        let out_dev = find_device(&host, output_name, false)?;
+        let in_dev = find_retry(&host, input_name, true)?;
+        let out_dev = find_retry(&host, output_name, false)?;
 
         let (in_sup, in_rate) = pick_config(&in_dev, true, req.sample_rate, 1)?;
         let (out_sup, out_rate) = pick_config(
@@ -326,8 +342,8 @@ impl Backend for CpalBackend {
         on_chunk: &mut dyn FnMut(&[f64]),
     ) -> Result<()> {
         let host = cpal::default_host();
-        let in_dev = find_device(&host, input_name, true)?;
-        let out_dev = find_device(&host, output_name, false)?;
+        let in_dev = find_retry(&host, input_name, true)?;
+        let out_dev = find_retry(&host, output_name, false)?;
         let (in_sup, in_rate) = pick_config(&in_dev, true, req.sample_rate, 1)?;
         let (out_sup, out_rate) = pick_config(
             &out_dev,
@@ -432,7 +448,7 @@ impl Backend for CpalBackend {
 
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
         let host = cpal::default_host();
-        let in_dev = find_device(&host, input_name, true)?;
+        let in_dev = find_retry(&host, input_name, true)?;
         let (in_sup, in_rate) = pick_config(&in_dev, true, req.sample_rate, 1)?;
         check_rates(req.sample_rate, in_rate, in_rate, req.allow_rate_mismatch)?;
 

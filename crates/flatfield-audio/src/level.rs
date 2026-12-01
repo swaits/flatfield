@@ -23,8 +23,8 @@ use crate::{AudioError, Backend, LoopStreamRequest, RecordRequest, StopHandle, l
 use crate::{dbfs_to_linear, safety::DEFAULT_CEILING_DBFS, spl_from_dbfs};
 use flatfield_dsp::fft::{irfft, rfft};
 pub use flatfield_dsp::level::{
-    BandReading, BandStatus, Instruction, LevelAssessment, LevelJudge, LevelTargets, band_centers,
-    room_too_loud,
+    BandReading, BandStatus, CORE_BAND_HZ, Instruction, LevelAssessment, LevelJudge, LevelTargets,
+    band_centers, room_too_loud,
 };
 use num_complex::Complex64;
 use std::f64::consts::{PI, SQRT_2};
@@ -220,24 +220,34 @@ impl BandAnalyzer {
             .collect()
     }
 
-    /// Mean over frames (hop `hop`) of a silence recording; a floor value if
-    /// the recording is shorter than one frame.
-    fn mean_ms(&self, x: &[f64], hop: usize) -> Vec<f64> {
+    /// Steady room noise per band: the median over frames (hop `hop`) of a
+    /// silence recording, so a mouse click, a cough or a door during the
+    /// recording does not count as the room's noise (a mean let one click
+    /// right at the start make a quiet room "too loud"). A floor value if the
+    /// recording is shorter than one frame.
+    fn noise_ms(&self, x: &[f64], hop: usize) -> Vec<f64> {
         let n = self.bins.len();
-        let mut acc = vec![0.0; n];
-        let mut frames = 0usize;
+        let mut per_band: Vec<Vec<f64>> = vec![Vec::new(); n];
         let mut start = 0;
         while start + FFT_N <= x.len() {
-            for (a, m) in acc.iter_mut().zip(self.frame_ms(&x[start..start + FFT_N])) {
-                *a += m;
+            for (b, m) in per_band
+                .iter_mut()
+                .zip(self.frame_ms(&x[start..start + FFT_N]))
+            {
+                b.push(m);
             }
-            frames += 1;
             start += hop;
         }
-        if frames == 0 {
-            return vec![1e-12; n];
-        }
-        acc.iter().map(|a| (a / frames as f64).max(1e-14)).collect()
+        per_band
+            .into_iter()
+            .map(|mut b| {
+                if b.is_empty() {
+                    return 1e-12;
+                }
+                b.sort_by(f64::total_cmp);
+                b[b.len() / 2].max(1e-14)
+            })
+            .collect()
     }
 }
 
@@ -297,7 +307,7 @@ pub fn run_level(
     rec.allow_rate_mismatch = req.allow_rate_mismatch;
     rec.stop = req.stop.clone();
     let silence = backend.record(&req.input_device, rec)?;
-    let noise_ms = analyzer.mean_ms(&silence.samples, NOISE_HOP);
+    let noise_ms = analyzer.noise_ms(&silence.samples, NOISE_HOP);
     let noise_spl: Vec<f64> = noise_ms
         .iter()
         .enumerate()
@@ -543,6 +553,22 @@ mod tests {
             out.last.assessment.unwrap().instruction,
             Instruction::RoomTooLoud
         );
+    }
+
+    /// A mouse click (a short loud burst) at the start of the noise
+    /// recording does not make a quiet room "too loud".
+    #[test]
+    fn click_at_start_of_noise_recording_is_ignored() {
+        let gain = Arc::new(AtomicU64::new(0.04f64.to_bits()));
+        let plays = Arc::new(AtomicUsize::new(0));
+        let mut be = knob_backend(gain, plays, 1e-4);
+        for (i, s) in be.ambient.iter_mut().take(2_400).enumerate() {
+            *s += 0.3 * (i as f64 * 0.37).sin() * (-(i as f64) / 600.0).exp();
+        }
+        let mut req = LevelRequest::new("o", "i");
+        req.max_updates = Some(1);
+        let out = run_level(&be, req, &mut |_| {}).unwrap();
+        assert!(!out.room_too_loud, "{:?}", out.last.noise_spl);
     }
 
     #[test]

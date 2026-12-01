@@ -86,6 +86,7 @@ impl Backend for FakeBackend {
                 }),
                 supported_sample_rates: vec![44_100, 48_000],
                 max_channels: 2,
+                card_desc: None,
             },
             DeviceInfo {
                 name: "Fake UMIK-1".into(),
@@ -102,6 +103,7 @@ impl Backend for FakeBackend {
                 default_output_config: None,
                 supported_sample_rates: vec![44_100, 48_000],
                 max_channels: 1,
+                card_desc: None,
             },
         ])
     }

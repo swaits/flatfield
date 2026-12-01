@@ -134,7 +134,8 @@ The mic (USB) and the playback DAC run on **different clocks**. No shared loopba
 ### 5.3 Calibration
 - Parse miniDSP UMIK-1/UMIK-2 cal files: header `Sens Factor` line + `freq dB [phase]` rows. Also accept generic two/three-column cal files.
 - Apply mic cal (magnitude; phase if present) to every measurement.
-- Sensitivity → absolute SPL for the level step (informational; correction is relative).
+- Sensitivity → absolute SPL for the level step (informational; correction is relative). UMIK-2 files (header has `AGain`): `Sens Factor` is the mic's level in dBFS at 94 dB SPL at that gain (miniDSP brief: −31.9 dBFS at 0 dB gain, so ≈ −14 at 18 dB). UMIK-1 files: `Sens Factor` is the offset from the nominal −18 dBFS at 94 dB SPL.
+- The Level step's room-noise check shows its number and limit ("Room noise 38 dB — fine (limit 46 dB)"): the loudest octave band from 250 Hz to 4 kHz, against the loudest allowed band level minus the 30 dB margin.
 - Optional: soundcard/DAC cal file (rarely needed).
 
 ### 5.4 Audio I/O
