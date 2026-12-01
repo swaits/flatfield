@@ -74,7 +74,9 @@ Measured on the benchmark author's machine (x86-64, valgrind 3.25.1, rustc
 1.100.1, `bench` profile). Instructions are exact; estimated cycles are
 Callgrind's cache-model estimate. The FDW and smoothing groups were still
 running when the task time limit was reached and are marked **not run
-(timeout)**; re-run `just bench` (or just those groups) to fill them in.
+(timeout)**; the run was then terminated externally (SIGTERM) during
+`bench_fdw::nearfield`, so no partial FDW counts are recorded. Re-run
+`just bench` (or just those groups) to fill them in.
 
 | Benchmark | Instructions | Est. cycles |
 | --- | ---: | ---: |
