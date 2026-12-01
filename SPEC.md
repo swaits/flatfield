@@ -82,6 +82,10 @@ Cars are the hardest acoustic space (tiny cabin, glass reflections, off-center s
    - Correction upper limit (Hz)
    - Latency budget (0 ms / Medium ~20 ms / Max), shown with the actual added latency
    - "Advanced" drawer exposes smoothing, window, filter counts, FIR length, pre-ringing limit.
+6b. **Refine (empirical loop)** — before exporting anything, the app checks its correction in the real world without installing it: it plays each sweep **pre-filtered through the exact correction it would export** (same quantized filters, same preamp, computed by the round-trip math of §8.1), at the same positions, and measures the result. The difference between predicted and measured feeds the optimizer, which adjusts and tries again. It stops when another pass improves the region-wide error by less than ~0.1 dB, or after 3 passes. Default 1 pass, on by default for nearfield; optional for rooms (each pass repeats every mic position).
+   - What it catches that maths alone cannot: anything not perfectly linear — the speaker or case behaving differently once the correction changes how hard it is driven (a boost adding distortion or compression, a case resonance that rattles only at some levels), plus measurement noise. For a perfectly linear speaker the loop confirms the prediction rather than improving it; the app says which it was.
+   - Each output type (§7.5) is refined with its own realized filters, so the result is checked for that output, not only for the ideal.
+   - Verify (step 8) still runs after installing, to prove the installed EQ matches what was refined.
 7. **Export** — pick one or more targets (§8) and channel modes (§7.5.1). Writes files plus a short, step-by-step instruction sheet per target. The app never installs anything itself.
 8. **Verify** — after the user installs the export, re-measure 1–3 positions with correction active; overlay before/after/predicted. This is the "it actually worked" moment, and it also catches installation mistakes. If the measured result doesn't match the prediction, the app says so and points at the likely cause (correction not active, applied twice, wrong channel mapping, wrong sample rate).
 
@@ -368,6 +372,7 @@ We should be able to show where every algorithm and line of code came from. Rule
 | 11 | Setting the level | **Guided manual volume** (2026-12-01): the person turns their own volume control while the app guides by live per-band readings; the app never changes system volume. Level is judged per frequency band (loudest band capped, quietest in-range band must clear the noise). |
 | 12 | Positions, repeats, optimizer goal | **Perfection over the listening region** (2026-12-01): laptop/desktop measure a grid around each ear; rooms several positions; home theater every seat; car each chosen seat. 2 sweeps per position by default. The optimizer minimizes error across all positions jointly (no pre-averaging), multi-start; each output type is re-optimized under its own exact constraints starting from the ideal, never just sampled from it. |
 | 13 | Sweep sequence | **Automatic per position** (2026-12-01): each channel in turn, then all channels together; start-delay countdown (default 10 s for rooms/HT/car, 0 s nearfield). |
+| 14 | Empirical refinement | **Yes** (2026-12-01): play sweeps pre-filtered through the exact exported correction, measure, re-optimize; stop at <0.1 dB gain or 3 passes. No installation needed. |
 
 ### Still open
 - Nothing blocking. Trademark search for "Flatfield" in audio/software classes before any commercial use.
