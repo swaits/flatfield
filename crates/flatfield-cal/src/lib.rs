@@ -1,14 +1,13 @@
-//! Flatfield cal: mic calibration file parsing.
+//! Flatfield calibration: microphone calibration files.
+//!
+//! Parses miniDSP UMIK-1/UMIK-2 calibration files and generic two/three-column
+//! files, and evaluates the resulting correction curves. A calibration file is
+//! user-supplied data, never downloaded; the parsed [`Calibration`] keeps the exact
+//! original text so measurement sessions can embed a byte-identical copy
+//! (see `SPEC.md` §5.3, §5.5, §11.5).
 
-/// Crate name, used as a trivial smoke value.
-pub const NAME: &str = "flatfield-cal";
+mod calibration;
+mod orientation;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn name_is_set() {
-        assert_eq!(NAME, "flatfield-cal");
-    }
-}
+pub use calibration::{CalError, CalPoint, Calibration};
+pub use orientation::{Orientation, orientation_hint};
