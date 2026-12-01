@@ -1,0 +1,163 @@
+# Performance profiling
+
+SPEC §9: every milestone profiles and optimizes its hot paths with **gungraun**
+(deterministic, Valgrind/Callgrind-based instruction counts), not wall-clock
+benchmarks. This document describes the DSP benchmark suite, how to run it, the
+current baseline, and where the time goes.
+
+## Setup
+
+- Valgrind (Callgrind). Developed against valgrind 3.25.1.
+- The runner binary, at the **exact same version** as the `gungraun` crate
+  (currently 0.20.1, license Apache-2.0 OR MIT):
+
+  ```sh
+  cargo install --locked gungraun-runner --version 0.20.1
+  ```
+
+`gungraun` is a dev-dependency of `flatfield-dsp`; the suite is the `dsp` bench
+target (`crates/flatfield-dsp/benches/dsp.rs`, `harness = false`).
+
+## Running
+
+```sh
+just bench                     # all 7 groups, 15 benchmarks
+```
+
+which runs `prlimit --core=1:1 -- nice -n 19 cargo bench -p flatfield-dsp`.
+Each benchmark executes **once** under Callgrind; setup (sweep generation,
+synthetic capture, fixture IRs) runs outside the measured region. A full run
+takes several minutes because everything, including setup, executes under
+Valgrind instrumentation.
+
+Useful variants (filters are wildcard patterns on `file::group::function::id`):
+
+```sh
+cargo bench -p flatfield-dsp -- --list                  # list all benchmark ids
+cargo bench -p flatfield-dsp -- 'dsp::fdw_response::*'  # one group
+cargo bench -p flatfield-dsp -- '*::bench_thd_vs_freq*' # one function
+```
+
+The runner prints instructions (Ir) and estimated cycles per benchmark and
+compares against the previous run's baseline, which is stored under
+`target/gungraun/`. Instruction counts are deterministic for a given binary:
+they change only when the code, compiler, or optimization flags change — not
+with machine load. Estimated cycles come from Callgrind's cache simulation
+(`--cache-sim=yes`, gungraun's default) and are a model, not real CPU cycles.
+
+A full run is slow: everything, including setup, executes under Valgrind
+instrumentation. On the baseline machine the suite takes roughly an hour,
+dominated by the drift resampler (~5 G instructions per call) and the FDW
+group; use the filters above to iterate on one area.
+
+## What is measured
+
+Realistic sizes throughout: 48 kHz, the laptop sweep preset (50 Hz–20 kHz,
+2^18 samples ≈ 5.5 s), a capture laid out by `timing::StimulusPlan` (both timing
+references, 0.5 s tail) played through the synthetic laptop rig with 23.4 ms OS
+latency, **100 ppm** mic drift and 60 dB SNR, and a 480-point log grid
+(20 Hz–20 kHz, 48 points/octave).
+
+| Group | Benchmarks |
+| --- | --- |
+| `sweep_generation` | `Sweep::new` (signal + both inverses); `regularized_inverse` alone |
+| `deconvolution` | one capture → full IR, `Method::Regularized` (default) and `Method::Farina` |
+| `timing_drift` | both-ref detection + drift estimate; `remove_drift` resample; `timing::analyze` end-to-end |
+| `harmonics_thd` | harmonic IR extraction (k = 2..=5); `thd_vs_freq` on the 480-point grid |
+| `fdw_response` | FDW on a ~1 s IR, nearfield and rooms params |
+| `power_smoothing` | variable and 1/3-octave smoothing of a measured power spectrum |
+| `biquad` | 10-section cascade response on the grid (the future optimizer's inner loop); cascade processing of 1 s of audio |
+
+## Baseline
+
+Measured on the benchmark author's machine (x86-64, valgrind 3.25.1, rustc
+1.100.1, `bench` profile). Instructions are exact; estimated cycles are
+Callgrind's cache-model estimate. The FDW and smoothing groups were still
+running when the task time limit was reached and are marked **not run
+(timeout)**; re-run `just bench` (or just those groups) to fill them in.
+
+| Benchmark | Instructions | Est. cycles |
+| --- | ---: | ---: |
+| `sweep_generation::bench_sweep_new::laptop` | 742,044,221 | 1,155,616,286 |
+| `sweep_generation::bench_regularized_inverse::laptop` | 516,311,534 | 809,060,282 |
+| `deconvolution::bench_deconvolve::regularized` | 893,246,562 | 1,553,843,581 |
+| `deconvolution::bench_deconvolve::farina` | 444,284,883 | 765,715,766 |
+| `timing_drift::bench_ref_detect_drift::drift_100ppm` | 17,125,846 | 25,799,431 |
+| `timing_drift::bench_remove_drift::drift_100ppm` | 4,993,383,628 | 6,217,477,104 |
+| `timing_drift::bench_timing_analyze::drift_100ppm` | 5,905,517,816 | 7,800,869,618 |
+| `harmonics_thd::bench_harmonic_irs::kmax5` | 7,394,286 | 12,702,338 |
+| `harmonics_thd::bench_thd_vs_freq::grid480` | 1,120,959,230 | 1,207,966,435 |
+| `fdw_response::bench_fdw::nearfield` | not run (timeout) | — |
+| `fdw_response::bench_fdw::rooms` | not run (timeout) | — |
+| `power_smoothing::bench_smoothing_variable::grid480` | not run (timeout) | — |
+| `power_smoothing::bench_smoothing_third_octave::grid480` | not run (timeout) | — |
+| `biquad::bench_cascade_response::grid480_10filters` * | 864,569 | 1,120,326 |
+| `biquad::bench_cascade_process::one_second` * | 7,920,259 | 9,120,839 |
+
+\* Measured in a separate filtered run (`dsp::biquad::*`) of the same binary;
+Callgrind counts are deterministic, so the full suite reproduces them exactly.
+
+Reading the table: drift resampling is by far the most expensive single step
+(~5 G instructions for one ~7 s capture, and it runs again inside
+`timing::analyze`); deconvolution costs ~0.9 G (regularized) / ~0.44 G
+(Farina, shorter inverse); THD on the 480-point grid ~1.1 G; sweep generation
+~0.74 G once per session. The biquad inner loop the optimizer will hammer is
+cheap per evaluation (~1.8 k instructions per grid point for 10 sections).
+
+## Where the instructions go
+
+Top 3 hotspots by **inclusive** instructions, from `callgrind_annotate` on the
+stored profiles (function names as Callgrind reports them; libm addresses
+resolved against `/usr/lib/libm.so.6`):
+
+1. **`flatfield_dsp::resample::interpolate_with`** — 3.91 G Ir, 78% of
+   `bench_remove_drift` (and 66% of `bench_timing_analyze`). The 128-tap
+   Kaiser-windowed sinc loop: per-tap division, sign flip and window-table
+   lookup for every output sample. Likely fix: precompute kernel weights per
+   fractional phase (polyphase table) instead of recomputing sinc × Kaiser
+   per tap, turning the inner loop into a dot product.
+2. **`floor` (libm)** — 1.04 G Ir, 21% of `bench_remove_drift` (17.7% of
+   `bench_timing_analyze`). Called once per tap from `KaiserTable::at_r2` to
+   index the window table. Likely fix: the table argument is in [0, 1], so a
+   truncating cast replaces `floor`; better, it disappears entirely with the
+   precomputed kernels above.
+3. **`__sincos_avx` (glibc `sincos`, unresolved `0x…98d00` in libm)** —
+   551 M Ir, 62% of `bench_deconvolve::regularized`; 349 M (47%) of
+   `bench_sweep_new`; 560 M inside `bench_timing_analyze`. Comes from rustfft
+   generating twiddle factors every time `fft::rfft`/`irfft` plans a fresh
+   FFT, and from per-bin `Complex::from_polar` in `regularized_inverse`.
+   Likely fix: cache and reuse FFT plans (and their twiddles) across calls
+   instead of re-planning per convolution; the sweep's phase ramp can use a
+   phasor recurrence where precision allows.
+
+Runner-up: `thd_vs_freq`'s per-frequency closure (the inlined
+`response::dtft` loops) is 99% of that benchmark's 1.12 G Ir — 480 direct
+DTFTs over a 65 k-sample window; an FFT-once + interpolate-on-grid approach
+would cut it sharply.
+
+To inspect any profile yourself:
+
+```sh
+callgrind_annotate --threshold=95 \
+  target/gungraun/flatfield-dsp/dsp/<group>/<function>.<id>/callgrind.<function>.<id>.out
+```
+
+or open the `.out` file in kcachegrind. Gungraun also writes per-benchmark
+Callgrind logs next to the profiles.
+
+## Notes for future benchmarks
+
+- Wrap inputs and outputs in `std::hint::black_box`, and keep setup in the
+  `#[bench::…]` argument expressions or `setup =` functions so it is not
+  counted.
+- Do **not** use iterator `.collect()` with a closure defined inside the
+  benchmark function: the generic `from_iter` symbol then contains the
+  wrapper's module path in its demangled name, which matches gungraun's
+  `--toggle-collect=*::__gungraun_wrapper_mod::*` entry-point glob and toggles
+  collection **off** for the whole computation (observed: 184 Ir instead of
+  ~865 k). Use an explicit loop, or move the closure into a helper outside the
+  benchmark function.
+- SPEC §9 also calls for CI to fail on large instruction-count regressions
+  against a stored baseline; that gate is not wired up yet. The runner's
+  per-run comparison and the profiles under `target/gungraun/` are the manual
+  equivalent today.
