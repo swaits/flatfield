@@ -151,3 +151,67 @@ fn route_through_easyeffects_refuses_plainly() {
     });
     assert_eq!(h.state().error_message(), None);
 }
+
+/// The sound server is there but can't be read (e.g. `pw-dump` hangs):
+/// the devices fail with the plain cannot-check refusal.
+struct Unreadable {
+    inner: Arc<PwLaptop>,
+    fail_first: AtomicUsize,
+}
+
+impl Backend for Unreadable {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        if self.fail_first.load(Ordering::SeqCst) > 0 {
+            self.fail_first.fetch_sub(1, Ordering::SeqCst);
+            return Err(AudioError::NotDirect(
+                flatfield_audio::pipewire::CANNOT_VERIFY.into(),
+            ));
+        }
+        self.inner.devices()
+    }
+    fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+        self.inner.play_record(o, i, req)
+    }
+    fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+        self.inner.record(i, req)
+    }
+    fn play_loop(
+        &self,
+        o: &str,
+        i: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        self.inner.play_loop(o, i, req, on_chunk)
+    }
+}
+
+/// Item 1: a sound server that can't be checked lists no devices, shows the
+/// plain refusal as it is (not wrapped in technical words) with Try again,
+/// and the level step refuses to start; Try again lists them once it reads.
+#[test]
+fn unreadable_sound_server_lists_nothing_and_refuses() {
+    let backend = Arc::new(Unreadable {
+        inner: PwLaptop::new(true, 0),
+        fail_first: AtomicUsize::new(1),
+    });
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+    step_until(&mut h, |s| !s.devices_loading());
+    h.step();
+    assert_eq!(
+        h.state().error_message(),
+        Some(flatfield_audio::pipewire::CANNOT_VERIFY)
+    );
+    click(&mut h, "Devices", false);
+    assert!(h.query_by_value("Built-in speakers").is_none());
+    assert!(h.query_by_value("UMIK-2 measurement microphone").is_none());
+    assert!(h.query_by_value("System default output").is_none());
+    click(&mut h, "Try again", true);
+    step_until(&mut h, |s| {
+        !s.devices_loading() && s.error_message().is_none()
+    });
+    h.step();
+    assert!(h.query_by_value("Built-in speakers").is_some());
+}

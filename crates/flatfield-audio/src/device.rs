@@ -349,7 +349,11 @@ pub fn collapse_devices(devs: Vec<DeviceInfo>, cards: &[(String, String)]) -> Ve
 pub fn resolve_device_name(query: &str, input: bool) -> Result<String> {
     // Under PipeWire, resolve among its hardware nodes (by id or plain
     // label) and never probe raw ALSA devices.
-    if let Some(g) = crate::pipewire::detect() {
+    let server = crate::pipewire::detect();
+    if server == crate::pipewire::Server::Unverifiable {
+        return Err(AudioError::NotDirect(crate::pipewire::CANNOT_VERIFY.into()));
+    }
+    if let Some(g) = server.graph() {
         let devs: Vec<DeviceInfo> = g
             .devices()
             .into_iter()
@@ -376,7 +380,12 @@ pub fn resolve_device_name(query: &str, input: bool) -> Result<String> {
     alsa_quiet::silence();
     let host = cpal::default_host();
     let names = collect_device_names(&host)?;
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Only a sound card's own PCMs: never `default` or a plugin PCM.
+    let refs: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| is_card_pcm(n))
+        .collect();
     resolve_device(&refs, query, input).map(|name| name.to_string())
 }
 
@@ -429,6 +438,17 @@ fn collect_device_names(host: &cpal::Host) -> Result<Vec<String>> {
     host.devices()
         .map_err(|e| AudioError::Backend(e.to_string()))
         .map(|iter| iter.filter_map(|d| d.name().ok()).collect())
+}
+
+/// A raw ALSA device Flatfield may open with no sound server running: a
+/// sound card's own PCM (`front:`, `hw:`, `hdmi:`). Never the system
+/// `default`/`sysdefault`, nor a mixing or plugin PCM (`pulse`,
+/// `pipewire`, `jack`, `dmix`, `dsnoop`, `plug*`, ...), whose route
+/// cannot be checked.
+#[must_use]
+pub fn is_card_pcm(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("front:") || n.starts_with("hw:") || n.starts_with("hdmi:")
 }
 
 /// A device name that addresses a card PCM directly (`hw:`, `plughw:`,

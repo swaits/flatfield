@@ -11,7 +11,7 @@ use std::time::Duration;
 const UMIK: &str = "UMIK-2";
 
 fn graph() -> PwGraph {
-    pipewire::detect().expect("PipeWire is running")
+    pipewire::detect().graph().expect("PipeWire is running")
 }
 
 fn names(be: &dyn Backend) -> (String, String) {
