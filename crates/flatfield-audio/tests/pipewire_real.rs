@@ -164,7 +164,9 @@ fn silent_playback_links_straight_to_hardware_sink() {
 
 /// C: 20 rounds of capture, silent playback and enumeration, started from
 /// three threads at once through the one-at-a-time lock: zero busy or
-/// missing-device errors.
+/// missing-device errors. A sweep spoiled by a sound-server dropout (a busy
+/// machine) is reported and counted, not a busy error: the spot engine
+/// takes such a sweep again.
 #[test]
 #[ignore = "needs PipeWire, EasyEffects and the owner's UMIK-2"]
 fn twenty_mixed_rounds_never_busy() {
@@ -210,7 +212,10 @@ fn twenty_mixed_rounds_never_busy() {
             }
         }
     }
-    println!("20 rounds x 3 operations, errors: {errors:?}");
+    let (dropouts, errors): (Vec<_>, Vec<_>) = errors
+        .into_iter()
+        .partition(|e| e.contains(flatfield_audio::cpal_backend::DROPOUT));
+    println!("20 rounds x 3 operations, errors: {errors:?}, dropouts: {dropouts:?}");
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -259,10 +264,13 @@ fn level_loop_thirty_seconds_silent_has_no_underruns() {
     assert!(longest_gap < Duration::from_millis(500), "{longest_gap:?}");
 }
 
+/// Each guard call: start and end (s since `t0`) and what it was.
+type GuardLog = Arc<std::sync::Mutex<Vec<(f64, f64, &'static str)>>>;
+
 /// Every call the route guard makes to the sound server, timed.
 struct LoggedPipeWire {
     t0: std::time::Instant,
-    log: std::sync::Mutex<Vec<(f64, f64, &'static str)>>,
+    log: GuardLog,
 }
 
 impl pipewire::GraphSource for LoggedPipeWire {
@@ -284,7 +292,23 @@ impl pipewire::GraphSource for LoggedPipeWire {
         if std::env::var_os("FLATFIELD_POLL").is_some() {
             return None;
         }
-        pipewire::LivePipeWire.monitor(pid, hw)
+        let (log, t0) = (Arc::clone(&self.log), self.t0);
+        let mut live = pipewire::live_pinger();
+        // Every heartbeat is logged like a guard call, so the gain around
+        // it is measured too.
+        pipewire::LivePipeWire.monitor(pid, hw).map(|m| {
+            m.with_pinger(Box::new(move || {
+                let a = t0.elapsed().as_secs_f64();
+                let r = live();
+                log.lock()
+                    .unwrap()
+                    .push((a, t0.elapsed().as_secs_f64(), "ping"));
+                r
+            }))
+        })
+    }
+    fn xruns(&self) -> Option<pipewire::XrunWatch> {
+        pipewire::LivePipeWire.xruns()
     }
 }
 
@@ -332,7 +356,7 @@ fn level_loop_output_does_not_pulse() {
     assert_easyeffects_running();
     let src = Arc::new(LoggedPipeWire {
         t0: std::time::Instant::now(),
-        log: std::sync::Mutex::new(Vec::new()),
+        log: Arc::new(std::sync::Mutex::new(Vec::new())),
     });
     let mut be = CpalBackend::with_detection(src.clone(), flatfield_audio::enumerate_devices);
     if let Ok(s) = std::env::var("FLATFIELD_RECHECK_SECS") {
