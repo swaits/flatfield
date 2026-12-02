@@ -997,3 +997,76 @@ fn calibration_copy_and_integrity_guards() {
         "corrupted STREAMINFO MD5 must be rejected"
     );
 }
+
+/// Duplicate recording names are refused at save time instead of silently
+/// shadowing each other in the zip, and resuming a finished session keeps its
+/// export record and verify history durable in the work dir.
+#[test]
+fn duplicate_names_refused_and_resume_keeps_exports_and_verify() {
+    let dir = TempDir::new("dupes");
+    let stim = sample_stimulus(48_000.0);
+
+    let mut dup = Session::new(rich_manifest());
+    let entry = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
+    dup.push_capture(SessionCapture::new(
+        entry.clone(),
+        exact_24bit_samples(1, 512),
+    ));
+    dup.push_capture(SessionCapture::new(entry, exact_24bit_samples(2, 512)));
+    let dup_path = dir.path().join("dup.flatfield");
+    let err = dup
+        .save(&dup_path)
+        .expect_err("duplicate names must be refused");
+    assert!(
+        err.plain_message().contains("same file name"),
+        "unexpected message: {err}"
+    );
+    assert!(!dup_path.exists(), "refused save must not create the file");
+
+    // A finished session with exports + verify, resumed and then "crashed"
+    // again (dropped without finish), still opens with all of them.
+    let mut session = Session::new(rich_manifest());
+    session.push_capture(SessionCapture::new(
+        CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim),
+        exact_24bit_samples(3, 512),
+    ));
+    session.exports.push(ExportRecord {
+        id: "export-001".to_string(),
+        exported_at: "2026-12-02T11:10:00Z".to_string(),
+        target: "pipewire".to_string(),
+        profile_version: "1.0".to_string(),
+        analysis_engine_version: "0.0.1".to_string(),
+        channel_mode: "per_channel".to_string(),
+        added_latency_ms: 0.0,
+        emitted_parameters: json!({ "preamp_db": -3.0 }),
+        fir_hashes: BTreeMap::new(),
+        files_written: vec!["out.conf".to_string()],
+    });
+    let verify_samples = exact_24bit_samples(4, 512);
+    let mut ventry = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
+    ventry.file = "verify-001-spot01-left-take1.flac".to_string();
+    session.verify_runs.push(VerifyRun {
+        id: "verify-001".to_string(),
+        verified_at: "2026-12-02T11:20:00Z".to_string(),
+        export_id: Some("export-001".to_string()),
+        notes: String::new(),
+        summary: json!({ "max_error_db": 0.5 }),
+        captures: vec![SessionCapture::new(ventry, verify_samples.clone())],
+    });
+    let path = dir.path().join("resume-aux.flatfield");
+    session.save(&path).expect("save finished session");
+
+    let (resumed, _) = AutosaveSession::resume(&path).expect("resume finished session");
+    drop(resumed); // second crash: no finish()
+
+    let opened = Session::open(&path).expect("reopen after second crash");
+    assert_eq!(opened.session.captures.len(), 1);
+    assert_eq!(opened.session.exports.len(), 1);
+    assert_eq!(opened.session.verify_runs.len(), 1);
+    assert_samples_bit_exact(
+        &opened.session.verify_runs[0].captures[0].samples,
+        &verify_samples,
+        "verify after resume",
+    );
+    let _ = fs::remove_dir_all(work_dir_for(&path));
+}

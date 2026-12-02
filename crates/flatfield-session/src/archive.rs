@@ -153,6 +153,27 @@ impl Session {
 
     /// Save this session atomically as a `.flatfield` zip archive at `path`.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SessionError> {
+        // Duplicate names would silently shadow each other inside the zip.
+        let mut seen = BTreeSet::new();
+        for cap in &self.captures {
+            if !seen.insert(cap.entry.file.clone()) {
+                return Err(SessionError::Corrupt(format!(
+                    "Two recordings use the same file name ({}); give each take its own number.",
+                    cap.entry.file
+                )));
+            }
+        }
+        let mut seen_verify = BTreeSet::new();
+        for run in &self.verify_runs {
+            for cap in &run.captures {
+                if !seen_verify.insert(cap.entry.file.clone()) {
+                    return Err(SessionError::Corrupt(format!(
+                        "Two verify recordings use the same file name ({}); give each verify run its own name.",
+                        cap.entry.file
+                    )));
+                }
+            }
+        }
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -732,6 +753,7 @@ impl AutosaveSession {
             me.set_calibration(Some(cal))?;
         }
         me.persist_manifest_and_decisions()?;
+        me.persist_exports_and_verify()?;
         Ok((me, opened))
     }
 
@@ -741,6 +763,49 @@ impl AutosaveSession {
         fs::create_dir_all(work_dir.join("exports"))?;
         fs::create_dir_all(work_dir.join("verify"))?;
         sync_dir(work_dir);
+        Ok(())
+    }
+
+    /// Write export records and verify history into the work dir, so a second
+    /// crash after [`Self::resume`] cannot lose them (they otherwise live only
+    /// in memory until [`Self::finish`]).
+    fn persist_exports_and_verify(&self) -> Result<(), SessionError> {
+        for exp in &self.session.exports {
+            validate_flat_filename(&exp.id, "export id")?;
+            write_bytes_atomic(
+                &self
+                    .work_dir
+                    .join("exports")
+                    .join(format!("{}.json", exp.id)),
+                &to_pretty_json_bytes(exp)?,
+            )?;
+        }
+        for run in &self.session.verify_runs {
+            validate_flat_filename(&run.id, "verify id")?;
+            let meta = VerifyRunMeta {
+                id: run.id.clone(),
+                verified_at: run.verified_at.clone(),
+                export_id: run.export_id.clone(),
+                notes: run.notes.clone(),
+                summary: run.summary.clone(),
+                captures: run.captures.iter().map(|c| c.entry.clone()).collect(),
+            };
+            write_bytes_atomic(
+                &self
+                    .work_dir
+                    .join("verify")
+                    .join(format!("{}.json", run.id)),
+                &to_pretty_json_bytes(&meta)?,
+            )?;
+            for cap in &run.captures {
+                validate_flat_filename(&cap.entry.file, "verify capture")?;
+                write_flac_file_sync(
+                    &self.work_dir.join("verify").join(&cap.entry.file),
+                    cap.entry.input_sample_rate_hz,
+                    &cap.samples,
+                )?;
+            }
+        }
         Ok(())
     }
 

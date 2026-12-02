@@ -23,8 +23,10 @@
 //!
 //! During measurement, [`AutosaveSession`] writes to an unpacked sibling directory
 //! `<session>.flatfield.work/` mirroring the exact ZIP layout. Each [`AutosaveSession::record_capture`]
-//! call writes the new `.flac` file, calls `sync_all()` on it, then writes `manifest.json.tmp`,
-//! `sync_all()`s it, atomically renames it over `manifest.json`, and `sync_all()`s the directory.
+//! call writes the new recording to a `.flac.tmp` file, calls `sync_all()` on it, atomically
+//! renames it to its `.flac` name (so a crash can never truncate a capture that was already
+//! complete), then writes `manifest.json.tmp`, `sync_all()`s it, atomically renames it over
+//! `manifest.json`, and `sync_all()`s the directory.
 //! [`AutosaveSession::finish`] writes `<session>.flatfield.tmp`, `sync_all()`s it, renames it
 //! to `<session>.flatfield`, and deletes `<session>.flatfield.work/`.
 //!

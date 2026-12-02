@@ -95,19 +95,34 @@ pub fn encode_flac_24bit<W: Write + Seek>(
     Ok(())
 }
 
-/// Write mono `f32` samples as a 24-bit lossless FLAC file at `path` and `fsync` the file.
+/// Write mono `f32` samples as a 24-bit lossless FLAC file at `path`, durably.
+///
+/// The stream is written to `<path>.tmp`, flushed and `fsync`ed, then atomically
+/// renamed over `path`. A crash mid-write therefore leaves only the `.tmp` file
+/// behind and never truncates a capture that was already complete.
 pub fn write_flac_file_sync(
     path: &Path,
     sample_rate_hz: u32,
     samples: &[f32],
 ) -> Result<(), SessionError> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    encode_flac_24bit(&mut writer, sample_rate_hz, samples)?;
-    writer.flush()?;
-    let file = writer.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
-    Ok(())
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    let result = (|| -> Result<(), SessionError> {
+        let file = File::create(&tmp)?;
+        let mut writer = BufWriter::new(file);
+        encode_flac_24bit(&mut writer, sample_rate_hz, samples)?;
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Decode and integrity-check (frame CRC-8/CRC-16, finalized STREAMINFO MD5 presence,
