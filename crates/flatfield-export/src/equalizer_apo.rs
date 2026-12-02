@@ -292,7 +292,7 @@ pub(crate) fn parse(
                 }
             }
         } else if line.starts_with("Filter") {
-            if let Some(spec) = parse_filter_line(line).map_err(&err)? {
+            if let Some(spec) = parse_filter_line(line).map_err(err)? {
                 match &active_channels {
                     None => shared.push(spec),
                     Some(indices) => {

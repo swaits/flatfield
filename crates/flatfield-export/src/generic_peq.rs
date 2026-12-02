@@ -139,7 +139,7 @@ fn parse_one_file(path: &Path) -> Result<(f64, Vec<FilterSpec>), ExportError> {
                 .parse::<f64>()
                 .map_err(|_| err(format!("invalid Preamp number '{tok}'")))?;
         } else if line.starts_with("Filter")
-            && let Some(spec) = parse_filter_line(line).map_err(&err)?
+            && let Some(spec) = parse_filter_line(line).map_err(err)?
         {
             filters.push(spec);
         }
