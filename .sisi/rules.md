@@ -6,3 +6,4 @@
 - don't you think it would be nice to remember the calibration file for a given microphone??? Maybe by its unique hardware ID? Even pull the calibration file and data into our own cache and store? [owner 2026-12-01]
 - I thought the plan was three sweeps per channel+position and then choose the median at each frequency [agent, attributed to owner 2026-12-01]
 - Would also be nice to have some status during measurement. Like a countdown timer, sweep progress, etc [owner 2026-12-01]
+- Combine the 3 sweeps per speaker with a plain per-frequency median; always re-take any spoiled sweep (owner chose 2026-12-01). [agent, attributed to owner 2026-12-01]
