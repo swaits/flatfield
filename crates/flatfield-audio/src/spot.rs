@@ -30,13 +30,18 @@ pub struct SpotChannel {
     pub label: String,
 }
 
+/// Called with (target label, played output channels, take number, take result).
+pub type OnTake = dyn Fn(&str, &[usize], usize, &MeasureResult) + Send + Sync;
+/// Called with (target label, per-take verdict reports).
+pub type OnVerdicts = dyn Fn(&str, &[TakeReport]) + Send + Sync;
+
 /// Optional hook called inside [`measure_spot`] immediately as each take is recorded
 /// (`on_take`) and each time verdicts for a target's takes are updated (`on_verdicts`).
-///Used for crash-safe incremental autosave during a spot run.
+/// Used for crash-safe incremental autosave during a spot run.
 #[derive(Clone)]
 pub struct TakeObserver {
-    pub on_take: Arc<dyn Fn(&str, &[usize], usize, &MeasureResult) + Send + Sync>,
-    pub on_verdicts: Arc<dyn Fn(&str, &[TakeReport]) + Send + Sync>,
+    pub on_take: Arc<OnTake>,
+    pub on_verdicts: Arc<OnVerdicts>,
 }
 
 impl std::fmt::Debug for TakeObserver {

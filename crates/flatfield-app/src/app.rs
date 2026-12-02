@@ -1451,19 +1451,42 @@ impl FlatfieldApp {
                             SessionCapture::from_f64_samples(entry.clone(), &res.capture.samples);
                         if let Ok(mut g) = auto_take.lock() {
                             let _ = g.record_capture(entry, &q.samples);
+                            // The manifest's device rates come from the
+                            // device list; replace them with the rates this
+                            // take actually ran at (SPEC §5.5).
+                            let (in_rate, out_rate) =
+                                (res.input_sample_rate, res.output_sample_rate);
+                            let devs = &g.session().manifest.devices;
+                            let stale = devs
+                                .input
+                                .as_ref()
+                                .is_some_and(|d| d.actual_sample_rate_hz != in_rate)
+                                || devs
+                                    .output
+                                    .as_ref()
+                                    .is_some_and(|d| d.actual_sample_rate_hz != out_rate);
+                            if stale {
+                                let _ = g.update_manifest(|m| {
+                                    if let Some(d) = &mut m.devices.input {
+                                        d.actual_sample_rate_hz = in_rate;
+                                    }
+                                    if let Some(d) = &mut m.devices.output {
+                                        d.actual_sample_rate_hz = out_rate;
+                                    }
+                                });
+                            }
                         }
                     },
                 ),
                 on_verdicts: Arc::new(move |label: &str, reports: &[TakeReport]| {
                     if let Ok(mut g) = auto_verdicts.lock() {
                         // The manifest's capture list is synced from the
-                        // session's captures, so a spoiled verdict is written
-                        // by re-recording that take with its flag set (kept
-                        // takes already carry the default).
+                        // session's captures, so a verdict is written by
+                        // re-recording that take with its flag updated.
+                        // Verdicts are reported after every combine, and a
+                        // retake can change an earlier one, so sync the flag
+                        // both ways: the last report wins.
                         for (i, rep) in reports.iter().enumerate() {
-                            let Verdict::Spoiled { excess_db } = rep.verdict else {
-                                continue;
-                            };
                             let take_num = i + 1;
                             let cap = g
                                 .session()
@@ -1475,11 +1498,18 @@ impl FlatfieldApp {
                                         && c.entry.take == take_num
                                 })
                                 .cloned();
-                            if let Some(cap) = cap {
+                            let Some(cap) = cap else { continue };
+                            let (spoiled, reason) = match rep.verdict {
+                                Verdict::Spoiled { excess_db } => (
+                                    true,
+                                    Some(format!("noise {excess_db:.0} dB above the other sweeps")),
+                                ),
+                                Verdict::Kept => (false, None),
+                            };
+                            if cap.entry.spoiled != spoiled {
                                 let mut entry = cap.entry;
-                                entry.spoiled = true;
-                                entry.spoiled_reason =
-                                    Some(format!("noise {excess_db:.0} dB above the other sweeps"));
+                                entry.spoiled = spoiled;
+                                entry.spoiled_reason = reason;
                                 let _ = g.record_capture(entry, &cap.samples);
                             }
                         }
@@ -1741,6 +1771,12 @@ impl FlatfieldApp {
             return;
         };
         let path = file.path();
+        // A dropped session file opens it; anything else is a calibration file.
+        #[cfg(not(target_arch = "wasm32"))]
+        if path.extension().is_some_and(|e| e == "flatfield") {
+            self.open_session(path);
+            return;
+        }
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -2338,11 +2374,15 @@ impl FlatfieldApp {
             ui.add_space(SPACE_SM);
         }
 
+        // Like the rail and bottom bar: discard this pass so the new screen
+        // (or the error banner) shows in this same frame, not the next one.
         if start_new {
             self.start_new_measurement();
+            ui.ctx().request_discard("home action");
         }
         if let Some(path) = open {
             self.open_session(path);
+            ui.ctx().request_discard("home action");
         }
     }
 
