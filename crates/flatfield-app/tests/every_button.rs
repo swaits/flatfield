@@ -159,6 +159,15 @@ fn click_scrolled(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) 
     h.step();
 }
 
+/// Wait until Export has worked out every app's numbers for the current correction.
+fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
+    step_until(h, |s| {
+        s.solved_review()
+            .is_some_and(|r| s.export_state().is_ready_for(r))
+    });
+    h.step();
+}
+
 fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
@@ -239,6 +248,92 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
     );
 }
 
+/// Each Review knob drives a re-solve, and dragging one re-solves once, after the
+/// knob is released, not on every move.
+#[test]
+fn review_knobs_drive_one_resolve_per_settled_drag() {
+    let mut h = app(Laptop::new(0, None));
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    click(&mut h, "Measure", false);
+    for _ in 0..2 {
+        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
+        click(&mut h, &lbl, true);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+        click(&mut h, "Next spot", true);
+    }
+    click(&mut h, "Review", false);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.step();
+    let g0 = h.state().solved_review().unwrap().generation;
+    let target_before = h.state().solved_review().unwrap().speaker_plots[0]
+        .target_curve
+        .clone();
+
+    // Bass, Treble tilt and Correct up to each change the knob state and reach the solve.
+    for (label, value) in [("Bass", 2.0), ("Treble tilt", -1.0), ("Correct up to", 8000.0)] {
+        h.get_all_by_label(label)
+            .find(|n| n.accesskit_node().role() == egui::Role::Slider)
+            .unwrap_or_else(|| panic!("{label} slider"))
+            .set_value_accesskit(value);
+        h.step();
+        h.step();
+    }
+    let d = h.state().decisions().clone();
+    assert!((d.bass_db - 2.0).abs() < 1e-9, "bass {}", d.bass_db);
+    assert!((d.treble_tilt_db_per_oct + 1.0).abs() < 1e-9);
+    assert!((d.correct_up_to_hz - 8000.0).abs() < 1.0, "{}", d.correct_up_to_hz);
+    step_until(&mut h, |s| {
+        !s.is_solving() && s.solved_review().is_some_and(|r| r.decisions == *s.decisions())
+    });
+    let solved_now = h.state().solved_review().unwrap();
+    assert!(solved_now.generation > g0);
+    let moved = solved_now.speaker_plots[0]
+        .target_curve
+        .iter()
+        .zip(&target_before)
+        .map(|(a, b)| (a.y - b.y).abs())
+        .fold(0.0, f64::max);
+    assert!(moved > 0.5, "bass and tilt must move the target, moved {moved} dB");
+
+    // A drag: moving the knob only marks "Updating…"; the solve starts on release.
+    h.state_mut().review_state_mut().set_debounce_ms(600_000);
+    let g1 = h.state().solved_review().unwrap().generation;
+    let rect = h
+        .get_all_by_label("Maximum boost")
+        .find(|n| n.accesskit_node().role() == egui::Role::Slider)
+        .expect("Maximum boost slider")
+        .rect();
+    let y = rect.center().y;
+    let at = |t: f32| egui::pos2(rect.left() + rect.width() * t, y);
+    h.hover_at(at(0.5));
+    h.step();
+    h.drag_at(at(0.5));
+    h.step();
+    for t in [0.4, 0.3, 0.2] {
+        h.hover_at(at(t));
+        h.step();
+        h.step();
+    }
+    let dragged_to = h.state().decisions().max_boost_db;
+    assert!(dragged_to < 6.0, "drag should lower the boost, got {dragged_to}");
+    assert!(h.state().is_solving(), "an unsettled knob shows as updating");
+    assert!(h.query_by_label("Updating…").is_some());
+    assert_eq!(
+        h.state().solved_review().unwrap().generation,
+        g1,
+        "no solve may start while the knob is still moving"
+    );
+    h.drop_at(at(0.2));
+    h.step();
+    step_until(&mut h, |s| {
+        !s.is_solving() && s.solved_review().is_some_and(|r| r.generation > g1)
+    });
+    let solved = h.state().solved_review().unwrap();
+    assert_eq!(solved.generation, g1 + 1, "one solve for the whole drag");
+    assert!((solved.decisions.max_boost_db - dragged_to).abs() < 1e-9);
+}
+
 /// The Review knob state survives a JSON round-trip (it is what session
 /// saving stores), and the defaults are the laptop ones.
 #[test]
@@ -258,6 +353,14 @@ fn decisions_round_trip_through_json_with_laptop_defaults() {
     let back: flatfield_app::Decisions =
         serde_json::from_str(&json).expect("deserialize decisions");
     assert_eq!(back, changed);
+
+    // Every knob reaches the optimizer's target and rules.
+    let t = changed.to_target();
+    assert_eq!(t.bass_db, 2.5);
+    assert_eq!(t.tilt_db_per_octave, -1.0);
+    let r = changed.to_rules();
+    assert_eq!(r.boost_cap_db, 3.0);
+    assert_eq!(r.upper_limit_hz, Some(8_000.0));
 }
 
 #[test]
@@ -460,6 +563,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Next: Export", true);
     assert_eq!(st(&h), Screen::Export);
     assert!(h.query_by_label("Verify isn't built yet.").is_some());
+    wait_export_ready(&mut h);
     assert!(
         h.query_by_label_contains("built into Linux, works with every app")
             .is_some()
@@ -533,6 +637,7 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
 
     click(&mut h, "Next: Export", true);
     assert_eq!(h.state().screen(), Screen::Export);
+    wait_export_ready(&mut h);
 
     // PipeWire is pre-ticked on Linux; tick Equalizer APO too.
     assert!(h.state().export_state().is_selected("pipewire"));
@@ -565,7 +670,12 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
             .into_iter()
             .find(|p| p.id == res.profile_id)
             .unwrap();
-        let corr = &h.state().solved_review().unwrap().by_profile[&res.profile_id].correction;
+        let corr = &h
+            .state()
+            .export_state()
+            .realization(&res.profile_id)
+            .expect("realization")
+            .correction;
         let direct_ver = flatfield_export::verify(corr, &prof, &ok.written_files).unwrap();
         assert!(direct_ver.passed);
     }
@@ -594,7 +704,9 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
         .clone();
     corr_with_trim.channels[0].gain_db = 0.0;
     corr_with_trim.channels[1].gain_db = -1.5;
-    h.state_mut().export_state_mut().override_correction = Some(corr_with_trim);
+    h.state_mut()
+        .export_state_mut()
+        .set_override_correction(Some(corr_with_trim));
 
     let tmp2 = std::env::temp_dir().join(format!("flatfield-export-test-2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp2);

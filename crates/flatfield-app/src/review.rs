@@ -31,6 +31,7 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, ideal, realize};
+use flatfield_export::Profile;
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -179,10 +180,15 @@ pub struct SolvedReview {
     pub freqs: Vec<f64>,
     pub regions: Vec<ChannelRegion>,
     pub ideal: Ideal,
-    /// Primary realized correction shown on Review (PipeWire 48 kHz profile constraints).
+    /// The channel mode this solve used.
+    pub mode: ChannelMode,
+    /// Which solve this is (increases with every solve); Export uses it to know
+    /// when its per-app numbers are out of date.
+    pub generation: u64,
+    /// Id of the export profile `primary` was realized for.
+    pub primary_profile_id: String,
+    /// Realized correction shown on Review (the PipeWire profile's limits).
     pub primary: Realized,
-    /// Realized corrections per export profile ID (`flatfield_export::list_profiles`).
-    pub by_profile: BTreeMap<String, Realized>,
     /// Plot data per speaker channel.
     pub speaker_plots: Vec<SpeakerReviewPlot>,
     /// Region-wide RMS error before correction across all channels and spots, dB.
@@ -211,6 +217,8 @@ pub struct ReviewState {
     debounce_until: Option<Instant>,
     /// Artificial delay for testing responsiveness while a solve is running.
     solve_delay_ms: u64,
+    /// How long a dragged knob must rest before a solve starts.
+    debounce_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -240,6 +248,7 @@ impl ReviewState {
             last_key: None,
             debounce_until: None,
             solve_delay_ms: 0,
+            debounce_ms: DEBOUNCE_MS,
         }
     }
 
@@ -268,6 +277,11 @@ impl ReviewState {
         self.solve_delay_ms = ms;
     }
 
+    /// Set how long a dragged knob must rest before a solve starts (tests use a long one).
+    pub fn set_debounce_ms(&mut self, ms: u64) {
+        self.debounce_ms = ms;
+    }
+
     /// Invalidate cached solve when measurements or calibration change.
     pub fn notify_measurements_changed(&mut self) {
         self.debounce_until = None;
@@ -282,10 +296,9 @@ impl ReviewState {
     ) {
         if let Some(p) = &self.pending {
             let finished = p.slot.lock().ok().and_then(|mut g| g.take());
-            if let Some(res) = finished {
-                if p.generation == self.generation {
-                    self.solved = Some(res);
-                }
+            if let Some(mut res) = finished {
+                res.generation = p.generation;
+                self.solved = Some(res);
                 self.pending = None;
             } else {
                 // Still solving: nothing else to do this frame. Rebuilding the
@@ -336,6 +349,7 @@ impl ReviewState {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
+            lower_thread_priority();
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
@@ -654,7 +668,7 @@ impl ReviewState {
 
             if changed {
                 if dragging {
-                    self.debounce_until = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
+                    self.debounce_until = Some(Instant::now() + Duration::from_millis(self.debounce_ms));
                 } else {
                     self.debounce_until = None;
                 }
@@ -744,21 +758,12 @@ fn draw_summary_strip(ui: &mut egui::Ui, tokens: &Tokens, solved: &SolvedReview,
             .max()
             .unwrap_or(0);
 
-        summary_chip(
-            ui,
-            tokens,
-            "Before → After",
-            &format!(
-                "±{:.1} dB → ±{:.1} dB",
-                solved.before_error_db, solved.after_error_db
-            ),
-        );
         summary_chip(ui, tokens, "Filters", &format!("{max_filters} per speaker"));
         summary_chip(
             ui,
             tokens,
-            "Headroom",
-            &format!("{:+.1} dB", corr.preamp_db),
+            "Volume lowered by",
+            &format!("{:.1} dB (prevents clipping)", -corr.preamp_db),
         );
         // Latency ("No added delay") is shown once, in the controls card.
         ui.label(
@@ -1090,7 +1095,9 @@ fn make_solve_key(
     }
 }
 
-/// Run the full optimizer pipeline for `decisions` and `channels` across all export profiles.
+/// Run the optimizer for `decisions` and `channels`: the ideal correction, then its
+/// realization under the PipeWire profile's limits, which is what Review shows.
+/// (Other apps' limits are realized on demand by [`realize_profiles`].)
 #[must_use]
 pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) -> SolvedReview {
     let freqs = grid();
@@ -1102,43 +1109,21 @@ pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) ->
     let mode = decisions.channel_mode.to_dsp(regions.len());
     let profiles =
         flatfield_export::list_profiles().unwrap_or_else(|_| flatfield_export::builtin_profiles());
-
-    // Group distinct constraint sets so identical profiles (e.g. PipeWire / APO / CamillaDSP)
-    // only run `realize` once!
-    let mut cache: Vec<(Constraints, ChannelMode, Realized)> = Vec::new();
-    let mut by_profile = BTreeMap::new();
-
-    for prof in &profiles {
-        let eff_mode = if prof.constraints.per_channel {
-            mode
-        } else {
-            ChannelMode::Global
-        };
-        if let Some((_, _, found)) = cache
-            .iter()
-            .find(|(c, m, _)| c == &prof.constraints && *m == eff_mode)
-        {
-            by_profile.insert(prof.id.clone(), found.clone());
-        } else {
-            let r = realize(&freqs, &regions, &id, &prof.constraints, eff_mode);
-            cache.push((prof.constraints.clone(), eff_mode, r.clone()));
-            by_profile.insert(prof.id.clone(), r);
-        }
-    }
-
-    let primary = by_profile
-        .get("pipewire")
-        .cloned()
-        .or_else(|| by_profile.values().next().cloned())
-        .unwrap_or_else(|| {
-            let fallback = flatfield_export::builtin_profiles().remove(0);
-            realize(&freqs, &regions, &id, &fallback.constraints, mode)
-        });
-
-    let fs = profiles
+    let primary_profile = profiles
         .iter()
-        .find(|p| p.id == "pipewire")
-        .map_or(48_000.0, |p| p.constraints.sample_rate);
+        .find(|p| p.id == PRIMARY_PROFILE_ID)
+        .or(profiles.first())
+        .cloned()
+        .unwrap_or_else(|| flatfield_export::builtin_profiles().remove(0));
+    let primary = realize(
+        &freqs,
+        &regions,
+        &id,
+        &primary_profile.constraints,
+        effective_mode(&primary_profile.constraints, mode),
+    );
+
+    let fs = primary_profile.constraints.sample_rate;
 
     let zero_corr = vec![0.0; freqs.len()];
     let mut speaker_plots = Vec::with_capacity(regions.len());
@@ -1186,13 +1171,72 @@ pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) ->
         freqs,
         regions,
         ideal: id,
+        mode,
+        generation: 0,
+        primary_profile_id: primary_profile.id.clone(),
         primary,
-        by_profile,
         speaker_plots,
         before_error_db,
         after_error_db,
         summary_sentence,
     }
+}
+
+/// Make the calling thread (and the threads it spawns) yield to the UI thread: the
+/// optimizer uses every core for seconds, and the window must stay smooth meanwhile.
+pub fn lower_thread_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `setpriority` only changes the scheduling niceness of the calling
+    // thread (who = 0 with PRIO_PROCESS is the calling thread on Linux); it touches
+    // no memory. A failure just leaves the priority unchanged.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+}
+
+/// Id of the export profile Review shows (built into Linux, works with every app).
+pub const PRIMARY_PROFILE_ID: &str = "pipewire";
+
+/// The mode an output can actually do: a single shared EQ when it has no per-channel filters.
+fn effective_mode(c: &Constraints, mode: ChannelMode) -> ChannelMode {
+    if c.per_channel {
+        mode
+    } else {
+        ChannelMode::Global
+    }
+}
+
+/// Realize the solved ideal under each profile's own limits (SPEC §7.5 steps 2–4). Profiles
+/// with identical limits share one realization, and the profile Review already shows
+/// reuses it. Heavy (seconds): run it off the UI thread.
+#[must_use]
+pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap<String, Realized> {
+    let mut cache: Vec<(Constraints, ChannelMode, Realized)> = Vec::new();
+    let mut out = BTreeMap::new();
+    for prof in profiles {
+        let mode = effective_mode(&prof.constraints, solved.mode);
+        let found = if prof.id == solved.primary_profile_id {
+            Some(solved.primary.clone())
+        } else {
+            cache
+                .iter()
+                .find(|(c, m, _)| c == &prof.constraints && *m == mode)
+                .map(|(_, _, r)| r.clone())
+        };
+        let realized = found.unwrap_or_else(|| {
+            let r = realize(
+                &solved.freqs,
+                &solved.regions,
+                &solved.ideal,
+                &prof.constraints,
+                mode,
+            );
+            cache.push((prof.constraints.clone(), mode, r.clone()));
+            r
+        });
+        out.insert(prof.id.clone(), realized);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

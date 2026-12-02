@@ -12,7 +12,7 @@
 
 use crate::Scenario;
 use crate::icons::{paint_status_dot, paint_warn_glyph};
-use crate::review::SolvedReview;
+use crate::review::{SolvedReview, lower_thread_priority, realize_profiles};
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
     RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
@@ -20,10 +20,12 @@ use crate::theme::{
 use egui::{
     Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, TextStyle, vec2,
 };
+use flatfield_dsp::optimize::Realized;
 use flatfield_export::{FormatId, Profile, VerificationReport};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Result of saving one export profile.
 #[derive(Clone, Debug)]
@@ -52,9 +54,14 @@ pub struct ExportState {
     results: Vec<SavedProfileResult>,
     active_instruction_tab: usize,
     folder_open_note: Option<String>,
-    /// Override for tests (e.g. injecting a left/right level trim difference on one profile
-    /// or overriding the correction used during export).
-    pub override_correction: Option<flatfield_dsp::correction::Correction>,
+    /// Each app's own realization of the solved correction (its limits, §7.5), with the
+    /// Review solve it belongs to.
+    realized: BTreeMap<String, Realized>,
+    realized_for: Option<u64>,
+    /// A background realization in flight, for the Review solve with this generation.
+    pending: Option<(u64, Arc<Mutex<Option<BTreeMap<String, Realized>>>>)>,
+    /// Test hook: save this correction for every app instead of the solved one.
+    override_correction: Option<flatfield_dsp::correction::Correction>,
 }
 
 impl Default for ExportState {
@@ -85,6 +92,9 @@ impl ExportState {
             results: Vec::new(),
             active_instruction_tab: 0,
             folder_open_note: None,
+            realized: BTreeMap::new(),
+            realized_for: None,
+            pending: None,
             override_correction: None,
         }
     }
@@ -136,8 +146,74 @@ impl ExportState {
         self.results.iter().any(|r| r.outcome.is_ok())
     }
 
+    /// Test hook: save `correction` for every ticked app instead of the solved one
+    /// (e.g. to give Left and Right different levels so EasyEffects refuses).
+    #[doc(hidden)]
+    pub fn set_override_correction(&mut self, correction: Option<flatfield_dsp::correction::Correction>) {
+        self.override_correction = correction;
+    }
+
+    /// The realization of the solved correction under one app's limits, once worked out.
+    #[must_use]
+    pub fn realization(&self, profile_id: &str) -> Option<&Realized> {
+        self.realized.get(profile_id)
+    }
+
+    /// True while the per-app numbers for the current correction are being worked out.
+    #[must_use]
+    pub fn is_preparing(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// True when every app's realization matches this solve.
+    #[must_use]
+    pub fn is_ready_for(&self, solved: &SolvedReview) -> bool {
+        self.realized_for == Some(solved.generation)
+    }
+
+    /// Collect a finished background realization and start one when the correction changed.
+    /// Runs on the Export screen only, so Review's own solve never competes with it.
+    pub fn poll(&mut self, ctx: &egui::Context, solved: &SolvedReview) {
+        if let Some((generation, slot)) = &self.pending {
+            let done = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(map) = done {
+                if *generation == solved.generation {
+                    self.realized = map;
+                    self.realized_for = Some(*generation);
+                }
+                self.pending = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        }
+        if self.realized_for == Some(solved.generation) {
+            return;
+        }
+        let solved = solved.clone();
+        let profiles = self.profiles.clone();
+        let generation = solved.generation;
+        let slot = Arc::new(Mutex::new(None));
+        let slot_tx = Arc::clone(&slot);
+        let ctx_tx = ctx.clone();
+        std::thread::spawn(move || {
+            lower_thread_priority();
+            let map = realize_profiles(&solved, &profiles);
+            if let Ok(mut g) = slot_tx.lock() {
+                *g = Some(map);
+            }
+            ctx_tx.request_repaint();
+        });
+        self.pending = Some((generation, slot));
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
     /// Save all ticked export profiles into `self.folder()` and verify each one.
+    /// Does nothing until each app's realization for this `solved` is ready.
     pub fn save_files(&mut self, solved: &SolvedReview) {
+        if !self.is_ready_for(solved) {
+            return;
+        }
         let out_dir = self.folder();
         self.results.clear();
         self.folder_open_note = None;
@@ -149,7 +225,7 @@ impl ExportState {
             let plain = plain_profile_name(profile).to_string();
             let corr = if let Some(ov) = &self.override_correction {
                 ov.clone()
-            } else if let Some(realized) = solved.by_profile.get(&profile.id) {
+            } else if let Some(realized) = self.realized.get(&profile.id) {
                 realized.correction.clone()
             } else {
                 solved.primary.correction.clone()
@@ -186,6 +262,24 @@ impl ExportState {
             .unwrap_or(0);
     }
 
+    /// How close an app can get to the best possible correction, from `realize` with that
+    /// app's own limits. Reads "Working it out…" until the background job has it.
+    #[must_use]
+    pub fn closeness_line(&self, solved: &SolvedReview, profile: &Profile) -> String {
+        if !self.is_ready_for(solved) {
+            return "Working it out…".to_string();
+        }
+        let Some(realized) = self.realized.get(&profile.id) else {
+            return "Working it out…".to_string();
+        };
+        let worst = realized
+            .channels
+            .iter()
+            .map(|c| c.error_vs_ideal_db)
+            .fold(0.0f64, f64::max);
+        format!("Within ±{worst:.1} dB of the best possible correction")
+    }
+
     /// Draw the Export step screen.
     pub fn draw(
         &mut self,
@@ -210,6 +304,8 @@ impl ExportState {
             });
             return;
         };
+
+        self.poll(ui.ctx(), solved);
 
         // 1. Checklist of export profiles.
         card_frame(tokens, pad).show(ui, |ui| {
@@ -236,7 +332,7 @@ impl ExportState {
                 let mut ticked = self.selected_ids.contains(&profile.id);
                 let plain = plain_profile_name(profile);
                 let desc = plain_profile_description(profile);
-                let closeness = closeness_line(solved, profile);
+                let closeness = self.closeness_line(solved, profile);
 
                 let changed = draw_profile_row(
                     ui,
@@ -283,8 +379,9 @@ impl ExportState {
                 .labelled_by(lbl.id);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_save =
-                        !self.selected_ids.is_empty() && !self.folder_text.trim().is_empty();
+                    let can_save = !self.selected_ids.is_empty()
+                        && !self.folder_text.trim().is_empty()
+                        && self.is_ready_for(solved);
                     let save_btn = egui::Button::new(
                         RichText::new("Save files").color(tokens.accent_on).strong(),
                     )
@@ -637,24 +734,6 @@ pub fn plain_profile_description(profile: &Profile) -> &'static str {
         FormatId::GenericPeq => "numbered filter list for apps that import text filters",
         FormatId::GraphicEq => "127-band curve for Wavelet, Poweramp, and Equalizer APO",
     }
-}
-
-/// How close a profile can get to the best possible correction, from `realize` with that profile's `Constraints`.
-#[must_use]
-pub fn closeness_line(solved: &SolvedReview, profile: &Profile) -> String {
-    let realized = solved
-        .by_profile
-        .get(&profile.id)
-        .unwrap_or(&solved.primary);
-    let max_vs_ideal = realized
-        .channels
-        .iter()
-        .map(|c| c.error_vs_ideal_db)
-        .fold(0.0f64, f64::max);
-    format!(
-        "Within ±{:.1} dB of the best possible correction",
-        max_vs_ideal
-    )
 }
 
 fn plain_verification_text(ver: &Result<VerificationReport, String>) -> String {

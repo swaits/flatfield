@@ -1313,6 +1313,7 @@ dependencies = [
  "flatfield-cal",
  "flatfield-dsp",
  "flatfield-export",
+ "libc",
  "rfd",
  "serde",
  "serde_json",
