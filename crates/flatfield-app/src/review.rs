@@ -1497,10 +1497,12 @@ mod tests {
                 SpeakerCurve {
                     label: "Left".to_string(),
                     curve: measured(left),
+                    ir: None,
                 },
                 SpeakerCurve {
                     label: "Right".to_string(),
                     curve: measured(right),
+                    ir: None,
                 },
             ],
             targets: Vec::new(),
