@@ -392,5 +392,8 @@ We should be able to show where every algorithm and line of code came from. Rule
 | 13 | Sweep sequence | **Automatic per position** (2026-12-01): each channel in turn, then all channels together; start-delay countdown (default 10 s for rooms/HT/car, 3 s nearfield, amended 2026-12-01). |
 | 14 | Empirical refinement | **Yes** (2026-12-01): play sweeps pre-filtered through the exact exported correction, measure, re-optimize; stop at <0.1 dB gain or 3 passes. No installation needed. |
 
+### Ideas to critique later (not scheduled)
+- **Hear the difference (owner, 2026-12-02).** After Measure and Refine, let the person play short audio samples (several kinds of music, spoken voice, whatever shows it best) and switch between without and with the correction, to really hear what it does. Questions to settle before building: sample licensing (we must own or freely license every clip); A/B at matched loudness (the corrected version is quieter by the preamp, and louder always sounds "better", so level-match or the comparison misleads); instant switching without a gap; which correction is played (the refined one for the chosen output); routing exactly as Measure (straight to the hardware, around EasyEffects); and where it lives (Review, or after Refine).
+
 ### Still open
 - Nothing blocking. Trademark search for "Flatfield" in audio/software classes before any commercial use.
