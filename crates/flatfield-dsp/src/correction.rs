@@ -91,6 +91,74 @@ pub struct Constraints {
     pub delay: bool,
 }
 
+fn round_to(x: f64, decimals: Option<u32>) -> f64 {
+    match decimals {
+        Some(d) => {
+            let m = 10f64.powi(d as i32);
+            (x * m).round() / m
+        }
+        None => x,
+    }
+}
+
+impl Constraints {
+    /// The filter exactly as this output will store it: clamped to the allowed ranges,
+    /// then rounded to the output's decimals. Both the optimizer (when realizing) and the
+    /// exports (when writing and round-trip checking) use this one function.
+    pub fn quantize(&self, spec: FilterSpec) -> FilterSpec {
+        let f = |x: f64| {
+            round_to(
+                x.clamp(self.freq_min_hz, self.freq_max_hz),
+                self.freq_decimals,
+            )
+        };
+        let q = |x: f64| round_to(x.clamp(self.q_min, self.q_max), self.q_decimals);
+        let g = |x: f64| {
+            round_to(
+                x.clamp(self.gain_min_db, self.gain_max_db),
+                self.gain_decimals,
+            )
+        };
+        match spec {
+            FilterSpec::Peaking { f0, q: qq, gain_db } => FilterSpec::Peaking {
+                f0: f(f0),
+                q: q(qq),
+                gain_db: g(gain_db),
+            },
+            FilterSpec::LowShelf { f0, q: qq, gain_db } => FilterSpec::LowShelf {
+                f0: f(f0),
+                q: q(qq),
+                gain_db: g(gain_db),
+            },
+            FilterSpec::HighShelf { f0, q: qq, gain_db } => FilterSpec::HighShelf {
+                f0: f(f0),
+                q: q(qq),
+                gain_db: g(gain_db),
+            },
+            FilterSpec::Lowpass { f0, q: qq } => FilterSpec::Lowpass {
+                f0: f(f0),
+                q: q(qq),
+            },
+            FilterSpec::Highpass { f0, q: qq } => FilterSpec::Highpass {
+                f0: f(f0),
+                q: q(qq),
+            },
+            FilterSpec::Allpass { f0, q: qq } => FilterSpec::Allpass {
+                f0: f(f0),
+                q: q(qq),
+            },
+            FilterSpec::Bandpass { f0, q: qq } => FilterSpec::Bandpass {
+                f0: f(f0),
+                q: q(qq),
+            },
+            FilterSpec::Notch { f0, q: qq } => FilterSpec::Notch {
+                f0: f(f0),
+                q: q(qq),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +183,51 @@ mod tests {
         let r = c.response_db(0, 48_000.0, &[1000.0, 20.0]);
         assert!((r[0] - (-1.5)).abs() < 1e-9, "{}", r[0]);
         assert!((r[1] - (-4.5)).abs() < 1e-2, "{}", r[1]);
+    }
+
+    #[test]
+    fn quantize_clamps_then_rounds() {
+        let c = Constraints {
+            max_filters: 10,
+            shelves: true,
+            q_min: 0.5,
+            q_max: 10.0,
+            gain_min_db: -15.0,
+            gain_max_db: 6.0,
+            freq_min_hz: 20.0,
+            freq_max_hz: 20_000.0,
+            freq_decimals: Some(0),
+            gain_decimals: Some(1),
+            q_decimals: Some(2),
+            sample_rate: 48_000.0,
+            per_channel: true,
+            delay: true,
+        };
+        let out = c.quantize(FilterSpec::Peaking {
+            f0: 1234.56,
+            q: 12.0,
+            gain_db: 7.77,
+        });
+        assert_eq!(
+            out,
+            FilterSpec::Peaking {
+                f0: 1235.0,
+                q: 10.0,
+                gain_db: 6.0
+            }
+        );
+        let out = c.quantize(FilterSpec::Peaking {
+            f0: 10.0,
+            q: 1.234,
+            gain_db: -3.26,
+        });
+        assert_eq!(
+            out,
+            FilterSpec::Peaking {
+                f0: 20.0,
+                q: 1.23,
+                gain_db: -3.3
+            }
+        );
     }
 }
