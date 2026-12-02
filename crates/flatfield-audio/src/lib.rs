@@ -12,12 +12,15 @@
 //!
 //! Everything above the device boundary is `f64`; `f32` only at the device.
 
+#[cfg(target_os = "linux")]
+mod alsa_stream;
 pub mod backend;
 pub mod cpal_backend;
 pub mod device;
 pub mod fake;
 pub mod level;
 pub mod measure;
+pub mod pipewire;
 pub mod safety;
 pub mod signal;
 
@@ -62,6 +65,10 @@ pub enum AudioError {
     ChannelOutOfRange { channel: usize, channels: usize },
     /// The underlying host/stream reported an error.
     Backend(String),
+    /// Our sound does not go straight to the chosen hardware (e.g. it runs
+    /// through EasyEffects), or that could not be checked. Holds the plain
+    /// message for the person; nothing was measured.
+    NotDirect(String),
 }
 
 impl std::fmt::Display for AudioError {
@@ -81,6 +88,7 @@ impl std::fmt::Display for AudioError {
                 write!(f, "channel {channel} out of range (device has {channels})")
             }
             Self::Backend(m) => write!(f, "audio backend error: {m}"),
+            Self::NotDirect(m) => f.write_str(m),
         }
     }
 }

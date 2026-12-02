@@ -1290,10 +1290,12 @@ dependencies = [
 name = "flatfield-audio"
 version = "0.0.1"
 dependencies = [
+ "alsa",
  "cpal",
  "flatfield-dsp",
  "num-complex",
  "rtrb",
+ "serde_json",
 ]
 
 [[package]]

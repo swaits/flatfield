@@ -318,6 +318,14 @@ Performance: every milestone includes profiling and optimizing its hot paths wit
 
 Threading: audio callbacks never allocate or lock; the UI thread never blocks on DSP (analysis runs on a worker, results posted back).
 
+Audio routing on Linux (notes):
+
+- **PipeWire running** (its socket exists and `pw-dump` answers): devices are PipeWire's hardware nodes only (`Audio/Sink`/`Audio/Source`, `device.api = alsa`, ALSA factory, not virtual, not `easyeffects*`/`ee_*`), labelled as before ("Built-in speakers", "UMIK-2 measurement microphone"); the technical id `pipewire:NODE=<node.name>` shows on hover only. Raw ALSA `hw:`/`front:` devices are never opened then (PipeWire holds the cards, so those opens fail "busy" at random).
+- Each stream opens the ALSA `pipewire` PCM with `NODE=<node>` (the target travels in the PCM name, per stream, no environment race) as interleaved `f32` at the graph's own rate (`clock.rate`/`clock.allowed-rates`; any other request reports the real rate and fails the rate check rather than resample). Every stream carries `node.dont-move=true node.dont-reconnect=true state.restore-props=false state.restore-target=false resample.disable=true channelmix.disable=true`, set once in `PIPEWIRE_PROPS` before the first stream and never changed. Without `node.dont-move`, EasyEffects moves a new playback stream onto `easyeffects_sink` even when it targets the hardware sink (observed 2026-12-01).
+- **Route guard**: after every stream opens and before anything but silence plays, `pw-dump` must show each of our streams (by process id) linked only, and directly, to its chosen hardware node, at 100 % stream volume (reset per stream if not; nothing system-wide changes). A route through EasyEffects or any other node, or a graph that cannot be read within ~2 s, refuses the run with a plain message ("Your sound goes through EasyEffects right now, so a measurement would be wrong. Turn EasyEffects off, then press Try again."). The route is checked again at the end of every run; if it changed, the result is discarded.
+- The Devices page says "EasyEffects is on — Flatfield measures around it, so your effects don't change the result." only when EasyEffects (or a filter on the default route) is present and a short silent play-and-record during device listing passed the route guard.
+- **No sound server**: raw ALSA via cpal, as before. All device operations stay one at a time.
+
 ## 10. Testing strategy
 
 - **Synthetic loopback**: a simulated "speaker + room + mic" (known biquads, crossover and LF group delay, comb reflections, modes, noise, clock drift, latency) driven through the real pipeline. Assert recovered response, delay (± <0.1 ms), level (± 0.1 dB), timing correction, and that correction converges to target within tolerance.

@@ -146,6 +146,13 @@ pub trait Backend: Send + Sync {
     /// Record only. Must not open any output stream.
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture>;
 
+    /// One plain line for the Devices page when an effects layer (e.g.
+    /// EasyEffects) sits on the system's default route, from the last
+    /// [`Backend::devices`] call. Never blocks.
+    fn effects_note(&self) -> Option<String> {
+        None
+    }
+
     /// Play `req.loop_samples` as a gapless loop (through the safety
     /// processor) while capturing. `on_chunk` receives each block of captured
     /// mono samples as it arrives, starting with the first sample captured
@@ -209,6 +216,11 @@ impl Backend for Exclusive {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let _g = self.guard();
         self.inner.devices()
+    }
+
+    fn effects_note(&self) -> Option<String> {
+        // Reads a cached value: no device lock, so a frame never waits.
+        self.inner.effects_note()
     }
 
     fn play_record(

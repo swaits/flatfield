@@ -174,6 +174,8 @@ pub struct FlatfieldApp {
     level_note: Option<String>,
     /// Result slot of a device enumeration running on a background thread.
     pending_devices: Option<DeviceSlot>,
+    /// "EasyEffects is on — ..." once the backend verified the bypass.
+    effects_note: Option<String>,
     repaint_ctx: egui::Context,
     /// What the error banner's "Try again" button repeats.
     retry: Option<Retry>,
@@ -219,6 +221,7 @@ impl FlatfieldApp {
             level_setting: None,
             level_note: None,
             pending_devices: None,
+            effects_note: None,
             repaint_ctx: cc.egui_ctx.clone(),
         };
         app.refresh_devices();
@@ -375,6 +378,8 @@ impl FlatfieldApp {
                     )
                 }
             }
+            // Already plain, with what to do; never measured.
+            MeasureError::Audio(AudioError::NotDirect(msg)) => msg.clone(),
             MeasureError::Audio(AudioError::Backend(msg)) => format!(
                 "The sound device stopped working ({msg}). Press Try again. If it happens \
                  again, unplug the microphone, plug it back in and press Try again."
@@ -415,6 +420,7 @@ impl FlatfieldApp {
         match res {
             Ok(devs) => {
                 self.devices = devs;
+                self.effects_note = self.backend.effects_note();
                 self.reconcile_selected_devices();
             }
             Err(err) => {
@@ -1257,6 +1263,13 @@ impl FlatfieldApp {
                     .text_style(TextStyle::Small)
                     .color(tokens.text_muted),
             );
+            if let Some(note) = &self.effects_note {
+                ui.label(
+                    RichText::new(note.as_str())
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                );
+            }
             ui.add_space(if compact { 4.0 } else { SPACE_SM });
             ui.painter().line_segment(
                 [
