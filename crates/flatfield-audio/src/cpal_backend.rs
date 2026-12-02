@@ -153,6 +153,20 @@ fn expected(graph: Option<&PwGraph>, names: &[(&str, bool)]) -> Result<Vec<(u64,
         .collect()
 }
 
+/// A route-guard refusal as the error the person sees: the plain message,
+/// then a `Details:` line with the exact cause.
+fn refused(r: pipewire::Refusal) -> AudioError {
+    AudioError::NotDirect(r.to_user_text())
+}
+
+/// The refusal when the route watcher stopped on its own mid-run.
+fn watch_stopped() -> String {
+    format!(
+        "{}\nDetails: route watcher stopped during the run",
+        pipewire::CHECK_FAILED
+    )
+}
+
 /// Rechecks the route every `every` on its own thread while a run plays
 /// (never on the audio thread); the controller polls [`Self::failed`] and
 /// stops the sound at once on a change.
@@ -179,7 +193,7 @@ impl RouteWatch {
                     }
                     if let Err(m) = pipewire::recheck_streams(&*src, &expect) {
                         if let Ok(mut f) = failed.lock() {
-                            *f = Some(m);
+                            *f = Some(m.to_user_text());
                         }
                         break;
                     }
@@ -193,8 +207,22 @@ impl RouteWatch {
         }
     }
 
+    /// The refusal, if the route changed, or if the watcher itself stopped
+    /// (exited or panicked) before being told to: an unwatched run never
+    /// counts as checked.
     fn failed(&self) -> Option<String> {
-        self.failed.lock().ok().and_then(|f| f.clone())
+        let f = match self.failed.lock() {
+            Ok(f) => f.clone(),
+            Err(_) => Some(watch_stopped()),
+        };
+        f.or_else(|| {
+            let died = !self.stop.load(Ordering::Relaxed)
+                && self
+                    .thread
+                    .as_ref()
+                    .is_some_and(std::thread::JoinHandle::is_finished);
+            died.then(watch_stopped)
+        })
     }
 }
 
@@ -380,7 +408,7 @@ fn pw_node<'a>(g: &'a PwGraph, name: &str, node: &str) -> Result<&'a pipewire::P
 /// not known (it is never assumed).
 fn pw_rate(g: &PwGraph, n: &pipewire::PwNode, rate: u32) -> Result<u32> {
     pipewire::native_rate(g, n, rate)
-        .ok_or_else(|| AudioError::NotDirect(pipewire::CANNOT_VERIFY.into()))
+        .ok_or_else(|| AudioError::NotDirect(pipewire::RATE_UNKNOWN.into()))
 }
 
 fn open_input(
@@ -559,7 +587,7 @@ impl CpalBackend {
             s.play()?;
         }
         if streams.iter().any(|s| s.is_pw()) {
-            pipewire::verify_streams(&*self.source, expect).map_err(AudioError::NotDirect)?;
+            pipewire::verify_streams(&*self.source, expect).map_err(refused)?;
         }
         Ok(())
     }
@@ -571,7 +599,7 @@ impl CpalBackend {
         if expect.is_empty() {
             return Ok(());
         }
-        pipewire::recheck_streams(&*self.source, expect).map_err(AudioError::NotDirect)
+        pipewire::recheck_streams(&*self.source, expect).map_err(refused)
     }
 
     /// Recheck the route every few seconds while a run plays.
@@ -1144,9 +1172,11 @@ pub(crate) mod tests {
         req
     }
 
+    /// The plain message of a refusal (its first line; a route-guard
+    /// refusal adds a `Details:` line after it).
     fn refusal(err: AudioError) -> String {
         match err {
-            AudioError::NotDirect(m) => m,
+            AudioError::NotDirect(m) => m.lines().next().unwrap_or("").to_string(),
             other => panic!("expected a plain refusal, got {other:?}"),
         }
     }
@@ -1217,6 +1247,32 @@ pub(crate) mod tests {
         let be = fake_backend(FakeServer::new(Shows::Direct, Shows::Quieter, 2));
         let err = be.play_record(SPK, MIC, short_sweep()).unwrap_err();
         assert_eq!(refusal(err), pipewire::VOLUME_CHANGED);
+    }
+
+    /// A graph source whose snapshot panics (the watcher thread dies).
+    struct Panics;
+    impl GraphSource for Panics {
+        fn snapshot(&self) -> Server {
+            panic!("watcher source failed (test)")
+        }
+        fn set_unity(&self, _: &PwNode) {}
+    }
+
+    /// N4: a watcher that dies mid-run (panic or exit) fails the run; it
+    /// never leaves the run unwatched and passing.
+    #[test]
+    fn a_dead_watcher_fails_the_run() {
+        let w = RouteWatch::start(Arc::new(Panics), &[(1, true)], Duration::from_millis(10));
+        let t0 = Instant::now();
+        while w.failed().is_none() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let m = w.failed().expect("a dead watcher must fail the run");
+        assert!(m.starts_with(pipewire::CHECK_FAILED), "{m}");
+        assert!(
+            m.ends_with("Details: route watcher stopped during the run"),
+            "{m}"
+        );
     }
 
     /// Item 4: the level loop runs for minutes; a route change while it

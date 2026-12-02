@@ -145,8 +145,19 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                     is_virtual: s(p, "node.virtual").as_deref() == Some("true"),
                     card_name: s(p, "api.alsa.card.name").or_else(|| s(p, "alsa.card_name")),
                     alsa_path: s(p, "api.alsa.path"),
+                    // A stream's own channel count is in its running
+                    // format (ALSA-plugin streams carry no audio.channels).
                     channels: s(p, "audio.channels")
                         .and_then(|c| c.parse().ok())
+                        .or_else(|| {
+                            info["params"]["Format"]
+                                .as_array()
+                                .and_then(|f| f.first())
+                                .and_then(|f| f.get("channels"))
+                                .and_then(Value::as_u64)
+                                .and_then(|c| u16::try_from(c).ok())
+                                .filter(|&c| c > 0)
+                        })
                         .unwrap_or(2),
                     pid: s(p, "application.process.id").and_then(|c| c.parse().ok()),
                     client_id: s(p, "client.id").and_then(|c| c.parse().ok()),
@@ -582,7 +593,14 @@ impl GraphSource for LivePipeWire {
         detect()
     }
     fn set_unity(&self, n: &PwNode) {
-        let ch = vec!["1.0"; n.channel_volumes.len().max(1)].join(", ");
+        // One 1.0 per channel: the reported list if there is one, else the
+        // stream's channel count (a fresh stream reports an empty list).
+        let count = if n.channel_volumes.is_empty() {
+            usize::from(n.channels.max(1))
+        } else {
+            n.channel_volumes.len()
+        };
+        let ch = vec!["1.0"; count].join(", ");
         let props = format!("{{ volume: 1.0, mute: false, channelVolumes: [ {ch} ] }}");
         let _ = run_with_timeout(
             "pw-cli",
@@ -592,15 +610,168 @@ impl GraphSource for LivePipeWire {
     }
 }
 
+/// Why the route guard refused, with the exact cause (shown as the
+/// `Details:` line under the plain message, and matched by tests), so a
+/// refusal always says which check failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refusal {
+    /// `pw-dump` failed, timed out or printed no readable graph.
+    GraphUnreadable,
+    /// No stream of ours of this kind is in the graph.
+    StreamMissing { capture: bool },
+    /// Our stream is in the graph but has no links yet.
+    StreamUnlinked { capture: bool, stream: u64 },
+    /// More than one stream of ours of one kind (never opened by us).
+    ExtraStreams { capture: bool, count: usize },
+    /// Our stream links to a node other than the chosen hardware node.
+    WrongPeer {
+        capture: bool,
+        peer_id: u64,
+        peer: String,
+    },
+    /// The chosen hardware node is no longer a hardware node.
+    NotHardware {
+        capture: bool,
+        id: u64,
+        name: String,
+    },
+    /// The chosen hardware node is not in the graph.
+    HardwareGone { capture: bool, id: u64 },
+    /// Our stream reports a volume, mute or channel volume other than 100 %
+    /// unmuted, even after we set it.
+    VolumeNotUnity {
+        stream: u64,
+        volume: Option<f64>,
+        mute: Option<bool>,
+        channels: Vec<f64>,
+    },
+    /// Our stream's volume, mute or per-channel volumes are not reported,
+    /// even after we set them: full volume cannot be shown.
+    VolumeUnknown {
+        stream: u64,
+        volume: Option<f64>,
+        mute: Option<bool>,
+        channels: Vec<f64>,
+    },
+    /// The graph could not be read during or at the end of a run.
+    UnreadableDuringRun,
+    /// The route changed during a run (the inner cause says how).
+    RouteChanged(Box<Refusal>),
+    /// Our volume changed during a run (the inner cause says how).
+    VolumeChanged(Box<Refusal>),
+}
+
+impl Refusal {
+    /// Still settling right after opening: wait and look again.
+    fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::StreamMissing { .. }
+                | Self::StreamUnlinked { .. }
+                | Self::VolumeNotUnity { .. }
+                | Self::VolumeUnknown { .. }
+        )
+    }
+
+    fn is_volume(&self) -> bool {
+        matches!(
+            self,
+            Self::VolumeNotUnity { .. } | Self::VolumeUnknown { .. }
+        )
+    }
+
+    /// The plain message for the person (what happened, what to do).
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::GraphUnreadable => CANNOT_VERIFY.into(),
+            Self::StreamMissing { .. }
+            | Self::StreamUnlinked { .. }
+            | Self::ExtraStreams { .. }
+            | Self::HardwareGone { .. } => CANNOT_CHECK.into(),
+            Self::WrongPeer { capture, peer, .. } => wrong_route(peer, *capture),
+            Self::NotHardware { capture, name, .. } => wrong_route(name, *capture),
+            Self::VolumeNotUnity { .. } | Self::VolumeUnknown { .. } => CANNOT_SET_VOLUME.into(),
+            Self::UnreadableDuringRun => CHECK_FAILED.into(),
+            Self::RouteChanged(_) => ROUTE_CHANGED.into(),
+            Self::VolumeChanged(_) => VOLUME_CHANGED.into(),
+        }
+    }
+
+    /// The plain message with a `Details:` line naming the exact cause.
+    #[must_use]
+    pub fn to_user_text(&self) -> String {
+        format!("{}\nDetails: {self}", self.message())
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let side = |c: &bool| if *c { "capture" } else { "playback" };
+        match self {
+            Self::GraphUnreadable => f.write_str("sound server graph unreadable (pw-dump)"),
+            Self::StreamMissing { capture } => {
+                write!(f, "{} stream not in the graph", side(capture))
+            }
+            Self::StreamUnlinked { capture, stream } => {
+                write!(f, "{} stream {stream} has no links", side(capture))
+            }
+            Self::ExtraStreams { capture, count } => {
+                write!(f, "{count} {} streams of ours, expected 1", side(capture))
+            }
+            Self::WrongPeer {
+                capture,
+                peer_id,
+                peer,
+            } => write!(
+                f,
+                "{} stream linked to node {peer_id} ({peer})",
+                side(capture)
+            ),
+            Self::NotHardware { capture, id, name } => write!(
+                f,
+                "{} target node {id} ({name}) is not a hardware node",
+                side(capture)
+            ),
+            Self::HardwareGone { capture, id } => {
+                write!(f, "{} target node {id} not in the graph", side(capture))
+            }
+            Self::VolumeNotUnity {
+                stream,
+                volume,
+                mute,
+                channels,
+            } => write!(
+                f,
+                "stream {stream} not at 100 %: volume {volume:?}, mute {mute:?}, channel volumes {channels:?}"
+            ),
+            Self::VolumeUnknown {
+                stream,
+                volume,
+                mute,
+                channels,
+            } => write!(
+                f,
+                "stream {stream} volume not reported: volume {volume:?}, mute {mute:?}, channel volumes {channels:?}"
+            ),
+            Self::UnreadableDuringRun => {
+                f.write_str("sound server graph unreadable during the run")
+            }
+            Self::RouteChanged(r) => write!(f, "route changed during the run: {r}"),
+            Self::VolumeChanged(r) => write!(f, "volume changed during the run: {r}"),
+        }
+    }
+}
+
 /// How our open streams are routed, judged from one graph snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
     /// Every stream links only to its chosen hardware node.
     Direct,
     /// A stream (or its links) is not in the graph yet.
-    Pending,
-    /// A stream links somewhere else: the plain message says what to do.
-    Wrong(String),
+    Pending(Refusal),
+    /// A stream links somewhere else, or cannot be judged.
+    Wrong(Refusal),
 }
 
 /// Plain message for a stream whose links go through `peer` instead of
@@ -630,11 +801,15 @@ pub const CANNOT_VERIFY: &str = "Flatfield can't check where its sound goes righ
      won't measure. Press Try again; if it keeps happening, restart your computer's sound (or \
      log out and in).";
 
-/// Plain message when our streams could not be confirmed straight and at
-/// full volume within a few seconds of opening.
-pub const CANNOT_CHECK: &str = "Flatfield couldn't check that your sound goes straight to the \
-     speakers and from the microphone (the sound server didn't answer), so a measurement \
-     could be wrong. Press Try again.";
+/// Plain message when our streams could not be confirmed linked straight
+/// to the chosen devices within a few seconds of opening.
+pub const CANNOT_CHECK: &str = "Flatfield couldn't confirm that your sound goes straight to \
+     the speakers and from the microphone, so a measurement could be wrong. Press Try again.";
+
+/// Plain message when our streams' own volume could not be shown at 100 %,
+/// unmuted, within a few seconds of opening.
+pub const CANNOT_SET_VOLUME: &str = "Flatfield couldn't confirm that its own volume is at \
+     100 %, so a measurement could be wrong. Press Try again.";
 
 /// Plain message when the route could not be read during or at the end of
 /// a run (not the same as another app moving it).
@@ -652,6 +827,12 @@ pub const VOLUME_CHANGED: &str = "Another app changed Flatfield's volume during 
      measurement, so the result was thrown away. Leave the volume alone while it measures, \
      then press Try again.";
 
+/// Plain message when the sound system's sample rate is not reported, so
+/// the rate a stream would really run at is unknown (never assumed).
+pub const RATE_UNKNOWN: &str = "Flatfield can't tell which sample rate your sound system \
+     runs at right now, so it won't measure. Press Try again; if it keeps happening, restart \
+     your computer's sound (or log out and in).";
+
 /// Plain message when a device is not a sound card Flatfield can open
 /// directly (a system default, a mixer or another plugin).
 pub const NOT_HARDWARE: &str = "Flatfield only measures straight to and from a sound card, \
@@ -664,8 +845,8 @@ pub const NOT_HARDWARE: &str = "Flatfield only measures straight to and from a s
 /// node id: node names are not unique.
 #[must_use]
 pub fn check_route(g: &PwGraph, pid: u32, expect: &[(u64, bool)]) -> Route {
-    for &(hw, input) in expect {
-        let class = if input {
+    for &(hw, capture) in expect {
+        let class = if capture {
             "Stream/Input/Audio"
         } else {
             "Stream/Output/Audio"
@@ -675,23 +856,39 @@ pub fn check_route(g: &PwGraph, pid: u32, expect: &[(u64, bool)]) -> Route {
             .filter(|n| n.media_class == class)
             .collect();
         let Some(stream) = ours.first() else {
-            return Route::Pending;
+            return Route::Pending(Refusal::StreamMissing { capture });
         };
         if ours.len() > 1 {
-            return Route::Wrong(CANNOT_CHECK.into());
+            return Route::Wrong(Refusal::ExtraStreams {
+                capture,
+                count: ours.len(),
+            });
         }
         let peers = g.peer_ids(stream);
         if peers.is_empty() {
-            return Route::Pending;
+            return Route::Pending(Refusal::StreamUnlinked {
+                capture,
+                stream: stream.id,
+            });
         }
         if let Some(&bad) = peers.iter().find(|&&p| p != hw) {
-            let name = g.node_by_id(bad).map_or("unknown", |n| n.name.as_str());
-            return Route::Wrong(wrong_route(name, input));
+            let peer = g.node_by_id(bad).map_or("unknown", |n| n.name.as_str());
+            return Route::Wrong(Refusal::WrongPeer {
+                capture,
+                peer_id: bad,
+                peer: peer.into(),
+            });
         }
         match g.node_by_id(hw) {
             Some(n) if n.is_hardware() => {}
-            Some(n) => return Route::Wrong(wrong_route(&n.name, input)),
-            None => return Route::Wrong(CANNOT_CHECK.into()),
+            Some(n) => {
+                return Route::Wrong(Refusal::NotHardware {
+                    capture,
+                    id: hw,
+                    name: n.name.clone(),
+                });
+            }
+            None => return Route::Wrong(Refusal::HardwareGone { capture, id: hw }),
         }
     }
     Route::Direct
@@ -704,22 +901,45 @@ pub enum Gain {
     Unity,
     /// Reported, and not unity.
     NotUnity,
-    /// Volume, mute or channel volumes not reported: cannot be verified.
+    /// Volume or mute not reported, or no per-channel volumes listed (a
+    /// fresh ALSA-plugin stream reports `channelVolumes: []` until they are
+    /// set): cannot be verified.
     Unknown,
 }
 
 /// Fail-safe: anything not reported is [`Gain::Unknown`], never unity.
 #[must_use]
 pub fn gain(n: &PwNode) -> Gain {
-    match (n.volume, n.mute) {
-        (Some(v), Some(m)) if !n.channel_volumes.is_empty() => {
-            if v == 1.0 && !m && n.channel_volumes.iter().all(|&c| c == 1.0) {
-                Gain::Unity
-            } else {
-                Gain::NotUnity
-            }
-        }
-        _ => Gain::Unknown,
+    let reported_off = n.volume.is_some_and(|v| v != 1.0)
+        || n.mute == Some(true)
+        || n.channel_volumes.iter().any(|&c| c != 1.0);
+    if reported_off {
+        return Gain::NotUnity;
+    }
+    if n.volume.is_some() && n.mute.is_some() && !n.channel_volumes.is_empty() {
+        Gain::Unity
+    } else {
+        Gain::Unknown
+    }
+}
+
+/// The refusal for a stream not shown at unity, if any.
+fn gain_refusal(n: &PwNode) -> Option<Refusal> {
+    let (stream, volume, mute, channels) = (n.id, n.volume, n.mute, n.channel_volumes.clone());
+    match gain(n) {
+        Gain::Unity => None,
+        Gain::NotUnity => Some(Refusal::VolumeNotUnity {
+            stream,
+            volume,
+            mute,
+            channels,
+        }),
+        Gain::Unknown => Some(Refusal::VolumeUnknown {
+            stream,
+            volume,
+            mute,
+            channels,
+        }),
     }
 }
 
@@ -729,59 +949,86 @@ pub const VERIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Wait (up to [`VERIFY_WAIT`]) until this process's streams are linked,
 /// then require each to link straight to its hardware node at 100 %
-/// volume, unmuted. Refuses (with the plain message) if the route is wrong
-/// or cannot be checked.
+/// volume, unmuted. A stream not shown at 100 % (including one whose
+/// per-channel volumes are not reported yet) is set to 100 % once, then
+/// must be reported at 100 %. Refuses with the exact cause if the route is
+/// wrong or cannot be shown direct and at full volume in time.
 pub fn verify_streams(
     src: &dyn GraphSource,
     expect: &[(u64, bool)],
-) -> std::result::Result<(), String> {
-    let pid = std::process::id();
-    let deadline = std::time::Instant::now() + VERIFY_WAIT;
-    while std::time::Instant::now() < deadline {
+) -> std::result::Result<(), Refusal> {
+    verify_streams_for(src, std::process::id(), expect, VERIFY_WAIT)
+}
+
+/// [`verify_streams`] for streams of `pid`, waiting up to `wait`.
+pub fn verify_streams_for(
+    src: &dyn GraphSource,
+    pid: u32,
+    expect: &[(u64, bool)],
+    wait: std::time::Duration,
+) -> std::result::Result<(), Refusal> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut set: Vec<u64> = Vec::new();
+    loop {
         let Server::Graph(g) = src.snapshot() else {
-            return Err(CANNOT_VERIFY.into());
+            return Err(Refusal::GraphUnreadable);
         };
-        match check_route(&g, pid, expect) {
-            Route::Wrong(msg) => return Err(msg),
-            Route::Pending => {}
+        let last = match check_route(&g, pid, expect) {
+            Route::Wrong(r) => return Err(r),
+            Route::Pending(r) => r,
             Route::Direct => {
-                let mut all = true;
+                let mut off = None;
                 for n in g.streams_of(pid) {
-                    match gain(n) {
-                        Gain::Unity => {}
-                        Gain::NotUnity => {
+                    if let Some(r) = gain_refusal(n) {
+                        // Set our own stream to 100 % once; it must then
+                        // be reported at 100 %.
+                        if !set.contains(&n.id) {
                             src.set_unity(n);
-                            all = false;
+                            set.push(n.id);
                         }
-                        Gain::Unknown => all = false,
+                        off.get_or_insert(r);
                     }
                 }
-                if all {
-                    return Ok(());
+                match off {
+                    None => return Ok(()),
+                    Some(r) => r,
                 }
             }
+        };
+        debug_assert!(last.is_pending());
+        if std::time::Instant::now() >= deadline {
+            return Err(last);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    Err(CANNOT_CHECK.into())
 }
 
 /// One snapshot check during or after a run: the route must still be
 /// direct and our streams still at 100 %, unmuted. A graph that cannot be
-/// read is [`CHECK_FAILED`], not [`ROUTE_CHANGED`].
+/// read is [`Refusal::UnreadableDuringRun`], not a route change.
 pub fn recheck_streams(
     src: &dyn GraphSource,
     expect: &[(u64, bool)],
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), Refusal> {
+    recheck_streams_for(src, std::process::id(), expect)
+}
+
+/// [`recheck_streams`] for streams of `pid`.
+pub fn recheck_streams_for(
+    src: &dyn GraphSource,
+    pid: u32,
+    expect: &[(u64, bool)],
+) -> std::result::Result<(), Refusal> {
     let Server::Graph(g) = src.snapshot() else {
-        return Err(CHECK_FAILED.into());
+        return Err(Refusal::UnreadableDuringRun);
     };
-    let pid = std::process::id();
-    if check_route(&g, pid, expect) != Route::Direct {
-        return Err(ROUTE_CHANGED.into());
+    match check_route(&g, pid, expect) {
+        Route::Direct => {}
+        Route::Pending(r) | Route::Wrong(r) => return Err(Refusal::RouteChanged(Box::new(r))),
     }
-    if g.streams_of(pid).any(|n| gain(n) != Gain::Unity) {
-        return Err(VOLUME_CHANGED.into());
+    if let Some(r) = g.streams_of(pid).find_map(gain_refusal) {
+        debug_assert!(r.is_volume());
+        return Err(Refusal::VolumeChanged(Box::new(r)));
     }
     Ok(())
 }
@@ -904,14 +1151,13 @@ mod tests {
         s[0].pid.expect("stream pid")
     }
 
-    /// Live snapshot from this laptop, EasyEffects running, silent streams
-    /// pinned to their hardware nodes: both sides pass.
+    /// Live snapshot from this laptop, EasyEffects running: Flatfield's own
+    /// silent play_record streams (UMIK-2 capture, built-in speakers),
+    /// pinned to their hardware nodes after the guard set them to 100 %:
+    /// both sides pass.
     #[test]
     fn recorded_direct_route_passes() {
-        let g = parse_dump(include_str!(
-            "../tests/fixtures/pw-dump-streams-direct.json"
-        ))
-        .unwrap();
+        let g = parse_dump(include_str!("../tests/fixtures/pw-dump-streams-ours.json")).unwrap();
         assert!(g.nodes.iter().any(|n| n.name == "easyeffects_sink"));
         let out = pid_of(&g, "Stream/Output/Audio");
         let inp = pid_of(&g, "Stream/Input/Audio");
@@ -927,7 +1173,10 @@ mod tests {
             Route::Wrong(_)
         ));
         // No stream of ours: not verified (never passes by default).
-        assert_eq!(check_route(&g, 1, &[(hw(&g, SPK), false)]), Route::Pending);
+        assert_eq!(
+            check_route(&g, 1, &[(hw(&g, SPK), false)]),
+            Route::Pending(Refusal::StreamMissing { capture: false })
+        );
     }
 
     /// Live snapshot with the playback moved onto easyeffects_sink and the
@@ -937,17 +1186,19 @@ mod tests {
         let g = parse_dump(include_str!("../tests/fixtures/pw-dump-streams-ee.json")).unwrap();
         let out = pid_of(&g, "Stream/Output/Audio");
         let inp = pid_of(&g, "Stream/Input/Audio");
-        let Route::Wrong(m) = check_route(&g, out, &[(hw(&g, SPK), false)]) else {
+        let Route::Wrong(r) = check_route(&g, out, &[(hw(&g, SPK), false)]) else {
             panic!("playback through EasyEffects must refuse");
         };
+        let m = r.message();
         assert_eq!(
             m,
             "Your sound goes through EasyEffects right now, so a measurement would be wrong. \
              Turn EasyEffects off, then press Try again."
         );
-        let Route::Wrong(m) = check_route(&g, inp, &[(hw(&g, MIC), true)]) else {
+        let Route::Wrong(r) = check_route(&g, inp, &[(hw(&g, MIC), true)]) else {
             panic!("capture through EasyEffects must refuse");
         };
+        let m = r.message();
         assert!(
             m.starts_with("Your microphone goes through EasyEffects"),
             "{m}"
@@ -958,6 +1209,183 @@ mod tests {
             check_route(&g, inp, &[(ee, true)]),
             Route::Wrong(_)
         ));
+    }
+
+    /// A fake server showing `graph`; `set_unity` really sets the stream
+    /// to 100 % (as `pw-cli set-param` does live) only when `applies`.
+    struct Settable {
+        graph: std::sync::Mutex<Option<PwGraph>>,
+        applies: bool,
+        sets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Settable {
+        fn new(g: Option<PwGraph>, applies: bool) -> Self {
+            Self {
+                graph: std::sync::Mutex::new(g),
+                applies,
+                sets: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn sets(&self) -> usize {
+            self.sets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl GraphSource for Settable {
+        fn snapshot(&self) -> Server {
+            self.graph
+                .lock()
+                .unwrap()
+                .clone()
+                .map_or(Server::Unverifiable, Server::Graph)
+        }
+        fn set_unity(&self, n: &PwNode) {
+            self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.applies
+                && let Some(g) = self.graph.lock().unwrap().as_mut()
+                && let Some(m) = g.nodes.iter_mut().find(|m| m.id == n.id)
+            {
+                m.volume = Some(1.0);
+                m.mute = Some(false);
+                m.channel_volumes = vec![1.0; usize::from(n.channels)];
+            }
+        }
+    }
+
+    const FRESH: &str = include_str!("../tests/fixtures/pw-dump-streams-fresh.json");
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// The real cause of the false refusals: live snapshot from this
+    /// laptop (EasyEffects running, UMIK-2 capture and a silent playback,
+    /// both through the ALSA `pipewire` plugin with our stream props).
+    /// Fresh streams report volume 1.0 and unmuted but `channelVolumes: []`,
+    /// which the guard could never show at 100 %, so every run waited out
+    /// and refused. Now the guard sets them to 100 % once and passes when
+    /// the server reports it.
+    #[test]
+    fn fresh_plugin_streams_are_set_to_unity_then_pass() {
+        let g = parse_dump(FRESH).unwrap();
+        assert!(g.nodes.iter().any(|n| n.name == "easyeffects_sink"));
+        for (class, node, capture) in [
+            ("Stream/Output/Audio", SPK, false),
+            ("Stream/Input/Audio", MIC, true),
+        ] {
+            let pid = pid_of(&g, class);
+            let s = g.streams_of(pid).next().unwrap();
+            // As recorded: positively 100 % and unmuted, no channel list.
+            assert_eq!((s.volume, s.mute), (Some(1.0), Some(false)), "{class}");
+            assert!(s.channel_volumes.is_empty(), "{class}");
+            assert_eq!(s.channels, 2, "{class}: from the running format");
+            assert_eq!(gain(s), Gain::Unknown, "{class}");
+            let expect = [(hw(&g, node), capture)];
+            assert_eq!(check_route(&g, pid, &expect), Route::Direct, "{class}");
+
+            // Set once, reported at 100 %: passes.
+            let src = Settable::new(Some(g.clone()), true);
+            assert_eq!(verify_streams_for(&src, pid, &expect, VERIFY_WAIT), Ok(()));
+            assert_eq!(src.sets(), 1, "{class}: set once, not every poll");
+            assert_eq!(recheck_streams_for(&src, pid, &expect), Ok(()));
+
+            // The server never reports channel volumes: still refused, and
+            // the refusal says exactly why.
+            let src = Settable::new(Some(g.clone()), false);
+            let r = verify_streams_for(&src, pid, &expect, SHORT).unwrap_err();
+            assert!(matches!(r, Refusal::VolumeUnknown { .. }), "{r:?}");
+            assert_eq!(src.sets(), 1);
+            assert_eq!(r.message(), CANNOT_SET_VOLUME);
+            assert!(r.to_user_text().contains("Details: stream "), "{r}");
+            assert!(
+                matches!(
+                    recheck_streams_for(&src, pid, &expect),
+                    Err(Refusal::VolumeChanged(_))
+                ),
+                "{class}"
+            );
+        }
+    }
+
+    /// Every refusal path keeps refusing, each with its own cause, and no
+    /// message claims the server "didn't answer" when it did.
+    #[test]
+    fn each_refusal_names_its_cause() {
+        let g = parse_dump(FRESH).unwrap();
+        let pid = pid_of(&g, "Stream/Input/Audio");
+        let mic = hw(&g, MIC);
+        let spk = hw(&g, SPK);
+        let set = |g: PwGraph| Settable::new(Some(g), true);
+
+        let r = verify_streams_for(&Settable::new(None, true), pid, &[(mic, true)], SHORT);
+        assert_eq!(r, Err(Refusal::GraphUnreadable));
+        assert_eq!(r.unwrap_err().message(), CANNOT_VERIFY);
+
+        let r = verify_streams_for(&set(g.clone()), 1, &[(mic, true)], SHORT);
+        assert_eq!(r, Err(Refusal::StreamMissing { capture: true }));
+
+        let mut u = g.clone();
+        let sid = u.streams_of(pid).next().unwrap().id;
+        u.links
+            .retain(|l| l.input_node != sid && l.output_node != sid);
+        let r = verify_streams_for(&set(u), pid, &[(mic, true)], SHORT);
+        assert_eq!(
+            r,
+            Err(Refusal::StreamUnlinked {
+                capture: true,
+                stream: sid
+            })
+        );
+
+        let r = verify_streams_for(&set(g.clone()), pid, &[(spk, true)], SHORT);
+        assert!(
+            matches!(r, Err(Refusal::WrongPeer { capture: true, peer_id, .. }) if peer_id == mic),
+            "{r:?}"
+        );
+
+        let mut x = g.clone();
+        x.nodes.retain(|n| n.id != mic);
+        let r = verify_streams_for(&set(x), pid, &[(mic, true)], SHORT);
+        assert_eq!(
+            r,
+            Err(Refusal::HardwareGone {
+                capture: true,
+                id: mic
+            })
+        );
+
+        let mut d = g.clone();
+        let mut twin = d.streams_of(pid).next().unwrap().clone();
+        twin.id = 9_999;
+        d.nodes.push(twin);
+        let r = verify_streams_for(&set(d), pid, &[(mic, true)], SHORT);
+        assert_eq!(
+            r,
+            Err(Refusal::ExtraStreams {
+                capture: true,
+                count: 2
+            })
+        );
+
+        // A reported volume that does not take is refused as not unity.
+        let mut q = g.clone();
+        for n in &mut q.nodes {
+            if n.id == sid {
+                n.channel_volumes = vec![0.5, 0.5];
+            }
+        }
+        let src = Settable::new(Some(q), false);
+        let r = verify_streams_for(&src, pid, &[(mic, true)], SHORT);
+        assert!(matches!(r, Err(Refusal::VolumeNotUnity { .. })), "{r:?}");
+
+        for m in [
+            CANNOT_VERIFY,
+            CANNOT_CHECK,
+            CANNOT_SET_VOLUME,
+            CHECK_FAILED,
+            ROUTE_CHANGED,
+            VOLUME_CHANGED,
+        ] {
+            assert!(!m.contains("didn't answer"), "{m}");
+        }
     }
 
     #[test]
@@ -1003,10 +1431,7 @@ mod tests {
     /// never taken for it: links are compared by node id.
     #[test]
     fn duplicate_node_name_is_never_trusted() {
-        let base = parse_dump(include_str!(
-            "../tests/fixtures/pw-dump-streams-direct.json"
-        ))
-        .unwrap();
+        let base = parse_dump(include_str!("../tests/fixtures/pw-dump-streams-ours.json")).unwrap();
         let out = pid_of(&base, "Stream/Output/Audio");
         let real = hw(&base, SPK);
         let stream = base
@@ -1064,10 +1489,7 @@ mod tests {
     /// reported is never taken to be at full volume.
     #[test]
     fn missing_props_are_not_unity() {
-        let g = parse_dump(include_str!(
-            "../tests/fixtures/pw-dump-streams-direct.json"
-        ))
-        .unwrap();
+        let g = parse_dump(include_str!("../tests/fixtures/pw-dump-streams-ours.json")).unwrap();
         let n = g
             .nodes
             .iter()
