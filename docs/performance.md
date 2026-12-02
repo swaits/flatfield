@@ -182,3 +182,14 @@ Callgrind logs next to the profiles.
   against a stored baseline; that gate is not wired up yet. The runner's
   per-run comparison and the profiles under `target/gungraun/` are the manual
   equivalent today.
+## Builds must not starve the audio server (2026-12-02)
+
+Measured with the real-device test `level_loop_output_does_not_pulse` (30 s of the level loop, PipeWire monitor recorded) while three worker builds ran on this 8-core laptop (load average 13–18):
+
+| Builds ran at | Output dropouts in 30 s | PipeWire xruns (hardware sink / our stream) | 0.3–0.8 Hz swell |
+|---|---|---|---|
+| `nice -n 10` | 5 | 3 / 7 | 1.56 dB |
+| paused (SIGSTOP) | 0 | 0 / 0 | 0.000 dB |
+| `chrt --idle 0` (SCHED_IDLE) | 0, then 1 when new non-idle builds started | 0 / 0, then 1 / 2 | 0.011 dB, then 0.29 dB |
+
+So `just check` runs everything under `chrt --idle 0`, and every build or test a worker starts by hand must too. The real-device audio tests themselves run at normal priority.
