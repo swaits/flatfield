@@ -940,17 +940,20 @@ impl Drop for PwCliKids {
 
 /// A live pinger: an idle interactive `pw-cli` (it connects and waits on
 /// its input; it changes nothing). Its client appears in the monitor
-/// within milliseconds. It stays connected until the next ping closes its
-/// input: a `pw-cli info 0` that exits at once was sometimes gone before
-/// the monitor read its properties, under load, and its echo never came.
+/// within milliseconds. It stays connected until the next ping ends it (at
+/// most one runs): a `pw-cli info 0` that exits at once was sometimes gone
+/// before the monitor read its properties, under load, and its echo never
+/// came.
 pub fn live_pinger() -> Pinger {
     let mut kids = PwCliKids(Vec::new());
     Box::new(move || {
         use std::process::{Command, Stdio};
-        for c in &mut kids.0 {
-            drop(c.stdin.take());
+        // The previous heartbeat client has done its job: end it, by
+        // handle (closing its input alone did not always end it).
+        for mut c in kids.0.drain(..) {
+            let _ = c.kill();
+            let _ = c.wait();
         }
-        kids.0.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         let c = Command::new("pw-cli")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
