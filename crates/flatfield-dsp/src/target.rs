@@ -215,13 +215,27 @@ pub fn lf_cutoff_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 
 ///
 /// # Panics
 ///
-/// Panics if a channel has no positions, or curve lengths do not match `freqs`.
+/// Panics, with a plain message, if a channel has no positions, a curve's or the
+/// `no_boost` mask's length does not match `freqs`, or any value is not finite.
 pub fn prepare(
     freqs: &[f64],
     channels: &[ChannelMeasurements],
     target: &Target,
     rules: &Rules,
 ) -> Vec<ChannelRegion> {
+    if let Some(m) = &rules.no_boost {
+        assert_eq!(
+            m.len(),
+            freqs.len(),
+            "no_boost mask has {} points; the grid has {}",
+            m.len(),
+            freqs.len()
+        );
+    }
+    assert!(
+        freqs.iter().all(|f| f.is_finite() && *f > 0.0),
+        "grid frequencies must be finite and positive"
+    );
     channels
         .iter()
         .map(|ch| prepare_channel(freqs, ch, target, rules))
@@ -241,9 +255,24 @@ fn prepare_channel(
         ch.weights.len(),
         "one weight per position"
     );
+    for (p, curve) in ch.positions.iter().enumerate() {
+        assert_eq!(
+            curve.len(),
+            n,
+            "{}: position {p} has {} points; the grid has {n}",
+            ch.name,
+            curve.len()
+        );
+        assert!(
+            curve.iter().all(|x| x.is_finite()),
+            "{}: position {p} has a non-finite value",
+            ch.name
+        );
+    }
     assert!(
-        ch.positions.iter().all(|p| p.len() == n),
-        "curve length != grid"
+        ch.weights.iter().all(|w| w.is_finite() && *w >= 0.0),
+        "{}: position weights must be finite and not negative",
+        ch.name
     );
     let wsum: f64 = ch.weights.iter().sum();
     assert!(wsum > 0.0, "position weights must sum above zero");
@@ -336,10 +365,11 @@ fn prepare_channel(
     for i in 0..n {
         let f = freqs[i];
         let masked = rules.no_boost.as_ref().is_some_and(|m| m[i]);
-        if f < lf_cutoff || f < rules.low_limit_hz || masked {
+        if f < lf_cutoff || masked {
             max_db[i] = 0.0;
         }
-        if f > upper && !rules.broad_above_limit {
+        // Below the sweep's low edge nothing was measured: no boost and no cut.
+        if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) {
             max_db[i] = 0.0;
             min_db[i] = 0.0;
         }
@@ -349,10 +379,6 @@ fn prepare_channel(
             max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i]);
         }
     }
-    if let Some(m) = &rules.no_boost {
-        assert_eq!(m.len(), n, "no_boost mask length != grid");
-    }
-
     ChannelRegion {
         name: ch.name.clone(),
         anchor_db: anchor,
@@ -405,5 +431,63 @@ mod tests {
         };
         assert!((t.shape_db(20.0) - 4.0 / (1.0 + (20.0f64 / 120.0).powi(2))).abs() < 1e-12);
         assert!(t.shape_db(5_000.0) < 0.01);
+    }
+
+    fn flat_channel(n: usize) -> ChannelMeasurements {
+        ChannelMeasurements {
+            name: "L".into(),
+            positions: vec![vec![-7.0; n], vec![-9.0; n]],
+            weights: vec![1.0, 1.0],
+        }
+    }
+
+    /// Below the sweep's low edge nothing was measured: neither boost nor cut there.
+    #[test]
+    fn nothing_below_low_limit() {
+        let freqs = grid();
+        let rules = Rules {
+            low_limit_hz: 50.0,
+            ..Rules::nearfield()
+        };
+        let r = &prepare(
+            &freqs,
+            &[flat_channel(freqs.len())],
+            &Target::flat(),
+            &rules,
+        )[0];
+        for (i, &f) in freqs.iter().enumerate() {
+            if f < 50.0 {
+                assert_eq!(
+                    (r.min_db[i], r.max_db[i], r.weight[i]),
+                    (0.0, 0.0, 0.0),
+                    "{f} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "L: position 1 has a non-finite value")]
+    fn rejects_non_finite_input() {
+        let freqs = grid();
+        let mut ch = flat_channel(freqs.len());
+        ch.positions[1][100] = f64::NAN;
+        prepare(&freqs, &[ch], &Target::flat(), &Rules::nearfield());
+    }
+
+    #[test]
+    #[should_panic(expected = "no_boost mask has 10 points; the grid has 480")]
+    fn rejects_short_no_boost_mask() {
+        let freqs = grid();
+        let rules = Rules {
+            no_boost: Some(vec![false; 10]),
+            ..Rules::nearfield()
+        };
+        prepare(
+            &freqs,
+            &[flat_channel(freqs.len())],
+            &Target::flat(),
+            &rules,
+        );
     }
 }
