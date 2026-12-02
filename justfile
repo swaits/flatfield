@@ -1,3 +1,8 @@
+# Share compiled crates across worktrees when sccache is installed (no-op otherwise);
+# sccache needs incremental compilation off.
+export RUSTC_WRAPPER := env_var_or_default("RUSTC_WRAPPER", `command -v sccache || true`)
+export CARGO_INCREMENTAL := env_var_or_default("CARGO_INCREMENTAL", "0")
+
 check:
     cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo deny check
 
