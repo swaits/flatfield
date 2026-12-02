@@ -4,10 +4,12 @@
 use crate::plot::MeasuredCurve;
 use flatfield_audio::spot::{Phase, SpotEvent, SpotResult, TOGETHER_LABEL};
 use flatfield_cal::Calibration;
+use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::repeats::{self, CombineConfig, Verdict};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
 use flatfield_session::{CaptureKind, SessionCapture};
+use std::sync::Arc;
 
 /// Which ear a spot is around.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +290,9 @@ pub struct SpeakerCurve {
     /// Engine label ("Left", "Right", [`TOGETHER_LABEL`]).
     pub label: String,
     pub curve: MeasuredCurve,
+    /// The combined impulse response the curve was read from (uncalibrated); Refine
+    /// predicts the corrected measurement from it. `None` for derived curves.
+    pub ir: Option<Arc<Ir>>,
 }
 
 /// What is kept from one spot (in memory until sessions are saved).
@@ -310,6 +315,7 @@ impl SpotMeasurement {
             .map(|t| SpeakerCurve {
                 label: t.label.clone(),
                 curve: MeasuredCurve::from_ir(&t.combined.ir, cal),
+                ir: Some(Arc::new(t.combined.ir.clone())),
             })
             .collect();
         let targets = r
@@ -403,6 +409,7 @@ impl SpotMeasurement {
             curves.push(SpeakerCurve {
                 label: label.clone(),
                 curve: MeasuredCurve::from_ir_band(&combined.ir, cal, f_lo),
+                ir: Some(Arc::new(combined.ir)),
             });
             targets.push(TargetDots {
                 label,

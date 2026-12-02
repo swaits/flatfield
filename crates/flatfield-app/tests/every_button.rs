@@ -1,8 +1,8 @@
 //! The whole visible path on a fake backend that reports this laptop's real
 //! device names: Home → What you're tuning → Connect → Level → Measure (2 spots, one
-//! sweep spoiled by a noise and measured again) → Review. Clicks every rail
+//! sweep spoiled by a noise and measured again) → Review → Refine → Export. Clicks every rail
 //! item and every primary button and checks what each one does (project
-//! rule); Back works from every step; Export and Verify are listed, say "Not
+//! rule); Back works from every step; Verify is listed, says "Not
 //! built yet" and cannot be entered.
 
 use egui::Vec2;
@@ -188,7 +188,7 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
     click(&mut h, "Review", false);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-    click(&mut h, "Next: Export", true);
+    click(&mut h, "Export", false);
     assert_eq!(h.state().screen(), Screen::Export);
     assert!(
         h.query_by_label(WORKING).is_some(),
@@ -493,7 +493,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(h.state().scenario(), Scenario::Laptop);
     assert!(h.query_by_label_contains("isn't built yet").is_none());
 
-    // Export and Verify: listed, plainly not built, not enterable.
+    // Verify: listed, plainly not built, not enterable.
     assert_eq!(
         h.query_all_by_label("Not built yet").count(),
         NOT_BUILT.len()
@@ -605,7 +605,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Spot 1", true);
     assert_eq!(h.state().current_spot(), 0);
 
-    // Review: solve finishes, shows summary sentence, 2 speaker graphs, Advanced fold-out, Next: Export.
+    // Review: solve finishes, shows summary sentence, 2 speaker graphs, Advanced fold-out, Next: Refine.
     click(&mut h, "Review", false);
     assert_eq!(st(&h), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
@@ -640,7 +640,11 @@ fn whole_path_every_rail_item_and_primary_button() {
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     click_scrolled(&mut h, "Hide Advanced", true);
 
-    // Primary button on Review is "Next: Export".
+    // Primary button on Review is "Next: Refine"; skipping Refine reaches Export.
+    click(&mut h, "Next: Refine", true);
+    assert_eq!(st(&h), Screen::Refine);
+    refine_ready(&mut h);
+    click(&mut h, "Skip", true);
     click(&mut h, "Next: Export", true);
     assert_eq!(st(&h), Screen::Export);
     assert!(h.query_by_label("Verify isn't built yet.").is_some());
@@ -678,7 +682,8 @@ fn whole_path_every_rail_item_and_primary_button() {
 
     // Back from every step.
     for (from, to) in [
-        (Screen::Export, Screen::Review),
+        (Screen::Export, Screen::Refine),
+        (Screen::Refine, Screen::Review),
         (Screen::Review, Screen::Measure),
         (Screen::Measure, Screen::Level),
         (Screen::Level, Screen::Connect),
@@ -693,6 +698,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     // Every rail item, in any order, and finished steps reopen.
     for (label, screen) in [
         ("Export", Screen::Export),
+        ("Refine", Screen::Refine),
         ("Review", Screen::Review),
         ("Level", Screen::Level),
         ("What you're tuning", Screen::Scenario),
@@ -1099,7 +1105,7 @@ fn render_review_and_export_screenshots() {
     h.state_mut().review_state_mut().set_solve_delay_ms(0);
     step_until(&mut h, |s| !s.is_solving());
     h.step();
-    click(&mut h, "Next: Export", true);
+    click(&mut h, "Export", false);
     wait_export_ready(&mut h);
     h.state_mut()
         .export_state_mut()
@@ -1114,4 +1120,232 @@ fn render_review_and_export_screenshots() {
         .save(out.join("export-saved.png"))
         .unwrap();
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("flatfield-shot"));
+}
+
+/// A laptop whose speakers sound different once `alter` is set (as a speaker that
+/// reacts to being corrected would): a −3 dB dip around 1.5 kHz on every sweep.
+struct Reacting {
+    laptop: Arc<Laptop>,
+    alter: Arc<std::sync::atomic::AtomicBool>,
+    altered: FakeBackend,
+}
+
+impl Reacting {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            laptop: Laptop::new(0, None),
+            alter: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            altered: FakeBackend::with_closure(|played| {
+                let mut sys = SimSystem::laptop(48_000.0);
+                let extra = flatfield_dsp::biquad::Cascade::from_specs(
+                    &[flatfield_dsp::biquad::FilterSpec::Peaking {
+                        f0: 1_500.0,
+                        q: 2.0,
+                        gain_db: -3.0,
+                    }],
+                    48_000.0,
+                );
+                sys.speaker.sections.extend(extra.sections);
+                sys.run(played, 48_000)
+            }),
+        })
+    }
+}
+
+impl Backend for Reacting {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.laptop.devices()
+    }
+    fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+        if self.alter.load(Ordering::SeqCst) {
+            self.altered.play_record(o, i, req)
+        } else {
+            self.laptop.play_record(o, i, req)
+        }
+    }
+    fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+        self.laptop.record(i, req)
+    }
+    fn play_loop(
+        &self,
+        o: &str,
+        i: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        self.laptop.play_loop(o, i, req, on_chunk)
+    }
+}
+
+fn measure_two_spots(h: &mut Harness<'_, FlatfieldApp>) {
+    click(h, "Measure", false);
+    for spot in 1..=2 {
+        click(h, &format!("Measure spot {spot}"), true);
+        step_until(h, |s| !s.is_measuring());
+        h.step();
+        if spot == 1 {
+            click(h, "Next spot", true);
+        }
+    }
+    assert_eq!(h.state().measured_spots(), 2);
+}
+
+/// Wait until Refine has its correction and is ready to play.
+fn refine_ready(h: &mut Harness<'_, FlatfieldApp>) {
+    step_until(h, |s| {
+        s.refine().spots_planned() > 0 && !s.refine().is_busy()
+    });
+    h.step();
+}
+
+/// Refine: Review's "Next: Refine", the one-sentence explanation, every spot played
+/// through the correction with the live status, the result line and the overlay,
+/// "Run another pass", Stop, "Next: Export", Back, and the rail.
+#[test]
+fn refine_step_every_button() {
+    let backend = Reacting::new();
+    let alter = Arc::clone(&backend.alter);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, backend, true);
+            a.set_countdown_s(0.2);
+            a
+        });
+    step_until(&mut h, |s| !s.devices_loading());
+    h.step();
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    measure_two_spots(&mut h);
+    click(&mut h, "Review", false);
+    click(&mut h, "Next: Refine", true);
+    assert_eq!(h.state().screen(), Screen::Refine);
+    assert!(
+        h.query_by_label_contains("plays the sweeps again with the correction applied")
+            .is_some()
+    );
+    refine_ready(&mut h);
+    assert_eq!(h.state().refine().spots_planned(), 2, "the measured spots");
+    assert!(h.query_by_label("Spot 1 — Mic at your left ear").is_some());
+
+    // From here on the speakers react to the correction.
+    alter.store(true, Ordering::SeqCst);
+
+    // Stop during a refine sweep: nothing kept, the spot can be played again.
+    click(&mut h, "Measure spot 1", true);
+    assert!(h.state().is_measuring());
+    assert!(h.query_by_label("Stop sound").is_some());
+    click(&mut h, "Stop sound", true);
+    step_until(&mut h, |s| !s.is_measuring());
+    assert_eq!(h.state().refine().spots_done(), 0);
+
+    // Both spots, with the live status of Measure.
+    click(&mut h, "Measure spot 1", true);
+    let mut saw_status = false;
+    for _ in 0..FRAME_CAP {
+        h.step();
+        if h.query_by_label_contains("speaker · sweep").is_some() {
+            saw_status = true;
+        }
+        if !h.state().is_measuring() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(saw_status, "live status while refining");
+    h.step();
+    assert!(h.query_by_label("Spot 1 checked").is_some());
+    click(&mut h, "Next spot", true);
+    assert!(
+        h.query_by_label("Spot 2 — Mic at your left ear, 10 cm forward")
+            .is_some()
+    );
+    click(&mut h, "Measure spot 2", true);
+    step_until(&mut h, |s| s.refine().last_pass().is_some());
+    h.step();
+
+    // The result, in plain words, and the overlay per speaker.
+    let r = h.state().refine().last_pass().unwrap().clone();
+    for ch in &r.channels {
+        eprintln!(
+            "{}: predicted ±{:.2}, measured ±{:.2}, mismatch {:.2} dB at {:.0} Hz",
+            ch.name, ch.predicted_error_db, ch.measured_error_db, ch.mismatch_db, ch.worst_hz
+        );
+    }
+    assert!(
+        h.query_by_label_contains("Left speaker: predicted ±")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label_contains("Right speaker: predicted ±")
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("react differently when corrected around")
+            .count()
+            >= 1,
+        "the altered speaker does not match the prediction"
+    );
+    assert_eq!(h.query_all_by_label("Measured with correction").count(), 2);
+    assert!(r.changed, "the correction was fine-tuned");
+    assert!(h.state().refine().refined_correction().is_some());
+    assert!(
+        h.query_by_label("Fine-tuned correction ready for Export.")
+            .is_some()
+    );
+    // "Next: Export" reaches the built Export step; Back returns to Refine.
+    click(&mut h, "Next: Export", true);
+    assert_eq!(h.state().screen(), Screen::Export);
+    click(&mut h, "Back", true);
+    assert_eq!(h.state().screen(), Screen::Refine);
+
+    // Run another pass: every spot again, with the fine-tuned correction.
+    click(&mut h, "Run another pass", true);
+    assert!(h.state().refine().last_pass().is_none());
+    assert_eq!(h.state().refine().spots_done(), 0);
+    assert_eq!(
+        h.state().refine().checked_correction(),
+        Some(&r.correction),
+        "pass 2 plays the fine-tuned correction"
+    );
+    assert!(h.query_by_label_contains("Pass 2 of up to 3").is_some());
+
+    // Back, and the rail.
+    click(&mut h, "Back", true);
+    assert_eq!(h.state().screen(), Screen::Review);
+    click(&mut h, "Refine", false);
+    assert_eq!(h.state().screen(), Screen::Refine);
+}
+
+/// Skip says plainly that the correction was not checked with real sound.
+#[test]
+fn refine_skip_says_unchecked() {
+    let mut h = app(Laptop::new(0, None));
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    measure_two_spots(&mut h);
+    click(&mut h, "Refine", false);
+    refine_ready(&mut h);
+    assert!(
+        h.query_by_label("If you skip, the correction will not have been checked with real sound.")
+            .is_some()
+    );
+    click(&mut h, "Skip", true);
+    assert!(h.state().refine().skipped());
+    assert!(
+        h.query_all_by_label("Skipped: the correction has not been checked with real sound.")
+            .count()
+            >= 1
+    );
+    assert!(h.state().refine().refined_correction().is_none());
+    assert!(
+        h.state().refine().correction_for_export().is_some(),
+        "Export still gets the unrefined correction"
+    );
+    click(&mut h, "Next: Export", true);
+    assert_eq!(h.state().screen(), Screen::Export);
+    click(&mut h, "Back", true);
+    assert_eq!(h.state().screen(), Screen::Refine);
+    // Changing one's mind brings the check back.
+    click(&mut h, "Check it after all", true);
+    assert!(!h.state().refine().skipped());
+    assert!(h.query_by_label("Measure spot 1").is_some());
 }

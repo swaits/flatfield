@@ -10,7 +10,8 @@ use crate::icons::{
     paint_brand_mark, paint_home_indicator, paint_status_dot, paint_step_indicator,
     paint_stop_glyph, paint_theme_glyph, paint_warn_glyph,
 };
-use crate::review::{Decisions, ReviewState, SolvedReview};
+use crate::refine_step::{RefineAction, RefineEnv, RefineState};
+use crate::review::{Decisions, ReviewState, SolvedReview, WORKING_TITLE, working_label};
 use crate::spot_diagram;
 use crate::spots::{
     Dot, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
@@ -37,6 +38,7 @@ use flatfield_audio::{
     MeasureResult, NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, dbfs_to_linear, run_level,
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
+use flatfield_dsp::correction::Correction;
 use flatfield_dsp::repeats::{TakeReport, Verdict};
 use flatfield_dsp::timing::RefParams;
 use flatfield_session::{
@@ -46,6 +48,7 @@ use flatfield_session::{
     work_dir_for,
 };
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, channel};
@@ -54,6 +57,8 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
 
 const MIN_LEVEL_DBFS: f64 = -80.0;
+/// Generations of Export's refined solves start here, so they never meet Review's.
+const REFINED_GENERATION: u64 = 1 << 63;
 /// Countdown before the first sound at each spot (SPEC §4 step 5).
 pub const DEFAULT_COUNTDOWN_S: f64 = 3.0;
 
@@ -74,17 +79,19 @@ pub enum Screen {
     Level,
     Measure,
     Review,
+    Refine,
     Export,
 }
 
 impl Screen {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Home,
         Self::Scenario,
         Self::Connect,
         Self::Level,
         Self::Measure,
         Self::Review,
+        Self::Refine,
         Self::Export,
     ];
 
@@ -98,6 +105,7 @@ impl Screen {
             Self::Level => "Level",
             Self::Measure => "Measure",
             Self::Review => "Review",
+            Self::Refine => "Refine",
             Self::Export => "Export",
         }
     }
@@ -304,6 +312,7 @@ enum Action {
     LevelNext,
     MeasureSpot,
     GoSpot(usize),
+    Refine(RefineAction),
 }
 
 /// Default `$XDG_DATA_HOME/flatfield/sessions` folder for autosaved measurements.
@@ -383,6 +392,17 @@ pub struct FlatfieldApp {
     /// Each speaker's mean over the measured spots (precomputed for Review).
     overall: Vec<SpeakerCurve>,
     review: ReviewState,
+    /// The Refine step (SPEC §4 step 6b).
+    refine: RefineState,
+    /// Review solve generation Refine holds as its source; `None` when it holds none.
+    refine_source_generation: Option<u64>,
+    /// Fingerprint of the calibrated measurements Refine's source belongs to.
+    refine_measurements: u64,
+    /// What Export saves once Refine changed the correction, and the Review solve
+    /// generation it came from.
+    refined_export: Option<(u64, SolvedReview)>,
+    /// Refined solves made so far.
+    refined_exports: u64,
     export: ExportState,
     /// Directory where new autosaved `.flatfield` sessions are created.
     sessions_dir: Option<PathBuf>,
@@ -460,6 +480,11 @@ impl FlatfieldApp {
             screens_warm: false,
             overall: Vec::new(),
             review: ReviewState::new(),
+            refine: RefineState::new(),
+            refine_source_generation: None,
+            refine_measurements: 0,
+            refined_export: None,
+            refined_exports: 0,
             export: ExportState::new(Scenario::Laptop),
             sessions_dir: if is_fake_audio {
                 None
@@ -612,7 +637,185 @@ impl FlatfieldApp {
     /// Whether a spot is being measured.
     #[must_use]
     pub fn is_measuring(&self) -> bool {
-        self.spot_run.is_some()
+        self.spot_run.is_some() || self.refine.is_running()
+    }
+
+    /// The Refine step: its result and the correction Export should write
+    /// ([`RefineState::correction_for_export`]).
+    #[must_use]
+    pub fn refine(&self) -> &RefineState {
+        &self.refine
+    }
+
+    /// The Refine step, e.g. to hand it Review's solved correction
+    /// ([`RefineState::set_source`]).
+    pub fn refine_mut(&mut self) -> &mut RefineState {
+        &mut self.refine
+    }
+
+    fn refine_env(&self) -> RefineEnv<'_> {
+        RefineEnv {
+            backend: &self.backend,
+            output: self.selected_output.as_deref(),
+            input: self.selected_input.as_deref(),
+            level_dbfs: self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS),
+            countdown_s: self.countdown_s,
+            cal: self.calibration.as_ref().map(|c| &c.cal),
+            channels: self.spot_channels(),
+            labels: self.spot_labels(),
+            spots: &self.spots,
+        }
+    }
+
+    /// Keep Refine on the correction Review shows now: every new solve is handed
+    /// over, which clears whatever Refine had found for the earlier one.
+    fn sync_refine_source(&mut self) {
+        if self.review.is_solving() || self.refine.is_running() {
+            return;
+        }
+        let Some(solved) = self.review.solved() else {
+            return;
+        };
+        if self.refine_source_generation == Some(solved.generation) {
+            return;
+        }
+        let spots: Vec<&SpotMeasurement> = self.spots.iter().flatten().collect();
+        if spots.is_empty() || spots.len() != solved.spot_count {
+            return;
+        }
+        let correction = solved.primary.correction.clone();
+        let labels: Vec<String> = correction.channels.iter().map(|c| c.name.clone()).collect();
+        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        let measured = crate::refine_step::channel_curves(&spots, &labels, cal);
+        let plain_irs = (measured.len() == labels.len())
+            .then(|| crate::refine_step::channel_irs(&spots, &measured))
+            .flatten();
+        let Some(plain_irs) = plain_irs else {
+            // Nothing to predict from: Refine keeps nothing from an earlier correction.
+            self.refine_source_generation = Some(solved.generation);
+            self.refine = RefineState::new();
+            return;
+        };
+        let mut input = crate::refine_step::default_input(measured, plain_irs);
+        input.freqs.clone_from(&solved.freqs);
+        input.target = solved.decisions.to_target();
+        input.rules = solved.decisions.to_rules();
+        input.mode = correction.mode;
+        if let Some(p) = self
+            .export
+            .profiles()
+            .iter()
+            .find(|p| p.id == solved.primary_profile_id)
+        {
+            input.constraints = p.constraints.clone();
+        }
+        self.refine_source_generation = Some(solved.generation);
+        self.refine.set_source(input, correction, cal.cloned());
+    }
+
+    /// Drop Refine's source and result.
+    fn reset_refine(&mut self) {
+        self.refine.stop();
+        self.refine = RefineState::new();
+        self.refine_source_generation = None;
+        self.refined_export = None;
+    }
+
+    /// Refine's result belongs to the measurements (and calibration) it was checked
+    /// against: when they change, it is dropped and the source handed over again.
+    fn refine_follow_measurements(&mut self) {
+        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        let mut h = DefaultHasher::new();
+        for (i, m) in self.spots.iter().enumerate() {
+            let Some(m) = m else { continue };
+            i.hash(&mut h);
+            for c in &m.curves {
+                c.label.hash(&mut h);
+                for (&f, &raw) in c.curve.freqs_hz.iter().zip(&c.curve.uncalibrated_db) {
+                    cal.map_or(raw, |k| k.apply_db(f, raw))
+                        .to_bits()
+                        .hash(&mut h);
+                }
+            }
+        }
+        let now = h.finish();
+        if now == self.refine_measurements {
+            return;
+        }
+        self.refine_measurements = now;
+        self.refine_source_generation = None;
+        // A sweep that is playing finishes first; the new hand-over then clears it.
+        if !self.refine.is_running() {
+            self.refine = RefineState::new();
+        }
+    }
+
+    /// Spots are measured, but Refine does not yet hold the correction Review shows.
+    fn refine_waiting(&self) -> bool {
+        !self.refine.is_running()
+            && self.measured_spots() > 0
+            && (self.review.is_solving()
+                || self
+                    .review
+                    .solved()
+                    .is_none_or(|s| self.refine_source_generation != Some(s.generation)))
+    }
+
+    fn draw_refine_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        if self.refine_waiting() {
+            let pad = if compact { 12 } else { CARD_PADDING as i8 };
+            card_frame(tokens, pad).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    working_label(
+                        ui,
+                        tokens,
+                        WORKING_TITLE,
+                        "Refine starts as soon as it is ready.",
+                    );
+                });
+            });
+            return;
+        }
+        let mut refine = std::mem::take(&mut self.refine);
+        let err = refine.draw(ui, tokens, compact, &self.refine_env());
+        self.refine = refine;
+        if let Some(e) = err {
+            self.show_error(e, None);
+        }
+    }
+
+    /// Keep [`Self::refined_export`] in step with Refine: it exists exactly while a
+    /// Refine pass has changed the correction Review shows.
+    fn sync_refined_export(&mut self) {
+        let wanted = self.review.solved().and_then(|s| {
+            let corr = self.refine.correction_for_export()?;
+            (self.refine.refined_correction().is_some()
+                && self.refine_source_generation == Some(s.generation)
+                && *corr != s.primary.correction)
+                .then_some((s, corr))
+        });
+        let Some((solved, corr)) = wanted else {
+            self.refined_export = None;
+            return;
+        };
+        if self
+            .refined_export
+            .as_ref()
+            .is_some_and(|(g, e)| *g == solved.generation && e.primary.correction == *corr)
+        {
+            return;
+        }
+        self.refined_exports += 1;
+        let fs = self
+            .export
+            .profiles()
+            .iter()
+            .find(|p| p.id == solved.primary_profile_id)
+            .map_or(48_000.0, |p| p.constraints.sample_rate);
+        let generation = REFINED_GENERATION + self.refined_exports;
+        let refined = refined_solve(solved, corr, fs, generation);
+        self.refined_export = Some((solved.generation, refined));
     }
 
     /// Current screen.
@@ -644,6 +847,9 @@ impl FlatfieldApp {
         if screen == Screen::Home {
             self.refresh_recents();
         }
+        if screen == Screen::Refine {
+            self.sync_refine_source();
+        }
         self.screen = screen;
     }
 
@@ -670,6 +876,7 @@ impl FlatfieldApp {
         self.spot_status = None;
         self.overall.clear();
         self.review.notify_measurements_changed();
+        self.reset_refine();
         self.export = ExportState::new(self.scenario);
         self.error_message = None;
         self.retry = None;
@@ -758,6 +965,7 @@ impl FlatfieldApp {
         }
         self.spots = rebuilt_spots;
         self.rebuild_overall();
+        self.reset_refine();
         self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
         self.spot_status = None;
 
@@ -1390,10 +1598,15 @@ impl FlatfieldApp {
                     .flat_map(|m| m.curves.iter().filter(|c| c.label == label))
                     .map(|c| &c.curve)
                     .collect();
-                average_curve(&curves, cal).map(|curve| SpeakerCurve { label, curve })
+                average_curve(&curves, cal).map(|curve| SpeakerCurve {
+                    label,
+                    curve,
+                    ir: None,
+                })
             })
             .collect();
         self.review.notify_measurements_changed();
+        self.refine_follow_measurements();
     }
 
     /// The speakers measured at each spot ("Left", "Right"; one "Speaker"
@@ -1682,6 +1895,7 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
+        self.refine.stop();
     }
 
     fn start_level(&mut self, ctx: &egui::Context) {
@@ -1802,7 +2016,18 @@ impl FlatfieldApp {
         self.poll_spot(ctx);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
         self.review.poll(ctx, &self.spots, cal);
+        self.sync_refine_source();
         self.export.poll_save(ctx);
+        match self.refine.poll(ctx) {
+            Some(MeasureError::Stopped) => {
+                self.error_message = Some("Measurement stopped.".to_string());
+            }
+            Some(err) => {
+                let msg = self.plain_error(&err);
+                self.show_error(msg, None);
+            }
+            None => {}
+        }
 
         if let Some(mut fut) = self.pending_file_pick.take() {
             let waker = repaint_waker(ctx);
@@ -1879,6 +2104,7 @@ impl FlatfieldApp {
                     self.autosave.is_none() || self.spots.iter().all(Option::is_some)
                 }
                 Screen::Scenario | Screen::Connect | Screen::Level => true,
+                Screen::Refine => self.refine.passes() > 0 || self.refine.skipped(),
             };
         }
         match s {
@@ -1894,6 +2120,7 @@ impl FlatfieldApp {
             Screen::Level => self.level_setting.is_some(),
             Screen::Measure => self.spots.iter().all(Option::is_some),
             Screen::Review => self.review.solved().is_some(),
+            Screen::Refine => self.refine.passes() > 0 || self.refine.skipped(),
             Screen::Export => self.export.has_saved(),
         }
     }
@@ -1929,10 +2156,20 @@ impl FlatfieldApp {
                 })
             }
             Screen::Review => Some((
-                next(Screen::Export),
+                next(Screen::Refine),
                 self.measured_spots() > 0,
-                Action::Go(Screen::Export),
+                Action::Go(Screen::Refine),
             )),
+            Screen::Refine => {
+                if self.refine_waiting() {
+                    let wait = Action::Refine(RefineAction::MeasureSpot);
+                    return Some(("Measure spot".to_string(), false, wait));
+                }
+                if let Some((label, ok, a)) = self.refine.primary() {
+                    return Some((label, ok, Action::Refine(a)));
+                }
+                Some((next(Screen::Export), true, Action::Go(Screen::Export)))
+            }
             Screen::Export => None,
         }
     }
@@ -1943,6 +2180,14 @@ impl FlatfieldApp {
             Action::LevelNext => self.continue_to_measure(),
             Action::MeasureSpot => self.start_spot(ctx),
             Action::GoSpot(i) => self.go_spot(i),
+            Action::Refine(r) => {
+                let mut refine = std::mem::take(&mut self.refine);
+                let err = refine.act(r, &self.refine_env(), ctx);
+                self.refine = refine;
+                if let Some(e) = err {
+                    self.show_error(e, None);
+                }
+            }
         }
         // The bar and rail were drawn before this click: draw the frame again
         // so everything shows the new state in this same frame.
@@ -2208,6 +2453,7 @@ impl FlatfieldApp {
                 "Save correction files and step-by-step setup instructions for your sound app."
                     .to_string(),
             ),
+            Screen::Refine => ("Refine", crate::refine_step::EXPLAIN.to_string()),
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2266,17 +2512,22 @@ impl FlatfieldApp {
     /// "Next: …" on the right (plus "Measure this spot again" after a spot).
     fn draw_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tokens: &Tokens) {
         let mut action: Option<Action> = None;
+        let device_status = || match (&self.selected_output, &self.selected_input) {
+            (Some(o), Some(i)) => {
+                let mic = self
+                    .selected_input_rate_text()
+                    .unwrap_or_else(|| self.label_of(i, true));
+                format!("{} → {mic}", self.label_of(o, false))
+            }
+            _ => String::new(),
+        };
         let status = match self.screen {
             Screen::Export => "Verify isn't built yet.".to_string(),
-            _ => match (&self.selected_output, &self.selected_input) {
-                (Some(o), Some(i)) => {
-                    let mic = self
-                        .selected_input_rate_text()
-                        .unwrap_or_else(|| self.label_of(i, true));
-                    format!("{} → {mic}", self.label_of(o, false))
-                }
-                _ => String::new(),
-            },
+            Screen::Refine => {
+                let s = self.refine.status_line();
+                if s.is_empty() { device_status() } else { s }
+            }
+            _ => device_status(),
         };
         egui::Panel::bottom("bottom_bar")
             .exact_size(BOTTOM_BAR_HEIGHT)
@@ -2749,6 +3000,7 @@ impl FlatfieldApp {
                     Screen::Level => self.draw_level_screen(ui, ctx, tokens, compact),
                     Screen::Measure => self.draw_measure_screen(ui, tokens, compact),
                     Screen::Review => self.draw_review_screen(ui, ctx, tokens, compact),
+                    Screen::Refine => self.draw_refine_screen(ui, tokens, compact),
                     Screen::Export => self.draw_export_screen(ui, tokens, compact),
                 },
             );
@@ -2886,9 +3138,14 @@ impl FlatfieldApp {
     }
 
     fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        let busy = self.review.is_solving();
-        self.export
-            .draw(ui, tokens, self.review.solved(), busy, compact);
+        let busy = self.review.is_solving() || self.refine.is_running() || self.refine.is_busy();
+        self.sync_refined_export();
+        let solved = self
+            .refined_export
+            .as_ref()
+            .map(|(_, s)| s)
+            .or_else(|| self.review.solved());
+        self.export.draw(ui, tokens, solved, busy, compact);
     }
 
     /// Draws the banner; returns true when "Try again" was pressed.
@@ -3232,6 +3489,9 @@ impl eframe::App for FlatfieldApp {
                                     Screen::Export => {
                                         self.draw_export_screen(ui, &tokens, compact);
                                     }
+                                    Screen::Refine => {
+                                        self.draw_refine_screen(ui, &tokens, compact);
+                                    }
                                 }
                                 if !self.screens_warm {
                                     self.screens_warm = true;
@@ -3416,10 +3676,51 @@ fn format_freq(f: f64) -> String {
     }
 }
 
+/// Review's solve with Refine's fine-tuned correction in its place, for Export.
+/// The primary output saves `refined` exactly. What Refine changed (per channel, the
+/// difference of the filter curves) moves every other app's ideal and per-spot data
+/// by the same amount, so each is fitted to the same change under its own limits.
+fn refined_solve(
+    solved: &SolvedReview,
+    refined: &Correction,
+    fs: f64,
+    generation: u64,
+) -> SolvedReview {
+    let filters_db = |c: &Correction, ch: usize| -> Vec<f64> {
+        let offset = c.preamp_db + c.channels[ch].gain_db;
+        c.response_db(ch, fs, &solved.freqs)
+            .into_iter()
+            .map(|x| x - offset)
+            .collect()
+    };
+    let mut out = solved.clone();
+    let channels = out.ideal.curves_db.iter_mut().zip(&mut out.regions);
+    for (ch, (ideal, region)) in channels.enumerate().take(refined.channels.len()) {
+        let change: Vec<f64> = filters_db(refined, ch)
+            .iter()
+            .zip(filters_db(&solved.primary.correction, ch))
+            .map(|(new, old)| new - old)
+            .collect();
+        for (v, d) in ideal.iter_mut().zip(&change) {
+            *v += d;
+        }
+        for position in &mut region.deviation_db {
+            for (v, d) in position.iter_mut().zip(&change) {
+                *v -= d;
+            }
+        }
+    }
+    out.primary.correction = refined.clone();
+    out.summary_sentence
+        .push_str(" Then checked with real sound and fine-tuned in Refine.");
+    out.generation = generation;
+    out
+}
+
 /// Live spot status: headline and time left, sweep progress with the
 /// frequency playing, a mic meter, one dot per sweep and a plain note. Every
 /// slot has a fixed size, so the card never changes height.
-fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running: bool) {
+pub(crate) fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running: bool) {
     let w = ui.available_width();
     let mono = egui::FontId::new(14.0, egui::FontFamily::Monospace);
     let small = egui::FontId::proportional(12.0);
@@ -3653,7 +3954,7 @@ fn room_noise(view: &LevelUpdate) -> (f64, f64) {
     (noise, limit)
 }
 
-fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
+pub(crate) fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
     Frame::new()
         .fill(tokens.surface_card)
         .stroke(Stroke::new(1.0, tokens.border))
