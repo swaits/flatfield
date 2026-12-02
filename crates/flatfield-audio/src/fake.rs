@@ -31,6 +31,11 @@ pub struct FakeBackend {
     /// Peak sample level (linear) that reached each output channel in the
     /// last [`Backend::play_loop`], as `(channel, peak)`.
     pub loop_peaks: std::sync::Mutex<Vec<(usize, f64)>>,
+    /// Wall-clock pause between the 1/20 s progress reports of
+    /// [`Backend::play_record`], so progress arrives continuously like a real
+    /// run instead of all at the end (default 1 ms, about 50x real time; use
+    /// `Duration::from_millis(50)` for real time, zero for none).
+    pub progress_pace: std::time::Duration,
 }
 
 impl FakeBackend {
@@ -61,6 +66,7 @@ impl FakeBackend {
             ambient: Vec::new(),
             loop_speedup: 10.0,
             loop_peaks: std::sync::Mutex::new(Vec::new()),
+            progress_pace: std::time::Duration::from_millis(1),
         }
     }
 
@@ -180,6 +186,9 @@ impl Backend for FakeBackend {
                 let peak = after[at..end].iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 (p.0)(end, peak);
                 at = end;
+                if !self.progress_pace.is_zero() && !req.stop.is_stopped() {
+                    std::thread::sleep(self.progress_pace);
+                }
             }
         }
         Ok(Capture {
@@ -291,6 +300,24 @@ impl Backend for FakeBackend {
 mod tests {
     use super::*;
     use crate::signal::measure_meters;
+
+    #[test]
+    fn progress_arrives_continuously_not_at_the_end() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        let b = FakeBackend::delay_gain(0, 1.0);
+        let seen: Arc<Mutex<Vec<(usize, Instant)>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let mut req = PlayRecordRequest::new(tone(0.1, 48_000), 48_000);
+        req.progress = Some(crate::CaptureProgress(Arc::new(move |pos, _| {
+            sink.lock().unwrap().push((pos, Instant::now()));
+        })));
+        b.play_record("o", "i", req).unwrap();
+        let v = seen.lock().unwrap();
+        assert!(v.len() >= 20, "{} reports", v.len());
+        let span = v.last().unwrap().1 - v.first().unwrap().1;
+        assert!(span.as_millis() >= 15, "all reports within {span:?}");
+    }
 
     fn tone(amp: f64, n: usize) -> Vec<f64> {
         (0..n)

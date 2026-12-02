@@ -3,7 +3,8 @@
 pub mod app;
 pub mod icons;
 pub mod plot;
-pub mod spots;
+pub mod spot_diagram;
+mod spots;
 pub mod theme;
 
 pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, NOT_BUILT, Scenario, Screen, level_request};

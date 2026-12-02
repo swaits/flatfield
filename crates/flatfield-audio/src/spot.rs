@@ -45,6 +45,8 @@ pub struct SpotRequest {
     pub together: bool,
     /// Countdown before the first sound, seconds.
     pub start_delay_s: f64,
+    /// Short soft beeps when 3, 2 and 1 seconds of the countdown are left.
+    pub countdown_beeps: bool,
 }
 
 impl SpotRequest {
@@ -57,6 +59,7 @@ impl SpotRequest {
             max_retakes: DEFAULT_MAX_RETAKES,
             together: true,
             start_delay_s: 0.0,
+            countdown_beeps: true,
         }
     }
 
@@ -154,6 +157,35 @@ impl Clock {
     }
 }
 
+/// Length of a countdown beep.
+const BEEP_S: f64 = 0.12;
+/// Beeps are this far below the sweep level.
+const BEEP_BELOW_SWEEP_DB: f64 = 6.0;
+
+/// A short soft 1 kHz beep (raised-cosine envelope) on the first speaker, never
+/// louder than the sweep and under the same hard ceiling.
+fn beep_request(base: &MeasureRequest) -> PlayRecordRequest {
+    let fs = f64::from(base.sample_rate);
+    let amp = crate::dbfs_to_linear(base.level_dbfs.min(base.ceiling_dbfs) - BEEP_BELOW_SWEEP_DB);
+    let n = (BEEP_S * fs) as usize;
+    let stimulus: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = i as f64 / fs;
+            let env = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos());
+            amp * env * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()
+        })
+        .collect();
+    let mut r = PlayRecordRequest::new(stimulus, base.sample_rate);
+    r.output_channel = base.output_channel;
+    r.input_channel = base.input_channel;
+    r.ceiling_dbfs = base.ceiling_dbfs;
+    r.allow_rate_mismatch = base.allow_rate_mismatch;
+    r.stop = base.stop.clone();
+    r.pre_roll_samples = 0;
+    r.tail_samples = 0;
+    r
+}
+
 /// Measure every channel at one spot, then all together. Events go to `events` (send
 /// errors are ignored, so a dropped receiver never stops a measurement). Stop via
 /// `req.base.stop` ends it with [`MeasureError::Stopped`].
@@ -213,6 +245,7 @@ pub fn measure_spot(
 
     // Start delay: a visible countdown, Stop checked every 20 ms.
     let first = req.channels.first().map_or("", |c| c.label.as_str());
+    let mut beeped = [false; 3];
     let delay_end = Instant::now() + Duration::from_secs_f64(req.start_delay_s.max(0.0));
     loop {
         if req.base.stop.is_stopped() {
@@ -227,6 +260,22 @@ pub fn measure_spot(
             .delay_left_s = left;
         if left <= 0.0 {
             break;
+        }
+        if req.countdown_beeps {
+            for (i, flag) in beeped.iter_mut().enumerate() {
+                let mark = 3.0 - i as f64;
+                // Only on time: a beep this late would sound like the next one.
+                if !*flag && left <= mark && left > mark - 0.4 && req.start_delay_s > mark {
+                    *flag = true;
+                    // Same backend (and so the same verified output path and
+                    // ceiling) as the sweeps. A beep that cannot play is skipped.
+                    let _ = backend.play_record(
+                        &req.base.output_device,
+                        &req.base.input_device,
+                        beep_request(&req.base),
+                    );
+                }
+            }
         }
         send(
             first,
@@ -667,5 +716,51 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<SpotEvent>();
         let err = measure_spot(&be, &request(), &tx).unwrap_err();
         assert_eq!(err, MeasureError::Stopped);
+    }
+
+    /// Records the (length, peak) of each sound played through it.
+    struct Recording {
+        inner: crate::FakeBackend,
+        played: std::sync::Mutex<Vec<(usize, f64)>>,
+    }
+    impl Backend for Recording {
+        fn devices(&self) -> crate::Result<Vec<crate::DeviceInfo>> {
+            self.inner.devices()
+        }
+        fn play_record(
+            &self,
+            o: &str,
+            i: &str,
+            req: PlayRecordRequest,
+        ) -> crate::Result<crate::Capture> {
+            let peak = req.stimulus.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            self.played.lock().unwrap().push((req.stimulus.len(), peak));
+            self.inner.play_record(o, i, req)
+        }
+        fn record(&self, i: &str, req: crate::RecordRequest) -> crate::Result<crate::Capture> {
+            self.inner.record(i, req)
+        }
+    }
+
+    #[test]
+    fn countdown_beeps_at_3_2_1_are_short_and_quieter_than_the_sweep() {
+        let be = Recording {
+            inner: sim_backend(&[]),
+            played: std::sync::Mutex::default(),
+        };
+        let mut req = request();
+        req.start_delay_s = 3.2;
+        let (tx, _rx) = mpsc::channel::<SpotEvent>();
+        measure_spot(&be, &req, &tx).expect("spot succeeds");
+        let played = be.played.lock().unwrap();
+        let beeps: Vec<_> = played.iter().take(3).collect();
+        assert_eq!(beeps.len(), 3);
+        let sweep_peak = played[3..].iter().fold(0.0f64, |m, p| m.max(p.1));
+        for (len, peak) in beeps {
+            assert!(*len < 48_000 / 4, "beep is {len} samples");
+            assert!(*peak < sweep_peak, "beep {peak} vs sweep {sweep_peak}");
+            assert!(*peak <= crate::dbfs_to_linear(req.base.ceiling_dbfs));
+        }
+        assert!(played[3].0 > 48_000, "sweeps follow the beeps");
     }
 }
