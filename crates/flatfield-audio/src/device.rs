@@ -239,6 +239,11 @@ fn alsa_parts(name: &str) -> (&str, Option<&str>, Option<&str>) {
 /// Plain label for a device name; see [`DeviceInfo::plain_name`].
 #[must_use]
 pub fn plain_name(name: &str, card_desc: Option<&str>, input: bool) -> String {
+    // A PipeWire hardware node carries its plain label in `card_desc`
+    // (see `pipewire::PwGraph::devices`).
+    if let Some(node) = crate::pipewire::node_of(name) {
+        return card_desc.unwrap_or(node).to_string();
+    }
     let (prefix, card, dev) = alsa_parts(name);
     let Some(card) = card else {
         return if matches!(prefix, "default" | "pipewire" | "pulse" | "sysdefault") {
@@ -342,6 +347,32 @@ pub fn collapse_devices(devs: Vec<DeviceInfo>, cards: &[(String, String)]) -> Ve
 /// so callers can print which device was chosen and pass the unambiguous
 /// exact name on to the backend.
 pub fn resolve_device_name(query: &str, input: bool) -> Result<String> {
+    // Under PipeWire, resolve among its hardware nodes (by id or plain
+    // label) and never probe raw ALSA devices.
+    if let Some(g) = crate::pipewire::detect() {
+        let devs: Vec<DeviceInfo> = g
+            .devices()
+            .into_iter()
+            .filter(|d| if input { d.is_input } else { d.is_output })
+            .collect();
+        if let Some(d) = devs.iter().find(|d| d.name == query) {
+            return Ok(d.name.clone());
+        }
+        let ql = query.to_ascii_lowercase();
+        let hits: Vec<&str> = devs
+            .iter()
+            .filter(|d| {
+                d.name.to_ascii_lowercase().contains(&ql)
+                    || d.plain_name(input).to_ascii_lowercase().contains(&ql)
+            })
+            .map(|d| d.name.as_str())
+            .collect();
+        return match hits.len() {
+            0 => Err(AudioError::DeviceNotFound(query.to_string())),
+            1 => Ok(hits[0].to_string()),
+            _ => Err(ambiguous_error(query, &hits, input)),
+        };
+    }
     alsa_quiet::silence();
     let host = cpal::default_host();
     let names = collect_device_names(&host)?;

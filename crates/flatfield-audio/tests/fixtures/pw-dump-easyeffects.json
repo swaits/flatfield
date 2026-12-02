@@ -1,0 +1,233 @@
+[
+ {
+  "id": 29,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "Dummy-Driver",
+    "factory.name": "support.node.driver"
+   }
+  }
+ },
+ {
+  "id": 30,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "Freewheel-Driver",
+    "factory.name": "support.node.driver"
+   }
+  }
+ },
+ {
+  "id": 31,
+  "type": "PipeWire:Interface:Metadata",
+  "props": {
+   "metadata.name": "settings"
+  },
+  "metadata": [
+   {
+    "subject": 0,
+    "key": "clock.rate",
+    "type": "",
+    "value": 48000
+   },
+   {
+    "subject": 0,
+    "key": "clock.allowed-rates",
+    "type": "",
+    "value": "[ 48000 ]"
+   }
+  ]
+ },
+ {
+  "id": 40,
+  "type": "PipeWire:Interface:Metadata",
+  "props": {
+   "metadata.name": "default"
+  },
+  "metadata": [
+   {
+    "subject": 0,
+    "key": "default.audio.sink",
+    "type": "Spa:String:JSON",
+    "value": {
+     "name": "alsa_output.pci-0000_00_1f.3.analog-stereo"
+    }
+   },
+   {
+    "subject": 0,
+    "key": "default.audio.source",
+    "type": "Spa:String:JSON",
+    "value": {
+     "name": "alsa_input.pci-0000_00_1f.3.analog-stereo"
+    }
+   }
+  ]
+ },
+ {
+  "id": 50,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "Midi-Bridge",
+    "media.class": "Midi/Bridge",
+    "device.api": "alsa",
+    "factory.name": "api.alsa.seq.bridge"
+   }
+  }
+ },
+ {
+  "id": 54,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "bluez_midi.server",
+    "media.class": "Midi/Bridge",
+    "device.api": "bluez5",
+    "factory.name": "api.bluez5.midi.node",
+    "node.description": "BLE MIDI 1"
+   }
+  }
+ },
+ {
+  "id": 59,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+    "media.class": "Audio/Sink",
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.sink",
+    "api.alsa.card.name": "HDA Intel PCH",
+    "alsa.card_name": "HDA Intel PCH",
+    "api.alsa.path": "front:1",
+    "audio.channels": 2,
+    "node.description": "Built-in Audio Analog Stereo"
+   }
+  }
+ },
+ {
+  "id": 60,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+    "media.class": "Audio/Source",
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.source",
+    "api.alsa.card.name": "HDA Intel PCH",
+    "alsa.card_name": "HDA Intel PCH",
+    "api.alsa.path": "front:1",
+    "audio.channels": 2,
+    "node.description": "Built-in Audio Analog Stereo"
+   }
+  }
+ },
+ {
+  "id": 63,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "v4l2_input.pci-0000_00_14.0-usb-0_5_1.0",
+    "media.class": "Video/Source",
+    "device.api": "v4l2",
+    "factory.name": "api.v4l2.source",
+    "node.description": "Hy-UXGA(B201)-Camera (V4L2)"
+   }
+  }
+ },
+ {
+  "id": 129,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "easyeffects_sink",
+    "media.class": "Audio/Sink",
+    "factory.name": "support.null-audio-sink",
+    "node.virtual": true,
+    "node.description": "Easy Effects Sink"
+   }
+  }
+ },
+ {
+  "id": 70,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "easyeffects_source",
+    "media.class": "Audio/Source/Virtual",
+    "factory.name": "support.null-audio-sink",
+    "node.virtual": true,
+    "node.description": "Easy Effects Source"
+   }
+  }
+ },
+ {
+  "id": 112,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "ee_sie_output_level",
+    "node.description": "Output Level Meter"
+   }
+  }
+ },
+ {
+  "id": 106,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "ee_sie_spectrum",
+    "node.description": "Spectrum"
+   }
+  }
+ },
+ {
+  "id": 121,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "ee_soe_output_level",
+    "node.description": "Output Level Meter"
+   }
+  }
+ },
+ {
+  "id": 85,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "ee_soe_spectrum",
+    "node.description": "Spectrum"
+   }
+  }
+ },
+ {
+  "id": 103,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "ee_test_signals",
+    "node.description": "Easy Effects Filter"
+   }
+  }
+ },
+ {
+  "id": 109,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "alsa_input.usb-miniDSP_UMIK-2_00000-00.analog-stereo",
+    "media.class": "Audio/Source",
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.source",
+    "api.alsa.card.name": "UMIK-2",
+    "alsa.card_name": "UMIK-2",
+    "api.alsa.path": "front:2",
+    "audio.channels": 2,
+    "node.description": "UMIK-2 Analog Stereo"
+   }
+  }
+ }
+]

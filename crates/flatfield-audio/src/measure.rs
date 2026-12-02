@@ -188,6 +188,7 @@ impl MeasureError {
                     channel + 1
                 ),
                 AudioError::Backend(msg) => format!("Audio device error: {msg}"),
+                AudioError::NotDirect(msg) => msg.clone(),
             },
             Self::Timing(TimingError::RefNotFound) => {
                 "Couldn't hear the timing chirp. Check that the speaker isn't muted and the mic is connected."
