@@ -1,0 +1,563 @@
+//! The whole measurement at one listening spot (SPEC §4 step 5, §5.1): an optional
+//! start-delay countdown, then each channel in turn with `repeats` sweeps (re-taking a
+//! sweep spoiled by noise, up to a cap), then one sweep with every channel playing at
+//! once. Live [`SpotEvent`]s go to a channel the caller drains (never blocks; the
+//! audio callbacks are not involved).
+
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use flatfield_dsp::repeats::{self, CombineConfig, Combined, TakeReport, Verdict};
+use flatfield_dsp::sweep::SweepParams;
+use flatfield_dsp::timing::{RefParams, StimulusPlan};
+
+use crate::backend::CaptureProgress;
+use crate::measure::{MeasureError, MeasureRequest, MeasureResult, measure_take};
+use crate::{Backend, PlayRecordRequest, linear_to_dbfs};
+
+/// Default sweeps per channel per spot (SPEC §5.1, decision 12).
+pub const DEFAULT_REPEATS: usize = 3;
+/// Default cap on extra sweeps per channel to replace spoiled ones.
+pub const DEFAULT_MAX_RETAKES: usize = 3;
+
+/// One output channel to measure.
+#[derive(Clone, Debug)]
+pub struct SpotChannel {
+    /// Zero-based output channel.
+    pub index: usize,
+    /// Plain name shown to the person ("Left", "Right").
+    pub label: String,
+}
+
+/// Inputs for [`measure_spot`].
+#[derive(Clone, Debug)]
+pub struct SpotRequest {
+    /// Devices, level, ceiling, preset and stop handle; its channel fields are set
+    /// per sweep.
+    pub base: MeasureRequest,
+    pub channels: Vec<SpotChannel>,
+    /// Sweeps per channel (3 gives a per-frequency median; 2 a coherent mean).
+    pub repeats: usize,
+    /// Extra sweeps allowed per channel to replace spoiled ones.
+    pub max_retakes: usize,
+    /// Add the all-channels-together sweep (ignored with one channel).
+    pub together: bool,
+    /// Countdown before the first sound, seconds.
+    pub start_delay_s: f64,
+}
+
+impl SpotRequest {
+    #[must_use]
+    pub fn new(base: MeasureRequest, channels: Vec<SpotChannel>) -> Self {
+        Self {
+            base,
+            channels,
+            repeats: DEFAULT_REPEATS,
+            max_retakes: DEFAULT_MAX_RETAKES,
+            together: true,
+            start_delay_s: 0.0,
+        }
+    }
+
+    fn has_together(&self) -> bool {
+        self.together && self.channels.len() > 1
+    }
+}
+
+/// What is happening right now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phase {
+    /// Sent first: sweeps planned (channels × repeats, plus the together sweep) and the
+    /// estimated time for the whole spot.
+    Plan {
+        sweeps: usize,
+        total_s: f64,
+    },
+    StartDelay {
+        remaining_s: f64,
+    },
+    /// The timing chirp before or after a sweep (and the silence around it).
+    TimingChirp,
+    Sweep {
+        freq_hz: f64,
+        /// 0..1 through this sweep.
+        progress: f64,
+        elapsed_s: f64,
+        remaining_s: f64,
+    },
+    Analyzing,
+    /// Verdicts for every sweep of the current channel so far.
+    Verdicts(Vec<TakeReport>),
+    /// Another sweep is being added for the current channel; `reason` is plain words.
+    Retake {
+        reason: String,
+    },
+    Done,
+}
+
+/// One live progress event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotEvent {
+    /// Channel label, or "All together".
+    pub target: String,
+    /// 1-based sweep number for this target, and how many are planned for it.
+    pub repeat: usize,
+    pub of: usize,
+    pub phase: Phase,
+    /// Peak input level of the latest captured block, dBFS.
+    pub input_peak_dbfs: Option<f64>,
+    /// 0..1 for the whole spot.
+    pub overall: f64,
+    /// Estimated seconds left for the whole spot.
+    pub total_remaining_s: f64,
+}
+
+/// One channel's (or the together sweep's) result.
+#[derive(Clone, Debug)]
+pub struct TargetResult {
+    pub label: String,
+    pub combined: Combined,
+    /// Every sweep, kept or not, with its raw capture (for session autosave).
+    pub takes: Vec<MeasureResult>,
+}
+
+/// Everything measured at the spot.
+#[derive(Clone, Debug)]
+pub struct SpotResult {
+    pub channels: Vec<TargetResult>,
+    pub together: Option<TargetResult>,
+}
+
+/// Label used for the all-channels-together sweep.
+pub const TOGETHER_LABEL: &str = "All together";
+
+/// Shared bookkeeping for progress and time estimates.
+struct Clock {
+    take_s: f64,
+    planned: usize,
+    done: usize,
+    delay_left_s: f64,
+}
+
+impl Clock {
+    fn remaining(&self, in_take_s: f64) -> f64 {
+        self.delay_left_s
+            + (self.planned.saturating_sub(self.done) as f64 * self.take_s - in_take_s).max(0.0)
+    }
+    fn overall(&self, in_take_s: f64) -> f64 {
+        let total = self.planned as f64 * self.take_s;
+        if total <= 0.0 {
+            return 1.0;
+        }
+        ((self.done as f64 * self.take_s + in_take_s) / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Measure every channel at one spot, then all together. Events go to `events` (send
+/// errors are ignored, so a dropped receiver never stops a measurement). Stop via
+/// `req.base.stop` ends it with [`MeasureError::Stopped`].
+pub fn measure_spot(
+    backend: &dyn Backend,
+    req: &SpotRequest,
+    events: &Sender<SpotEvent>,
+) -> Result<SpotResult, MeasureError> {
+    let fs = req.base.sample_rate as f64;
+    let sweep_params: SweepParams = req.base.preset.params(fs, 1.0);
+    let sweep_len = sweep_params.len;
+    let ref_params = RefParams::default_at(fs);
+    // Timeline of one take, in samples from playback start (the plan only needs
+    // lengths, so a silent placeholder sweep would do; the real one is cheap enough).
+    let plan = StimulusPlan::new(
+        1,
+        0,
+        0,
+        &flatfield_dsp::sweep::Sweep::new(sweep_params),
+        &ref_params,
+        req.base.tail_s,
+    );
+    let defaults = PlayRecordRequest::new(Vec::new(), req.base.sample_rate);
+    let take_s = (defaults.pre_roll_samples + plan.len + defaults.tail_samples) as f64 / fs;
+    let repeats = req.repeats.max(1);
+    let targets = req.channels.len() + usize::from(req.has_together());
+    let clock = Arc::new(std::sync::Mutex::new(Clock {
+        take_s,
+        planned: targets * repeats,
+        done: 0,
+        delay_left_s: req.start_delay_s.max(0.0),
+    }));
+
+    let send = |target: &str, repeat: usize, of: usize, phase: Phase, peak: Option<f64>| {
+        let c = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = events.send(SpotEvent {
+            target: target.to_string(),
+            repeat,
+            of,
+            phase,
+            input_peak_dbfs: peak,
+            overall: c.overall(0.0),
+            total_remaining_s: c.remaining(0.0),
+        });
+    };
+    {
+        let c = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total_s = c.remaining(0.0);
+        let sweeps = c.planned;
+        drop(c);
+        send("", 0, 0, Phase::Plan { sweeps, total_s }, None);
+    }
+
+    // Start delay: a visible countdown, Stop checked every 100 ms.
+    let first = req.channels.first().map_or("", |c| c.label.as_str());
+    let delay_end = Instant::now() + Duration::from_secs_f64(req.start_delay_s.max(0.0));
+    loop {
+        if req.base.stop.is_stopped() {
+            return Err(MeasureError::Stopped);
+        }
+        let left = delay_end
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .delay_left_s = left;
+        if left <= 0.0 {
+            break;
+        }
+        send(
+            first,
+            1,
+            repeats,
+            Phase::StartDelay { remaining_s: left },
+            None,
+        );
+        std::thread::sleep(Duration::from_secs_f64(left.min(0.1)));
+    }
+
+    let run_target =
+        |label: &str, primary: usize, also: &[usize]| -> Result<TargetResult, MeasureError> {
+            let mut takes: Vec<MeasureResult> = Vec::new();
+            let mut planned = repeats;
+            let mut retakes = 0;
+            let cfg = CombineConfig {
+                want: repeats,
+                ..CombineConfig::default()
+            };
+            loop {
+                while takes.len() < planned {
+                    let k = takes.len() + 1;
+                    let progress = {
+                        let clock = Arc::clone(&clock);
+                        let events = events.clone();
+                        let label = label.to_string();
+                        let (sweep_pos, sweep_end) = (plan.sweep_pos, plan.sweep_pos + sweep_len);
+                        let p = sweep_params;
+                        CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
+                            let phase = if pos >= sweep_pos && pos < sweep_end {
+                                let n = (pos - sweep_pos) as f64;
+                                Phase::Sweep {
+                                    freq_hz: p.freq_at(n),
+                                    progress: n / sweep_len as f64,
+                                    elapsed_s: n / fs,
+                                    remaining_s: (sweep_len as f64 - n) / fs,
+                                }
+                            } else {
+                                Phase::TimingChirp
+                            };
+                            let c = clock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let in_take = (pos as f64 / fs).min(c.take_s);
+                            let _ = events.send(SpotEvent {
+                                target: label.clone(),
+                                repeat: k,
+                                of: planned,
+                                phase,
+                                input_peak_dbfs: Some(linear_to_dbfs(peak)),
+                                overall: c.overall(in_take),
+                                total_remaining_s: c.remaining(in_take),
+                            });
+                        }))
+                    };
+                    send(label, k, planned, Phase::TimingChirp, None);
+                    let mut r = req.base.clone();
+                    r.output_channel = primary;
+                    r.ref_channel = primary;
+                    let res = measure_take(backend, r, also, Some(progress))?;
+                    clock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .done += 1;
+                    takes.push(res);
+                }
+                send(label, takes.len(), planned, Phase::Analyzing, None);
+                let irs: Vec<_> = takes.iter().map(|t| t.ir.clone()).collect();
+                let combined = repeats::combine(&irs, &cfg);
+                send(
+                    label,
+                    takes.len(),
+                    planned,
+                    Phase::Verdicts(combined.takes.clone()),
+                    None,
+                );
+                if !combined.need_retake || retakes >= req.max_retakes {
+                    return Ok(TargetResult {
+                        label: label.to_string(),
+                        combined,
+                        takes,
+                    });
+                }
+                retakes += 1;
+                planned += 1;
+                clock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .planned += 1;
+                send(
+                    label,
+                    takes.len(),
+                    planned,
+                    Phase::Retake {
+                        reason: retake_reason(&combined.takes),
+                    },
+                    None,
+                );
+            }
+        };
+
+    let mut channels = Vec::with_capacity(req.channels.len());
+    for ch in &req.channels {
+        channels.push(run_target(&ch.label, ch.index, &[])?);
+    }
+    let together = if req.has_together() {
+        let rest: Vec<usize> = req.channels[1..].iter().map(|c| c.index).collect();
+        Some(run_target(TOGETHER_LABEL, req.channels[0].index, &rest)?)
+    } else {
+        None
+    };
+    send("", 0, 0, Phase::Done, None);
+    Ok(SpotResult { channels, together })
+}
+
+/// Plain words for why another sweep is needed.
+pub fn retake_reason(takes: &[TakeReport]) -> String {
+    let spoiled: Vec<String> = takes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| match t.verdict {
+            Verdict::Spoiled { excess_db } => {
+                Some(format!("sweep {} ({excess_db:.0} dB noisier)", i + 1))
+            }
+            Verdict::Kept => None,
+        })
+        .collect();
+    format!(
+        "A noise spoiled {}; measuring once more.",
+        spoiled.join(" and ")
+    )
+}
+
+/// One plain line per sweep verdict, e.g. "sweep 2: re-taken — noise 25 dB above the others".
+pub fn verdict_line(i: usize, t: &TakeReport) -> String {
+    match t.verdict {
+        Verdict::Kept => format!(
+            "sweep {}: kept (noise {:.0} dB below peak)",
+            i + 1,
+            -t.noise_db
+        ),
+        Verdict::Spoiled { excess_db } => format!(
+            "sweep {}: left out, noise {excess_db:.0} dB above the other sweeps",
+            i + 1
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FakeBackend;
+    use flatfield_dsp::sim::{Rng, SimSystem};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    fn sim_backend(bark_on: &'static [usize]) -> FakeBackend {
+        let n = Arc::new(AtomicUsize::new(0));
+        FakeBackend::with_closure(move |played| {
+            let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut sys = SimSystem::flat(48_000.0);
+            sys.gain = 0.5;
+            sys.latency_s = 0.004;
+            sys.snr_db = Some(50.0);
+            sys.seed = k as u64;
+            let mut y = sys.run(played, 48_000);
+            if bark_on.contains(&k) {
+                let mut rng = Rng::new(99);
+                let start = 2 * 48_000;
+                for v in &mut y[start..start + 9_600] {
+                    *v += 0.5 * rng.gaussian();
+                }
+            }
+            y
+        })
+    }
+
+    fn request() -> SpotRequest {
+        let base = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        SpotRequest::new(
+            base,
+            vec![
+                SpotChannel {
+                    index: 0,
+                    label: "Left".into(),
+                },
+                SpotChannel {
+                    index: 1,
+                    label: "Right".into(),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn spot_runs_channels_then_together_with_live_events() {
+        let be = sim_backend(&[]);
+        let (tx, rx) = mpsc::channel();
+        let res = measure_spot(&be, &request(), &tx).expect("spot succeeds");
+        drop(tx);
+        let ev: Vec<SpotEvent> = rx.iter().collect();
+
+        assert_eq!(res.channels.len(), 2);
+        assert!(res.together.is_some());
+        for t in res.channels.iter().chain(res.together.as_ref()) {
+            assert_eq!(t.takes.len(), 3, "{}", t.label);
+            assert!(!t.combined.need_retake);
+        }
+        let Phase::Plan { sweeps, total_s } = &ev[0].phase else {
+            panic!("first event is the plan: {:?}", ev[0].phase)
+        };
+        assert_eq!(*sweeps, 9);
+        assert!(*total_s > 9.0 * 5.4, "{total_s}");
+        assert_eq!(ev.last().unwrap().phase, Phase::Done);
+
+        // Order of targets: Left, Right, All together.
+        let mut order: Vec<&str> = Vec::new();
+        for e in &ev {
+            if !e.target.is_empty() && order.last() != Some(&e.target.as_str()) {
+                order.push(&e.target);
+            }
+        }
+        assert_eq!(order, ["Left", "Right", TOGETHER_LABEL]);
+
+        // Within the first sweep: ≥10 events per second of sweep, frequency on the
+        // exponential law within 1 %, monotonic, remaining time falling to ~0.
+        let p = SweepParams::laptop(48_000.0);
+        let first: Vec<(f64, f64, f64)> = ev
+            .iter()
+            .filter(|e| e.target == "Left" && e.repeat == 1)
+            .filter_map(|e| match e.phase {
+                Phase::Sweep {
+                    freq_hz,
+                    elapsed_s,
+                    remaining_s,
+                    ..
+                } => Some((freq_hz, elapsed_s, remaining_s)),
+                _ => None,
+            })
+            .collect();
+        let dur = p.len as f64 / p.fs;
+        let rate = first.len() as f64 / dur;
+        println!(
+            "{} sweep events over {dur:.2} s = {rate:.1}/s; last remaining {:.3} s",
+            first.len(),
+            first.last().unwrap().2
+        );
+        assert!(rate >= 10.0, "{rate} events/s");
+        let mut last_f = 0.0;
+        for &(f, t, _) in &first {
+            let expect = p.f1 * (p.f2 / p.f1).powf(t / dur);
+            assert!((f / expect - 1.0).abs() < 0.01, "{f} vs {expect} at {t}");
+            assert!(f > last_f);
+            last_f = f;
+        }
+        assert!(first.windows(2).all(|w| w[1].2 < w[0].2));
+        assert!(first.last().unwrap().2 < 0.1);
+        assert!(
+            ev.iter()
+                .all(|e| e.overall <= 1.0 && e.total_remaining_s >= 0.0)
+        );
+        assert!(ev.iter().any(|e| e.input_peak_dbfs.is_some()));
+        let verdicts = ev
+            .iter()
+            .filter(|e| matches!(e.phase, Phase::Verdicts(_)))
+            .count();
+        assert_eq!(verdicts, 3);
+    }
+
+    #[test]
+    fn spoiled_sweep_is_retaken_automatically() {
+        // Take 2 of "Left" gets a bark.
+        let be = sim_backend(&[2]);
+        let mut req = request();
+        req.together = false;
+        req.channels.truncate(1);
+        let (tx, rx) = mpsc::channel();
+        let res = measure_spot(&be, &req, &tx).expect("spot succeeds");
+        drop(tx);
+        let left = &res.channels[0];
+        for (i, t) in left.combined.takes.iter().enumerate() {
+            println!("{}", verdict_line(i, t));
+        }
+        assert_eq!(left.takes.len(), 4, "one re-take");
+        assert!(matches!(
+            left.combined.takes[1].verdict,
+            Verdict::Spoiled { .. }
+        ));
+        assert!(!left.combined.need_retake);
+        let retakes: Vec<String> = rx
+            .iter()
+            .filter_map(|e| match e.phase {
+                Phase::Retake { reason } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        println!("{retakes:?}");
+        assert_eq!(retakes.len(), 1);
+        assert!(retakes[0].contains("sweep 2"));
+    }
+
+    #[test]
+    fn stop_during_start_delay_returns_stopped() {
+        let be = sim_backend(&[]);
+        let mut req = request();
+        req.start_delay_s = 5.0;
+        let stop = req.base.stop.clone();
+        let (tx, rx) = mpsc::channel::<SpotEvent>();
+        let h = std::thread::spawn(move || {
+            // Stop after the first countdown event.
+            while let Ok(e) = rx.recv() {
+                if matches!(e.phase, Phase::StartDelay { .. }) {
+                    stop.stop();
+                    break;
+                }
+            }
+        });
+        let t = Instant::now();
+        let err = measure_spot(&be, &req, &tx).unwrap_err();
+        h.join().unwrap();
+        assert_eq!(err, MeasureError::Stopped);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stop_during_sweeps_returns_stopped() {
+        let mut be = sim_backend(&[]);
+        be.stop_after_samples = Some(5_000);
+        let (tx, _rx) = mpsc::channel::<SpotEvent>();
+        let err = measure_spot(&be, &request(), &tx).unwrap_err();
+        assert_eq!(err, MeasureError::Stopped);
+    }
+}

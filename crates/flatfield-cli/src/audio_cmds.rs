@@ -5,6 +5,9 @@
 
 use flatfield_audio::device::resolve_device_name;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
+use flatfield_audio::spot::{
+    DEFAULT_REPEATS, Phase, SpotChannel, SpotEvent, SpotRequest, measure_spot, verdict_line,
+};
 use flatfield_audio::{
     Backend, CpalBackend, MeasureError, MeasureRequest, RecordRequest, StopHandle, SweepPreset,
     measure_meters, noise_floor,
@@ -16,9 +19,12 @@ usage:
   flatfield-cli simulate [--seed N] [--snr-db X] [--drift-ppm X] [--channels 1|2] [--sweep laptop|room]
   flatfield-cli devices
   flatfield-cli record-noise --input NAME [--seconds 3] [--sample-rate 48000] [--allow-rate-mismatch]
-  flatfield-cli measure --output NAME --input NAME [--channel N] [--level-dbfs -30]
-                         [--sweep laptop] [--out capture.wav] [--sample-rate 48000]
-                         [--ceiling-dbfs -10] [--allow-rate-mismatch]";
+  flatfield-cli measure --output NAME --input NAME [--repeats 3] [--channel N] [--no-together]
+                         [--start-delay 0] [--level-dbfs -30] [--sweep laptop]
+                         [--out capture-prefix] [--sample-rate 48000]
+                         [--ceiling-dbfs -10] [--allow-rate-mismatch]
+    measures every output channel in turn (--repeats sweeps each, a spoiled sweep is
+    re-taken), then all channels together; --channel N measures only channel N.";
 
 /// Minimal `--flag value` / `--bool-flag` parser shared by the subcommands.
 struct Args(Vec<String>);
@@ -256,13 +262,15 @@ pub fn measure(args: &[String]) -> ExitCode {
                 "--output",
                 "--input",
                 "--channel",
+                "--repeats",
+                "--start-delay",
                 "--level-dbfs",
                 "--sweep",
                 "--out",
                 "--sample-rate",
                 "--ceiling-dbfs",
             ],
-            &["--allow-rate-mismatch"],
+            &["--allow-rate-mismatch", "--no-together"],
         )?;
         let sweep_kind = a.get("--sweep").unwrap_or("laptop").to_string();
         if sweep_kind != "laptop" {
@@ -270,10 +278,20 @@ pub fn measure(args: &[String]) -> ExitCode {
                 "only --sweep laptop is supported (got {sweep_kind:?})"
             ));
         }
+        let repeats: usize = a.parse("--repeats", DEFAULT_REPEATS)?;
+        if repeats == 0 {
+            return Err("--repeats must be at least 1".into());
+        }
         Ok(MeasureArgs {
             output: a.require("--output")?,
             input: a.require("--input")?,
-            channel: a.parse("--channel", 0usize)?,
+            channel: match a.get("--channel") {
+                None => None,
+                Some(_) => Some(a.parse("--channel", 0usize)?),
+            },
+            repeats,
+            start_delay_s: a.parse("--start-delay", 0.0)?,
+            together: !a.has("--no-together"),
             level_dbfs: a.parse("--level-dbfs", -30.0)?,
             out: a.get("--out").map(str::to_string),
             sample_rate: a.parse("--sample-rate", 48_000)?,
@@ -308,71 +326,162 @@ pub fn measure(args: &[String]) -> ExitCode {
     println!("using output: {output}");
     println!("using input: {input}");
 
+    // Every channel of the output by default; one with --channel.
+    let channels: Vec<usize> = match m.channel {
+        Some(c) => vec![c],
+        None => {
+            let count = backend
+                .devices()
+                .ok()
+                .and_then(|d| d.into_iter().find(|d| d.is_output && d.name == output))
+                .map_or(1, |d| usize::from(d.max_channels).max(1));
+            (0..count).collect()
+        }
+    };
+    let names = channel_labels(channels.len());
+    let spot_channels: Vec<SpotChannel> = channels
+        .iter()
+        .zip(names)
+        .map(|(&index, label)| SpotChannel { index, label })
+        .collect();
+
     let stop = StopHandle::new();
     let raw = arm_stop_keys(stop.clone());
-    let mut req = MeasureRequest::new(&output, &input);
-    req.output_channel = m.channel;
-    req.ref_channel = m.channel;
-    req.level_dbfs = level;
-    req.ceiling_dbfs = m.ceiling_dbfs;
-    req.sample_rate = m.sample_rate;
-    req.preset = SweepPreset::Laptop;
-    req.allow_rate_mismatch = m.allow_rate_mismatch;
-    req.stop = stop;
+    let mut base = MeasureRequest::new(&output, &input);
+    base.level_dbfs = level;
+    base.ceiling_dbfs = m.ceiling_dbfs;
+    base.sample_rate = m.sample_rate;
+    base.preset = SweepPreset::Laptop;
+    base.allow_rate_mismatch = m.allow_rate_mismatch;
+    base.stop = stop;
+    let mut req = SpotRequest::new(base, spot_channels);
+    req.repeats = m.repeats;
+    req.together = m.together;
+    req.start_delay_s = m.start_delay_s;
 
     println!(
-        "playing ESS sweep 50 Hz–20 kHz with timing ref at {level:.1} dBFS on {:?} channel {}, recording from {:?} — Esc/Ctrl-C stops",
-        output, m.channel, input
+        "playing ESS sweeps 50 Hz–20 kHz with timing ref at {level:.1} dBFS: {} channel(s) × {} sweep(s){}, recording from {:?} — Esc/Ctrl-C stops",
+        req.channels.len(),
+        req.repeats,
+        if req.channels.len() > 1 && req.together {
+            ", then all together"
+        } else {
+            ""
+        },
+        input
     );
-    let res = flatfield_audio::measure(&backend, req);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let printer = std::thread::spawn(move || {
+        for e in rx {
+            print_event(&e);
+        }
+    });
+    let res = measure_spot(&backend, &req, &tx);
+    drop(tx);
+    let _ = printer.join();
     drop(raw);
     let res = match res {
         Ok(r) => r,
         Err(MeasureError::Stopped) => {
-            println!("stopped by user");
+            println!("\nstopped by user");
             return ExitCode::SUCCESS;
         }
         Err(e) => return fail(e.to_string()),
     };
-    println!(
-        "  negotiated rates: in {} Hz, out {} Hz",
-        res.input_sample_rate, res.output_sample_rate
-    );
-    println!(
-        "  capture peak: {:.2} dBFS{}",
-        res.peak_dbfs,
-        if res.clipping {
-            "  (CLIPPING — re-take at a lower level)"
-        } else {
-            ""
-        }
-    );
 
-    if let Some(path) = &m.out {
-        match write_wav(path, &res.capture.samples, res.input_sample_rate) {
-            Ok(()) => println!("  raw capture written to {path}"),
-            Err(e) => return fail(e),
+    for t in res.channels.iter().chain(res.together.as_ref()) {
+        println!("{}:", t.label);
+        for (i, (rep, take)) in t.combined.takes.iter().zip(&t.takes).enumerate() {
+            println!(
+                "  {}; peak {:.1} dBFS{}, drift {:+.2} ppm, arrival {:.3} ms",
+                verdict_line(i, rep),
+                take.peak_dbfs,
+                if take.clipping { " (CLIPPING)" } else { "" },
+                take.drift_ppm,
+                take.arrival_s * 1e3
+            );
+            if let Some(prefix) = &m.out {
+                let path = format!(
+                    "{prefix}-{}-{}.wav",
+                    t.label.to_ascii_lowercase().replace(' ', "-"),
+                    i + 1
+                );
+                match write_wav(&path, &take.capture.samples, take.input_sample_rate) {
+                    Ok(()) => println!("    raw capture written to {path}"),
+                    Err(e) => return fail(e),
+                }
+            }
+        }
+        if t.combined.need_retake {
+            println!("  warning: still too few clean sweeps after the re-take limit");
         }
     }
-
-    println!(
-        "  clock drift: {:+.2} ppm{}",
-        res.drift_ppm,
-        if res.drift_corrected {
-            " (resampled)"
-        } else {
-            ""
-        }
-    );
-    println!("  arrival time: {:.3} ms", res.arrival_s * 1e3);
-    println!("  SNR estimate: {:.1} dB", res.snr_db);
     ExitCode::SUCCESS
+}
+
+/// Plain channel names: "Left"/"Right" for two, "Channel N" otherwise.
+fn channel_labels(n: usize) -> Vec<String> {
+    if n == 2 {
+        vec!["Left".into(), "Right".into()]
+    } else {
+        (1..=n).map(|i| format!("Channel {i}")).collect()
+    }
+}
+
+/// One compact live line, overwritten in place; verdicts and re-takes get their own line.
+fn print_event(e: &SpotEvent) {
+    use std::io::Write as _;
+    let tail = format!(
+        "{:3.0}% · {:.0} s left",
+        e.overall * 100.0,
+        e.total_remaining_s
+    );
+    let level = e
+        .input_peak_dbfs
+        .map_or(String::new(), |p| format!(" · mic {p:.0} dBFS"));
+    let line = match &e.phase {
+        Phase::Plan { sweeps, total_s } => {
+            println!("{sweeps} sweeps planned, about {total_s:.0} s");
+            return;
+        }
+        Phase::StartDelay { remaining_s } => format!("starting in {remaining_s:.0} s"),
+        Phase::TimingChirp => format!("{} sweep {}/{}: timing chirp", e.target, e.repeat, e.of),
+        Phase::Sweep {
+            freq_hz,
+            remaining_s,
+            ..
+        } => format!(
+            "{} sweep {}/{}: {:>6.0} Hz, {remaining_s:.1} s",
+            e.target, e.repeat, e.of, freq_hz
+        ),
+        Phase::Analyzing => format!("{}: analysing", e.target),
+        Phase::Verdicts(takes) => {
+            print!("\r\x1b[K");
+            for (i, t) in takes.iter().enumerate() {
+                println!("  {} {}", e.target, verdict_line(i, t));
+            }
+            return;
+        }
+        Phase::Retake { reason } => {
+            println!("\r\x1b[K  {}: {reason}", e.target);
+            return;
+        }
+        Phase::Done => {
+            println!("\r\x1b[Kdone");
+            return;
+        }
+    };
+    print!("\r\x1b[K{line}{level} · {tail}");
+    let _ = std::io::stdout().flush();
 }
 
 struct MeasureArgs {
     output: String,
     input: String,
-    channel: usize,
+    channel: Option<usize>,
+    repeats: usize,
+    start_delay_s: f64,
+    together: bool,
     level_dbfs: f64,
     out: Option<String>,
     sample_rate: u32,

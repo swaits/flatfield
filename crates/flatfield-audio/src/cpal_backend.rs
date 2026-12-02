@@ -275,7 +275,7 @@ struct OutputState {
 
 fn output_cb<T>(
     channels: usize,
-    channel: usize,
+    mask: u64,
     mut state: OutputState,
 ) -> impl FnMut(&mut [T]) + Send + 'static
 where
@@ -296,7 +296,11 @@ where
                 .enumerate()
             {
                 for (ch, s) in frame.iter_mut().enumerate() {
-                    *s = T::from_sample(if ch == channel { state.scratch[i] } else { 0.0 });
+                    *s = T::from_sample(if ch < 64 && mask & (1u64 << ch) != 0 {
+                        state.scratch[i]
+                    } else {
+                        0.0
+                    });
                 }
             }
             done += n;
@@ -337,13 +341,13 @@ fn build_output<T>(
     dev: &cpal::Device,
     config: &cpal::StreamConfig,
     state: OutputState,
-    channel: usize,
+    mask: u64,
     errored: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut cb = output_cb::<T>(config.channels as usize, channel, state);
+    let mut cb = output_cb::<T>(config.channels as usize, mask, state);
     dev.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], _| cb(data),
@@ -467,20 +471,19 @@ fn open_output(
     graph: Option<&PwGraph>,
     name: &str,
     rate: u32,
-    channel: usize,
+    mask: u64,
     state: OutputState,
     errored: Arc<AtomicBool>,
 ) -> Result<Opened> {
-    let min_ch = (channel + 1).min(u16::MAX as usize) as u16;
+    let min_ch = (64 - mask.leading_zeros()).max(1) as u16;
     if let Some(node) = pipewire::node_of(name) {
         let Some(g) = graph else {
             return Err(AudioError::DeviceNotFound(name.to_string()));
         };
         let n = pw_node(g, name, node)?;
         let rate = pw_rate(g, n, rate)?;
-        let make: MakeCb<'_> = Box::new(move |ch| {
-            PwCb::Output(Box::new(output_cb::<f32>(ch as usize, channel, state)))
-        });
+        let make: MakeCb<'_> =
+            Box::new(move |ch| PwCb::Output(Box::new(output_cb::<f32>(ch as usize, mask, state))));
         let (stream, ch) = pw_open(node, false, rate, n.channels.max(min_ch), make, errored)?;
         return Ok(Opened {
             stream,
@@ -493,11 +496,11 @@ fn open_output(
     let (sup, got) = pick_config(&dev, false, rate, min_ch)?;
     let cfg: cpal::StreamConfig = sup.clone().into();
     let stream = match sup.sample_format() {
-        cpal::SampleFormat::F32 => build_output::<f32>(&dev, &cfg, state, channel, errored),
-        cpal::SampleFormat::I16 => build_output::<i16>(&dev, &cfg, state, channel, errored),
-        cpal::SampleFormat::U16 => build_output::<u16>(&dev, &cfg, state, channel, errored),
-        cpal::SampleFormat::I32 => build_output::<i32>(&dev, &cfg, state, channel, errored),
-        cpal::SampleFormat::F64 => build_output::<f64>(&dev, &cfg, state, channel, errored),
+        cpal::SampleFormat::F32 => build_output::<f32>(&dev, &cfg, state, mask, errored),
+        cpal::SampleFormat::I16 => build_output::<i16>(&dev, &cfg, state, mask, errored),
+        cpal::SampleFormat::U16 => build_output::<u16>(&dev, &cfg, state, mask, errored),
+        cpal::SampleFormat::I32 => build_output::<i32>(&dev, &cfg, state, mask, errored),
+        cpal::SampleFormat::F64 => build_output::<f64>(&dev, &cfg, state, mask, errored),
         f => Err(AudioError::Backend(format!(
             "unsupported output sample format {f:?}"
         ))),
@@ -673,6 +676,12 @@ impl Backend for CpalBackend {
         input_name: &str,
         req: PlayRecordRequest,
     ) -> Result<Capture> {
+        let mask = req
+            .output_mask()
+            .ok_or_else(|| AudioError::ChannelOutOfRange {
+                channel: req.max_output_channel(),
+                channels: 64,
+            })?;
         let graph = self.graph_for(&[output_name, input_name])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let flags = Flags::new();
@@ -691,16 +700,16 @@ impl Backend for CpalBackend {
             graph.as_ref(),
             output_name,
             req.sample_rate,
-            req.output_channel,
+            mask,
             flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone()),
             flags.errored.clone(),
         )?;
         let (in_rate, out_rate) = (input.rate, output.rate);
         // Refuse to make any sound at all on a rate mismatch.
         check_rates(req.sample_rate, in_rate, out_rate, req.allow_rate_mismatch)?;
-        if req.output_channel >= output.channels as usize {
+        if req.max_output_channel() >= output.channels as usize {
             return Err(AudioError::ChannelOutOfRange {
-                channel: req.output_channel,
+                channel: req.max_output_channel(),
                 channels: output.channels as usize,
             });
         }
@@ -723,6 +732,7 @@ impl Backend for CpalBackend {
             + TIMEOUT_SLACK;
 
         let mut fed = 0usize;
+        let mut reported = 0usize;
         let mut playback_start: Option<usize> = None;
         let mut stopped = false;
         let watch = self.watch(&expect);
@@ -750,6 +760,15 @@ impl Backend for CpalBackend {
             }
             if playback_start.is_none() && samples.len() >= pre_roll_in {
                 playback_start = Some(samples.len());
+            }
+            if let (Some(start), Some(p)) = (playback_start, &req.progress)
+                && samples.len() >= reported + (in_rate as usize / 20).max(1)
+            {
+                // About 20 reports a second of audio, from this thread only.
+                let from = reported.max(start);
+                let peak = samples[from..].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                (p.0)(samples.len() - start, peak);
+                reported = samples.len();
             }
             if let Some(start) = playback_start {
                 while fed < req.stimulus.len() && out_prod.push(req.stimulus[fed] as f32).is_ok() {
@@ -801,7 +820,7 @@ impl Backend for CpalBackend {
             graph.as_ref(),
             output_name,
             req.sample_rate,
-            req.output_channel,
+            1u64.checked_shl(req.output_channel as u32).unwrap_or(0),
             flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone()),
             flags.errored.clone(),
         )?;

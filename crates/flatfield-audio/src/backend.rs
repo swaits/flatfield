@@ -28,6 +28,24 @@ pub struct PlayRecordRequest {
     pub allow_rate_mismatch: bool,
     /// Panic stop: silences playback within one callback period.
     pub stop: StopHandle,
+    /// Further output channels that play the same stimulus at the same time
+    /// (the all-channels-together sweep). Empty for a single channel.
+    pub also_output_channels: Vec<usize>,
+    /// Live capture progress, called from the controller thread (never the
+    /// audio callback) as captured samples arrive after playback started.
+    pub progress: Option<CaptureProgress>,
+}
+
+/// Live progress hook for [`PlayRecordRequest::progress`]: called with the
+/// number of samples captured since playback started and the peak |sample|
+/// of the samples that just arrived.
+#[derive(Clone)]
+pub struct CaptureProgress(pub std::sync::Arc<dyn Fn(usize, f64) + Send + Sync>);
+
+impl std::fmt::Debug for CaptureProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaptureProgress")
+    }
 }
 
 impl PlayRecordRequest {
@@ -42,7 +60,25 @@ impl PlayRecordRequest {
             ceiling_dbfs: DEFAULT_CEILING_DBFS,
             allow_rate_mismatch: false,
             stop: StopHandle::new(),
+            also_output_channels: Vec::new(),
+            progress: None,
         }
+    }
+
+    /// Bit mask of every output channel that plays the stimulus, or `None`
+    /// if any is channel 64 or above.
+    pub fn output_mask(&self) -> Option<u64> {
+        std::iter::once(self.output_channel)
+            .chain(self.also_output_channels.iter().copied())
+            .try_fold(0u64, |m, c| (c < 64).then(|| m | (1u64 << c)))
+    }
+
+    /// Highest output channel that plays the stimulus.
+    pub fn max_output_channel(&self) -> usize {
+        self.also_output_channels
+            .iter()
+            .copied()
+            .fold(self.output_channel, usize::max)
     }
 }
 

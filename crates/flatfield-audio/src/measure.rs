@@ -11,6 +11,7 @@
 //!    reference, drift ppm, SNR estimate, capture peak dBFS, and the raw
 //!    capture for later session autosave.
 
+use crate::backend::CaptureProgress;
 use crate::safety::DEFAULT_CEILING_DBFS;
 use crate::{
     AudioError, Backend, Capture, PlayRecordRequest, StopHandle, dbfs_to_linear, linear_to_dbfs,
@@ -234,6 +235,17 @@ impl From<TimingError> for MeasureError {
 
 /// Run a full single-channel measurement using `backend`.
 pub fn measure(backend: &dyn Backend, req: MeasureRequest) -> Result<MeasureResult, MeasureError> {
+    measure_take(backend, req, &[], None)
+}
+
+/// As [`measure`], with the same stimulus (timing references included) also played on
+/// `also_output_channels` at once, and live capture progress reported to `progress`.
+pub fn measure_take(
+    backend: &dyn Backend,
+    req: MeasureRequest,
+    also_output_channels: &[usize],
+    progress: Option<CaptureProgress>,
+) -> Result<MeasureResult, MeasureError> {
     if req.ref_channel != req.output_channel {
         return Err(MeasureError::UnsupportedRefChannel {
             ref_channel: req.ref_channel,
@@ -265,6 +277,8 @@ pub fn measure(backend: &dyn Backend, req: MeasureRequest) -> Result<MeasureResu
     play_req.ceiling_dbfs = req.ceiling_dbfs;
     play_req.allow_rate_mismatch = req.allow_rate_mismatch;
     play_req.stop = req.stop.clone();
+    play_req.also_output_channels = also_output_channels.to_vec();
+    play_req.progress = progress;
 
     let cap = backend.play_record(&req.output_device, &req.input_device, play_req)?;
     if cap.stopped {

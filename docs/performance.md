@@ -21,7 +21,7 @@ target (`crates/flatfield-dsp/benches/dsp.rs`, `harness = false`).
 ## Running
 
 ```sh
-just bench                     # all 7 groups, 15 benchmarks
+just bench                     # all 8 groups, 16 benchmarks
 ```
 
 which runs `prlimit --core=1:1 -- nice -n 19 cargo bench -p flatfield-dsp`.
@@ -67,6 +67,7 @@ latency, **100 ppm** mic drift and 60 dB SNR, and a 480-point log grid
 | `fdw_response` | FDW on a ~1 s IR, nearfield and rooms params |
 | `power_smoothing` | variable and 1/3-octave smoothing of a measured power spectrum |
 | `biquad` | 10-section cascade response on the grid (the future optimizer's inner loop); cascade processing of 1 s of audio |
+| `repeat_combine` | `repeats::combine` on 3 takes (65,536-sample linear IRs): noise scores, onsets, alignment, per-bin median, smoothed deviations |
 
 ## Baseline
 
@@ -95,9 +96,12 @@ running when the task time limit was reached and are marked **not run
 | `power_smoothing::bench_smoothing_third_octave::grid480` | not run (timeout) | — |
 | `biquad::bench_cascade_response::grid480_10filters` * | 864,569 | 1,120,326 |
 | `biquad::bench_cascade_process::one_second` * | 7,920,259 | 9,120,839 |
+| `repeat_combine::bench_combine_repeats::three_takes` † | 71,215,304 | 105,481,126 |
 
 \* Measured in a separate filtered run (`dsp::biquad::*`) of the same binary;
 Callgrind counts are deterministic, so the full suite reproduces them exactly.
+
+† Measured 2026-12-01 in a filtered run (`dsp::repeat_combine::*`), valgrind 3.25.1: combining one channel's three sweeps costs about 71 M instructions, under a tenth of one deconvolution, so it adds nothing noticeable per spot.
 
 Reading the table: drift resampling is by far the most expensive single step
 (~5 G instructions for one ~7 s capture, and it runs again inside

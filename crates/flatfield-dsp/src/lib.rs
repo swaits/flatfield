@@ -8,6 +8,7 @@ pub mod fdw;
 pub mod fft;
 pub mod level;
 pub mod onset;
+pub mod repeats;
 pub mod resample;
 pub mod response;
 pub mod sim;

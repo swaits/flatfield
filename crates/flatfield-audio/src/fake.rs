@@ -117,9 +117,9 @@ impl Backend for FakeBackend {
         let in_rate = self.input_rate.unwrap_or(req.sample_rate);
         let out_rate = self.output_rate.unwrap_or(req.sample_rate);
         check_rates(req.sample_rate, in_rate, out_rate, req.allow_rate_mismatch)?;
-        if req.output_channel >= 2 {
+        if req.max_output_channel() >= 2 {
             return Err(crate::AudioError::ChannelOutOfRange {
-                channel: req.output_channel,
+                channel: req.max_output_channel(),
                 channels: 2,
             });
         }
@@ -163,6 +163,19 @@ impl Backend for FakeBackend {
         for (i, s) in samples.iter_mut().enumerate() {
             if !self.ambient.is_empty() {
                 *s += self.ambient[i % self.ambient.len()];
+            }
+        }
+        // Live progress as a real run would report it: every 1/20 s of audio
+        // after playback starts (the mic hears every channel in one capture).
+        if let Some(p) = &req.progress {
+            let step = (req.sample_rate as usize / 20).max(1);
+            let after = &samples[req.pre_roll_samples.min(total)..];
+            let mut at = 0;
+            while at < after.len() {
+                let end = (at + step).min(after.len());
+                let peak = after[at..end].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                (p.0)(end, peak);
+                at = end;
             }
         }
         Ok(Capture {

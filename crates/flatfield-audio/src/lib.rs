@@ -23,9 +23,11 @@ pub mod measure;
 pub mod pipewire;
 pub mod safety;
 pub mod signal;
+pub mod spot;
 
 pub use backend::{
-    Backend, Capture, Exclusive, LoopStreamRequest, PlayRecordRequest, RecordRequest,
+    Backend, Capture, CaptureProgress, Exclusive, LoopStreamRequest, PlayRecordRequest,
+    RecordRequest,
 };
 pub use cpal_backend::CpalBackend;
 pub use device::{DeviceInfo, StreamConfigDesc, enumerate_devices, is_measurement_mic};
@@ -36,7 +38,7 @@ pub use level::{
 };
 pub use measure::{
     DEFAULT_LEVEL_DBFS, DEFAULT_PLAN_TAIL_S, MeasureError, MeasureRequest, MeasureResult,
-    SweepPreset, measure, snr_estimate_db,
+    SweepPreset, measure, measure_take, snr_estimate_db,
 };
 pub use safety::{DEFAULT_CEILING_DBFS, SafetyProcessor, StopHandle};
 pub use signal::{

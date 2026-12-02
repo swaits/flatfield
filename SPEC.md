@@ -123,7 +123,7 @@ Sessions save to disk (raw captures included), so users can re-analyze and re-ex
 - **Exponential (log) sine sweep** (Farina). Default 48 kHz, 2^18–2^20 samples (≈5–22 s), with fade-in/out.
 - Sweep band per scenario: laptop/nearfield 50 Hz–20 kHz (protect tiny drivers), room 15 Hz–20 kHz, sub 10–300 Hz.
 - Deconvolution via precomputed inverse filter (time-reversed, amplitude-compensated sweep), FFT convolution. Yields the linear IR plus separated harmonic IRs → THD vs frequency for free.
-- **N repeats per position, default 2**, averaged in the complex domain after alignment. If two repeats disagree (noise burst, bumped mic), a third is taken automatically and the outlier dropped. Auto-repeat more if SNR is marginal).
+- **3 sweeps per channel per position** (adjustable), aligned to a common onset to a fraction of a sample, then combined by the **median at each frequency** (magnitude median, phase from the sweep holding it; 2 sweeps: coherent mean). Each sweep gets a noise score from the parts of its impulse response that should be silent; a sweep spoiled by a noise (door, dog, cough) is left out and re-taken automatically, up to 3 extra sweeps per channel, so the median is never taken over two or more spoiled sweeps. Each sweep's verdict (kept, or left out and why) is shown.
 
 ### 5.2 Timing and clock domains
 The mic (USB) and the playback DAC run on **different clocks**. No shared loopback exists. Consequences and mitigations:
@@ -382,7 +382,7 @@ We should be able to show where every algorithm and line of code came from. Rule
 | 9 | License | **MIT.** |
 | 10 | Name | **Flatfield** (2026-12-01). Binary `flatfield`, crates `flatfield-*`, session files `.flatfield`, repos `swaits/flatfield`. |
 | 11 | Setting the level | **Guided manual volume** (2026-12-01): the person turns their own volume control while the app guides by live per-band readings; the app never changes system volume. Level is judged per frequency band (loudest band capped, quietest in-range band must clear the noise). |
-| 12 | Positions, repeats, optimizer goal | **Perfection over the listening region** (2026-12-01): laptop/desktop measure a grid around each ear; rooms several positions; home theater every seat; car each chosen seat. 2 sweeps per position by default. The optimizer minimizes error across all positions jointly (no pre-averaging), multi-start; each output type is re-optimized under its own exact constraints starting from the ideal, never just sampled from it. |
+| 12 | Positions, repeats, optimizer goal | **Perfection over the listening region** (2026-12-01): laptop/desktop measure a grid around each ear; rooms several positions; home theater every seat; car each chosen seat. 3 sweeps per channel per position by default, combined by the per-frequency median (amended 2026-12-01). The optimizer minimizes error across all positions jointly (no pre-averaging), multi-start; each output type is re-optimized under its own exact constraints starting from the ideal, never just sampled from it. |
 | 13 | Sweep sequence | **Automatic per position** (2026-12-01): each channel in turn, then all channels together; start-delay countdown (default 10 s for rooms/HT/car, 0 s nearfield). |
 | 14 | Empirical refinement | **Yes** (2026-12-01): play sweeps pre-filtered through the exact exported correction, measure, re-optimize; stop at <0.1 dB gain or 3 passes. No installation needed. |
 

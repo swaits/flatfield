@@ -14,7 +14,7 @@ use flatfield_dsp::fdw::{self, FdwParams};
 use flatfield_dsp::sim::{SimRig, SimSystem};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
-use flatfield_dsp::{Complex64, resample, response, smoothing, sweep};
+use flatfield_dsp::{Complex64, repeats, resample, response, smoothing, sweep};
 use gungraun::prelude::*;
 use gungraun::{Callgrind, EventKind, LibraryBenchmarkConfig};
 
@@ -40,6 +40,10 @@ struct Capture {
 }
 
 fn capture() -> Capture {
+    capture_seeded(1)
+}
+
+fn capture_seeded(seed: u64) -> Capture {
     let sweep = laptop_sweep();
     let r = RefParams::default_at(FS);
     let reference = r.signal();
@@ -50,7 +54,7 @@ fn capture() -> Capture {
         os_latency_s: 23.4e-3,
         drift_ppm: 100.0,
         snr_db: Some(60.0),
-        seed: 1,
+        seed,
     };
     let samples = rig.run(&playback, FS as usize);
     Capture {
@@ -327,6 +331,29 @@ fn bench_cascade_process(input: (Cascade, Vec<f64>)) -> Vec<f64> {
     black_box(x)
 }
 
+// --- 8. Repeated sweeps at one spot ----------------------------------------------
+
+/// Three takes of the laptop rig (linear IRs, the standard 12000/65536 window), each
+/// with its own noise seed: the combiner's real input for one channel at one spot.
+fn three_takes() -> Vec<Ir> {
+    (1..=3)
+        .map(|seed| {
+            let cap = capture_seeded(seed);
+            let full = deconv::deconvolve(&cap.samples, &cap.sweep);
+            deconv::linear_ir(&full, 12_000, 1 << 16)
+        })
+        .collect()
+}
+
+#[library_benchmark]
+#[bench::three_takes(three_takes())]
+fn bench_combine_repeats(takes: Vec<Ir>) -> repeats::Combined {
+    black_box(repeats::combine(
+        black_box(&takes),
+        black_box(&repeats::CombineConfig::default()),
+    ))
+}
+
 // --- Groups ------------------------------------------------------------------------
 
 library_benchmark_group!(
@@ -351,6 +378,7 @@ library_benchmark_group!(
     name = power_smoothing,
     benchmarks = [bench_smoothing_variable, bench_smoothing_third_octave]
 );
+library_benchmark_group!(name = repeat_combine, benchmarks = [bench_combine_repeats]);
 library_benchmark_group!(
     name = biquad,
     benchmarks = [bench_cascade_response, bench_cascade_process]
@@ -368,6 +396,7 @@ main!(
         harmonics_thd,
         fdw_response,
         power_smoothing,
-        biquad
+        biquad,
+        repeat_combine
     ]
 );
