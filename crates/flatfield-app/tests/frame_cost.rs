@@ -118,7 +118,71 @@ const SCREENS: &[(&str, Screen)] = &[
     ("level", Screen::Level),
     ("measure", Screen::Measure),
     ("review", Screen::Review),
+    ("export", Screen::Export),
 ];
+
+/// Review stays responsive while solving: worst frame stays < 8 ms with a solve running.
+#[test]
+fn review_stays_responsive_while_solving() {
+    let (mut harness, _) = harness();
+    harness.state_mut().set_screen(Screen::Measure);
+    harness.step();
+    for _ in 0..2 {
+        let label = format!("Measure spot {}", harness.state().current_spot() + 1);
+        click_button(&mut harness, &label);
+        harness.step();
+        while harness.state().is_measuring() {
+            harness.step();
+        }
+        harness.step();
+        click_button(&mut harness, "Next spot");
+        harness.step();
+    }
+    assert_eq!(harness.state().measured_spots(), 2);
+
+    // Let initial solve complete so Review has existing curves to display while updating.
+    harness.state_mut().set_screen(Screen::Review);
+    for _ in 0..5000 {
+        harness.step();
+        if !harness.state().is_solving() && harness.state().solved_review().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(harness.state().solved_review().is_some());
+
+    // Add a 250 ms worker delay and change a knob to trigger a background solve.
+    harness.state_mut().review_state_mut().set_solve_delay_ms(250);
+    let mut dec = harness.state().decisions().clone();
+    dec.max_boost_db = 3.0;
+    harness.state_mut().set_decisions(dec);
+    harness.step();
+    assert!(harness.state().is_solving(), "solve must be running");
+    assert!(
+        harness.query_by_label("Updating…").is_some(),
+        "Updating… note must be visible while solving"
+    );
+
+    let mut worst_ms = 0.0f64;
+    let mut frames_while_solving = 0usize;
+    while harness.state().is_solving() {
+        let t0 = Instant::now();
+        harness.step();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        worst_ms = worst_ms.max(ms);
+        frames_while_solving += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    println!(
+        "SOLVING_FRAME_COST frames={frames_while_solving} worst={worst_ms:.3} ms"
+    );
+    assert!(frames_while_solving >= 5, "measured frames while solve was in flight");
+    let budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
+    assert!(
+        worst_ms < budget,
+        "worst frame while solving {worst_ms:.3} ms >= {budget} ms"
+    );
+}
 
 /// A rail click, Next and Back each show the new screen after exactly one
 /// frame (the frame that handles the click).
@@ -154,6 +218,18 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
         &mut h,
         "Review",
         false,
+        "Nothing measured yet. Measure a spot first.",
+    );
+    one(
+        &mut h,
+        "Export",
+        false,
+        "Measure at least one spot and review your correction before exporting.",
+    );
+    one(
+        &mut h,
+        "Back",
+        true,
         "Nothing measured yet. Measure a spot first.",
     );
     one(&mut h, "Back", true, "Spot 1 of 8 — Mic at your left ear");

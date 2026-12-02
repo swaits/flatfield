@@ -1,15 +1,19 @@
 //! Flatfield GUI library: theme, icons, response plotting, and `FlatfieldApp`.
 
 pub mod app;
+pub mod export_step;
 pub mod icons;
 pub mod plot;
+pub mod review;
 pub mod spot_diagram;
 mod spots;
 pub mod theme;
 
 pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, NOT_BUILT, Scenario, Screen, level_request};
+pub use export_step::{ExportState, SavedProfileResult, SavedProfileSuccess};
 pub use flatfield_cal::CalStore;
-pub use spots::{Dot, SpotMeasurement, SpotStatus};
+pub use review::{ChannelModeChoice, Decisions, ReviewState, SolvedReview, TargetPreset};
+pub use spots::{Dot, SpotMeasurement, SpotStatus, max_difference_db};
 pub use theme::ThemeMode;
 
 use flatfield_audio::{Backend, FakeBackend};

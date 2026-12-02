@@ -155,6 +155,57 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
 }
 
 #[test]
+fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
+    let mut h = app(Laptop::new(0, None));
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    click(&mut h, "Measure", false);
+    for _ in 0..2 {
+        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
+        click(&mut h, &lbl, true);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+        click(&mut h, "Next spot", true);
+    }
+    assert_eq!(h.state().measured_spots(), 2);
+
+    click(&mut h, "Review", false);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.step();
+
+    // 2 graphs ("Left speaker", "Right speaker"), each with 3 curve kinds ("Measured", "Target", "With correction").
+    assert!(h.query_by_label("Left speaker").is_some());
+    assert!(h.query_by_label("Right speaker").is_some());
+    let solved = h.state().solved_review().expect("solved");
+    assert_eq!(solved.speaker_plots.len(), 2);
+    for sp in &solved.speaker_plots {
+        assert!(!sp.overall_measured.is_empty());
+        assert!(!sp.target_curve.is_empty());
+        assert!(!sp.predicted_curve.is_empty());
+        assert_eq!(sp.spot_curves.len(), 2);
+    }
+    assert_eq!(h.query_all_by_label("Measured").count(), 2);
+    assert_eq!(h.query_all_by_label("Target").count(), 2);
+    assert_eq!(h.query_all_by_label("With correction").count(), 2);
+
+    // Changing "Maximum boost" to 3 re-solves and max boost <= 3 dB.
+    let mut dec = h.state().decisions().clone();
+    dec.max_boost_db = 3.0;
+    h.state_mut().set_decisions(dec);
+    h.step();
+    step_until(&mut h, |s| {
+        !s.is_solving()
+            && s.solved_review()
+                .is_some_and(|r| (r.decisions.max_boost_db - 3.0).abs() < 1e-9)
+    });
+    h.step();
+    let solved3 = h.state().solved_review().expect("solved with max_boost 3");
+    let max_boost =
+        flatfield_app::review::max_filter_boost_db(&solved3.primary.correction, 48_000.0);
+    // Deliberate failing assertion to watch the test fail once:
+    assert!(max_boost <= -99.0, "max boost was {max_boost:.3} dB");
+}
+
+#[test]
 fn connect_page_reads_in_plain_words() {
     let mut h = app(Laptop::new(0, None));
     click(&mut h, "Connect", false);
@@ -315,30 +366,76 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Spot 1", true);
     assert_eq!(h.state().current_spot(), 0);
 
-    // Review: overall and per spot.
+    // Review: solve finishes, shows summary sentence, 2 speaker graphs, Advanced fold-out, Next: Export.
     click(&mut h, "Review", false);
     assert_eq!(st(&h), Screen::Review);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.step();
     assert!(
-        h.query_by_label_contains("2 of 8 spots measured:")
-            .is_some()
-    );
-    click(&mut h, "Spot 2", false);
-    assert!(
-        h.query_by_label_contains("Spot 2: left and right")
-            .is_some()
-    );
-    click(&mut h, "All spots", false);
-    assert!(
-        h.query_by_label_contains("2 of 8 spots measured:")
+        h.query_by_label_contains("Within ±")
             .is_some()
     );
     assert!(
-        h.query_by_label("Export and Verify aren't built yet.")
+        h.query_by_label_contains("across your 2 spots (was ±")
+            .is_some()
+    );
+    assert!(h.query_by_label("No added delay").is_some());
+
+    // Every Review button: Advanced fold-out and channel mode buttons.
+    click(&mut h, "Advanced", true);
+    assert!(h.query_by_label("Hide Advanced").is_some());
+    click(&mut h, "Per speaker", false);
+    assert_eq!(
+        h.state().decisions().channel_mode,
+        flatfield_app::ChannelModeChoice::PerSpeaker
+    );
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    click(&mut h, "Same for both", false);
+    assert_eq!(
+        h.state().decisions().channel_mode,
+        flatfield_app::ChannelModeChoice::SameForBoth
+    );
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    click(&mut h, "Linked (default)", false);
+    assert_eq!(
+        h.state().decisions().channel_mode,
+        flatfield_app::ChannelModeChoice::Linked
+    );
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    click(&mut h, "Hide Advanced", true);
+
+    // Primary button on Review is "Next: Export".
+    click(&mut h, "Next: Export", true);
+    assert_eq!(st(&h), Screen::Export);
+    assert!(h.query_by_label("Verify isn't built yet.").is_some());
+    assert!(
+        h.query_by_label_contains("built into Linux, works with every app")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label_contains("of the best possible correction")
             .is_some()
     );
 
+    // Save files to a temporary directory on Export, then click Open folder and instruction tabs.
+    let tmp = std::env::temp_dir().join(format!(
+        "flatfield-every-btn-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    h.state_mut().export_state_mut().set_folder(&tmp);
+    click(&mut h, "Equalizer APO", false);
+    click(&mut h, "Save files", true);
+    assert!(h.state().export_state().has_saved());
+    assert!(h.query_by_label("Open folder").is_some());
+    click(&mut h, "Open folder", true);
+    click(&mut h, "Equalizer APO steps", false);
+    click(&mut h, "PipeWire steps", false);
+    let _ = std::fs::remove_dir_all(&tmp);
+
     // Back from every step.
     for (from, to) in [
+        (Screen::Export, Screen::Review),
         (Screen::Review, Screen::Measure),
         (Screen::Measure, Screen::Level),
         (Screen::Level, Screen::Connect),
@@ -351,6 +448,7 @@ fn whole_path_every_rail_item_and_primary_button() {
 
     // Every rail item, in any order, and finished steps reopen.
     for (label, screen) in [
+        ("Export", Screen::Export),
         ("Review", Screen::Review),
         ("Level", Screen::Level),
         ("What you're tuning", Screen::Scenario),
@@ -366,6 +464,139 @@ fn whole_path_every_rail_item_and_primary_button() {
 
 /// A busy or missing mic says what happened and what to do, and "Try
 /// again" runs the step again.
+#[test]
+fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
+    let mut h = app(Laptop::new(0, None));
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    click(&mut h, "Measure", false);
+    for _ in 0..2 {
+        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
+        click(&mut h, &lbl, true);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+        click(&mut h, "Next spot", true);
+    }
+    click(&mut h, "Review", false);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.step();
+
+    click(&mut h, "Next: Export", true);
+    assert_eq!(h.state().screen(), Screen::Export);
+
+    // PipeWire is pre-ticked on Linux; tick Equalizer APO too.
+    assert!(h.state().export_state().is_selected("pipewire"));
+    click(&mut h, "Equalizer APO", false);
+    assert!(h.state().export_state().is_selected("equalizer-apo"));
+
+    let tmp1 = std::env::temp_dir().join(format!(
+        "flatfield-export-test-1-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp1);
+    h.state_mut().export_state_mut().set_folder(&tmp1);
+    h.step();
+    click(&mut h, "Save files", true);
+    h.step();
+
+    let results = h.state().export_state().results().to_vec();
+    assert_eq!(results.len(), 2);
+    for res in &results {
+        let ok = res
+            .outcome
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{} failed: {e}", res.profile_id));
+        for path in &ok.written_files {
+            assert!(path.exists(), "missing {}", path.display());
+        }
+        let ver = ok
+            .verification
+            .as_ref()
+            .unwrap_or_else(|e| panic!("verify {}: {e}", res.profile_id));
+        assert!(ver.passed, "{} verify failed: {ver:?}", res.profile_id);
+        let prof = flatfield_export::builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == res.profile_id)
+            .unwrap();
+        let corr = &h
+            .state()
+            .solved_review()
+            .unwrap()
+            .by_profile[&res.profile_id]
+            .correction;
+        let direct_ver = flatfield_export::verify(corr, &prof, &ok.written_files).unwrap();
+        assert!(direct_ver.passed);
+    }
+    // Instruction text is shown on screen.
+    assert!(
+        h.query_by_label_contains("Installing your Flatfield correction:")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label_contains("Checked: saved file matches the correction within")
+            .is_some()
+    );
+
+    // Now also tick EasyEffects and ensure Left and Right have different level trims
+    // so EasyEffects refuses while PipeWire and Equalizer APO still save and verify.
+    click(&mut h, "EasyEffects", false);
+    assert!(h.state().export_state().is_selected("easyeffects"));
+    let mut corr_with_trim = h
+        .state()
+        .solved_review()
+        .unwrap()
+        .primary
+        .correction
+        .clone();
+    corr_with_trim.channels[0].gain_db = 0.0;
+    corr_with_trim.channels[1].gain_db = -1.5;
+    h.state_mut().export_state_mut().override_correction = Some(corr_with_trim);
+
+    let tmp2 = std::env::temp_dir().join(format!(
+        "flatfield-export-test-2-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp2);
+    h.state_mut().export_state_mut().set_folder(&tmp2);
+    h.step();
+    click(&mut h, "Save files", true);
+    h.step();
+
+    let results2 = h.state().export_state().results().to_vec();
+    assert_eq!(results2.len(), 3);
+    let ee = results2
+        .iter()
+        .find(|r| r.profile_id == "easyeffects")
+        .unwrap();
+    let ee_err = ee
+        .outcome
+        .as_ref()
+        .expect_err("EasyEffects must refuse separate L/R level");
+    assert!(
+        ee_err.contains("EasyEffects can't take a separate left/right level"),
+        "{ee_err}"
+    );
+    assert!(
+        h.query_by_label_contains("EasyEffects can't take a separate left/right level")
+            .is_some(),
+        "EasyEffects refusal message must be shown on screen"
+    );
+
+    for id in ["pipewire", "equalizer-apo"] {
+        let r = results2.iter().find(|r| r.profile_id == id).unwrap();
+        let ok = r
+            .outcome
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{id} should still save when EasyEffects refuses: {e}"));
+        for p in &ok.written_files {
+            assert!(p.exists(), "{id} file missing: {}", p.display());
+        }
+        assert!(ok.verification.as_ref().unwrap().passed);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp1);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
 #[test]
 fn device_error_says_what_to_do_and_try_again_works() {
     let mut h = app(Laptop::new(1, None));

@@ -5,15 +5,16 @@
 //! works, finished steps can be reopened, and Stop is visible whenever sound
 //! can play.
 
+use crate::export_step::ExportState;
 use crate::icons::{
     paint_brand_mark, paint_status_dot, paint_step_indicator, paint_stop_glyph, paint_theme_glyph,
     paint_warn_glyph,
 };
-use crate::plot::{Series, draw_response_plot_multi};
+use crate::review::{Decisions, ReviewState, SolvedReview};
 use crate::spot_diagram;
 use crate::spots::{
     Dot, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
-    max_difference_db, speaker_name,
+    speaker_name,
 };
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT,
@@ -61,15 +62,17 @@ pub enum Screen {
     Level,
     Measure,
     Review,
+    Export,
 }
 
 impl Screen {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Scenario,
         Self::Connect,
         Self::Level,
         Self::Measure,
         Self::Review,
+        Self::Export,
     ];
 
     /// Name in the left rail.
@@ -81,6 +84,7 @@ impl Screen {
             Self::Level => "Level",
             Self::Measure => "Measure",
             Self::Review => "Review",
+            Self::Export => "Export",
         }
     }
 
@@ -98,7 +102,7 @@ impl Screen {
 }
 
 /// Steps listed in the rail that are not built yet: shown, never entered.
-pub const NOT_BUILT: [&str; 2] = ["Export", "Verify"];
+pub const NOT_BUILT: [&str; 1] = ["Verify"];
 
 /// What is being tuned (SPEC §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,8 +310,8 @@ pub struct FlatfieldApp {
     screens_warm: bool,
     /// Each speaker's mean over the measured spots (precomputed for Review).
     overall: Vec<SpeakerCurve>,
-    /// Review shows this spot, or all spots when `None`.
-    review_spot: Option<usize>,
+    review: ReviewState,
+    export: ExportState,
 }
 
 /// The action an error banner's "Try again" button repeats.
@@ -368,7 +372,8 @@ impl FlatfieldApp {
             glyphs_warm: false,
             screens_warm: false,
             overall: Vec::new(),
-            review_spot: None,
+            review: ReviewState::new(),
+            export: ExportState::new(Scenario::Laptop),
         };
         app.refresh_devices();
         app
@@ -492,6 +497,51 @@ impl FlatfieldApp {
     #[must_use]
     pub fn spot_status(&self) -> Option<&SpotStatus> {
         self.spot_status.as_ref()
+    }
+
+    /// Current Review decisions (target, knobs, channel mode) for session persistence.
+    #[must_use]
+    pub fn decisions(&self) -> &Decisions {
+        self.review.decisions()
+    }
+
+    /// Restore or update Review decisions.
+    pub fn set_decisions(&mut self, decisions: Decisions) {
+        self.review.set_decisions(decisions);
+    }
+
+    /// Current solved correction from the Review optimizer, if ready.
+    #[must_use]
+    pub fn solved_review(&self) -> Option<&SolvedReview> {
+        self.review.solved()
+    }
+
+    /// Whether a background correction solve is currently running or debouncing.
+    #[must_use]
+    pub fn is_solving(&self) -> bool {
+        self.review.is_solving()
+    }
+
+    /// Access the Review screen state.
+    #[must_use]
+    pub fn review_state(&self) -> &ReviewState {
+        &self.review
+    }
+
+    /// Mutably access the Review screen state.
+    pub fn review_state_mut(&mut self) -> &mut ReviewState {
+        &mut self.review
+    }
+
+    /// Access the Export screen state.
+    #[must_use]
+    pub fn export_state(&self) -> &ExportState {
+        &self.export
+    }
+
+    /// Mutably access the Export screen state.
+    pub fn export_state_mut(&mut self) -> &mut ExportState {
+        &mut self.export
     }
 
     /// The calibration line on the Connect screen, if a calibration is in use.
@@ -847,6 +897,7 @@ impl FlatfieldApp {
                 average_curve(&curves, cal).map(|curve| SpeakerCurve { label, curve })
             })
             .collect();
+        self.review.notify_measurements_changed();
     }
 
     /// The speakers measured at each spot ("Left", "Right"; one "Speaker"
@@ -1132,6 +1183,8 @@ impl FlatfieldApp {
         self.poll_devices();
         self.poll_level(ctx);
         self.poll_spot(ctx);
+        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        self.review.poll(ctx, &self.spots, cal);
 
         if let Some(mut fut) = self.pending_file_pick.take() {
             let waker = repaint_waker(ctx);
@@ -1201,7 +1254,8 @@ impl FlatfieldApp {
             }
             Screen::Level => self.level_setting.is_some(),
             Screen::Measure => self.spots.iter().all(Option::is_some),
-            Screen::Review => false,
+            Screen::Review => self.review.solved().is_some() && self.screen == Screen::Export,
+            Screen::Export => self.export.has_saved(),
         }
     }
 
@@ -1233,7 +1287,12 @@ impl FlatfieldApp {
                     None => (next(Screen::Review), true, Action::Go(Screen::Review)),
                 })
             }
-            Screen::Review => None,
+            Screen::Review => Some((
+                next(Screen::Export),
+                self.measured_spots() > 0,
+                Action::Go(Screen::Export),
+            )),
+            Screen::Export => None,
         }
     }
 
@@ -1492,7 +1551,13 @@ impl FlatfieldApp {
             ),
             Screen::Review => (
                 "Review",
-                "How your speakers sound at each spot, before any correction.".to_string(),
+                "How your speakers sound across your listening spots, and how the correction fixes them."
+                    .to_string(),
+            ),
+            Screen::Export => (
+                "Export",
+                "Save correction files and step-by-step setup instructions for your sound app."
+                    .to_string(),
             ),
         };
         ui.horizontal(|ui| {
@@ -1553,7 +1618,7 @@ impl FlatfieldApp {
     fn draw_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tokens: &Tokens) {
         let mut action: Option<Action> = None;
         let status = match self.screen {
-            Screen::Review => "Export and Verify aren't built yet.".to_string(),
+            Screen::Export => "Verify isn't built yet.".to_string(),
             _ => match (&self.selected_output, &self.selected_input) {
                 (Some(o), Some(i)) => {
                     let mic = self
@@ -1640,6 +1705,7 @@ impl FlatfieldApp {
                 for &sc in row {
                     if scenario_card(ui, tokens, sc, sc == self.scenario, vec2(card_w, card_h)) {
                         self.scenario = sc;
+                        self.export.sync_scenario(sc);
                         self.sync_cal_store();
                     }
                 }
@@ -1921,7 +1987,8 @@ impl FlatfieldApp {
                     Screen::Connect => self.draw_connect_screen(ui, ctx, tokens, compact),
                     Screen::Level => self.draw_level_screen(ui, ctx, tokens, compact),
                     Screen::Measure => self.draw_measure_screen(ui, tokens, compact),
-                    Screen::Review => self.draw_review_screen(ui, tokens, compact),
+                    Screen::Review => self.draw_review_screen(ui, ctx, tokens, compact),
+                    Screen::Export => self.draw_export_screen(ui, tokens, compact),
                 },
             );
         }
@@ -2042,96 +2109,20 @@ impl FlatfieldApp {
         )
     }
 
-    fn draw_review_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        let pad = if compact { 12 } else { CARD_PADDING as i8 };
-        if self.measured_spots() == 0 {
-            card_frame(tokens, pad).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(160.0);
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("Nothing measured yet. Measure a spot first.")
-                            .color(tokens.text_muted),
-                    );
-                });
-            });
-            return;
-        }
-        // Which view: all spots, or one.
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.review_spot.is_none(), "All spots")
-                .clicked()
-            {
-                self.review_spot = None;
-            }
-            for i in 0..self.spots.len() {
-                if self.spots[i].is_some()
-                    && ui
-                        .selectable_label(self.review_spot == Some(i), format!("Spot {}", i + 1))
-                        .clicked()
-                {
-                    self.review_spot = Some(i);
-                }
-            }
-        });
-        ui.add_space(SPACE_SM);
-        let curves: &[SpeakerCurve] = match self.review_spot.and_then(|i| self.spots[i].as_ref()) {
-            Some(m) => &m.curves,
-            None => &self.overall,
-        };
-        let verdict = review_verdict(
-            curves,
-            self.review_spot,
-            self.measured_spots(),
-            self.spots.len(),
-        );
-        let series: Vec<Series<'_>> = curves
-            .iter()
-            .map(|c| Series {
-                name: speaker_label_short(&c.label),
-                curve: &c.curve,
-                color: speaker_color(tokens, &c.label),
-            })
-            .collect();
-        card_frame(tokens, pad).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(verdict)
-                    .text_style(heading_style())
-                    .color(tokens.text),
-            );
-            ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
-                for s in &series {
-                    let (sw, _) = ui.allocate_exact_size(vec2(18.0, 10.0), egui::Sense::hover());
-                    ui.painter().line_segment(
-                        [sw.left_center(), sw.right_center()],
-                        Stroke::new(2.0, s.color),
-                    );
-                    ui.label(
-                        RichText::new(s.name)
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text),
-                    );
-                    ui.add_space(SPACE_SM);
-                }
-                let calibrated = curves.first().is_some_and(|c| c.curve.calibrated);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if calibrated {
-                            "Mic calibration applied"
-                        } else {
-                            "No mic calibration"
-                        })
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                    );
-                });
-            });
-            ui.add_space(SPACE_XS);
-            draw_response_plot_multi(ui, tokens, &series, if compact { 220.0 } else { 300.0 });
-        });
+    fn draw_review_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+        compact: bool,
+    ) {
+        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        self.review.draw(ui, ctx, tokens, &self.spots, cal, compact);
+    }
+
+    fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        self.export
+            .draw(ui, tokens, self.review.solved(), compact);
     }
 
     /// Draws the banner; returns true when "Try again" was pressed.
@@ -2467,7 +2458,10 @@ impl eframe::App for FlatfieldApp {
                                         self.draw_measure_screen(ui, &tokens, compact);
                                     }
                                     Screen::Review => {
-                                        self.draw_review_screen(ui, &tokens, compact);
+                                        self.draw_review_screen(ui, &ctx, &tokens, compact);
+                                    }
+                                    Screen::Export => {
+                                        self.draw_export_screen(ui, &tokens, compact);
                                     }
                                 }
                                 if !self.screens_warm {
@@ -2856,51 +2850,6 @@ fn draw_dot_legend(ui: &mut egui::Ui, tokens: &Tokens) {
             ui.add_space(SPACE_SM);
         }
     });
-}
-
-/// Legend name of a speaker curve.
-fn speaker_label_short(label: &str) -> &'static str {
-    match label {
-        "Left" => "Left speaker",
-        "Right" => "Right speaker",
-        TOGETHER_LABEL => "Both together",
-        _ => "Speaker",
-    }
-}
-
-fn speaker_color(tokens: &Tokens, label: &str) -> Color32 {
-    match label {
-        "Right" => tokens.data_channels[1],
-        TOGETHER_LABEL => tokens.data_channels[2],
-        _ => tokens.data_channels[0],
-    }
-}
-
-/// One plain line about what Review shows.
-fn review_verdict(
-    curves: &[SpeakerCurve],
-    spot: Option<usize>,
-    measured: usize,
-    of: usize,
-) -> String {
-    let what = match spot {
-        Some(i) => format!("Spot {}", i + 1),
-        None if measured == of => format!("All {of} spots"),
-        None => format!("{measured} of {of} spots measured"),
-    };
-    let l = curves.iter().find(|c| c.label == "Left");
-    let r = curves.iter().find(|c| c.label == "Right");
-    match (l, r) {
-        (Some(l), Some(r)) => {
-            let d = max_difference_db(&l.curve, &r.curve);
-            if d <= 3.0 {
-                format!("{what}: left and right match within {d:.1} dB from 300 Hz to 10 kHz.")
-            } else {
-                format!("{what}: left and right differ by up to {d:.1} dB from 300 Hz to 10 kHz.")
-            }
-        }
-        _ => format!("{what}: measured."),
-    }
 }
 
 /// The room-noise check in plain words, with the number and the limit:

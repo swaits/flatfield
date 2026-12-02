@@ -632,6 +632,11 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
             "Nothing measured yet. Measure a spot first.",
         ),
         (
+            "Export",
+            Screen::Export,
+            "Measure at least one spot and review your correction before exporting.",
+        ),
+        (
             "What you're tuning",
             Screen::Scenario,
             "What are you tuning?",

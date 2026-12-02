@@ -1312,7 +1312,10 @@ dependencies = [
  "flatfield-audio",
  "flatfield-cal",
  "flatfield-dsp",
+ "flatfield-export",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

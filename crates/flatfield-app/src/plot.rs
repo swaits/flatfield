@@ -109,7 +109,7 @@ impl MeasuredCurve {
 }
 
 /// Fit the y-axis to the curve: 5 dB padding, rounded out to 5 dB, at least 30 dB span.
-fn auto_y_bounds(lo: f64, hi: f64) -> (f64, f64) {
+pub(crate) fn auto_y_bounds(lo: f64, hi: f64) -> (f64, f64) {
     if !lo.is_finite() || !hi.is_finite() {
         return (-30.0, 10.0);
     }
@@ -124,7 +124,7 @@ fn auto_y_bounds(lo: f64, hi: f64) -> (f64, f64) {
     (y_min, y_max)
 }
 
-fn format_freq_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
+pub(crate) fn format_freq_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
     let f = 10.0_f64.powf(mark.value);
     for &major in MAJOR_TICKS_HZ {
         if (f - major).abs() / major < 0.015 {
@@ -138,7 +138,7 @@ fn format_freq_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
     String::new()
 }
 
-fn log_x_spacer(_input: GridInput) -> Vec<GridMark> {
+pub(crate) fn log_x_spacer(_input: GridInput) -> Vec<GridMark> {
     let mut marks = Vec::with_capacity(MAJOR_TICKS_HZ.len() + MINOR_TICKS_HZ.len());
     for &f in MAJOR_TICKS_HZ {
         marks.push(GridMark {
@@ -155,7 +155,7 @@ fn log_x_spacer(_input: GridInput) -> Vec<GridMark> {
     marks
 }
 
-fn format_db_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
+pub(crate) fn format_db_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
     if mark.step_size >= 10.0 {
         format!("{:.0}", mark.value)
     } else {
@@ -167,7 +167,7 @@ fn format_db_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
 /// edge are not drawn (see [`db_y_spacer`]).
 const EDGE_LABEL_FRACTION: f64 = 0.06;
 
-fn db_y_spacer(input: GridInput) -> Vec<GridMark> {
+pub(crate) fn db_y_spacer(input: GridInput) -> Vec<GridMark> {
     let span = (input.bounds.1 - input.bounds.0).abs();
     let major = if span > 55.0 {
         20.0
