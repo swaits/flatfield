@@ -27,6 +27,33 @@ pub fn paint_brand_mark(ui: &mut egui::Ui, size: f32, stroke_color: Color32, acc
     p.line(pts.to_vec(), Stroke::new(1.6, accent));
 }
 
+/// Paint a simple monochrome house icon for the Home rail item.
+pub fn paint_home_indicator(ui: &mut egui::Ui, size: f32, active: bool, tokens: &Tokens) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let r = size * 0.36;
+    let color = if active {
+        tokens.accent
+    } else {
+        tokens.text_muted
+    };
+    let s = Stroke::new(1.5, color);
+    let roof = [
+        pos2(c.x - r, c.y - r * 0.1),
+        pos2(c.x, c.y - r * 0.95),
+        pos2(c.x + r, c.y - r * 0.1),
+    ];
+    p.line(roof.to_vec(), s);
+    let walls = [
+        pos2(c.x - r * 0.72, c.y - r * 0.18),
+        pos2(c.x - r * 0.72, c.y + r * 0.85),
+        pos2(c.x + r * 0.72, c.y + r * 0.85),
+        pos2(c.x + r * 0.72, c.y - r * 0.18),
+    ];
+    p.line(walls.to_vec(), s);
+}
+
 /// Paint a step indicator in the left rail (check circle, active ring, or muted ring).
 pub fn paint_step_indicator(
     ui: &mut egui::Ui,
