@@ -34,7 +34,10 @@ fn linear_speaker_through_the_real_path_matches_and_stays() {
         .map(|s| (*s).to_string())
         .collect();
     let spot = |filters: Option<Vec<flatfield_audio::SweepFilter>>| {
-        let mut req = SpotRequest::new(MeasureRequest::new("Fake Output", "Fake UMIK-1"), channels());
+        let mut req = SpotRequest::new(
+            MeasureRequest::new("Fake Output", "Fake UMIK-1"),
+            channels(),
+        );
         req.sweep_filters = filters;
         let (tx, _rx) = std::sync::mpsc::channel();
         let r = measure_spot(&be, &req, &tx).expect("spot");
@@ -49,7 +52,8 @@ fn linear_speaker_through_the_real_path_matches_and_stays() {
     let got: Vec<SpotMeasurement> = (0..2).map(|_| spot(Some(filters.clone()))).collect();
     let got_refs: Vec<&SpotMeasurement> = got.iter().collect();
     assert!(
-        got.iter().all(|m| m.curves.iter().all(|c| c.label != TOGETHER_LABEL)),
+        got.iter()
+            .all(|m| m.curves.iter().all(|c| c.label != TOGETHER_LABEL)),
         "linked-HF corrections differ per channel: no together sweep"
     );
     let corrected: Vec<Vec<Vec<f64>>> = channel_curves(&got_refs, &labels, None)
@@ -57,6 +61,10 @@ fn linear_speaker_through_the_real_path_matches_and_stays() {
         .map(|c| c.positions)
         .collect();
     let r = refine_pass(&input, &corr, &corrected, 1);
+    eprintln!(
+        "changed {}, max change {:.4} dB, measured ±{:.3} expected ±{:.3}",
+        r.changed, r.max_change_db, r.measured_error_db, r.expected_error_db
+    );
     for ch in &r.channels {
         eprintln!(
             "{} (mismatch {:.3} dB, worst {:.2} dB at {:.0} Hz) {}",
@@ -68,10 +76,6 @@ fn linear_speaker_through_the_real_path_matches_and_stays() {
         );
         assert!(ch.matched(), "{}: mismatch {} dB", ch.name, ch.mismatch_db);
     }
-    eprintln!(
-        "changed {}, max change {:.4} dB, measured ±{:.3} expected ±{:.3}",
-        r.changed, r.max_change_db, r.measured_error_db, r.expected_error_db
-    );
     assert!(r.max_change_db < 0.05, "changed by {} dB", r.max_change_db);
     assert!(!r.another_pass);
 }

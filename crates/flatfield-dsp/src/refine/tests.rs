@@ -132,7 +132,10 @@ fn linear_speaker_matches_and_correction_stays() {
             a.into_iter().zip(b).map(|(x, y)| (x - y).abs())
         })
         .fold(0.0, f64::max);
-    eprintln!("largest change {change:.4} dB, max_change_db {}", r.max_change_db);
+    eprintln!(
+        "largest change {change:.4} dB, max_change_db {}",
+        r.max_change_db
+    );
     assert!(change < 0.05, "changed by {change} dB");
     assert!(!r.another_pass);
 }
@@ -207,7 +210,10 @@ fn compressing_band_is_found_and_refined() {
     eprintln!("refined boost near 150 Hz: {:.2} dB", boost(&corr));
     let after = heard_error(&inp, &corr, &compress);
     eprintln!("heard: unrefined ±{before:.3} dB, refined ±{after:.3} dB in {passes} passes");
-    assert!(after < before - 0.1, "refined {after} vs unrefined {before}");
+    assert!(
+        after < before - 0.1,
+        "refined {after} vs unrefined {before}"
+    );
     assert!(passes <= MAX_PASSES);
 }
 

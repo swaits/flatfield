@@ -316,116 +316,116 @@ pub fn measure_spot(
                       also: &[usize],
                       filter: Option<SweepFilter>|
      -> Result<TargetResult, MeasureError> {
-            let mut takes: Vec<MeasureResult> = Vec::new();
-            let mut planned = repeats;
-            let mut retakes = 0;
-            let mut dropouts = 0;
-            let cfg = CombineConfig {
-                want: repeats,
-                ..CombineConfig::default()
-            };
-            loop {
-                while takes.len() < planned {
-                    let k = takes.len() + 1;
-                    let progress = {
-                        let clock = Arc::clone(&clock);
-                        let events = events.clone();
-                        let label = label.to_string();
-                        let (sweep_pos, sweep_end) = (plan.sweep_pos, plan.sweep_pos + sweep_len);
-                        let p = sweep_params;
-                        CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
-                            let phase = if pos >= sweep_pos && pos < sweep_end {
-                                let n = (pos - sweep_pos) as f64;
-                                Phase::Sweep {
-                                    freq_hz: p.freq_at(n),
-                                    progress: n / sweep_len as f64,
-                                    elapsed_s: n / fs,
-                                    remaining_s: (sweep_len as f64 - n) / fs,
-                                }
-                            } else {
-                                Phase::TimingChirp
-                            };
-                            let c = clock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let in_take = (pos as f64 / fs).min(c.take_s);
-                            let _ = events.send(SpotEvent {
-                                target: label.clone(),
-                                repeat: k,
-                                of: planned,
-                                phase,
-                                input_peak_dbfs: Some(linear_to_dbfs(peak)),
-                                overall: c.overall(in_take),
-                                total_remaining_s: c.remaining(in_take),
-                            });
-                        }))
-                    };
-                    send(label, k, planned, Phase::TimingChirp, None);
-                    let mut r = req.base.clone();
-                    r.output_channel = primary;
-                    r.ref_channel = primary;
-                    r.sweep_filter.clone_from(&filter);
-                    let res = match measure_take(backend, r, also, Some(progress)) {
-                        // A dropout spoils the sweep, never the spot: take
-                        // it again (capped, so a machine that is always too
-                        // busy ends with the error).
-                        Err(MeasureError::Audio(crate::AudioError::Backend(m)))
-                            if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
-                        {
-                            dropouts += 1;
-                            send(
-                                label,
-                                k,
-                                planned,
-                                Phase::Retake {
-                                    reason: DROPOUT_RETAKE.into(),
-                                },
-                                None,
-                            );
-                            continue;
-                        }
-                        r => r?,
-                    };
-                    clock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .done += 1;
-                    takes.push(res);
-                }
-                send(label, takes.len(), planned, Phase::Analyzing, None);
-                let irs: Vec<_> = takes.iter().map(|t| t.ir.clone()).collect();
-                let combined = repeats::combine(&irs, &cfg);
-                send(
-                    label,
-                    takes.len(),
-                    planned,
-                    Phase::Verdicts(combined.takes.clone()),
-                    None,
-                );
-                if !combined.need_retake || retakes >= req.max_retakes {
-                    return Ok(TargetResult {
-                        label: label.to_string(),
-                        combined,
-                        takes,
-                    });
-                }
-                retakes += 1;
-                planned += 1;
+        let mut takes: Vec<MeasureResult> = Vec::new();
+        let mut planned = repeats;
+        let mut retakes = 0;
+        let mut dropouts = 0;
+        let cfg = CombineConfig {
+            want: repeats,
+            ..CombineConfig::default()
+        };
+        loop {
+            while takes.len() < planned {
+                let k = takes.len() + 1;
+                let progress = {
+                    let clock = Arc::clone(&clock);
+                    let events = events.clone();
+                    let label = label.to_string();
+                    let (sweep_pos, sweep_end) = (plan.sweep_pos, plan.sweep_pos + sweep_len);
+                    let p = sweep_params;
+                    CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
+                        let phase = if pos >= sweep_pos && pos < sweep_end {
+                            let n = (pos - sweep_pos) as f64;
+                            Phase::Sweep {
+                                freq_hz: p.freq_at(n),
+                                progress: n / sweep_len as f64,
+                                elapsed_s: n / fs,
+                                remaining_s: (sweep_len as f64 - n) / fs,
+                            }
+                        } else {
+                            Phase::TimingChirp
+                        };
+                        let c = clock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let in_take = (pos as f64 / fs).min(c.take_s);
+                        let _ = events.send(SpotEvent {
+                            target: label.clone(),
+                            repeat: k,
+                            of: planned,
+                            phase,
+                            input_peak_dbfs: Some(linear_to_dbfs(peak)),
+                            overall: c.overall(in_take),
+                            total_remaining_s: c.remaining(in_take),
+                        });
+                    }))
+                };
+                send(label, k, planned, Phase::TimingChirp, None);
+                let mut r = req.base.clone();
+                r.output_channel = primary;
+                r.ref_channel = primary;
+                r.sweep_filter.clone_from(&filter);
+                let res = match measure_take(backend, r, also, Some(progress)) {
+                    // A dropout spoils the sweep, never the spot: take
+                    // it again (capped, so a machine that is always too
+                    // busy ends with the error).
+                    Err(MeasureError::Audio(crate::AudioError::Backend(m)))
+                        if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
+                    {
+                        dropouts += 1;
+                        send(
+                            label,
+                            k,
+                            planned,
+                            Phase::Retake {
+                                reason: DROPOUT_RETAKE.into(),
+                            },
+                            None,
+                        );
+                        continue;
+                    }
+                    r => r?,
+                };
                 clock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .planned += 1;
-                send(
-                    label,
-                    takes.len(),
-                    planned,
-                    Phase::Retake {
-                        reason: retake_reason(&combined.takes),
-                    },
-                    None,
-                );
+                    .done += 1;
+                takes.push(res);
             }
-        };
+            send(label, takes.len(), planned, Phase::Analyzing, None);
+            let irs: Vec<_> = takes.iter().map(|t| t.ir.clone()).collect();
+            let combined = repeats::combine(&irs, &cfg);
+            send(
+                label,
+                takes.len(),
+                planned,
+                Phase::Verdicts(combined.takes.clone()),
+                None,
+            );
+            if !combined.need_retake || retakes >= req.max_retakes {
+                return Ok(TargetResult {
+                    label: label.to_string(),
+                    combined,
+                    takes,
+                });
+            }
+            retakes += 1;
+            planned += 1;
+            clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .planned += 1;
+            send(
+                label,
+                takes.len(),
+                planned,
+                Phase::Retake {
+                    reason: retake_reason(&combined.takes),
+                },
+                None,
+            );
+        }
+    };
 
     let mut channels = Vec::with_capacity(req.channels.len());
     for (i, ch) in req.channels.iter().enumerate() {

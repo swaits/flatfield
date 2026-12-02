@@ -354,7 +354,12 @@ pub fn measure_take(
     if sweep_scale < 1.0 {
         // Deconvolved against the plain sweep: undo the clip-safety scale so the IR is
         // the speaker heard through exactly the correction.
-        for v in analysis.ir.samples.iter_mut().chain(&mut analysis.full.data) {
+        for v in analysis
+            .ir
+            .samples
+            .iter_mut()
+            .chain(&mut analysis.full.data)
+        {
             *v /= sweep_scale;
         }
     }
@@ -584,8 +589,8 @@ mod tests {
             },
         ];
         let be = spy();
-        let plain = measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-1"))
-            .expect("plain sweep");
+        let plain =
+            measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-1")).expect("plain sweep");
         let plain_peak = be.peaks.lock().unwrap()[0];
         for gain_db in [-6.5, 0.0] {
             let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");

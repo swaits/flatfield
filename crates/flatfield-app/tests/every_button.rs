@@ -546,12 +546,13 @@ fn refine_step_every_button() {
             .is_some()
     );
     assert!(
-        h.query_by_label_contains("measured ±")
+        h.query_by_label_contains("Right speaker: predicted ±")
             .is_some()
     );
     assert!(
-        h.query_by_label_contains("react differently when corrected around")
-            .is_some(),
+        h.query_all_by_label_contains("react differently when corrected around")
+            .count()
+            >= 1,
         "the altered speaker does not match the prediction"
     );
     assert_eq!(h.query_all_by_label("Measured with correction").count(), 2);

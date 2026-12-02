@@ -7,7 +7,9 @@ use crate::app::{card_frame, draw_spot_status};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, Series, draw_response_plot_multi};
 use crate::spot_diagram;
 use crate::spots::{LAPTOP_SPOTS, SpotMeasurement, SpotStatus};
-use crate::theme::{CARD_GUTTER, CARD_PADDING, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style};
+use crate::theme::{
+    CARD_GUTTER, CARD_PADDING, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
+};
 use egui::{RichText, Stroke, TextStyle, vec2};
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::spot::{SpotChannel, SpotEvent, SpotRequest, TOGETHER_LABEL, measure_spot};
@@ -143,12 +145,10 @@ pub fn channel_curves(
                         .collect()
                 })
                 .collect();
-            (positions.len() == spots.len() && !positions.is_empty()).then(|| {
-                ChannelMeasurements {
-                    name: label.clone(),
-                    weights: vec![1.0; positions.len()],
-                    positions,
-                }
+            (positions.len() == spots.len() && !positions.is_empty()).then(|| ChannelMeasurements {
+                name: label.clone(),
+                weights: vec![1.0; positions.len()],
+                positions,
             })
         })
         .collect()
@@ -396,7 +396,10 @@ impl RefineState {
             }
         }
         let silent_stop = run.stop.is_stopped()
-            && self.status.as_ref().is_some_and(|s| s.countdown_s.is_some());
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.countdown_s.is_some());
         let finished = if silent_stop {
             Some(Err(MeasureError::Stopped))
         } else {
@@ -529,7 +532,9 @@ impl RefineState {
             return Ok(());
         }
         let (Some(output), Some(input)) = (env.output, env.input) else {
-            return Err("No speakers or microphone selected. Pick them on the Connect page.".into());
+            return Err(
+                "No speakers or microphone selected. Pick them on the Connect page.".into(),
+            );
         };
         self.skipped = false;
         let stop = StopHandle::new();
@@ -560,8 +565,8 @@ impl RefineState {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             // Analysis applies the calibration to the raw curves itself.
-            let res = measure_spot(&*backend, &req, &tx)
-                .map(|r| SpotMeasurement::from_result(&r, None));
+            let res =
+                measure_spot(&*backend, &req, &tx).map(|r| SpotMeasurement::from_result(&r, None));
             if let Ok(mut g) = tx_out.lock() {
                 *g = Some(res);
             }
@@ -882,7 +887,12 @@ impl RefineState {
                     }
                 });
                 ui.push_id(&o.name, |ui| {
-                    draw_response_plot_multi(ui, tokens, &series, if compact { 200.0 } else { 260.0 });
+                    draw_response_plot_multi(
+                        ui,
+                        tokens,
+                        &series,
+                        if compact { 200.0 } else { 260.0 },
+                    );
                 });
             });
         }

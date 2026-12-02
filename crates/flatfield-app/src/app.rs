@@ -1297,7 +1297,11 @@ impl FlatfieldApp {
                 Some(match self.screen.next() {
                     Some(s) => (next(s), true, Action::Go(s)),
                     // Export is not built yet: shown, not enterable.
-                    None => ("Next: Export".to_string(), false, Action::Go(Screen::Refine)),
+                    None => (
+                        "Next: Export".to_string(),
+                        false,
+                        Action::Go(Screen::Refine),
+                    ),
                 })
             }
         }
