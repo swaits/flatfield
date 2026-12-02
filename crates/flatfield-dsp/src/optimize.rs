@@ -341,9 +341,10 @@ fn curves(n_regions: usize, fl: &[Filt], lin: &[Vec<f64>], n: usize) -> Vec<Vec<
         .collect()
 }
 
-/// Region `r`'s own (per-channel) filters alone, in dB.
-fn own_curve(r: usize, fl: &[Filt], lin: &[Vec<f64>], n: usize) -> Vec<f64> {
-    let mut c = vec![1.0; n];
+/// Region `r`'s own (per-channel) filters alone, in dB, at the points `tied` marks (0
+/// elsewhere: only those are ever read, and the logarithm is the costly part).
+fn own_curve(r: usize, fl: &[Filt], lin: &[Vec<f64>], tied: &[bool]) -> Vec<f64> {
+    let mut c = vec![1.0; tied.len()];
     for (f, rk) in fl.iter().zip(lin) {
         if f.owner == Owner::Channel(r) {
             for (ci, x) in c.iter_mut().zip(rk) {
@@ -351,7 +352,10 @@ fn own_curve(r: usize, fl: &[Filt], lin: &[Vec<f64>], n: usize) -> Vec<f64> {
             }
         }
     }
-    c.iter().map(|x| 10.0 * x.log10()).collect()
+    c.iter()
+        .zip(tied)
+        .map(|(x, &t)| if t { 10.0 * x.log10() } else { 0.0 })
+        .collect()
 }
 
 /// Region `ri`'s cost: its fit and limits, and its tie.
@@ -369,12 +373,8 @@ fn region_cost(ri: usize, r: &Region, fl: &[Filt], resp: &[Vec<f64>], pen: f64) 
     if r.tied.is_empty() {
         return fit;
     }
-    let own = own_curve(ri, fl, resp, n);
-    fit + pen
-        * (0..n)
-            .filter(|&i| r.tied[i])
-            .map(|i| own[i] * own[i])
-            .sum::<f64>()
+    let own = own_curve(ri, fl, resp, &r.tied);
+    fit + pen * own.iter().map(|x| x * x).sum::<f64>()
 }
 
 fn total_cost(regions: &[Region], fl: &[Filt], resp: &[Vec<f64>], pen: f64) -> f64 {
@@ -507,7 +507,7 @@ fn lm(regions: &[Region], g: &Grid, fl: &mut [Filt], free: &[bool], iters: usize
             accumulate(&cols, &hv, &gv);
             if !reg.tied.is_empty() {
                 // The tie: residual `own(f)` with weight `pen` where tied.
-                let own = own_curve(ri, fl, &resp, n);
+                let own = own_curve(ri, fl, &resp, &reg.tied);
                 let cols: Vec<usize> = (0..np)
                     .filter(|&c| fl[params[c].0].owner == Owner::Channel(ri))
                     .collect();
