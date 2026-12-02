@@ -186,7 +186,17 @@ impl Backend for FakeBackend {
                 let peak = after[at..end].iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 (p.0)(end, peak);
                 at = end;
-                if !self.progress_pace.is_zero() && !req.stop.is_stopped() {
+                if req.stop.is_stopped() {
+                    // Stopped mid-run: real hardware silences within a
+                    // callback period and the stream ends there. Mark the
+                    // capture stopped (the render-loop check above has already
+                    // passed) and stop reporting; grinding through the rest
+                    // of the buffer at CPU speed stretched stop latency to
+                    // seconds under SCHED_IDLE test runs.
+                    stopped = true;
+                    break;
+                }
+                if !self.progress_pace.is_zero() {
                     std::thread::sleep(self.progress_pace);
                 }
             }

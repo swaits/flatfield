@@ -1,8 +1,11 @@
 //! The whole measurement at one listening spot (SPEC §4 step 5, §5.1): an optional
 //! start-delay countdown, then each channel in turn with `repeats` sweeps (re-taking a
 //! sweep spoiled by noise, up to a cap), then one sweep with every channel playing at
-//! once. Live [`SpotEvent`]s go to a channel the caller drains (never blocks; the
-//! audio callbacks are not involved).
+//! once. All sweeps of one target play back to back in a single stream
+//! ([`crate::measure::play_takes`]), so the gap between sweeps is only the
+//! decay tail and timing chirps the analysis needs — not a stream reopened
+//! per sweep. Live [`SpotEvent`]s go to a channel the caller drains (never
+//! blocks; the audio callbacks are not involved).
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -13,7 +16,10 @@ use flatfield_dsp::sweep::SweepParams;
 use flatfield_dsp::timing::{RefParams, StimulusPlan};
 
 use crate::backend::CaptureProgress;
-use crate::measure::{MeasureError, MeasureRequest, MeasureResult, SweepFilter, measure_take};
+use crate::measure::{
+    MeasureError, MeasureRequest, MeasureResult, SweepFilter, analyze_batch, batch_tail_samples,
+    play_takes,
+};
 use crate::{Backend, PlayRecordRequest, linear_to_dbfs};
 
 /// Default sweeps per channel per spot (SPEC §5.1, decision 12).
@@ -255,8 +261,13 @@ pub fn measure_spot(
         req.base.tail_s,
     );
     let defaults = PlayRecordRequest::new(Vec::new(), req.base.sample_rate);
-    let take_s = (defaults.pre_roll_samples + plan.len + defaults.tail_samples) as f64 / fs;
     let repeats = req.repeats.max(1);
+    // One stream per target now carries all its sweeps back to back, so a
+    // sweep's clock share is its own audio span plus its slice of the stream's
+    // lead-in and capture tail.
+    let stream_len = plan.len + (repeats - 1) * plan.ref_spacing();
+    let take_s = (defaults.pre_roll_samples + stream_len + batch_tail_samples(&req.base)) as f64
+        / (repeats as f64 * fs);
     let targets = req.channels.len() + usize::from(req.has_together());
     let clock = Arc::new(std::sync::Mutex::new(Clock {
         take_s,
@@ -343,27 +354,41 @@ pub fn measure_spot(
         let mut planned = repeats;
         let mut retakes = 0;
         let mut dropouts = 0;
+        // Set by a dropout in a long stream: from then on one sweep per stream,
+        // so a machine that cannot hold a long stream still gets through.
+        let mut one_at_a_time = false;
         let cfg = CombineConfig {
             want: repeats,
             ..CombineConfig::default()
         };
         loop {
             while takes.len() < planned {
-                let k = takes.len() + 1;
+                let first_k = takes.len() + 1;
+                let n = if one_at_a_time {
+                    1
+                } else {
+                    planned - takes.len()
+                };
                 let progress = {
                     let clock = Arc::clone(&clock);
                     let events = events.clone();
                     let label = label.to_string();
-                    let (sweep_pos, sweep_end) = (plan.sweep_pos, plan.sweep_pos + sweep_len);
+                    // Sweep k of this batch starts at sweep_pos + k * spacing; its
+                    // chirp and gap begin at ref_pos + k * spacing.
+                    let (ref_pos, sweep_pos, spacing) =
+                        (plan.ref_pos, plan.sweep_pos, plan.ref_spacing());
                     let p = sweep_params;
                     CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
-                        let phase = if pos >= sweep_pos && pos < sweep_end {
-                            let n = (pos - sweep_pos) as f64;
+                        let rel = pos.saturating_sub(ref_pos);
+                        let k = (rel / spacing).min(n - 1);
+                        let start = sweep_pos + k * spacing;
+                        let phase = if pos >= start && pos < start + sweep_len {
+                            let m = pos - start;
                             Phase::Sweep {
-                                freq_hz: p.freq_at(n),
-                                progress: n / sweep_len as f64,
-                                elapsed_s: n / fs,
-                                remaining_s: (sweep_len as f64 - n) / fs,
+                                freq_hz: p.freq_at(m as f64),
+                                progress: m as f64 / sweep_len as f64,
+                                elapsed_s: m as f64 / fs,
+                                remaining_s: (sweep_len - m) as f64 / fs,
                             }
                         } else {
                             Phase::TimingChirp
@@ -371,10 +396,10 @@ pub fn measure_spot(
                         let c = clock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let in_take = (pos as f64 / fs).min(c.take_s);
+                        let in_take = (pos as f64 / fs).min(n as f64 * c.take_s);
                         let _ = events.send(SpotEvent {
                             target: label.clone(),
-                            repeat: k,
+                            repeat: first_k + k,
                             of: planned,
                             phase,
                             input_peak_dbfs: Some(linear_to_dbfs(peak)),
@@ -383,22 +408,26 @@ pub fn measure_spot(
                         });
                     }))
                 };
-                send(label, k, planned, Phase::TimingChirp, None);
+                send(label, first_k, planned, Phase::TimingChirp, None);
                 let mut r = req.base.clone();
                 r.output_channel = primary;
                 r.ref_channel = primary;
                 r.sweep_filter.clone_from(&filter);
-                let res = match measure_take(backend, r, also, Some(progress)) {
+                let batch = match play_takes(backend, r.clone(), also, n, Some(progress)) {
                     // A dropout spoils the sweep, never the spot: take
                     // it again (capped, so a machine that is always too
                     // busy ends with the error).
                     Err(MeasureError::Audio(crate::AudioError::Backend(m)))
-                        if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
+                        if is_dropout(&m) && (n > 1 || dropouts < MAX_DROPOUT_RETAKES) =>
                     {
-                        dropouts += 1;
+                        if n > 1 {
+                            one_at_a_time = true;
+                        } else {
+                            dropouts += 1;
+                        }
                         send(
                             label,
-                            k,
+                            first_k,
                             planned,
                             Phase::Retake {
                                 reason: DROPOUT_RETAKE.into(),
@@ -407,21 +436,26 @@ pub fn measure_spot(
                         );
                         continue;
                     }
-                    r => r?,
+                    res => res?,
                 };
+                // The sweeps are recorded; nothing plays while they are analysed.
                 clock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .done += 1;
-                if let Some(obs) = &req.observer {
-                    let mut played = Vec::with_capacity(1 + also.len());
-                    played.push(primary);
-                    played.extend_from_slice(also);
-                    (obs.on_take)(label, &played, k, &res);
+                    .done += n;
+                send(label, first_k + n - 1, planned, Phase::Analyzing, None);
+                for (i, res) in analyze_batch(&batch, &r).into_iter().enumerate() {
+                    // In order, so the sweeps before a failed one are saved.
+                    let res = res?;
+                    if let Some(obs) = &req.observer {
+                        let mut played = Vec::with_capacity(1 + also.len());
+                        played.push(primary);
+                        played.extend_from_slice(also);
+                        (obs.on_take)(label, &played, first_k + i, &res);
+                    }
+                    takes.push(res);
                 }
-                takes.push(res);
             }
-            send(label, takes.len(), planned, Phase::Analyzing, None);
             let irs: Vec<_> = takes.iter().map(|t| t.ir.clone()).collect();
             let combined = repeats::combine(&irs, &cfg);
             if let Some(obs) = &req.observer {
@@ -478,12 +512,11 @@ pub fn measure_spot(
     Ok(SpotResult { channels, together })
 }
 
-/// Sweeps per target that may be taken again after a dropout.
+/// Single sweeps per target that may be taken again after a dropout.
 pub const MAX_DROPOUT_RETAKES: usize = 5;
 
 /// Plain words shown when a dropout spoiled a sweep.
-pub const DROPOUT_RETAKE: &str =
-    "The sound dropped out for a moment (the computer was busy); measuring that sweep again.";
+pub const DROPOUT_RETAKE: &str = "The sound dropped out for a moment (the computer was busy); measuring again, one sweep at a time.";
 
 /// True if a backend error says the sound dropped out (the sweep is
 /// spoiled, not the measurement).
@@ -587,22 +620,28 @@ mod tests {
 
     /// A sweep with a dropout is taken again, with a plain reason, and the
     /// spot still ends with the planned number of good sweeps; a machine
-    /// that drops out every time ends with the error after the cap.
+    /// that drops out every time ends with the error after the cap. One
+    /// stream first carries all of a speaker's sweeps; a dropout there spoils
+    /// them and they are measured again one at a time.
     #[test]
-    fn a_dropout_spoils_only_that_sweep() {
+    fn a_dropout_in_a_batch_is_measured_again_one_sweep_at_a_time() {
         let mut req = request();
         req.together = false;
         req.channels.truncate(1);
         let be = Dropping {
             inner: sim_backend(&[]),
             calls: AtomicUsize::new(0),
-            drop_on: vec![2],
+            drop_on: vec![1],
         };
         let (tx, rx) = mpsc::channel();
         let res = measure_spot(&be, &req, &tx).expect("spot succeeds");
         drop(tx);
         assert_eq!(res.channels[0].takes.len(), 3, "three good sweeps");
-        assert_eq!(be.calls.load(Ordering::SeqCst), 4, "one taken again");
+        assert_eq!(
+            be.calls.load(Ordering::SeqCst),
+            4,
+            "the batch, then 3 singles"
+        );
         let reasons: Vec<String> = rx
             .iter()
             .filter_map(|e| match e.phase {
@@ -623,7 +662,8 @@ mod tests {
             matches!(&err, MeasureError::Audio(crate::AudioError::Backend(m)) if is_dropout(m)),
             "{err:?}"
         );
-        assert_eq!(always.calls.load(Ordering::SeqCst), MAX_DROPOUT_RETAKES + 1);
+        // The batch, then the first sweep alone until the cap.
+        assert_eq!(always.calls.load(Ordering::SeqCst), MAX_DROPOUT_RETAKES + 2);
     }
 
     fn request() -> SpotRequest {
@@ -720,8 +760,8 @@ mod tests {
 
     #[test]
     fn spoiled_sweep_is_retaken_automatically() {
-        // Take 2 of "Left" gets a bark.
-        let be = sim_backend(&[2]);
+        // The one batched play of "Left" carries a bark that lands in sweep 1.
+        let be = sim_backend(&[1]);
         let mut req = request();
         req.together = false;
         req.channels.truncate(1);
@@ -734,9 +774,11 @@ mod tests {
         }
         assert_eq!(left.takes.len(), 4, "one re-take");
         assert!(matches!(
-            left.combined.takes[1].verdict,
+            left.combined.takes[0].verdict,
             Verdict::Spoiled { .. }
         ));
+        // The bark hit one sweep of the batch; the other two were kept.
+        assert!(matches!(left.combined.takes[1].verdict, Verdict::Kept));
         assert!(!left.combined.need_retake);
         let retakes: Vec<String> = rx
             .iter()
@@ -747,7 +789,7 @@ mod tests {
             .collect();
         println!("{retakes:?}");
         assert_eq!(retakes.len(), 1);
-        assert!(retakes[0].contains("sweep 2"));
+        assert!(retakes[0].contains("sweep 1"));
     }
 
     #[test]
@@ -757,20 +799,43 @@ mod tests {
         req.start_delay_s = 5.0;
         let stop = req.base.stop.clone();
         let (tx, rx) = mpsc::channel::<SpotEvent>();
+        let seen: Arc<std::sync::Mutex<Vec<Phase>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
         let h = std::thread::spawn(move || {
-            // Stop after the first countdown event.
+            // Stop at the first countdown event, then keep collecting until
+            // the channel closes, so the test sees everything that ran.
+            let mut stopping = false;
             while let Ok(e) = rx.recv() {
-                if matches!(e.phase, Phase::StartDelay { .. }) {
+                let is_delay = matches!(e.phase, Phase::StartDelay { .. });
+                sink.lock().unwrap().push(e.phase);
+                if is_delay && !stopping {
+                    stopping = true;
                     stop.stop();
-                    break;
                 }
             }
         });
         let t = Instant::now();
         let err = measure_spot(&be, &req, &tx).unwrap_err();
+        drop(tx);
         h.join().unwrap();
         assert_eq!(err, MeasureError::Stopped);
-        assert!(t.elapsed() < Duration::from_secs(2));
+        // The stop must end the countdown, never wait it out. Wall time is
+        // information only: the sweep render before the countdown can stretch
+        // to seconds when tests run at SCHED_IDLE on a busy machine (measured
+        // 2 s), so promptness is asserted structurally — a handful of
+        // countdown ticks (a full 5 s countdown is ~250) and no sound started.
+        let seen = seen.lock().unwrap();
+        let ticks = seen
+            .iter()
+            .filter(|p| matches!(p, Phase::StartDelay { .. }))
+            .count();
+        assert!(ticks > 0 && ticks < 50, "{ticks} countdown ticks");
+        assert!(
+            seen.iter()
+                .all(|p| !matches!(p, Phase::Sweep { .. } | Phase::TimingChirp)),
+            "no sweep started after the stop"
+        );
+        println!("stop honoured after {:?}", t.elapsed());
     }
 
     #[test]

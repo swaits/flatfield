@@ -47,8 +47,21 @@ impl SweepPreset {
 }
 
 /// Default decay tail inside the [`StimulusPlan`] between sweep end and the
-/// end timing reference (seconds). Must cover the linear IR window (`ir_len - ir_pre`).
-pub const DEFAULT_PLAN_TAIL_S: f64 = 1.5;
+/// end timing reference (seconds). Must cover the linear IR window
+/// (`ir_len - ir_pre` samples: 1.115 s at 48 kHz, 1.214 s at 44.1 kHz) and the
+/// 10 ms before the end reference where the analysis gate closes. Anything
+/// longer is silence the person sits through after every sweep.
+pub const DEFAULT_PLAN_TAIL_S: f64 = 1.25;
+
+/// Capture past the end of a batch's stimulus: the largest sound-card latency
+/// the analysis searches, plus this margin (seconds).
+const BATCH_TAIL_MARGIN_S: f64 = 0.1;
+
+/// Samples captured after a batch's stimulus ends (see [`play_takes`]).
+#[must_use]
+pub fn batch_tail_samples(req: &MeasureRequest) -> usize {
+    ((req.timing.max_latency_s + BATCH_TAIL_MARGIN_S) * f64::from(req.sample_rate)).round() as usize
+}
 
 /// Default playback level (dBFS) for measurements.
 pub const DEFAULT_LEVEL_DBFS: f64 = -30.0;
@@ -344,13 +357,37 @@ pub fn measure_take(
     }
 
     let meters = measure_meters(&cap.samples);
-    let mut analysis = timing::analyze(
+    let analysis = timing::analyze(
         cap.trimmed_to_playback(),
         &plan,
         &sweep,
         &reference,
         &req.timing,
     )?;
+    Ok(finish_take(
+        analysis,
+        meters,
+        sweep_scale,
+        effective_level_dbfs,
+        level_clamped,
+        cap,
+    ))
+}
+
+/// Turn one take's deconvolution into a [`MeasureResult`]: undo the Refine
+/// clip-safety scale, onset arrival, and the SNR estimate. `capture` and
+/// `meters` are the caller's (single take or one slice of a batch); its
+/// negotiated rates and samples are the take's own.
+fn finish_take(
+    mut analysis: timing::ChannelMeasurement,
+    meters: crate::signal::Meters,
+    sweep_scale: f64,
+    effective_level_dbfs: f64,
+    level_clamped: bool,
+    capture: Capture,
+) -> MeasureResult {
+    let (input_sample_rate, output_sample_rate) =
+        (capture.input_sample_rate, capture.output_sample_rate);
     if sweep_scale < 1.0 {
         // Deconvolved against the plain sweep: undo the clip-safety scale so the IR is
         // the speaker heard through exactly the correction.
@@ -370,8 +407,7 @@ pub fn measure_take(
         DEFAULT_THRESHOLD_DB,
     );
     let snr_db = snr_estimate_db(&analysis.ir.samples);
-
-    Ok(MeasureResult {
+    MeasureResult {
         ir: analysis.ir,
         full: analysis.full,
         arrival_s: arrival,
@@ -381,12 +417,211 @@ pub fn measure_take(
         snr_db,
         peak_dbfs: meters.peak_dbfs,
         clipping: meters.clipping,
-        input_sample_rate: cap.input_sample_rate,
-        output_sample_rate: cap.output_sample_rate,
+        input_sample_rate,
+        output_sample_rate,
         effective_level_dbfs,
         level_clamped,
-        capture: cap,
+        capture,
+    }
+}
+
+/// `plan` shifted `by` samples into a longer stream (each sweep of a batch has
+/// the single-take shape, at its own offset).
+fn shift_plan(p: &StimulusPlan, by: usize) -> StimulusPlan {
+    StimulusPlan {
+        n_channels: p.n_channels,
+        ref_channel: p.ref_channel,
+        channel: p.channel,
+        ref_pos: p.ref_pos + by,
+        sweep_pos: p.sweep_pos + by,
+        end_ref_pos: p.end_ref_pos + by,
+        len: p.len + by,
+        ref_len: p.ref_len,
+        sweep_len: p.sweep_len,
+    }
+}
+
+/// One batched play-and-record of `n` sweeps of the same target, ready to be
+/// analysed per sweep by [`analyze_batch`]. The stimulus is the single-take
+/// shape chained end to end:
+///
+/// ```text
+/// [lead][REF][gap][sweep][decay][REF][gap][sweep][decay]…[REF][post]
+/// ```
+///
+/// so the reference after sweep `k` is the reference before sweep `k+1`: every
+/// sweep keeps its own reference pair (drift estimation needs exactly the
+/// same spacing as a single take), and one stream open — with its device
+/// setup, route check and dropout watch — covers them all. Between sweeps the
+/// room hears only what the analysis needs: the decay tail the IR window
+/// uses, then the shared chirp and the gap that lets its ringing die out
+/// before the next sweep.
+#[derive(Clone, Debug)]
+pub struct BatchCapture {
+    /// The whole run's capture: pre-roll, every sweep, tail.
+    pub cap: Capture,
+    /// Each sweep's slice has this plan's shape, starting at
+    /// `cap.playback_start + k * per.ref_spacing()` for sweep `k`.
+    pub per: StimulusPlan,
+    /// Capture tail the request asked for beyond the last sweep (samples).
+    pub tail_samples: usize,
+    pub sweep: Sweep,
+    pub reference: Vec<f64>,
+    /// Clip-safety scale per sweep (Refine; 1.0 for plain sweeps).
+    pub sweep_scales: Vec<f64>,
+}
+
+/// Play `n` sweeps of one target in a single play-and-record (see
+/// [`BatchCapture`]). Same request rules and safety processing as
+/// [`measure_take`].
+pub fn play_takes(
+    backend: &dyn Backend,
+    req: MeasureRequest,
+    also_output_channels: &[usize],
+    n: usize,
+    progress: Option<CaptureProgress>,
+) -> Result<BatchCapture, MeasureError> {
+    if n == 0 {
+        return Err(MeasureError::Audio(AudioError::Backend(
+            "no sweeps requested".into(),
+        )));
+    }
+    if req.ref_channel != req.output_channel {
+        return Err(MeasureError::UnsupportedRefChannel {
+            ref_channel: req.ref_channel,
+            output_channel: req.output_channel,
+        });
+    }
+
+    // SPEC §11: enforce the hard output ceiling on both sweep and timing refs.
+    let effective_level_dbfs = req.level_dbfs.min(req.ceiling_dbfs);
+    let amp = dbfs_to_linear(effective_level_dbfs);
+    let fs = f64::from(req.sample_rate);
+
+    let sweep = Sweep::new(req.preset.params(fs, amp));
+    let mut ref_params = RefParams::default_at(fs);
+    ref_params.amplitude = amp;
+    let reference = ref_params.signal();
+
+    let per = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, req.tail_s);
+    let spacing = per.ref_spacing();
+    let total = per.len + (n - 1) * spacing;
+    let mut stimulus = vec![0.0f64; total];
+    for k in 0..=n {
+        let at = per.ref_pos + k * spacing;
+        for (i, &v) in reference.iter().enumerate() {
+            stimulus[at + i] += v;
+        }
+    }
+    let mut sweep_scales = Vec::with_capacity(n);
+    for k in 0..n {
+        let at = per.sweep_pos + k * spacing;
+        for (i, &v) in sweep.signal.iter().enumerate() {
+            stimulus[at + i] += v;
+        }
+        // Refine: each sweep through the correction, never louder than the
+        // plain sweep (same rule as a single take; the shared chirps and the
+        // next sweep are outside the filtered segment).
+        sweep_scales.push(match &req.sweep_filter {
+            Some(f) => filter_sweep(&mut stimulus, &shift_plan(&per, k * spacing), f, fs, amp),
+            None => 1.0,
+        });
+    }
+
+    let mut play_req = PlayRecordRequest::new(stimulus, req.sample_rate);
+    play_req.output_channel = req.output_channel;
+    play_req.input_channel = req.input_channel;
+    play_req.ceiling_dbfs = req.ceiling_dbfs;
+    play_req.allow_rate_mismatch = req.allow_rate_mismatch;
+    play_req.stop = req.stop.clone();
+    play_req.also_output_channels = also_output_channels.to_vec();
+    play_req.progress = progress;
+    play_req.tail_samples = batch_tail_samples(&req);
+    let tail_samples = play_req.tail_samples;
+
+    let cap = backend.play_record(&req.output_device, &req.input_device, play_req)?;
+    if cap.stopped {
+        return Err(MeasureError::Stopped);
+    }
+    Ok(BatchCapture {
+        tail_samples,
+        cap,
+        per,
+        sweep,
+        reference,
+        sweep_scales,
     })
+}
+
+/// Analyse every sweep of a [`BatchCapture`], one result each, in playback
+/// order. The sweeps are analysed side by side (nothing is playing by then, so
+/// this only shortens the silence before the next speaker). A sweep that cannot
+/// be analysed is an error in its own place and leaves the others intact.
+pub fn analyze_batch(
+    b: &BatchCapture,
+    req: &MeasureRequest,
+) -> Vec<Result<MeasureResult, MeasureError>> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..b.sweep_scales.len())
+            .map(|k| s.spawn(move || analyze_sweep(b, req, k)))
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
+}
+
+/// Sweep `k` of a batch. Its slice starts where its own stimulus nominally
+/// began, so it has the shape of a single take's capture: the same reference
+/// search windows, the same drift estimate over the same reference spacing, the
+/// same gate before deconvolution. The slice runs one capture tail past its own
+/// stimulus, which for earlier sweeps reaches into the next sweep's opening;
+/// the gate zeroes that before deconvolution.
+///
+/// The stored capture is that slice with the pre-roll's length of audio in
+/// front, so that reopening a session analyses exactly the same samples. Meters
+/// stop at the next sweep's nominal start, so a take's levels are its own.
+fn analyze_sweep(
+    b: &BatchCapture,
+    req: &MeasureRequest,
+    k: usize,
+) -> Result<MeasureResult, MeasureError> {
+    let effective_level_dbfs = req.level_dbfs.min(req.ceiling_dbfs);
+    let level_clamped = effective_level_dbfs < req.level_dbfs;
+    let samples = &b.cap.samples;
+    let spacing = b.per.ref_spacing();
+    let origin = (b.cap.playback_start + k * spacing).min(samples.len());
+    let end = (origin + b.per.len + b.tail_samples).min(samples.len());
+    let pre = b.cap.playback_start.min(origin);
+    let own_start = if k == 0 { 0 } else { origin };
+    let own_end = if k + 1 < b.sweep_scales.len() {
+        (origin + b.per.sweep_pos + spacing).min(end)
+    } else {
+        end
+    };
+    let meters = measure_meters(&samples[own_start..own_end]);
+    let analysis = timing::analyze(
+        &samples[origin..end],
+        &b.per,
+        &b.sweep,
+        &b.reference,
+        &req.timing,
+    )?;
+    let capture = Capture {
+        samples: samples[origin - pre..end].to_vec(),
+        input_sample_rate: b.cap.input_sample_rate,
+        output_sample_rate: b.cap.output_sample_rate,
+        playback_start: pre,
+        stopped: false,
+    };
+    Ok(finish_take(
+        analysis,
+        meters,
+        b.sweep_scales[k],
+        effective_level_dbfs,
+        level_clamped,
+        capture,
+    ))
 }
 
 /// In-band SNR estimate: IR peak vs the quietest of 8 IR segments (excluding
