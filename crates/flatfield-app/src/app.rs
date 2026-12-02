@@ -1185,6 +1185,7 @@ impl FlatfieldApp {
         self.poll_spot(ctx);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
         self.review.poll(ctx, &self.spots, cal);
+        self.export.poll_save(ctx);
 
         if let Some(mut fut) = self.pending_file_pick.take() {
             let waker = repaint_waker(ctx);
@@ -2121,7 +2122,9 @@ impl FlatfieldApp {
     }
 
     fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        self.export.draw(ui, tokens, self.review.solved(), compact);
+        let busy = self.review.is_solving();
+        self.export
+            .draw(ui, tokens, self.review.solved(), busy, compact);
     }
 
     /// Draws the banner; returns true when "Try again" was pressed.

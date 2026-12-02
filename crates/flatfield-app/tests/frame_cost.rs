@@ -163,8 +163,10 @@ fn review_stays_responsive_while_solving() {
     harness.step();
     assert!(harness.state().is_solving(), "solve must be running");
     assert!(
-        harness.query_by_label("Updating…").is_some(),
-        "Updating… note must be visible while solving"
+        harness
+            .query_by_label("Working out your correction…")
+            .is_some(),
+        "the working state must be visible while solving"
     );
 
     // The solve runs on a background thread and takes every core it can get, so on a
@@ -181,16 +183,25 @@ fn review_stays_responsive_while_solving() {
         wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+    harness.step();
+    assert!(
+        harness
+            .query_by_label("Working out your correction…")
+            .is_none(),
+        "the working state must go away once solved"
+    );
     cpu_ms.sort_by(f64::total_cmp);
     wall_ms.sort_by(f64::total_cmp);
     let frames = cpu_ms.len();
     let worst_cpu = *cpu_ms.last().unwrap_or(&0.0);
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     println!(
-        "SOLVING_FRAME_COST frames={frames} cpu: median={:.3} ms worst={worst_cpu:.3} ms | wall: median={:.3} ms p95={:.3} ms worst={:.3} ms",
+        "SOLVING_FRAME_COST frames={frames} cpu: median={:.3} ms worst={worst_cpu:.3} ms | wall: median={:.3} ms p95={:.3} ms worst={:.3} ms | load={}",
         cpu_ms[frames / 2],
         wall_ms[frames / 2],
         wall_ms[(frames * 95 / 100).min(frames - 1)],
         wall_ms.last().unwrap_or(&0.0),
+        load.trim(),
     );
     // A solve running on the UI thread would show up as one frame lasting seconds
     // and almost no frames pumped.

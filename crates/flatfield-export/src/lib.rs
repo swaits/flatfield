@@ -147,21 +147,31 @@ pub fn export(
     profile: &Profile,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    format::validate_correction(correction, profile)?;
-
-    let mut written = match profile.format {
-        FormatId::Pipewire => pipewire::write(correction, profile, out_dir)?,
-        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir)?,
-        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir)?,
-        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir)?,
-        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir)?,
-        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir)?,
-    };
+    let mut written = export_without_instructions(correction, profile, out_dir)?;
 
     let md = instructions(correction, profile, &written);
     let md_path = out_dir.join(format!("{}-instructions.md", profile.id));
     written.push(format::write_text(&md_path, &md)?);
     Ok(written)
+}
+
+/// Like [`export`], but writes only the config file(s), no instruction sheet: for
+/// callers that put the steps somewhere else (see [`instructions`]).
+pub fn export_without_instructions(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, ExportError> {
+    format::validate_correction(correction, profile)?;
+
+    match profile.format {
+        FormatId::Pipewire => pipewire::write(correction, profile, out_dir),
+        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir),
+        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir),
+        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir),
+        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir),
+        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir),
+    }
 }
 
 /// Check that the written file matches the predicted correction: parse the exported

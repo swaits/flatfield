@@ -8,11 +8,10 @@
 //! list per speaker.
 //!
 //! The optimizer runs on a background thread so the UI never blocks (`frame_cost.rs`).
-//! While a solve is in flight, the previous curves remain visible with an
-//! "Updating…" note. Knob drags are debounced and trigger a solve only after
+//! While a solve is in flight, the previous curves remain visible and the top card
+//! shows a spinner with "Working out your correction…". Knob drags are debounced and trigger a solve only after
 //! settling.
 
-use crate::icons::paint_status_dot;
 use crate::plot::{
     NEARFIELD_F1_HZ, auto_y_bounds, db_y_spacer, format_db_tick, format_freq_tick, log_x_spacer,
 };
@@ -37,6 +36,31 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// What every screen says while the correction is being worked out.
+pub(crate) const WORKING_TITLE: &str = "Working out your correction…";
+/// Height of the row holding a working state, the same when nothing is running.
+pub(crate) const WORK_ROW_H: f32 = 36.0;
+
+/// Spinner, what is happening, and one plain line about it.
+pub(crate) fn working_label(ui: &mut egui::Ui, tokens: &Tokens, title: &str, detail: &str) {
+    ui.add(egui::Spinner::new().size(22.0).color(tokens.accent_text));
+    ui.add_space(SPACE_XS);
+    ui.label(
+        RichText::new(title)
+            .text_style(heading_style())
+            .color(tokens.accent_text),
+    );
+    ui.add_space(SPACE_SM);
+    ui.add(
+        egui::Label::new(
+            RichText::new(detail)
+                .text_style(TextStyle::Small)
+                .color(tokens.text),
+        )
+        .truncate(),
+    );
+}
 
 /// Debounce window after a slider drag before launching a background solve.
 pub const DEBOUNCE_MS: u64 = 120;
@@ -393,42 +417,48 @@ impl ReviewState {
         // `FlatfieldApp::poll_background`, before drawing; not again here.
         let solving = self.is_solving();
 
-        // Top summary banner + Updating indicator + Advanced toggle button.
-        card_frame(tokens, pad).show(ui, |ui| {
+        // Top summary card + Advanced toggle button. While a solve runs the card turns
+        // into the working state; its top row keeps the same height either way.
+        let mut summary = card_frame(tokens, pad);
+        if solving {
+            summary = summary
+                .fill(tokens.accent_tint)
+                .stroke(Stroke::new(1.0, tokens.accent));
+        }
+        summary.show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let headline = match &self.solved {
-                    Some(s) => s.summary_sentence.clone(),
-                    None => format!(
-                        "Calculating correction across your {}…",
-                        spot_noun(measured_count)
-                    ),
+            let row = vec2(ui.available_width(), WORK_ROW_H);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                let adv_label = if self.advanced_open {
+                    "Hide Advanced"
+                } else {
+                    "Advanced"
                 };
-                ui.label(
-                    RichText::new(headline)
-                        .text_style(heading_style())
-                        .color(tokens.text),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let adv_label = if self.advanced_open {
-                        "Hide Advanced"
-                    } else {
-                        "Advanced"
-                    };
-                    let adv_btn = egui::Button::new(adv_label).min_size(vec2(96.0, MIN_HIT_TARGET));
-                    if ui.add(adv_btn).clicked() {
-                        self.advanced_open = !self.advanced_open;
-                    }
-
+                let adv_btn = egui::Button::new(adv_label).min_size(vec2(96.0, MIN_HIT_TARGET));
+                if ui.add(adv_btn).clicked() {
+                    self.advanced_open = !self.advanced_open;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if solving {
-                        ui.add_space(SPACE_SM);
-                        ui.label(
-                            RichText::new("Updating…")
-                                .text_style(TextStyle::Small)
-                                .color(tokens.accent_text),
+                        let detail = if self.solved.is_some() {
+                            "The graphs show the last result until it's ready."
+                        } else {
+                            "This can take a few seconds."
+                        };
+                        working_label(ui, tokens, WORKING_TITLE, detail);
+                    } else {
+                        let headline = match &self.solved {
+                            Some(s) => s.summary_sentence.clone(),
+                            None => format!("Your {}", spot_noun(measured_count)),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(headline)
+                                    .text_style(heading_style())
+                                    .color(tokens.text),
+                            )
+                            .truncate(),
                         );
-                        paint_status_dot(ui, 7.0, tokens.accent);
                     }
                 });
             });
@@ -470,7 +500,10 @@ impl ReviewState {
                             ui.set_width(ui.available_width());
                             ui.set_min_height(260.0);
                             ui.centered_and_justified(|ui| {
-                                ui.label(RichText::new("Updating…").color(tokens.text_muted));
+                                ui.label(
+                                    RichText::new("The graphs appear here when it's ready.")
+                                        .color(tokens.text_muted),
+                                );
                             });
                         });
                     }

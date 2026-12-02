@@ -168,6 +168,67 @@ fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
     h.step();
 }
 
+fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
+    step_until(h, |s| !s.export_state().is_saving());
+    h.step();
+}
+
+/// Two measured spots, reviewed, on the Export screen with every app's numbers ready.
+fn app_on_export() -> Harness<'static, FlatfieldApp> {
+    let mut h = app(Laptop::new(0, None));
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    click(&mut h, "Measure", false);
+    for _ in 0..2 {
+        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
+        click(&mut h, &lbl, true);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+        click(&mut h, "Next spot", true);
+    }
+    click(&mut h, "Review", false);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.step();
+    click(&mut h, "Next: Export", true);
+    assert_eq!(h.state().screen(), Screen::Export);
+    assert!(
+        h.query_by_label(WORKING).is_some(),
+        "no working state while fitting each app's limits"
+    );
+    wait_export_ready(&mut h);
+    assert!(h.query_by_label(WORKING).is_none());
+    h
+}
+
+const WORKING: &str = "Working out your correction…";
+
+/// A fresh temp folder for one test, with the Export screen pointed at `<it>/<name>`.
+fn save_into(h: &mut Harness<'_, FlatfieldApp>, tag: &str, name: &str) -> std::path::PathBuf {
+    let tmp = std::env::temp_dir().join(format!("flatfield-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    h.state_mut().export_state_mut().set_parent_folder(&tmp);
+    h.state_mut().export_state_mut().set_name(name);
+    h.step();
+    tmp
+}
+
+/// Every file under `dir`, relative, sorted.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p.strip_prefix(dir).unwrap().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
@@ -309,7 +370,7 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
         "bass and tilt must move the target, moved {moved} dB"
     );
 
-    // A drag: moving the knob only marks "Updating…"; the solve starts on release.
+    // A drag: moving the knob only marks "Working out your correction…"; the solve starts on release.
     h.state_mut().review_state_mut().set_debounce_ms(600_000);
     let g1 = h.state().solved_review().unwrap().generation;
     let rect = h
@@ -337,7 +398,7 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
         h.state().is_solving(),
         "an unsettled knob shows as updating"
     );
-    assert!(h.query_by_label("Updating…").is_some());
+    assert!(h.query_by_label("Working out your correction…").is_some());
     assert_eq!(
         h.state().solved_review().unwrap().generation,
         g1,
@@ -590,6 +651,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     h.state_mut().export_state_mut().set_name("Every button");
     h.step();
     click(&mut h, "Save all formats", true);
+    wait_saved(&mut h);
     assert!(h.state().export_state().has_saved());
     assert!(h.query_by_label_contains("Saved to ").is_some());
     assert!(h.query_by_label("Open folder").is_some());
@@ -606,6 +668,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Save all formats", true);
     click_scrolled(&mut h, "Save over them", true);
     assert!(!h.state().export_state().is_asking_to_overwrite());
+    wait_saved(&mut h);
     assert!(h.state().export_state().has_saved());
     // "Change folder…" opens the folder field.
     click_scrolled(&mut h, "Change folder…", false);
@@ -643,22 +706,7 @@ fn whole_path_every_rail_item_and_primary_button() {
 
 #[test]
 fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_others() {
-    let mut h = app(Laptop::new(0, None));
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Measure", false);
-    for _ in 0..2 {
-        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
-        click(&mut h, &lbl, true);
-        step_until(&mut h, |s| !s.is_measuring());
-        h.step();
-        click(&mut h, "Next spot", true);
-    }
-    click(&mut h, "Review", false);
-    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    h.step();
-    click(&mut h, "Next: Export", true);
-    assert_eq!(h.state().screen(), Screen::Export);
-    wait_export_ready(&mut h);
+    let mut h = app_on_export();
 
     // The default name is "<date> Laptop" and the folder sits under ~/Documents/Flatfield.
     let default_name = h.state().export_state().name().to_string();
@@ -670,12 +718,44 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
             .ends_with(format!("Documents/Flatfield/{default_name}"))
     );
 
-    let tmp = std::env::temp_dir().join(format!("flatfield-export-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    h.state_mut().export_state_mut().set_parent_folder(&tmp);
-    h.state_mut().export_state_mut().set_name("All formats");
-    h.step();
+    let tmp = save_into(&mut h, "export-test", "All formats");
+    // Writing and checking run in the background while the screen says "Saving…".
+    h.state_mut().export_state_mut().set_save_delay_ms(200);
     click(&mut h, "Save all formats", true);
+    assert!(
+        h.state().export_state().is_saving(),
+        "saved on the UI thread"
+    );
+    h.step();
+    assert!(h.query_by_label("Saving…").is_some());
+    assert!(!h.state().export_state().has_saved());
+    wait_saved(&mut h);
+    assert!(h.query_by_label("Saving…").is_none());
+    // The same save without the test delay, timed from the click to the result.
+    h.state_mut().export_state_mut().set_save_delay_ms(0);
+    let clicked = std::time::Instant::now();
+    click(&mut h, "Save all formats", true);
+    click_scrolled(&mut h, "Save over them", true);
+    let mut worst_frame_ms = 0.0f64;
+    while h.state().export_state().is_saving() {
+        let t = std::time::Instant::now();
+        h.step();
+        worst_frame_ms = worst_frame_ms.max(t.elapsed().as_secs_f64() * 1e3);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    println!(
+        "SAVE_TIMING write+check={:.1} ms click-to-result={:.1} ms worst frame while saving={worst_frame_ms:.1} ms (wall) load={}",
+        h.state()
+            .export_state()
+            .last_save_duration()
+            .unwrap()
+            .as_secs_f64()
+            * 1e3,
+        clicked.elapsed().as_secs_f64() * 1e3,
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim(),
+    );
     h.step();
 
     let root = tmp.join("All formats");
@@ -685,6 +765,12 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     assert!(profiles >= 6);
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md written");
     assert_eq!(readme, h.state().export_state().readme());
+    // What was measured and the summary result.
+    assert!(readme.contains("2 listening spots"), "{readme}");
+    assert!(readme.contains("(Left and Right)"));
+    let summary = h.state().solved_review().unwrap().summary_sentence.clone();
+    assert!(readme.contains(&summary), "summary result in README");
+    let mut listed = vec![".flatfield-files".to_string(), "README.md".to_string()];
     for res in &results {
         let ok = res
             .outcome
@@ -695,54 +781,64 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
             "no folder for {}",
             res.plain_name
         );
-        for path in &ok.written_files {
-            assert!(path.exists(), "missing {}", path.display());
-        }
         let ver = ok
             .verification
             .as_ref()
             .unwrap_or_else(|e| panic!("verify {}: {e}", res.profile_id));
         assert!(ver.passed, "{} verify failed: {ver:?}", res.profile_id);
-        // The README has this app's section, its steps and how close it gets.
-        assert!(
-            readme.contains(&format!("\n## {}\n", res.plain_name)),
-            "{}",
-            res.plain_name
-        );
-        assert!(readme.contains("of the best possible correction"));
+        // This app's own section: what it is for, how close it gets, its files, the
+        // full steps and the check.
+        let start = readme
+            .find(&format!("\n## {}\n", res.plain_name))
+            .unwrap_or_else(|| panic!("no section for {}", res.plain_name));
+        let section = &readme[start + 1..];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        for needed in [
+            "What it is: ",
+            "of the best possible correction",
+            "Files:",
+            "Installing your Flatfield correction:",
+            "Step-by-step instructions",
+            "Check: Checked: saved file matches",
+        ] {
+            assert!(
+                section.contains(needed),
+                "{}: README section lacks {needed:?}",
+                res.plain_name
+            );
+        }
+        for path in &ok.written_files {
+            assert!(path.exists(), "missing {}", path.display());
+            let rel = path.strip_prefix(&root).unwrap().display().to_string();
+            assert!(section.contains(&rel), "{rel} not named in README");
+            listed.push(rel);
+        }
     }
-    assert!(readme.contains("Installing your Flatfield correction:"));
-    assert!(
-        readme.contains("across your 2 listening spots") || readme.contains("2 listening spots")
-    );
+    // The README is the one place to read: no other instruction files.
+    listed.sort();
+    assert_eq!(files_under(&root), listed);
+    assert!(!listed.iter().any(|f| f.ends_with("instructions.md")));
     // The README is shown on screen (steps for every app), and the folder is announced.
     assert_eq!(
         h.query_all_by_label_contains("Installing your Flatfield correction:")
             .count(),
         profiles
     );
+    assert!(h.query_by_label_contains("####").is_none(), "raw Markdown");
     assert!(h.query_by_label_contains("Saved to ").is_some());
     assert!(h.query_by_label("Open folder").is_some());
 
     // Left and Right with different levels: EasyEffects refuses, everything else saves.
-    let mut corr = h
-        .state()
-        .solved_review()
-        .unwrap()
-        .primary
-        .correction
-        .clone();
-    corr.channels[0].gain_db = 0.0;
-    corr.channels[1].gain_db = -1.5;
     h.state_mut()
         .export_state_mut()
-        .set_override_correction(Some(corr));
+        .set_level_difference_db(-1.5);
     h.state_mut().export_state_mut().set_name("With refusal");
     h.step();
     click(&mut h, "Save all formats", true);
-    h.step();
+    wait_saved(&mut h);
     let root2 = tmp.join("With refusal");
     let results2 = h.state().export_state().results().to_vec();
+    assert_eq!(results2.len(), profiles);
     for res in &results2 {
         if res.profile_id == "easyeffects" {
             let err = res.outcome.as_ref().expect_err("EasyEffects must refuse");
@@ -766,13 +862,151 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     let readme2 = std::fs::read_to_string(root2.join("README.md")).unwrap();
     assert!(readme2.contains("## EasyEffects\n"));
     assert!(
-        readme2.contains("Not saved: EasyEffects can't take a separate left/right level"),
-        "README must carry the refusal"
+        readme2.contains(
+            "Not saved: EasyEffects can't take a separate left/right level here — pick the PipeWire export instead\n"
+        ),
+        "README must carry the refusal: {readme2}"
     );
     assert!(
         h.query_by_label_contains("EasyEffects can't take a separate left/right level")
             .is_some(),
         "the refusal is shown on screen"
+    );
+    assert!(
+        h.query_by_label_contains("1 app could not be saved")
+            .is_some()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Saving into a folder that already has something in it asks first, and nothing is
+/// written or removed until the person says yes.
+#[test]
+fn export_asks_before_saving_over_a_folder() {
+    let mut h = app_on_export();
+    let tmp = save_into(&mut h, "overwrite-test", "Mine");
+    // A very long folder path must not push anything off the page.
+    let tmp = tmp.join("a-very-long-folder-name-".repeat(8));
+    h.state_mut().export_state_mut().set_parent_folder(&tmp);
+    h.step();
+    let root = tmp.join("Mine");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("README.md"), "my own notes").unwrap();
+
+    click(&mut h, "Save all formats", true);
+    assert!(
+        h.state().export_state().is_asking_to_overwrite(),
+        "no question before saving over a folder"
+    );
+    h.step();
+    assert!(
+        h.query_by_label_contains("already has files in it")
+            .is_some()
+    );
+    click_scrolled(&mut h, "Cancel", true);
+    wait_saved(&mut h);
+    assert!(!h.state().export_state().has_saved());
+    assert_eq!(files_under(&root), ["README.md"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).unwrap(),
+        "my own notes"
+    );
+
+    click(&mut h, "Save all formats", true);
+    h.step();
+    click_scrolled(&mut h, "Save over them", true);
+    wait_saved(&mut h);
+    assert!(h.state().export_state().has_saved());
+    assert!(
+        std::fs::read_to_string(root.join("README.md"))
+            .unwrap()
+            .starts_with("# Flatfield correction: Mine")
+    );
+    for label in ["Save all formats", "Change folder…", "Open folder"] {
+        let right = h.get_by_label(label).rect().right();
+        assert!(
+            right <= 1280.0,
+            "{label} is off the page: right edge {right}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(tmp.parent().unwrap());
+}
+
+/// Saving over an earlier save removes what Flatfield wrote then, so an app that now
+/// refuses leaves nothing stale behind; the person's own files all stay.
+#[test]
+fn export_saving_over_removes_only_the_files_flatfield_wrote() {
+    let mut h = app_on_export();
+    let tmp = save_into(&mut h, "stale-test", "Again");
+    let root = tmp.join("Again");
+    click(&mut h, "Save all formats", true);
+    wait_saved(&mut h);
+    let before = files_under(&root);
+    let of = |files: &[String], app: &str| -> Vec<String> {
+        files
+            .iter()
+            .filter(|f| f.starts_with(&format!("{app}/")))
+            .cloned()
+            .collect()
+    };
+    let easy = of(&before, "EasyEffects");
+    assert!(!easy.is_empty());
+    // The person's own things: a file at the top, a folder of theirs, and a file
+    // inside one of the app folders.
+    std::fs::write(root.join("notes.txt"), "mine").unwrap();
+    std::fs::create_dir_all(root.join("Photos")).unwrap();
+    std::fs::write(root.join("Photos/desk.jpg"), "mine").unwrap();
+    std::fs::write(root.join("PipeWire/my-tweaks.conf"), "mine").unwrap();
+    // A tampered list can never reach outside the folder.
+    let outside = tmp.join("outside.txt");
+    std::fs::write(&outside, "mine").unwrap();
+    let list = std::fs::read_to_string(root.join(".flatfield-files")).unwrap();
+    std::fs::write(
+        root.join(".flatfield-files"),
+        format!("{list}../outside.txt\n{}\nPhotos\n", outside.display()),
+    )
+    .unwrap();
+
+    h.state_mut()
+        .export_state_mut()
+        .set_level_difference_db(-1.5);
+    click(&mut h, "Save all formats", true);
+    h.step();
+    click_scrolled(&mut h, "Save over them", true);
+    wait_saved(&mut h);
+    assert!(h.state().export_state().has_saved());
+
+    assert!(
+        !root.join("EasyEffects").exists(),
+        "stale files of a refused app: {:?}",
+        files_under(&root)
+    );
+    for mine in ["notes.txt", "Photos/desk.jpg", "PipeWire/my-tweaks.conf"] {
+        assert_eq!(std::fs::read_to_string(root.join(mine)).unwrap(), "mine");
+    }
+    assert!(outside.exists(), "nothing outside the folder is touched");
+
+    // When the person has a file inside the app folder that gets refused, the folder
+    // stays with just their file.
+    h.state_mut()
+        .export_state_mut()
+        .set_level_difference_db(0.0);
+    click(&mut h, "Save all formats", true);
+    h.step();
+    click_scrolled(&mut h, "Save over them", true);
+    wait_saved(&mut h);
+    assert_eq!(of(&files_under(&root), "EasyEffects"), easy);
+    std::fs::write(root.join("EasyEffects/mine.json"), "mine").unwrap();
+    h.state_mut()
+        .export_state_mut()
+        .set_level_difference_db(-1.5);
+    click(&mut h, "Save all formats", true);
+    h.step();
+    click_scrolled(&mut h, "Save over them", true);
+    wait_saved(&mut h);
+    assert_eq!(
+        of(&files_under(&root), "EasyEffects"),
+        ["EasyEffects/mine.json"]
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -805,8 +1039,8 @@ fn device_error_says_what_to_do_and_try_again_works() {
     assert_eq!(h.state().error_message(), None);
 }
 
-/// Two offscreen wgpu screenshots (never an on-screen window): Review and Export
-/// with 8 laptop spots. Writes to `$FLATFIELD_SHOTS` (default the system temp dir).
+/// Two offscreen wgpu screenshots (never an on-screen window): Review mid-solve and
+/// Export after saving, with 8 laptop spots. Writes to `$FLATFIELD_SHOTS` (default the system temp dir).
 /// Run with `-- --ignored`.
 #[test]
 #[ignore = "writes screenshots; run by hand"]
@@ -848,17 +1082,33 @@ fn render_review_and_export_screenshots() {
     click(&mut h, "Review", false);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.run_steps(3);
-    if std::env::var_os("FLATFIELD_SHOT_SKIP_REVIEW").is_none() {
-        h.render()
-            .expect("render review")
-            .save(out.join("review.png"))
-            .unwrap();
-    }
+    // Review mid-solve: a knob changed, the old curves stay under the working state.
+    h.state_mut().review_state_mut().set_solve_delay_ms(3_000);
+    let mut dec = h.state().decisions().clone();
+    dec.max_boost_db = 4.0;
+    h.state_mut().set_decisions(dec);
+    h.run_steps(3);
+    assert!(h.state().is_solving());
+    h.render()
+        .expect("render review")
+        .save(out.join("review-working.png"))
+        .unwrap();
+    h.state_mut().review_state_mut().set_solve_delay_ms(0);
+    step_until(&mut h, |s| !s.is_solving());
+    h.step();
     click(&mut h, "Next: Export", true);
     wait_export_ready(&mut h);
+    h.state_mut()
+        .export_state_mut()
+        .set_parent_folder(std::env::temp_dir().join("flatfield-shot/Documents/Flatfield"));
+    h.state_mut().export_state_mut().set_name("Desk speakers");
+    h.step();
+    click(&mut h, "Save all formats", true);
+    wait_saved(&mut h);
     h.run_steps(3);
     h.render()
         .expect("render export")
-        .save(out.join("export.png"))
+        .save(out.join("export-saved.png"))
         .unwrap();
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("flatfield-shot"));
 }
