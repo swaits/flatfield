@@ -1,23 +1,26 @@
-//! Clicks every rail item and every primary button and checks what each one
-//! does (project rule), on a fake backend that reports this laptop's real
-//! device names. Also: device names read in plain words, and every error
-//! offers a way on.
+//! The whole visible path on a fake backend that reports this laptop's real
+//! device names: What you're tuning → Connect → Level → Measure (2 spots, one
+//! sweep spoiled by a noise and measured again) → Review. Clicks every rail
+//! item and every primary button and checks what each one does (project
+//! rule); Back works from every step; Export and Verify are listed, say "Not
+//! built yet" and cannot be entered.
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
-use flatfield_app::{FlatfieldApp, Screen};
+use flatfield_app::{Dot, FlatfieldApp, NOT_BUILT, Scenario, Screen};
 use flatfield_audio::{
     AudioError, Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest,
     RecordRequest, Result, StreamConfigDesc,
 };
-use flatfield_dsp::sim::SimSystem;
+use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
 /// This laptop's devices (after collapsing aliases), with fake audio behind
-/// them. The first `fail_first` mic opens fail as "not found".
+/// them. The first `fail_first` mic opens fail as "not found"; sweep number
+/// `bark_on` (1-based, counted over the whole run) gets a loud noise.
 struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
@@ -45,16 +48,26 @@ fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
 }
 
 impl Laptop {
-    fn new(fail_first: usize) -> Arc<Self> {
+    fn new(fail_first: usize, bark_on: Option<usize>) -> Arc<Self> {
         let mut level = FakeBackend::delay_gain(240, 0.092); // ~70 dB per band with the UMIK-2 cal
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
             .collect();
+        let n = AtomicUsize::new(0);
         Arc::new(Self {
             level,
-            measure: FakeBackend::with_closure(|played| {
-                let sys = SimSystem::laptop(48_000.0);
-                sys.run(played, 48_000)
+            measure: FakeBackend::with_closure(move |played| {
+                let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut sys = SimSystem::laptop(48_000.0);
+                sys.seed = k as u64;
+                let mut y = sys.run(played, 48_000);
+                if bark_on == Some(k) {
+                    let mut rng = Rng::new(99);
+                    for v in &mut y[2 * 48_000..2 * 48_000 + 9_600] {
+                        *v += 0.3 * rng.gaussian();
+                    }
+                }
+                y
             }),
             fail_first: AtomicUsize::new(fail_first),
         })
@@ -131,16 +144,20 @@ fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
 fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, backend, true);
+            a.set_countdown_s(0.2);
+            a
+        });
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
     h
 }
 
 #[test]
-fn devices_page_reads_in_plain_words() {
-    let mut h = app(Laptop::new(0));
-    click(&mut h, "Devices", false);
+fn connect_page_reads_in_plain_words() {
+    let mut h = app(Laptop::new(0, None));
+    click(&mut h, "Connect", false);
     assert!(
         h.query_by_label_contains("CARD=").is_none(),
         "raw ALSA id shown"
@@ -158,44 +175,65 @@ fn devices_page_reads_in_plain_words() {
 }
 
 #[test]
-fn every_rail_item_and_primary_button_does_its_job() {
-    let mut h = app(Laptop::new(0));
-    assert_eq!(h.state().screen(), Screen::Measure);
+fn whole_path_every_rail_item_and_primary_button() {
+    let mut h = app(Laptop::new(0, Some(11))); // spot 2, Left, sweep 2
+    let st = |h: &Harness<'_, FlatfieldApp>| h.state().screen();
 
-    // Rail.
-    for (label, screen) in [
-        ("Devices", Screen::Devices),
-        ("Level", Screen::Level),
-        ("Measure", Screen::Measure),
-        ("Devices", Screen::Devices),
-    ] {
+    // What you're tuning: Laptop picked; the others say what's not built.
+    assert_eq!(st(&h), Screen::Scenario);
+    assert!(h.query_by_label("What are you tuning?").is_some());
+    assert!(
+        h.query_by_label("Back").is_none(),
+        "no Back on the first step"
+    );
+    click(&mut h, "Desktop speakers", false);
+    assert_eq!(h.state().scenario(), Scenario::Desktop);
+    assert!(
+        h.query_by_label_contains("aren't fully built yet")
+            .is_some()
+    );
+    click(&mut h, "Home theater", false);
+    assert!(
+        h.query_by_label_contains("Home theater isn't built yet")
+            .is_some()
+    );
+    click(&mut h, "Car", false);
+    assert!(h.query_by_label_contains("Car isn't built yet").is_some());
+    click(&mut h, "Laptop", false);
+    assert_eq!(h.state().scenario(), Scenario::Laptop);
+    assert!(h.query_by_label_contains("isn't built yet").is_none());
+
+    // Export and Verify: listed, plainly not built, not enterable.
+    assert_eq!(
+        h.query_all_by_label("Not built yet").count(),
+        NOT_BUILT.len()
+    );
+    for label in NOT_BUILT {
         click(&mut h, label, false);
-        assert_eq!(h.state().screen(), screen, "rail {label}");
+        assert_eq!(st(&h), Screen::Scenario, "{label} must not open");
     }
 
-    // Devices: Refresh re-lists, and a cal file loads; Clear removes it.
+    // Next: Connect.
+    click(&mut h, "Next: Connect", true);
+    assert_eq!(st(&h), Screen::Connect);
     click(&mut h, "Refresh", true);
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
     assert!(h.query_by_value("UMIK-2 measurement microphone").is_some());
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     h.step();
-    assert!(h.query_by_label_contains("8107550.txt").is_some());
-    click(&mut h, "Clear", true);
-    assert!(h.query_by_label_contains("8107550.txt").is_none());
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    h.step();
+    assert!(
+        h.query_by_label("Using calibration file 8107550.txt")
+            .is_some()
+    );
     assert!(
         h.query_by_label("Found your UMIK-2 — calibration loaded. Next: Level.")
             .is_some()
     );
 
-    // Measure: "Set level…" goes to Level.
-    click(&mut h, "Measure", false);
-    click(&mut h, "Set level…", true);
-    assert_eq!(h.state().screen(), Screen::Level);
-
-    // Level: Start test sound -> a reading with the noise number and limit.
+    // Next: Level. Start test sound -> a reading with the noise number and limit.
+    click(&mut h, "Next: Level", true);
+    assert_eq!(st(&h), Screen::Level);
     click(&mut h, "Start test sound", true);
     step_until(&mut h, |s| {
         s.level_view()
@@ -204,24 +242,133 @@ fn every_rail_item_and_primary_button_does_its_job() {
     });
     h.step();
     assert!(h.query_by_label_contains("— fine (limit 46 dB)").is_some());
-    // Continue to Measure.
-    click(&mut h, "Continue to Measure", true);
+    click(&mut h, "Next: Measure", true);
     step_until(&mut h, |s| {
         s.screen() == Screen::Measure && !s.is_level_running()
     });
+    assert!(h.state().level_setting().is_some(), "setting noted");
 
-    // Measure: runs and produces a result.
-    click(&mut h, "Measure", true);
+    // Measure spot 1.
+    h.step();
+    assert!(
+        h.query_by_label("Spot 1 of 8 — Mic at your left ear")
+            .is_some()
+    );
+    assert!(h.query_by_label("Measure this spot again").is_none());
+    click(&mut h, "Measure spot 1", true);
+    assert!(h.state().is_measuring());
+    assert!(h.query_by_label("Stop sound").is_some());
     step_until(&mut h, |s| !s.is_measuring());
-    assert!(h.state().last_measurement().is_some());
+    h.step();
     assert_eq!(h.state().error_message(), None);
+    let m = h.state().spot_measurement(0).expect("spot 1 kept");
+    assert_eq!(m.curves.len(), 3, "left, right, together");
+    assert!(m.curves.iter().all(|c| c.curve.calibrated));
+    assert!(h.query_by_label("Spot 1 measured").is_some());
+    assert!(h.query_by_label("Measure this spot again").is_some());
+
+    // Next spot, then measure spot 2: its second Left sweep is spoiled.
+    click(&mut h, "Next spot", true);
+    assert_eq!(h.state().current_spot(), 1);
+    assert!(
+        h.query_by_label("Spot 2 of 8 — Mic at your left ear, 10 cm forward")
+            .is_some()
+    );
+    click(&mut h, "Measure spot 2", true);
+    let mut saw_retake_note = false;
+    for _ in 0..FRAME_CAP {
+        h.step();
+        if let Some(n) = h.state().spot_status().and_then(|s| s.note.clone())
+            && n == "A noise spoiled sweep 2 — measuring again"
+            && h.query_by_label(&n).is_some()
+        {
+            saw_retake_note = true;
+        }
+        if !h.state().is_measuring() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    h.step();
+    assert!(saw_retake_note, "re-take shown while measuring");
+    let m = h.state().spot_measurement(1).expect("spot 2 kept");
+    let left = &m.targets[0];
+    assert_eq!(left.dots, [Dot::Kept, Dot::Retaken, Dot::Kept, Dot::Kept]);
+    assert!(
+        h.query_by_label("Left speaker sweep 2: spoiled, measured again")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label("Left speaker: a noise spoiled sweep 2, so it was left out")
+            .is_some()
+    );
+    assert_eq!(h.state().measured_spots(), 2);
+
+    // Measure this spot again, then Stop: the earlier result stays.
+    click(&mut h, "Measure this spot again", true);
+    assert!(h.state().is_measuring());
+    click(&mut h, "Stop sound", true);
+    step_until(&mut h, |s| !s.is_measuring());
+    assert!(h.state().spot_measurement(1).is_some());
+
+    // Clicking a spot in the drawing picks it.
+    click(&mut h, "Spot 1", true);
+    assert_eq!(h.state().current_spot(), 0);
+
+    // Review: overall and per spot.
+    click(&mut h, "Review", false);
+    assert_eq!(st(&h), Screen::Review);
+    assert!(
+        h.query_by_label_contains("2 of 8 spots measured:")
+            .is_some()
+    );
+    click(&mut h, "Spot 2", false);
+    assert!(
+        h.query_by_label_contains("Spot 2: left and right")
+            .is_some()
+    );
+    click(&mut h, "All spots", false);
+    assert!(
+        h.query_by_label_contains("2 of 8 spots measured:")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label("Export and Verify aren't built yet.")
+            .is_some()
+    );
+
+    // Back from every step.
+    for (from, to) in [
+        (Screen::Review, Screen::Measure),
+        (Screen::Measure, Screen::Level),
+        (Screen::Level, Screen::Connect),
+        (Screen::Connect, Screen::Scenario),
+    ] {
+        assert_eq!(st(&h), from);
+        click(&mut h, "Back", true);
+        assert_eq!(st(&h), to, "Back from {from:?}");
+    }
+
+    // Every rail item, in any order, and finished steps reopen.
+    for (label, screen) in [
+        ("Review", Screen::Review),
+        ("Level", Screen::Level),
+        ("What you're tuning", Screen::Scenario),
+        ("Measure", Screen::Measure),
+        ("Connect", Screen::Connect),
+    ] {
+        click(&mut h, label, false);
+        assert_eq!(st(&h), screen, "rail {label}");
+    }
+    // Measurements survive moving around.
+    assert_eq!(h.state().measured_spots(), 2);
 }
 
 /// A busy or missing mic says what happened and what to do, and "Try
 /// again" runs the step again.
 #[test]
 fn device_error_says_what_to_do_and_try_again_works() {
-    let mut h = app(Laptop::new(1));
+    let mut h = app(Laptop::new(1, None));
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     click(&mut h, "Level", false);
     click(&mut h, "Start test sound", true);

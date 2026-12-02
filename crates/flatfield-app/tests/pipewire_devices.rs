@@ -101,7 +101,7 @@ fn app(backend: Arc<PwLaptop>) -> Harness<'static, FlatfieldApp> {
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
-    click(&mut h, "Devices", false);
+    click(&mut h, "Connect", false);
     h
 }
 
@@ -204,7 +204,7 @@ fn unreadable_sound_server_lists_nothing_and_refuses() {
         h.state().error_message(),
         Some(flatfield_audio::pipewire::CANNOT_VERIFY)
     );
-    click(&mut h, "Devices", false);
+    click(&mut h, "Connect", false);
     assert!(h.query_by_value("Built-in speakers").is_none());
     assert!(h.query_by_value("UMIK-2 measurement microphone").is_none());
     assert!(h.query_by_value("System default output").is_none());

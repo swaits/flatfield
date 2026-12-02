@@ -4,51 +4,6 @@
 use crate::theme::Tokens;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 
-/// Wizard step identifiers matching `docs/ui-brief.md` §3.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepKind {
-    Scenario,
-    Devices,
-    Check,
-    Level,
-    Measure,
-    Review,
-    Export,
-    Verify,
-}
-
-impl StepKind {
-    pub const ALL: [Self; 8] = [
-        Self::Scenario,
-        Self::Devices,
-        Self::Check,
-        Self::Level,
-        Self::Measure,
-        Self::Review,
-        Self::Export,
-        Self::Verify,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Scenario => "Scenario",
-            Self::Devices => "Devices",
-            Self::Check => "Check",
-            Self::Level => "Level",
-            Self::Measure => "Measure",
-            Self::Review => "Review",
-            Self::Export => "Export",
-            Self::Verify => "Verify",
-        }
-    }
-
-    #[must_use]
-    pub const fn enabled_in_m1(self) -> bool {
-        matches!(self, Self::Devices | Self::Level | Self::Measure)
-    }
-}
-
 /// Paint the Flatfield logo icon (waveform inside a rounded square frame).
 pub fn paint_brand_mark(ui: &mut egui::Ui, size: f32, stroke_color: Color32, accent: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());

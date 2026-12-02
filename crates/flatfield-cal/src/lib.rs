@@ -8,6 +8,8 @@
 
 mod calibration;
 mod orientation;
+pub mod store;
 
 pub use calibration::{CalError, CalPoint, Calibration};
 pub use orientation::{Orientation, orientation_hint};
+pub use store::{CalStore, StoredCal};

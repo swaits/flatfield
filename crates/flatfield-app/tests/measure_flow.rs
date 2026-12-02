@@ -1,4 +1,4 @@
-//! Integration tests for Flatfield M1 UI via `egui_kittest`.
+//! Integration tests for the Measure and Level screens via `egui_kittest`.
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
@@ -10,7 +10,7 @@ use flatfield_audio::{
 use flatfield_dsp::sim::SimSystem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct GatedFakeBackend {
     inner: FakeBackend,
@@ -20,23 +20,6 @@ struct GatedFakeBackend {
 }
 
 impl GatedFakeBackend {
-    fn for_release() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let inner = FakeBackend::with_closure(|played| {
-            let mut sys = SimSystem::laptop(48_000.0);
-            sys.drift_ppm = 25.0;
-            sys.run(played, 48_000)
-        });
-        let backend = Arc::new(Self {
-            inner,
-            started_tx: Mutex::new(Some(started_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
-            wait_for_stop: false,
-        });
-        (backend, started_rx, release_tx)
-    }
-
     fn for_stop() -> (Arc<Self>, mpsc::Receiver<()>) {
         let (started_tx, started_rx) = mpsc::channel();
         let backend = Arc::new(Self {
@@ -161,14 +144,6 @@ fn drop_cal_file(harness: &mut Harness<'_, FlatfieldApp>, name: &str, bytes: &[u
         }));
 }
 
-fn click_measure(harness: &mut Harness<'_, FlatfieldApp>) {
-    let btn = harness
-        .get_all_by_label("Measure")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Measure button");
-    btn.click();
-}
-
 /// Frames a wait may take before it is declared stuck. Deliberately huge: it
 /// only bounds a genuine hang, and is counted in frames, never wall-clock
 /// time, so a loaded machine cannot make a correct run fail.
@@ -214,133 +189,6 @@ fn wait_signal(harness: &mut Harness<'_, FlatfieldApp>, rx: &mpsc::Receiver<()>)
         std::thread::yield_now();
     }
     panic!("backend never signalled within {FRAME_CAP} frames");
-}
-
-#[test]
-fn measure_flow_shows_stop_while_playing_then_plot_and_summary() {
-    let (backend, started_rx, release_tx) = GatedFakeBackend::for_release();
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
-    settle(&mut harness);
-
-    // UMIK auto-selected (shown on the Devices page); Stop sound hidden
-    // before measurement.
-    click_rail(&mut harness, "Devices");
-    assert!(harness.query_by_label_contains("UMIK detected").is_some());
-    click_rail(&mut harness, "Measure");
-    assert!(harness.query_by_label("Stop sound").is_none());
-
-    // Drop a calibration file onto the window.
-    let cal_bytes = b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n1000 0.5\n20000 -1.0\n";
-    drop_cal_file(&mut harness, "umik1_cal.txt", cal_bytes);
-    harness.step();
-    click_rail(&mut harness, "Devices");
-    assert!(harness.query_by_label_contains("S/N 7103946").is_some());
-    click_rail(&mut harness, "Measure");
-
-    // Start measurement.
-    click_measure(&mut harness);
-    wait_signal(&mut harness, &started_rx);
-    harness.step();
-
-    // Stop sound must be visible while playing.
-    assert!(harness.state().is_measuring());
-    assert!(harness.query_by_label("Stop sound").is_some());
-
-    // Release backend and wait for plot + summary strip.
-    release_tx.send(()).unwrap();
-    step_until(&mut harness, |s| !s.is_measuring());
-    harness.step();
-
-    assert!(harness.query_by_label("Stop sound").is_none());
-    let m = harness
-        .state()
-        .last_measurement()
-        .expect("measurement completed");
-    assert!(m.curve.calibrated);
-    assert!((m.result.drift_ppm - 25.0).abs() < 2.0);
-
-    assert!(harness.query_by_label("Frequency response").is_some());
-    // Arrival against the same-speaker reference is ~0 (jitter, even
-    // negative): not shown.
-    assert!(harness.query_by_label("Arrival").is_none());
-    assert!(harness.query_by_label("Delay vs reference").is_none());
-    assert!(m.result.arrival_s.abs() < 1e-3, "{}", m.result.arrival_s);
-    assert!(harness.query_by_label("Clock drift").is_some());
-    assert!(harness.query_by_label("SNR").is_some());
-    assert!(harness.query_by_label("Peak").is_some());
-}
-
-#[test]
-fn stop_button_and_escape_halt_measurement() {
-    let (backend, started_rx) = GatedFakeBackend::for_stop();
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
-    settle(&mut harness);
-
-    click_measure(&mut harness);
-    harness.step();
-    wait_signal(&mut harness, &started_rx);
-    harness.step();
-    harness.get_by_label("Stop sound").click();
-    step_until(&mut harness, |s| !s.is_measuring());
-    harness.step();
-    assert_eq!(
-        harness.state().error_message(),
-        Some("Measurement stopped.")
-    );
-    assert!(harness.state().last_measurement().is_none());
-
-    // Also verify Esc stops playback.
-    let (backend2, started_rx2) = GatedFakeBackend::for_stop();
-    let mut harness2 = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend2, true));
-    settle(&mut harness2);
-    click_measure(&mut harness2);
-    harness2.step();
-    wait_signal(&mut harness2, &started_rx2);
-    harness2.step();
-    harness2.key_press(egui::Key::Escape);
-    step_until(&mut harness2, |s| !s.is_measuring());
-    harness2.step();
-    assert_eq!(
-        harness2.state().error_message(),
-        Some("Measurement stopped.")
-    );
-}
-
-#[test]
-fn error_states_render_in_plain_words() {
-    // Missing mic state.
-    let mut harness_no_mic = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(|cc| FlatfieldApp::new(cc, Arc::new(NoMicBackend), false));
-    settle(&mut harness_no_mic);
-    harness_no_mic.state_mut().set_screen(Screen::Devices);
-    harness_no_mic.step();
-    assert!(harness_no_mic.query_by_label("Not plugged in").is_some());
-    harness_no_mic.state_mut().set_screen(Screen::Measure);
-    harness_no_mic.step();
-
-    // Sample rate mismatch state.
-    let mismatch = Arc::new(FakeBackend::delay_gain(0, 1.0).with_rates(44_100, 48_000));
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, mismatch, true));
-    settle(&mut harness);
-    click_measure(&mut harness);
-    step_until(&mut harness, |s| !s.is_measuring());
-    harness.step();
-    let err = harness.state().error_message().unwrap_or_default();
-    assert!(err.contains("Sample rates differ"), "got {err}");
-    assert!(
-        harness
-            .query_by_label_contains("Sample rates differ")
-            .is_some()
-    );
 }
 
 fn click_button(harness: &mut Harness<'_, FlatfieldApp>, label: &str) {
@@ -431,7 +279,7 @@ fn level_good_then_continue_uses_same_digital_level_for_measure() {
     });
     harness.step();
     assert!(harness.query_by_label("Good — leave it there").is_some());
-    click_button(&mut harness, "Continue to Measure");
+    click_button(&mut harness, "Next: Measure");
     step_until(&mut harness, |s| s.screen() == Screen::Measure);
     harness.step();
     let st = harness.state();
@@ -442,133 +290,336 @@ fn level_good_then_continue_uses_same_digital_level_for_measure() {
     assert!((reading - 70.0).abs() < 1.5, "{reading}");
 }
 
-/// Offscreen wgpu screenshots (dark 1280x800 Level mid-guidance, dark
-/// 1280x800 measure results, dark 960x600 Level) and release frame time on
-/// the live Level screen. Run with `--release -- --ignored --nocapture`.
-#[test]
-#[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots and benchmarks frame time"]
-fn render_screenshots_and_bench_frame_time() {
-    let out_dir = PathBuf::from("/tmp/claude-1000/flatfield-shots");
-    std::fs::create_dir_all(&out_dir).unwrap();
-
-    // Level screen, live: gain 0.032 is ~68 dB per band -> "turn it up a little".
-    let backend = level_backend(0.032);
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .with_render_cursor(false)
-        .wgpu()
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
-    settle(&mut harness);
-    harness.state_mut().set_theme_mode(ThemeMode::Dark);
-    harness.state_mut().set_screen(Screen::Level);
-    harness.step();
-    click_button(&mut harness, "Start test sound");
-    step_until(&mut harness, |s| {
-        s.level_view().and_then(|v| v.assessment.as_ref()).is_some()
-    });
-    harness.run_steps(2);
-    harness
-        .render()
-        .expect("render level 1280x800")
-        .save(out_dir.join("level-dark-1280x800.png"))
-        .unwrap();
-
-    // Frame time on the live Level screen (UI + layout + tessellation, CPU).
-    let mut times_ms = Vec::with_capacity(120);
-    for _ in 0..120 {
-        let t0 = std::time::Instant::now();
-        harness.step();
-        times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-    }
-    times_ms.sort_by(f64::total_cmp);
-    let avg_ms = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
-    let p95_ms = times_ms[(times_ms.len() * 95) / 100];
-    let max_ms = *times_ms.last().unwrap();
-    println!(
-        "LEVEL_FRAME_TIME_120_FRAMES: avg={avg_ms:.3} ms, p95={p95_ms:.3} ms, max={max_ms:.3} ms"
-    );
-
-    harness.set_size(Vec2::new(960.0, 600.0));
-    harness.run_steps(3);
-    harness
-        .render()
-        .expect("render level 960x600")
-        .save(out_dir.join("level-dark-960x600.png"))
-        .unwrap();
-    harness.key_press(egui::Key::Escape);
-    step_until(&mut harness, |s| !s.is_level_running());
-
-    // Measure results, dark 1280x800.
-    let cal_bytes =
-        b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .with_render_cursor(false)
-        .wgpu()
-        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
-    settle(&mut harness);
-    harness.state_mut().set_theme_mode(ThemeMode::Dark);
-    drop_cal_file(&mut harness, "umik1_7103946.txt", cal_bytes);
-    harness.step();
-    click_measure(&mut harness);
-    step_until(&mut harness, |s| !s.is_measuring());
-    harness.run_steps(3);
-    harness
-        .render()
-        .expect("render measure 1280x800")
-        .save(out_dir.join("measure-dark-1280x800.png"))
-        .unwrap();
+/// Flat fake speaker whose live progress arrives paced like real audio (a
+/// block every 2 ms instead of all at once), or, with `hold`, a sweep that
+/// keeps playing until Stop.
+struct Paced {
+    inner: FakeBackend,
+    hold: bool,
 }
 
-/// Offscreen screenshots of the Measure results, to check the plot's y
-/// labels against the card title and the x labels (1280x800 and a compact
-/// 1000x620 window).
+impl Paced {
+    fn new(hold: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::with_closure(|played| {
+                let mut sys = SimSystem::flat(48_000.0);
+                sys.gain = 0.5;
+                sys.latency_s = 0.004;
+                sys.snr_db = Some(50.0);
+                sys.run(played, 48_000)
+            }),
+            hold,
+        })
+    }
+}
+
+impl Backend for Paced {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.inner.devices()
+    }
+
+    fn play_record(&self, o: &str, i: &str, mut req: PlayRecordRequest) -> Result<Capture> {
+        let progress = req.progress.take();
+        let len = req.stimulus.len() + req.tail_samples;
+        if self.hold {
+            let mut pos = 0;
+            while !req.stop.is_stopped() {
+                pos = (pos + 2_400) % len.max(1);
+                if let Some(p) = &progress {
+                    (p.0)(pos, 0.2);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(Capture {
+                samples: vec![0.0; req.pre_roll_samples + 1024],
+                input_sample_rate: req.sample_rate,
+                output_sample_rate: req.sample_rate,
+                playback_start: req.pre_roll_samples,
+                stopped: true,
+            });
+        }
+        let cap = self.inner.play_record(o, i, req)?;
+        if let Some(p) = &progress {
+            let mut pos = 0;
+            while pos < len {
+                pos = (pos + 2_400).min(len);
+                (p.0)(pos, 0.25);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(cap)
+    }
+
+    fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+        self.inner.record(i, req)
+    }
+}
+
+fn paced_app(hold: bool, countdown_s: f64) -> Harness<'static, FlatfieldApp> {
+    let backend = Paced::new(hold);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, backend, true);
+            a.set_countdown_s(countdown_s);
+            a
+        });
+    settle(&mut h);
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    h
+}
+
+/// Countdown, sweep label, progress, time left, mic meter and dots all
+/// follow the engine's events, on screen, while a spot is measured.
+#[test]
+fn measure_status_follows_engine_events() {
+    let mut h = paced_app(false, 2.0);
+    click_button(&mut h, "Measure spot 1");
+    let mut headlines: Vec<String> = Vec::new();
+    let mut countdowns: Vec<f64> = Vec::new();
+    let mut progress: Vec<f64> = Vec::new();
+    let mut sweep_left: Vec<f64> = Vec::new();
+    let mut spot_left: Vec<f64> = Vec::new();
+    let mut freqs: Vec<f64> = Vec::new();
+    let mut meter_lit = false;
+    let mut saw_playing_dot = false;
+    let mut shown_on_screen = 0;
+    for _ in 0..FRAME_CAP {
+        harness_step(&mut h);
+        let Some(s) = h.state().spot_status().cloned() else {
+            continue;
+        };
+        if headlines.last() != Some(&s.headline) {
+            // The new headline is on screen in the same frame.
+            if h.query_by_label(&s.headline).is_some() {
+                shown_on_screen += 1;
+            }
+            headlines.push(s.headline.clone());
+        }
+        if let Some(c) = s.countdown_s {
+            countdowns.push(c);
+        }
+        if let Some(f) = s.freq_hz {
+            freqs.push(f);
+            progress.push(s.sweep_progress);
+            let label = format!("Sweep {:.0}% done", s.sweep_progress * 100.0);
+            assert!(h.query_by_label(&label).is_some(), "{label} not shown");
+        }
+        if let Some(t) = s.sweep_left_s {
+            sweep_left.push(t);
+        }
+        spot_left.push(s.spot_left_s);
+        if h.query_by_label_contains("Mic level").is_some()
+            && h.query_by_label("Mic level 0%").is_none()
+        {
+            meter_lit = true;
+        }
+        if s.targets
+            .iter()
+            .any(|t| t.dots.contains(&flatfield_app::Dot::Playing))
+            && h.query_by_label_contains(": playing").is_some()
+        {
+            saw_playing_dot = true;
+        }
+        if !h.state().is_measuring() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.step();
+    let distinct = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.dedup();
+        v.len()
+    };
+    println!(
+        "headlines {} (shown {shown_on_screen}), countdown {}, progress {}, sweep_left {}, \
+         freqs {}, first/last spot_left {:.1}/{:.1}",
+        headlines.len(),
+        distinct(&countdowns),
+        distinct(&progress),
+        distinct(&sweep_left),
+        distinct(&freqs),
+        spot_left.first().unwrap(),
+        spot_left.last().unwrap()
+    );
+    assert!(
+        headlines.iter().any(|l| l == "Starting in 2…"),
+        "{headlines:?}"
+    );
+    assert!(
+        headlines.iter().any(|l| l == "Starting in 1…"),
+        "{headlines:?}"
+    );
+    for l in [
+        "Left speaker · sweep 1 of 3",
+        "Left speaker · sweep 3 of 3",
+        "Right speaker · sweep 2 of 3",
+        "All speakers together · sweep 3 of 3",
+    ] {
+        assert!(
+            headlines.iter().any(|x| x == l),
+            "{l} missing: {headlines:?}"
+        );
+    }
+    assert_eq!(shown_on_screen, headlines.len(), "every headline drawn");
+    assert!(distinct(&countdowns) >= 5, "countdown ticks");
+    assert!(countdowns.windows(2).all(|w| w[1] <= w[0]));
+    assert!(distinct(&progress) >= 20, "progress moves");
+    assert!(distinct(&sweep_left) >= 20, "sweep time left moves");
+    assert!(distinct(&freqs) >= 20, "frequency moves");
+    let most = spot_left.iter().copied().fold(0.0, f64::max);
+    assert!(most > 20.0 && *spot_left.last().unwrap() < 1.0, "{most}");
+    assert!(meter_lit, "mic meter moved");
+    assert!(saw_playing_dot, "a playing dot was shown");
+    let m = h.state().spot_measurement(0).expect("spot kept");
+    assert!(
+        m.targets
+            .iter()
+            .all(|t| t.dots.iter().all(|d| *d == flatfield_app::Dot::Kept))
+    );
+    assert!(h.query_by_label("Spot 1 measured").is_some());
+}
+
+fn harness_step(h: &mut Harness<'_, FlatfieldApp>) {
+    h.step();
+}
+
+/// Stop ends the spot within 100 ms, during the countdown and mid-sweep;
+/// Esc does too.
+#[test]
+fn stop_halts_within_100_ms() {
+    // During the countdown.
+    let mut h = paced_app(true, 5.0);
+    click_button(&mut h, "Measure spot 1");
+    h.step();
+    assert!(h.state().is_measuring());
+    assert!(h.query_by_label("Stop sound").is_some());
+    h.get_by_label("Stop sound").click();
+    let t0 = Instant::now();
+    step_until(&mut h, |s| !s.is_measuring());
+    let countdown_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // Mid-sweep.
+    let mut h = paced_app(true, 0.0);
+    click_button(&mut h, "Measure spot 1");
+    step_until(&mut h, |s| {
+        s.spot_status().is_some_and(|st| st.freq_hz.is_some())
+    });
+    h.get_by_label("Stop sound").click();
+    let t0 = Instant::now();
+    step_until(&mut h, |s| !s.is_measuring());
+    let sweep_ms = t0.elapsed().as_secs_f64() * 1e3;
+    h.step();
+    assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+    assert!(h.state().spot_measurement(0).is_none());
+    assert!(h.query_by_label("Stop sound").is_none());
+
+    // Esc.
+    let mut h = paced_app(true, 0.0);
+    click_button(&mut h, "Measure spot 1");
+    step_until(&mut h, |s| {
+        s.spot_status().is_some_and(|st| st.freq_hz.is_some())
+    });
+    h.key_press(egui::Key::Escape);
+    let t0 = Instant::now();
+    step_until(&mut h, |s| !s.is_measuring());
+    let esc_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!("STOP_MS countdown={countdown_ms:.1} sweep={sweep_ms:.1} esc={esc_ms:.1}");
+    for ms in [countdown_ms, sweep_ms, esc_ms] {
+        assert!(ms < 100.0, "stop took {ms:.1} ms");
+    }
+}
+
+#[test]
+fn error_states_render_in_plain_words() {
+    // Missing mic state.
+    let mut harness_no_mic = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(|cc| FlatfieldApp::new(cc, Arc::new(NoMicBackend), true));
+    settle(&mut harness_no_mic);
+    harness_no_mic.state_mut().set_screen(Screen::Connect);
+    harness_no_mic.step();
+    assert!(harness_no_mic.query_by_label("Not plugged in").is_some());
+
+    // Sample rate mismatch state.
+    let mismatch = Arc::new(FakeBackend::delay_gain(0, 1.0).with_rates(44_100, 48_000));
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, mismatch, true);
+            a.set_countdown_s(0.0);
+            a
+        });
+    settle(&mut harness);
+    harness.state_mut().set_screen(Screen::Measure);
+    harness.step();
+    click_button(&mut harness, "Measure spot 1");
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.step();
+    let err = harness.state().error_message().unwrap_or_default();
+    assert!(err.contains("Sample rates differ"), "got {err}");
+    assert!(
+        harness
+            .query_by_label_contains("Sample rates differ")
+            .is_some()
+    );
+    assert!(harness.query_by_label("Try again").is_some());
+}
+
+/// At most three offscreen wgpu screenshots (never an on-screen window):
+/// Measure mid-spot, Review with two spots, and the scenario cards.
+/// Run with `--release -- --ignored --nocapture`.
 #[test]
 #[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots"]
-fn render_plot_labels() {
+fn render_flow_screenshots() {
     let out_dir = PathBuf::from("/tmp/claude-1000/flatfield-shots");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let mut harness = Harness::builder()
+    let cal_bytes =
+        b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
+    let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .with_render_cursor(false)
         .wgpu()
-        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
-    settle(&mut harness);
-    harness.state_mut().set_theme_mode(ThemeMode::Dark);
-    click_measure(&mut harness);
-    step_until(&mut harness, |s| !s.is_measuring());
-    harness.run_steps(3);
-    harness
-        .render()
-        .expect("render 1280x800")
-        .save(out_dir.join("plot-1280x800.png"))
+        .build_eframe(|cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_countdown_s(0.0);
+            a
+        });
+    settle(&mut h);
+    h.state_mut().set_theme_mode(ThemeMode::Dark);
+    h.step();
+    h.render()
+        .expect("render scenario")
+        .save(out_dir.join("flow-scenario-1280x800.png"))
         .unwrap();
-    harness.set_size(Vec2::new(1000.0, 620.0));
-    harness.run_steps(3);
-    harness
-        .render()
-        .expect("render 1000x620")
-        .save(out_dir.join("plot-1000x620.png"))
+    drop_cal_file(&mut h, "umik1_7103946.txt", cal_bytes);
+    h.step();
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    click_button(&mut h, "Measure spot 1");
+    step_until(&mut h, |s| !s.is_measuring());
+    click_button(&mut h, "Next spot");
+    h.step();
+    click_button(&mut h, "Measure spot 2");
+    // Mid-spot: the together sweep running.
+    step_until(&mut h, |s| {
+        s.spot_status()
+            .is_some_and(|st| st.headline.starts_with("Right speaker · sweep 2"))
+    });
+    h.run_steps(2);
+    h.render()
+        .expect("render measure")
+        .save(out_dir.join("flow-measure-1280x800.png"))
         .unwrap();
-}
-
-#[test]
-fn clicking_devices_in_the_rail_opens_the_devices_page() {
-    let backend = level_backend(0.04);
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
-    settle(&mut harness);
-    assert_eq!(harness.state().screen(), Screen::Measure);
-    assert!(harness.query_by_label("Devices & calibration").is_none());
-    click_rail(&mut harness, "Devices");
-    assert_eq!(harness.state().screen(), Screen::Devices);
-    assert!(harness.query_by_label("Devices & calibration").is_some());
-    assert!(harness.query_by_label("Choose devices").is_some());
-    // And back again through the rail.
-    click_rail(&mut harness, "Measure");
-    assert_eq!(harness.state().screen(), Screen::Measure);
-    assert!(harness.query_by_label("Devices & calibration").is_none());
+    step_until(&mut h, |s| !s.is_measuring());
+    h.state_mut().set_screen(Screen::Review);
+    h.run_steps(3);
+    h.render()
+        .expect("render review")
+        .save(out_dir.join("flow-review-1280x800.png"))
+        .unwrap();
 }
 
 #[test]
@@ -578,12 +629,27 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     settle(&mut harness);
-    for (label, screen) in [
-        ("Level", Screen::Level),
-        ("Devices", Screen::Devices),
-        ("Measure", Screen::Measure),
+    for (label, screen, title) in [
+        ("Level", Screen::Level, "Set the volume"),
+        ("Connect", Screen::Connect, "Speakers and microphone"),
+        (
+            "Measure",
+            Screen::Measure,
+            "Spot 1 of 8 — Mic at your left ear",
+        ),
+        (
+            "Review",
+            Screen::Review,
+            "Nothing measured yet. Measure a spot first.",
+        ),
+        (
+            "What you're tuning",
+            Screen::Scenario,
+            "What are you tuning?",
+        ),
     ] {
         click_rail(&mut harness, label);
         assert_eq!(harness.state().screen(), screen, "after clicking {label}");
+        assert!(harness.query_by_label(title).is_some(), "{title}");
     }
 }
