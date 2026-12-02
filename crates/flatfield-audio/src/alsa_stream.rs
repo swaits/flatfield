@@ -14,13 +14,7 @@ use std::thread::JoinHandle;
 
 const PERIOD_FRAMES: i64 = 1024;
 
-type InputCb = Box<dyn FnMut(&[f32]) + Send>;
-type OutputCb = Box<dyn FnMut(&mut [f32]) + Send>;
-
-enum Cb {
-    Input(InputCb),
-    Output(OutputCb),
-}
+use crate::cpal_backend::PwCb as Cb;
 
 /// An opened (prepared, not yet started) PipeWire stream.
 pub(crate) struct AlsaStream {
@@ -74,15 +68,7 @@ pub(crate) fn open(node: &str, input: bool, rate: u32, channels: u16) -> Result<
 }
 
 impl AlsaStream {
-    pub(crate) fn input(pcm: PCM, channels: u16, cb: InputCb, errored: Arc<AtomicBool>) -> Self {
-        Self::new(pcm, channels, Cb::Input(cb), errored)
-    }
-
-    pub(crate) fn output(pcm: PCM, channels: u16, cb: OutputCb, errored: Arc<AtomicBool>) -> Self {
-        Self::new(pcm, channels, Cb::Output(cb), errored)
-    }
-
-    fn new(pcm: PCM, channels: u16, cb: Cb, errored: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(pcm: PCM, channels: u16, cb: Cb, errored: Arc<AtomicBool>) -> Self {
         let period = pcm
             .hw_params_current()
             .and_then(|h| h.get_period_size())

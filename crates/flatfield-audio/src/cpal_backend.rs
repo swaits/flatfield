@@ -22,7 +22,7 @@ use crate::backend::{
     Backend, Capture, LoopStreamRequest, PlayRecordRequest, RecordRequest, check_rates,
 };
 use crate::device::{enumerate_devices, find_device, pick_config};
-use crate::pipewire::{self, PwGraph};
+use crate::pipewire::{self, GraphSource, PwGraph, Server};
 use crate::safety::SafetyProcessor;
 use crate::{AudioError, DeviceInfo, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -37,11 +37,57 @@ const SCRATCH: usize = 4096;
 const CONTROLLER_POLL: Duration = Duration::from_millis(2);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(10);
 
-/// The real backend. `detect` finds a running PipeWire server (stubbed in
-/// tests); `raw_devices` lists raw ALSA devices for the no-server fallback.
+/// How often a running stream's route is checked again while it plays.
+const RECHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Callbacks a PipeWire stream thread calls with interleaved `f32`.
+pub(crate) enum PwCb {
+    Input(InputCb),
+    Output(OutputCb),
+}
+type InputCb = Box<dyn FnMut(&[f32]) + Send>;
+type OutputCb = Box<dyn FnMut(&mut [f32]) + Send>;
+
+/// Builds a stream's callback once its real channel count is known.
+type MakeCb<'a> = Box<dyn FnOnce(u16) -> PwCb + 'a>;
+
+/// Opens a PipeWire stream on `node` (capture if `input`) at exactly `rate`
+/// with at least `channels` channels; returns it and its channel count.
+type PwOpen = fn(&str, bool, u32, u16, MakeCb<'_>, Arc<AtomicBool>) -> Result<(Stream, u16)>;
+
+#[cfg(target_os = "linux")]
+fn real_pw_open(
+    node: &str,
+    input: bool,
+    rate: u32,
+    channels: u16,
+    make: MakeCb<'_>,
+    errored: Arc<AtomicBool>,
+) -> Result<(Stream, u16)> {
+    let (pcm, ch) = crate::alsa_stream::open(node, input, rate, channels)?;
+    let s = crate::alsa_stream::AlsaStream::new(pcm, ch, make(ch), errored);
+    Ok((Stream::Pw(s), ch))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn real_pw_open(
+    node: &str,
+    _: bool,
+    _: u32,
+    _: u16,
+    _: MakeCb<'_>,
+    _: Arc<AtomicBool>,
+) -> Result<(Stream, u16)> {
+    Err(AudioError::DeviceNotFound(node.to_string()))
+}
+
+/// The real backend. `source` reads the sound server (stubbed in tests);
+/// `raw_devices` lists raw ALSA devices for the no-server fallback.
 pub struct CpalBackend {
-    detect: fn() -> Option<PwGraph>,
+    source: Arc<dyn GraphSource>,
     raw_devices: fn() -> Result<Vec<DeviceInfo>>,
+    pw_open: PwOpen,
+    recheck_every: Duration,
     note: Mutex<Option<String>>,
     /// Run the silent route probe behind the Devices-page note (off for
     /// stubbed backends, which must never open real devices).
@@ -52,33 +98,112 @@ impl CpalBackend {
     pub fn new() -> Self {
         Self {
             probe: true,
-            ..Self::with_detection(pipewire::detect, enumerate_devices)
+            ..Self::with_detection(Arc::new(pipewire::LivePipeWire), enumerate_devices)
         }
     }
 
-    /// A backend with its sound-server detection and raw-device listing
+    /// A backend with its sound-server source and raw-device listing
     /// replaced (for tests of the routing choice). It never runs the route
     /// probe, so it never shows the effects note.
     pub fn with_detection(
-        detect: fn() -> Option<PwGraph>,
+        source: Arc<dyn GraphSource>,
         raw_devices: fn() -> Result<Vec<DeviceInfo>>,
     ) -> Self {
         Self {
-            detect,
+            source,
             raw_devices,
+            pw_open: real_pw_open,
+            recheck_every: RECHECK_EVERY,
             note: Mutex::new(None),
             probe: false,
         }
     }
 
-    /// The graph, if any of `names` is a PipeWire node.
+    /// The graph to open `names` in, or `None` for raw ALSA (only with no
+    /// sound server at all, and only for direct sound-card devices). A
+    /// server that cannot be read refuses.
     fn graph_for(&self, names: &[&str]) -> Result<Option<PwGraph>> {
-        if !names.iter().any(|n| pipewire::node_of(n).is_some()) {
-            return Ok(None);
+        let all_pw = names.iter().all(|n| pipewire::node_of(n).is_some());
+        match self.source.snapshot() {
+            Server::Graph(g) if all_pw => Ok(Some(g)),
+            Server::Graph(_) => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
+            Server::Unverifiable => Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
+            Server::None if names.iter().any(|n| pipewire::node_of(n).is_some()) => Err(
+                AudioError::Backend("the PipeWire sound server is not running".into()),
+            ),
+            Server::None if names.iter().all(|n| crate::device::is_card_pcm(n)) => Ok(None),
+            Server::None => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
         }
-        (self.detect)()
-            .map(Some)
-            .ok_or_else(|| AudioError::Backend("the PipeWire sound server is not running".into()))
+    }
+}
+
+/// `(hardware node id, is_capture)` of each PipeWire device among
+/// `(name, is_capture)`, resolved once at open: the route guard compares
+/// node ids, never names.
+fn expected(graph: Option<&PwGraph>, names: &[(&str, bool)]) -> Result<Vec<(u64, bool)>> {
+    let Some(g) = graph else {
+        return Ok(Vec::new());
+    };
+    names
+        .iter()
+        .map(|&(n, input)| {
+            let node = pipewire::node_of(n).ok_or_else(|| AudioError::DeviceNotFound(n.into()))?;
+            pw_node(g, n, node).map(|hw| (hw.id, input))
+        })
+        .collect()
+}
+
+/// Rechecks the route every `every` on its own thread while a run plays
+/// (never on the audio thread); the controller polls [`Self::failed`] and
+/// stops the sound at once on a change.
+struct RouteWatch {
+    stop: Arc<AtomicBool>,
+    failed: Arc<Mutex<Option<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RouteWatch {
+    fn start(src: Arc<dyn GraphSource>, expect: &[(u64, bool)], every: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(Mutex::new(None));
+        let thread = (!expect.is_empty()).then(|| {
+            let (stop, failed, expect) = (stop.clone(), failed.clone(), expect.to_vec());
+            std::thread::spawn(move || {
+                'outer: loop {
+                    let wake = Instant::now() + every;
+                    while Instant::now() < wake {
+                        if stop.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if let Err(m) = pipewire::recheck_streams(&*src, &expect) {
+                        if let Ok(mut f) = failed.lock() {
+                            *f = Some(m);
+                        }
+                        break;
+                    }
+                }
+            })
+        });
+        Self {
+            stop,
+            failed,
+            thread,
+        }
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.failed.lock().ok().and_then(|f| f.clone())
+    }
+}
+
+impl Drop for RouteWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -209,10 +334,12 @@ struct InputIo {
 }
 
 /// A started-or-ready stream of either kind.
-enum Stream {
+pub(crate) enum Stream {
     Cpal(cpal::Stream),
     #[cfg(target_os = "linux")]
     Pw(crate::alsa_stream::AlsaStream),
+    #[cfg(test)]
+    Fake(tests::FakePw),
 }
 
 impl Stream {
@@ -221,6 +348,8 @@ impl Stream {
             Self::Cpal(s) => s.play().map_err(|e| AudioError::Backend(e.to_string())),
             #[cfg(target_os = "linux")]
             Self::Pw(s) => s.play(),
+            #[cfg(test)]
+            Self::Fake(s) => s.play(),
         }
     }
     fn is_pw(&self) -> bool {
@@ -241,14 +370,21 @@ struct Opened {
     channels: u16,
 }
 
-#[cfg(target_os = "linux")]
+/// The one hardware node `node` names (by name, resolved to its id).
 fn pw_node<'a>(g: &'a PwGraph, name: &str, node: &str) -> Result<&'a pipewire::PwNode> {
-    g.node(node)
-        .filter(|n| n.is_hardware())
+    g.hardware_node(node)
         .ok_or_else(|| AudioError::DeviceNotFound(name.to_string()))
 }
 
+/// The rate to open a PipeWire stream at; refuses when the graph's rate is
+/// not known (it is never assumed).
+fn pw_rate(g: &PwGraph, n: &pipewire::PwNode, rate: u32) -> Result<u32> {
+    pipewire::native_rate(g, n, rate)
+        .ok_or_else(|| AudioError::NotDirect(pipewire::CANNOT_VERIFY.into()))
+}
+
 fn open_input(
+    pw_open: PwOpen,
     graph: Option<&PwGraph>,
     name: &str,
     rate: u32,
@@ -256,27 +392,26 @@ fn open_input(
     errored: Arc<AtomicBool>,
 ) -> Result<Opened> {
     if let Some(node) = pipewire::node_of(name) {
-        #[cfg(target_os = "linux")]
-        if let Some(g) = graph {
-            let n = pw_node(g, name, node)?;
-            let rate = pipewire::native_rate(g, rate);
-            let (pcm, ch) = crate::alsa_stream::open(node, true, rate, n.channels)?;
-            let cb = input_cb::<f32>(
+        let Some(g) = graph else {
+            return Err(AudioError::DeviceNotFound(name.to_string()));
+        };
+        let n = pw_node(g, name, node)?;
+        let rate = pw_rate(g, n, rate)?;
+        let make: MakeCb<'_> = Box::new(move |ch| {
+            PwCb::Input(Box::new(input_cb::<f32>(
                 ch as usize,
                 io.channel,
                 io.producer,
                 io.pushed,
                 io.overflowed,
-            );
-            let s = crate::alsa_stream::AlsaStream::input(pcm, ch, Box::new(cb), errored);
-            return Ok(Opened {
-                stream: Stream::Pw(s),
-                rate,
-                channels: ch,
-            });
-        }
-        let _ = (graph, node);
-        return Err(AudioError::DeviceNotFound(name.to_string()));
+            )))
+        });
+        let (stream, ch) = pw_open(node, true, rate, n.channels, make, errored)?;
+        return Ok(Opened {
+            stream,
+            rate,
+            channels: ch,
+        });
     }
     let host = cpal::default_host();
     let dev = find_retry(&host, name, true)?;
@@ -300,6 +435,7 @@ fn open_input(
 }
 
 fn open_output(
+    pw_open: PwOpen,
     graph: Option<&PwGraph>,
     name: &str,
     rate: u32,
@@ -309,21 +445,20 @@ fn open_output(
 ) -> Result<Opened> {
     let min_ch = (channel + 1).min(u16::MAX as usize) as u16;
     if let Some(node) = pipewire::node_of(name) {
-        #[cfg(target_os = "linux")]
-        if let Some(g) = graph {
-            let n = pw_node(g, name, node)?;
-            let rate = pipewire::native_rate(g, rate);
-            let (pcm, ch) = crate::alsa_stream::open(node, false, rate, n.channels.max(min_ch))?;
-            let cb = output_cb::<f32>(ch as usize, channel, state);
-            let s = crate::alsa_stream::AlsaStream::output(pcm, ch, Box::new(cb), errored);
-            return Ok(Opened {
-                stream: Stream::Pw(s),
-                rate,
-                channels: ch,
-            });
-        }
-        let _ = (graph, node);
-        return Err(AudioError::DeviceNotFound(name.to_string()));
+        let Some(g) = graph else {
+            return Err(AudioError::DeviceNotFound(name.to_string()));
+        };
+        let n = pw_node(g, name, node)?;
+        let rate = pw_rate(g, n, rate)?;
+        let make: MakeCb<'_> = Box::new(move |ch| {
+            PwCb::Output(Box::new(output_cb::<f32>(ch as usize, channel, state)))
+        });
+        let (stream, ch) = pw_open(node, false, rate, n.channels.max(min_ch), make, errored)?;
+        return Ok(Opened {
+            stream,
+            rate,
+            channels: ch,
+        });
     }
     let host = cpal::default_host();
     let dev = find_retry(&host, name, false)?;
@@ -344,14 +479,6 @@ fn open_output(
         rate: got,
         channels: sup.channels(),
     })
-}
-
-/// `(node, is_capture)` of each PipeWire device among `(name, is_capture)`.
-fn expected<'a>(names: &[(&'a str, bool)]) -> Vec<(&'a str, bool)> {
-    names
-        .iter()
-        .filter_map(|&(n, input)| pipewire::node_of(n).map(|node| (node, input)))
-        .collect()
 }
 
 /// [`find_device`], retried for up to 2 s while the device is missing:
@@ -427,23 +554,29 @@ impl CpalBackend {
     /// Start `streams` in order (capture first). For PipeWire streams,
     /// before any sound but silence plays: require every stream to link
     /// straight to its chosen hardware node at 100 % volume, else refuse.
-    fn start(&self, streams: &mut [&mut Stream], expect: &[(&str, bool)]) -> Result<()> {
+    fn start(&self, streams: &mut [&mut Stream], expect: &[(u64, bool)]) -> Result<()> {
         for s in streams.iter_mut() {
             s.play()?;
         }
         if streams.iter().any(|s| s.is_pw()) {
-            pipewire::verify_streams(self.detect, expect).map_err(AudioError::NotDirect)?;
+            pipewire::verify_streams(&*self.source, expect).map_err(AudioError::NotDirect)?;
         }
         Ok(())
     }
 
-    /// After a run, while the streams are still open: the route must not
-    /// have changed (a router can move a stream mid-run).
-    fn recheck(&self, expect: &[(&str, bool)]) -> Result<()> {
+    /// After a run, while the streams are still open: the route and our
+    /// full volume must not have changed (a router can move a stream
+    /// mid-run).
+    fn recheck(&self, expect: &[(u64, bool)]) -> Result<()> {
         if expect.is_empty() {
             return Ok(());
         }
-        pipewire::recheck_streams(self.detect, expect).map_err(AudioError::NotDirect)
+        pipewire::recheck_streams(&*self.source, expect).map_err(AudioError::NotDirect)
+    }
+
+    /// Recheck the route every few seconds while a run plays.
+    fn watch(&self, expect: &[(u64, bool)]) -> RouteWatch {
+        RouteWatch::start(self.source.clone(), expect, self.recheck_every)
     }
 
     /// With effects on the default route, the Devices-page note is shown
@@ -474,13 +607,27 @@ impl CpalBackend {
 
 impl Backend for CpalBackend {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
-        let (devs, note) = match (self.detect)() {
-            Some(g) => {
+        let (devs, note) = match self.source.snapshot() {
+            Server::Graph(g) => {
                 let devs = g.devices();
                 let note = self.verified_note(&g, &devs);
                 (Ok(devs), note)
             }
-            None => ((self.raw_devices)(), None),
+            // A sound server we cannot read: list nothing, measure nothing.
+            Server::Unverifiable => (
+                Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
+                None,
+            ),
+            // No sound server: direct sound-card devices only, never the
+            // system default or a mixing/plugin PCM.
+            Server::None => (
+                (self.raw_devices)().map(|d| {
+                    d.into_iter()
+                        .filter(|d| crate::device::is_card_pcm(&d.name))
+                        .collect()
+                }),
+                None,
+            ),
         };
         if let Ok(mut n) = self.note.lock() {
             *n = note;
@@ -499,10 +646,12 @@ impl Backend for CpalBackend {
         req: PlayRecordRequest,
     ) -> Result<Capture> {
         let graph = self.graph_for(&[output_name, input_name])?;
+        let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let flags = Flags::new();
         let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
         let (mut out_prod, out_cons) = rtrb::RingBuffer::<f32>::new(OUTPUT_RING);
         let input = open_input(
+            self.pw_open,
             graph.as_ref(),
             input_name,
             req.sample_rate,
@@ -510,6 +659,7 @@ impl Backend for CpalBackend {
             flags.errored.clone(),
         )?;
         let output = open_output(
+            self.pw_open,
             graph.as_ref(),
             output_name,
             req.sample_rate,
@@ -527,7 +677,6 @@ impl Backend for CpalBackend {
             });
         }
         let (mut in_stream, mut out_stream) = (input.stream, output.stream);
-        let expect = expected(&[(input_name, true), (output_name, false)]);
         // Capture starts before playback; only silence plays until the
         // route is verified and the pre-roll is captured.
         self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
@@ -548,7 +697,12 @@ impl Backend for CpalBackend {
         let mut fed = 0usize;
         let mut playback_start: Option<usize> = None;
         let mut stopped = false;
+        let watch = self.watch(&expect);
         let result = loop {
+            if let Some(m) = watch.failed() {
+                // Moved or changed: stop the sound now, not at the end.
+                break Err(AudioError::NotDirect(m));
+            }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
             }
@@ -579,6 +733,7 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
+        drop(watch);
         let result = result.and_then(|()| self.recheck(&expect));
         out_stream.stop();
         in_stream.stop();
@@ -601,10 +756,12 @@ impl Backend for CpalBackend {
         on_chunk: &mut dyn FnMut(&[f64]),
     ) -> Result<()> {
         let graph = self.graph_for(&[output_name, input_name])?;
+        let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let flags = Flags::new();
         let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
         let (mut out_prod, out_cons) = rtrb::RingBuffer::<f32>::new(OUTPUT_RING);
         let input = open_input(
+            self.pw_open,
             graph.as_ref(),
             input_name,
             req.sample_rate,
@@ -612,6 +769,7 @@ impl Backend for CpalBackend {
             flags.errored.clone(),
         )?;
         let output = open_output(
+            self.pw_open,
             graph.as_ref(),
             output_name,
             req.sample_rate,
@@ -635,7 +793,6 @@ impl Backend for CpalBackend {
             return Ok(());
         }
         let (mut in_stream, mut out_stream) = (input.stream, output.stream);
-        let expect = expected(&[(input_name, true), (output_name, false)]);
         let loop_f32: Vec<f32> = req.loop_samples.iter().map(|&s| s as f32).collect();
         let mut at = 0usize;
         let pw = in_stream.is_pw() || out_stream.is_pw();
@@ -650,7 +807,12 @@ impl Backend for CpalBackend {
         self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
 
         let mut chunk: Vec<f64> = Vec::with_capacity(8192);
+        let watch = self.watch(&expect);
         let result = loop {
+            if let Some(m) = watch.failed() {
+                // Moved or changed: stop the sound now, not at the end.
+                break Err(AudioError::NotDirect(m));
+            }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
             }
@@ -672,6 +834,7 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
+        drop(watch);
         let result = result.and_then(|()| self.recheck(&expect));
         out_stream.stop();
         in_stream.stop();
@@ -681,10 +844,12 @@ impl Backend for CpalBackend {
 
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
         let graph = self.graph_for(&[input_name])?;
+        let expect = expected(graph.as_ref(), &[(input_name, true)])?;
         let flags = Flags::new();
         let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
         // No output stream is opened by this path.
         let input = open_input(
+            self.pw_open,
             graph.as_ref(),
             input_name,
             req.sample_rate,
@@ -694,7 +859,6 @@ impl Backend for CpalBackend {
         let in_rate = input.rate;
         check_rates(req.sample_rate, in_rate, in_rate, req.allow_rate_mismatch)?;
         let mut in_stream = input.stream;
-        let expect = expected(&[(input_name, true)]);
         self.start(&mut [&mut in_stream], &expect)?;
 
         let target = (req.samples as f64 * in_rate as f64 / req.sample_rate as f64) as usize;
@@ -703,7 +867,11 @@ impl Backend for CpalBackend {
             + Duration::from_secs_f64(req.samples as f64 / req.sample_rate as f64)
             + TIMEOUT_SLACK;
         let mut stopped = false;
+        let watch = self.watch(&expect);
         let result = loop {
+            if let Some(m) = watch.failed() {
+                break Err(AudioError::NotDirect(m));
+            }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
             }
@@ -722,6 +890,7 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
+        drop(watch);
         let result = result.and_then(|()| self.recheck(&expect));
         in_stream.stop();
         result?;
@@ -738,36 +907,429 @@ impl Backend for CpalBackend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::pipewire::{PwLink, PwNode};
 
     const DUMP: &str = include_str!("../tests/fixtures/pw-dump-easyeffects.json");
 
-    fn pw() -> Option<PwGraph> {
-        pipewire::parse_dump(DUMP).ok()
+    /// A fake PipeWire stream: a thread that calls the callback in real
+    /// time (silence in, sound out to nowhere). Never opens a device.
+    pub(crate) struct FakePw {
+        pending: Option<PwCb>,
+        frames: usize,
+        period: Duration,
+        run: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakePw {
+        pub(crate) fn play(&mut self) -> Result<()> {
+            let Some(mut cb) = self.pending.take() else {
+                return Ok(());
+            };
+            let run = self.run.clone();
+            let (frames, period) = (self.frames, self.period);
+            self.thread = Some(std::thread::spawn(move || {
+                let mut buf = vec![0.0f32; frames];
+                while run.load(Ordering::Relaxed) {
+                    match &mut cb {
+                        PwCb::Input(f) => f(&buf),
+                        PwCb::Output(f) => f(&mut buf),
+                    }
+                    std::thread::sleep(period);
+                }
+            }));
+            Ok(())
+        }
+    }
+
+    impl Drop for FakePw {
+        fn drop(&mut self) {
+            self.run.store(false, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn fake_open(
+        _node: &str,
+        _input: bool,
+        rate: u32,
+        channels: u16,
+        make: MakeCb<'_>,
+        _errored: Arc<AtomicBool>,
+    ) -> Result<(Stream, u16)> {
+        let ch = channels.max(1);
+        let cb = make(ch);
+        let frames = 480 * ch as usize;
+        Ok((
+            Stream::Fake(FakePw {
+                pending: Some(cb),
+                frames,
+                period: Duration::from_secs_f64(480.0 / rate as f64),
+                run: Arc::new(AtomicBool::new(true)),
+                thread: None,
+            }),
+            ch,
+        ))
+    }
+
+    const SPK_ID: u64 = 10;
+    const MIC_ID: u64 = 20;
+    const EE_SINK: u64 = 30;
+    const EE_SOURCE: u64 = 31;
+    const OUT_STREAM: u64 = 100;
+    const IN_STREAM: u64 = 101;
+    const SPK: &str = "pipewire:NODE=alsa_output.fake.analog-stereo";
+    const MIC: &str = "pipewire:NODE=alsa_input.fake-UMIK-2.analog-stereo";
+
+    fn hw_node(id: u64, name: &str, sink: bool) -> PwNode {
+        PwNode {
+            id,
+            name: name.into(),
+            media_class: if sink { "Audio/Sink" } else { "Audio/Source" }.into(),
+            device_api: Some("alsa".into()),
+            factory: Some(
+                if sink {
+                    "api.alsa.pcm.sink"
+                } else {
+                    "api.alsa.pcm.source"
+                }
+                .into(),
+            ),
+            is_virtual: false,
+            card_name: Some("Fake".into()),
+            alsa_path: Some("front:9".into()),
+            channels: 2,
+            pid: None,
+            client_id: None,
+            volume: None,
+            mute: None,
+            channel_volumes: vec![],
+            rate: None,
+        }
+    }
+
+    fn virtual_node(id: u64, name: &str, sink: bool) -> PwNode {
+        PwNode {
+            device_api: None,
+            factory: Some("support.null-audio-sink".into()),
+            is_virtual: true,
+            ..hw_node(id, name, sink)
+        }
+    }
+
+    fn stream(id: u64, input: bool, volume: f64) -> PwNode {
+        PwNode {
+            id,
+            name: "flatfield".into(),
+            media_class: if input {
+                "Stream/Input/Audio"
+            } else {
+                "Stream/Output/Audio"
+            }
+            .into(),
+            device_api: None,
+            factory: None,
+            is_virtual: false,
+            card_name: None,
+            alsa_path: None,
+            channels: 2,
+            pid: Some(std::process::id()),
+            client_id: None,
+            volume: Some(volume),
+            mute: Some(false),
+            channel_volumes: vec![1.0, 1.0],
+            rate: None,
+        }
+    }
+
+    /// What the fake server shows.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shows {
+        /// Our streams linked straight to the hardware, at 100 %.
+        Direct,
+        /// Our streams linked through EasyEffects.
+        ThroughEffects,
+        /// Direct, but our playback stream turned down to 50 %.
+        Quieter,
+        /// The server does not answer.
+        Unreadable,
+    }
+
+    fn graph(shows: Shows) -> PwGraph {
+        let direct = shows != Shows::ThroughEffects;
+        let vol = if shows == Shows::Quieter { 0.5 } else { 1.0 };
+        PwGraph {
+            nodes: vec![
+                hw_node(SPK_ID, pipewire::node_of(SPK).unwrap(), true),
+                hw_node(MIC_ID, pipewire::node_of(MIC).unwrap(), false),
+                virtual_node(EE_SINK, "easyeffects_sink", true),
+                virtual_node(EE_SOURCE, "easyeffects_source", false),
+                stream(OUT_STREAM, false, vol),
+                stream(IN_STREAM, true, 1.0),
+            ],
+            links: vec![
+                PwLink {
+                    output_node: OUT_STREAM,
+                    input_node: if direct { SPK_ID } else { EE_SINK },
+                },
+                PwLink {
+                    output_node: if direct { MIC_ID } else { EE_SOURCE },
+                    input_node: IN_STREAM,
+                },
+            ],
+            clock_rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            ..PwGraph::default()
+        }
+    }
+
+    /// A fake sound server: shows `before` for the first `switch_after`
+    /// snapshots, then `after`. Records any volume reset.
+    struct FakeServer {
+        before: Shows,
+        after: Shows,
+        switch_after: usize,
+        calls: AtomicUsize,
+        resets: AtomicUsize,
+    }
+
+    impl FakeServer {
+        fn new(before: Shows, after: Shows, switch_after: usize) -> Arc<Self> {
+            Arc::new(Self {
+                before,
+                after,
+                switch_after,
+                calls: AtomicUsize::new(0),
+                resets: AtomicUsize::new(0),
+            })
+        }
+        fn steady(shows: Shows) -> Arc<Self> {
+            Self::new(shows, shows, usize::MAX)
+        }
+    }
+
+    impl GraphSource for FakeServer {
+        fn snapshot(&self) -> Server {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            match if n < self.switch_after {
+                self.before
+            } else {
+                self.after
+            } {
+                Shows::Unreadable => Server::Unverifiable,
+                s => Server::Graph(graph(s)),
+            }
+        }
+        fn set_unity(&self, _node: &PwNode) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A backend on the fake server with fake streams: never touches the
+    /// real sound server or a real device.
+    fn fake_backend(server: Arc<FakeServer>) -> CpalBackend {
+        let mut be = CpalBackend::with_detection(server, raw_never);
+        be.pw_open = fake_open;
+        be
+    }
+
+    fn short_sweep() -> PlayRecordRequest {
+        let mut req = PlayRecordRequest::new(vec![0.0; 4_800], 48_000);
+        req.pre_roll_samples = 480;
+        req.tail_samples = 480;
+        req
+    }
+
+    fn refusal(err: AudioError) -> String {
+        match err {
+            AudioError::NotDirect(m) => m,
+            other => panic!("expected a plain refusal, got {other:?}"),
+        }
+    }
+
+    const EE_REFUSAL_MIC: &str = "Your microphone goes through EasyEffects right now, so a measurement \
+         would be wrong. Turn EasyEffects off, then press Try again.";
+
+    /// Item 2: pins the route check in `start()`. With the streams going
+    /// through EasyEffects every path refuses in plain words before any
+    /// sound; with a direct route every path runs.
+    #[test]
+    fn every_path_refuses_unless_the_route_is_direct() {
+        let be = fake_backend(FakeServer::steady(Shows::ThroughEffects));
+        let err = be.play_record(SPK, MIC, short_sweep()).unwrap_err();
+        assert_eq!(refusal(err), EE_REFUSAL_MIC);
+        let err = be
+            .record(MIC, RecordRequest::seconds(0.05, 48_000))
+            .unwrap_err();
+        assert!(refusal(err).starts_with("Your microphone goes through EasyEffects"));
+        let mut chunks = 0usize;
+        let mut req = LoopStreamRequest::new(vec![0.0; 480], 48_000);
+        req.stop = crate::StopHandle::new();
+        req.stop.stop();
+        let err = be
+            .play_loop(SPK, MIC, req, &mut |_| chunks += 1)
+            .unwrap_err();
+        assert_eq!(refusal(err), EE_REFUSAL_MIC);
+        assert_eq!(chunks, 0, "no sound and no meter before the route passed");
+
+        let be = fake_backend(FakeServer::steady(Shows::Direct));
+        let cap = be.play_record(SPK, MIC, short_sweep()).unwrap();
+        assert!(!cap.samples.is_empty());
+        be.record(MIC, RecordRequest::seconds(0.05, 48_000))
+            .unwrap();
+        let stop = crate::StopHandle::new();
+        let mut req = LoopStreamRequest::new(vec![0.0; 480], 48_000);
+        req.stop = stop.clone();
+        let mut n = 0usize;
+        be.play_loop(SPK, MIC, req, &mut |c| {
+            n += c.len();
+            if n > 4_800 {
+                stop.stop();
+            }
+        })
+        .unwrap();
+    }
+
+    /// Item 2/7: pins the recheck at the end of a run. A route that changes
+    /// before the end throws the result away as moved; a server that stops
+    /// answering at the end says so instead (not "moved by another app").
+    #[test]
+    fn a_route_change_before_the_end_is_thrown_away() {
+        // Snapshots: graph_for, verify, then the end recheck.
+        let be = fake_backend(FakeServer::new(Shows::Direct, Shows::ThroughEffects, 2));
+        let err = be.play_record(SPK, MIC, short_sweep()).unwrap_err();
+        assert_eq!(refusal(err), pipewire::ROUTE_CHANGED);
+        let be = fake_backend(FakeServer::new(Shows::Direct, Shows::ThroughEffects, 2));
+        let err = be
+            .record(MIC, RecordRequest::seconds(0.05, 48_000))
+            .unwrap_err();
+        assert_eq!(refusal(err), pipewire::ROUTE_CHANGED);
+
+        let be = fake_backend(FakeServer::new(Shows::Direct, Shows::Unreadable, 2));
+        let err = be.play_record(SPK, MIC, short_sweep()).unwrap_err();
+        assert_eq!(refusal(err), pipewire::CHECK_FAILED);
+
+        // Item 4: our volume turned down mid-run is caught too.
+        let be = fake_backend(FakeServer::new(Shows::Direct, Shows::Quieter, 2));
+        let err = be.play_record(SPK, MIC, short_sweep()).unwrap_err();
+        assert_eq!(refusal(err), pipewire::VOLUME_CHANGED);
+    }
+
+    /// Item 4: the level loop runs for minutes; a route change while it
+    /// plays stops the sound within a recheck period, not at the end.
+    #[test]
+    fn level_loop_stops_at_once_when_the_route_changes() {
+        let mut be = fake_backend(FakeServer::new(Shows::Direct, Shows::ThroughEffects, 3));
+        be.recheck_every = Duration::from_millis(100);
+        let stop = crate::StopHandle::new();
+        let mut req = LoopStreamRequest::new(vec![0.0; 480], 48_000);
+        req.stop = stop.clone();
+        // Safety net: the person's own stop, far later than a recheck.
+        let net = stop.clone();
+        let t0 = Instant::now();
+        let guard = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            net.stop();
+        });
+        let err = be.play_loop(SPK, MIC, req, &mut |_| {}).unwrap_err();
+        let took = t0.elapsed();
+        assert_eq!(refusal(err), pipewire::ROUTE_CHANGED);
+        assert!(took < Duration::from_secs(2), "stopped only after {took:?}");
+        assert!(
+            !stop.is_stopped(),
+            "the loop stopped itself, not the person"
+        );
+        stop.stop();
+        guard.join().unwrap();
+
+        // A long sweep is watched the same way.
+        let mut be = fake_backend(FakeServer::new(Shows::Direct, Shows::Quieter, 3));
+        be.recheck_every = Duration::from_millis(100);
+        let mut req = PlayRecordRequest::new(vec![0.0; 48_000 * 5], 48_000);
+        req.pre_roll_samples = 480;
+        let t0 = Instant::now();
+        let err = be.play_record(SPK, MIC, req).unwrap_err();
+        assert_eq!(refusal(err), pipewire::VOLUME_CHANGED);
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    /// Item 1: a sound server that is there but cannot be read lists no
+    /// devices (never the raw ALSA list) and refuses every run, in plain
+    /// words, before opening anything.
+    #[test]
+    fn unreadable_server_lists_nothing_and_refuses() {
+        let be = fake_backend(FakeServer::steady(Shows::Unreadable));
+        assert_eq!(refusal(be.devices().unwrap_err()), pipewire::CANNOT_VERIFY);
+        for (o, i) in [
+            (SPK, MIC),
+            ("default", "default"),
+            ("front:CARD=PCH,DEV=0", "hw:CARD=UMIK2,DEV=0"),
+        ] {
+            let err = be.play_record(o, i, short_sweep()).unwrap_err();
+            assert_eq!(refusal(err), pipewire::CANNOT_VERIFY, "{o} {i}");
+            let err = be
+                .record(i, RecordRequest::seconds(0.05, 48_000))
+                .unwrap_err();
+            assert_eq!(refusal(err), pipewire::CANNOT_VERIFY, "{i}");
+        }
+    }
+
+    fn pw() -> Server {
+        pipewire::parse_dump(DUMP).map_or(Server::Unverifiable, Server::Graph)
     }
     fn g_has_effects() -> bool {
-        pw().unwrap().effects_note().is_some()
+        pw().graph().unwrap().effects_note().is_some()
     }
-    fn none() -> Option<PwGraph> {
-        None
+    struct Steady(fn() -> Server);
+    impl GraphSource for Steady {
+        fn snapshot(&self) -> Server {
+            (self.0)()
+        }
+        fn set_unity(&self, _: &PwNode) {}
+    }
+    fn none() -> Server {
+        Server::None
     }
     fn raw_alsa() -> Result<Vec<DeviceInfo>> {
         let mut d = crate::FakeBackend::delay_gain(0, 1.0).devices()?;
         d[0].name = "front:CARD=PCH,DEV=0".into();
+        d[1].name = "hw:CARD=UMIK2,DEV=0".into();
+        let base = d[0].clone();
+        for n in [
+            "default",
+            "sysdefault",
+            "sysdefault:CARD=PCH",
+            "pulse",
+            "pipewire",
+            "jack",
+            "dmix:CARD=PCH,DEV=0",
+            "dsnoop:CARD=UMIK2,DEV=0",
+            "plughw:CARD=PCH,DEV=0",
+            "plug:default",
+        ] {
+            d.push(DeviceInfo {
+                name: n.into(),
+                ..base.clone()
+            });
+        }
         Ok(d)
     }
     fn raw_never() -> Result<Vec<DeviceInfo>> {
-        panic!("raw ALSA devices must not be opened while PipeWire runs")
+        panic!("raw ALSA devices must not be listed while a sound server runs")
     }
 
-    /// No sound server: the raw ALSA list is used, and there is no effects
-    /// note.
+    /// No sound server: the raw ALSA list is used, but only a sound card's
+    /// own devices; never the system default or a plugin. No effects note.
     #[test]
     fn falls_back_to_raw_alsa_without_a_sound_server() {
-        let be = CpalBackend::with_detection(none, raw_alsa);
+        let be = CpalBackend::with_detection(Arc::new(Steady(none)), raw_alsa);
         let devs = be.devices().unwrap();
-        assert_eq!(devs[0].name, "front:CARD=PCH,DEV=0");
+        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["front:CARD=PCH,DEV=0", "hw:CARD=UMIK2,DEV=0"]);
         assert_eq!(be.effects_note(), None);
         // A PipeWire id cannot be opened without the server.
         let err = be
@@ -777,13 +1339,25 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, AudioError::Backend(_)), "{err:?}");
+        // Nor the system default or a plugin, even by name.
+        for n in [
+            "default",
+            "sysdefault:CARD=PCH",
+            "pulse",
+            "plughw:CARD=PCH,DEV=0",
+        ] {
+            let err = be
+                .record(n, RecordRequest::seconds(0.01, 48_000))
+                .unwrap_err();
+            assert_eq!(refusal(err), pipewire::NOT_HARDWARE, "{n}");
+        }
     }
 
     /// PipeWire running: only its hardware nodes are listed, raw ALSA is
     /// never touched, and the EasyEffects note is set.
     #[test]
     fn pipewire_lists_hardware_nodes_only() {
-        let be = CpalBackend::with_detection(pw, raw_never);
+        let be = CpalBackend::with_detection(Arc::new(Steady(pw)), raw_never);
         let devs = be.devices().unwrap();
         assert!(
             devs.iter()
@@ -804,5 +1378,10 @@ mod tests {
             err,
             AudioError::DeviceNotFound("pipewire:NODE=easyeffects_source".into())
         );
+        // A raw device name while PipeWire runs is refused, never opened.
+        let err = be
+            .record("default", RecordRequest::seconds(0.01, 48_000))
+            .unwrap_err();
+        assert_eq!(refusal(err), pipewire::NOT_HARDWARE);
     }
 }

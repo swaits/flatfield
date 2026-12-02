@@ -423,6 +423,16 @@ impl FlatfieldApp {
                 self.effects_note = self.backend.effects_note();
                 self.reconcile_selected_devices();
             }
+            // The sound server is there but its routes can't be checked:
+            // nothing is listed or selected, so nothing can be measured.
+            // The message is already plain, with what to do.
+            Err(AudioError::NotDirect(msg)) => {
+                self.devices.clear();
+                self.selected_output = None;
+                self.selected_input = None;
+                self.effects_note = None;
+                self.show_error(msg, Some(Retry::Devices));
+            }
             Err(err) => {
                 self.show_error(
                     format!("Couldn't list the sound devices ({err}). Press Try again."),
