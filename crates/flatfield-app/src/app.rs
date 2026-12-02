@@ -10,8 +10,9 @@ use crate::icons::{
     paint_warn_glyph,
 };
 use crate::plot::{Series, draw_response_plot_multi};
+use crate::spot_diagram;
 use crate::spots::{
-    Dot, Ear, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
+    Dot, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
     max_difference_db, speaker_name,
 };
 use crate::theme::{
@@ -299,6 +300,10 @@ pub struct FlatfieldApp {
     spots: Vec<Option<SpotMeasurement>>,
     spot_run: Option<SpotRun>,
     spot_status: Option<SpotStatus>,
+    /// Glyphs of every screen are rasterized (done on the first frame).
+    glyphs_warm: bool,
+    /// Every screen has been laid out once, unseen (done on the first frame).
+    screens_warm: bool,
     /// Each speaker's mean over the measured spots (precomputed for Review).
     overall: Vec<SpeakerCurve>,
     /// Review shows this spot, or all spots when `None`.
@@ -360,6 +365,8 @@ impl FlatfieldApp {
             spots: vec![None; LAPTOP_SPOTS.len()],
             spot_run: None,
             spot_status: None,
+            glyphs_warm: false,
+            screens_warm: false,
             overall: Vec::new(),
             review_spot: None,
         };
@@ -1285,7 +1292,6 @@ impl FlatfieldApp {
                 });
                 ui.add_space(20.0);
 
-                let measured = self.measured_spots();
                 let rows: Vec<(&str, Option<Screen>)> = Screen::ALL
                     .iter()
                     .map(|s| (s.label(), Some(*s)))
@@ -1357,9 +1363,7 @@ impl FlatfieldApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let note = match target {
                                         None => "Not built yet".to_string(),
-                                        Some(Screen::Measure) if measured > 0 => {
-                                            format!("{measured} of {}", self.spots.len())
-                                        }
+                                        Some(Screen::Measure) => self.spot_wording(),
                                         _ => String::new(),
                                     };
                                     if !note.is_empty() {
@@ -1892,10 +1896,46 @@ impl FlatfieldApp {
         }
     }
 
+    /// Lay out each screen but the current one once, invisible and inert, so
+    /// the first visit to it costs no more than the tenth (cold caches made a
+    /// first click up to 18 ms).
+    fn warm_other_screens(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+        compact: bool,
+    ) {
+        let here = self.screen;
+        for screen in Screen::ALL {
+            if screen == here {
+                continue;
+            }
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(("warm", screen.label()))
+                    .invisible()
+                    .sizing_pass(),
+                |ui| match screen {
+                    Screen::Scenario => self.draw_scenario_screen(ui, tokens, compact),
+                    Screen::Connect => self.draw_connect_screen(ui, ctx, tokens, compact),
+                    Screen::Level => self.draw_level_screen(ui, ctx, tokens, compact),
+                    Screen::Measure => self.draw_measure_screen(ui, tokens, compact),
+                    Screen::Review => self.draw_review_screen(ui, tokens, compact),
+                },
+            );
+        }
+    }
+
+    /// "Spot 2 of 8": the same words in the rail and on the Measure screen.
+    #[must_use]
+    pub fn spot_wording(&self) -> String {
+        format!("Spot {} of {}", self.current_spot + 1, self.spots.len())
+    }
+
     fn draw_measure_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
         let gutter = if compact { 8.0 } else { CARD_GUTTER };
-        let n = self.spots.len();
         let cur = self.current_spot;
         let spot = LAPTOP_SPOTS[cur.min(LAPTOP_SPOTS.len() - 1)];
         let mut go: Option<usize> = None;
@@ -1904,12 +1944,8 @@ impl FlatfieldApp {
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let size = if compact {
-                    vec2(200.0, 150.0)
-                } else {
-                    vec2(240.0, 176.0)
-                };
-                if let Some(i) = self.draw_spot_diagram(ui, tokens, size) {
+                let width = if compact { 260.0 } else { 300.0 };
+                if let Some(i) = self.draw_spot_diagram(ui, tokens, width) {
                     go = Some(i);
                 }
                 ui.add_space(SPACE_MD);
@@ -1919,7 +1955,7 @@ impl FlatfieldApp {
                         f.make_ascii_uppercase();
                     }
                     ui.label(
-                        RichText::new(format!("Spot {} of {n} — {words}", cur + 1))
+                        RichText::new(format!("{} — {words}", self.spot_wording()))
                             .text_style(heading_style())
                             .color(tokens.text),
                     );
@@ -1945,6 +1981,16 @@ impl FlatfieldApp {
                         RichText::new(done)
                             .text_style(TextStyle::Small)
                             .color(tokens.text_muted),
+                    );
+                    ui.add_space(SPACE_SM);
+                    spot_diagram::draw_legend(ui, tokens);
+                    ui.label(
+                        RichText::new(
+                            "The picture is you seen from above, facing the screen, so your left \
+                             ear is on the right. Spots are 10 cm apart.",
+                        )
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
                     );
                 });
             });
@@ -1980,105 +2026,20 @@ impl FlatfieldApp {
         });
     }
 
-    /// Top-down drawing: the laptop, a head, and the numbered spots around
-    /// each ear (current one ringed in amber, measured ones checked). Returns
-    /// a clicked spot.
-    fn draw_spot_diagram(&self, ui: &mut egui::Ui, tokens: &Tokens, size: Vec2) -> Option<usize> {
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let p = ui.painter_at(rect);
-        let c = rect.center();
-        // Around the head to scale; the laptop is drawn closer than it is.
-        let scale = size.y / 44.0; // px per cm
-        // Laptop: base at the bottom, screen line above it.
-        let lap =
-            egui::Rect::from_center_size(pos2(c.x, rect.bottom() - 8.0), vec2(36.0 * scale, 12.0));
-        p.rect_stroke(
-            lap,
-            CornerRadius::same(3),
-            Stroke::new(1.0, tokens.text_muted),
-            egui::StrokeKind::Inside,
-        );
-        p.line_segment(
-            [lap.left_top(), lap.right_top()],
-            Stroke::new(2.0, tokens.text_muted),
-        );
-        // Head, with room for the spot 10 cm behind it.
-        let head_c = pos2(c.x, rect.top() + 14.0 + 10.0 * scale);
-        let head_r = 8.0 * scale;
-        p.circle_stroke(head_c, head_r, Stroke::new(1.0, tokens.text_muted));
-        // Nose toward the screen.
-        p.line_segment(
-            [
-                pos2(head_c.x - 1.5 * scale, head_c.y + head_r),
-                pos2(head_c.x, head_c.y + head_r + 2.0 * scale),
-            ],
-            Stroke::new(1.0, tokens.text_muted),
-        );
-        p.line_segment(
-            [
-                pos2(head_c.x + 1.5 * scale, head_c.y + head_r),
-                pos2(head_c.x, head_c.y + head_r + 2.0 * scale),
-            ],
-            Stroke::new(1.0, tokens.text_muted),
-        );
-        let mut clicked = None;
-        for (i, s) in LAPTOP_SPOTS.iter().enumerate().take(self.spots.len()) {
-            let side = match s.ear {
-                Ear::Left => -1.0,
-                Ear::Right => 1.0,
-            };
-            let at = pos2(
-                head_c.x + side * (head_r + s.out_cm * scale),
-                head_c.y + s.forward_cm * scale,
-            );
-            let r = 9.0;
-            let id = ui.scope_id().with(("spot_dot", i));
-            let resp = ui.interact(
-                egui::Rect::from_center_size(at, Vec2::splat(2.0 * r + 4.0)),
-                id,
-                if self.is_measuring() {
-                    egui::Sense::hover()
-                } else {
-                    egui::Sense::click()
-                },
-            );
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Spot {}", i + 1))
-            });
-            let current = i == self.current_spot;
-            let done = self.spots[i].is_some();
-            let (fill, text) = if current {
-                (tokens.accent, tokens.accent_on)
-            } else if done {
-                (tokens.surface_input, tokens.ok)
-            } else {
-                (tokens.surface_card, tokens.text_muted)
-            };
-            p.circle(
-                at,
-                r,
-                fill,
-                Stroke::new(
-                    1.0,
-                    if current {
-                        tokens.accent
-                    } else {
-                        tokens.border
-                    },
-                ),
-            );
-            p.text(
-                at,
-                egui::Align2::CENTER_CENTER,
-                (i + 1).to_string(),
-                egui::FontId::proportional(11.0),
-                text,
-            );
-            if resp.clicked() {
-                clicked = Some(i);
-            }
-        }
-        clicked
+    /// The top-down drawing; returns a clicked spot.
+    fn draw_spot_diagram(&self, ui: &mut egui::Ui, tokens: &Tokens, width: f32) -> Option<usize> {
+        let done: Vec<bool> = self.spots.iter().map(Option::is_some).collect();
+        spot_diagram::draw(
+            ui,
+            tokens,
+            width,
+            &LAPTOP_SPOTS[..self.spots.len().min(LAPTOP_SPOTS.len())],
+            &spot_diagram::Marks {
+                current: self.current_spot,
+                done: &done,
+                clickable: !self.is_measuring(),
+            },
+        )
     }
 
     fn draw_review_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
@@ -2433,6 +2394,11 @@ impl eframe::App for FlatfieldApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let tokens = apply_theme_to_ui(ui, self.theme_mode);
         let ctx = ui.ctx().clone();
+        if !self.glyphs_warm {
+            // First frame: the fonts are live now.
+            crate::theme::warm_glyphs(&ctx);
+            self.glyphs_warm = true;
+        }
 
         // Esc stops any playing sound immediately (SPEC §11).
         if self.is_playing() && ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -2503,6 +2469,10 @@ impl eframe::App for FlatfieldApp {
                                     Screen::Review => {
                                         self.draw_review_screen(ui, &tokens, compact);
                                     }
+                                }
+                                if !self.screens_warm {
+                                    self.screens_warm = true;
+                                    self.warm_other_screens(ui, &ctx, &tokens, compact);
                                 }
                             });
                     });
@@ -2789,6 +2759,7 @@ fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running:
     for t in &s.targets {
         draw_dot_row(ui, tokens, t);
     }
+    draw_dot_legend(ui, tokens);
     // Note slot (fixed height).
     ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_size(vec2(w, 22.0));
@@ -2827,35 +2798,62 @@ fn draw_dot_row(ui: &mut egui::Ui, tokens: &Tokens, t: &TargetDots) {
                     format!("{} sweep {}: {word}", speaker_name(&t.label), i + 1),
                 )
             });
-            let c = r.center();
-            let p = ui.painter();
-            match d {
-                Dot::Waiting => {
-                    p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.text_muted));
-                }
-                Dot::Playing => {
-                    p.circle_stroke(c, 5.0, Stroke::new(1.5, tokens.accent));
-                    p.circle_filled(c, 2.5, tokens.accent);
-                }
-                Dot::Recorded => {
-                    p.circle_filled(c, 5.0, tokens.text_muted);
-                }
-                Dot::Kept => {
-                    p.circle_filled(c, 5.0, tokens.text);
-                }
-                Dot::Retaken => {
-                    p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.warn));
-                    let k = 3.0;
-                    p.line_segment(
-                        [pos2(c.x - k, c.y - k), pos2(c.x + k, c.y + k)],
-                        Stroke::new(1.5, tokens.warn),
-                    );
-                    p.line_segment(
-                        [pos2(c.x - k, c.y + k), pos2(c.x + k, c.y - k)],
-                        Stroke::new(1.5, tokens.warn),
-                    );
-                }
-            }
+            paint_dot(ui.painter(), tokens, r.center(), *d);
+        }
+    });
+}
+
+/// One sweep's dot: filled = done, ring with a dot = playing now, crossed =
+/// spoiled and redone, empty ring = still to do.
+fn paint_dot(p: &egui::Painter, tokens: &Tokens, c: egui::Pos2, d: Dot) {
+    match d {
+        Dot::Waiting => {
+            p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.text_muted));
+        }
+        Dot::Playing => {
+            p.circle_stroke(c, 5.0, Stroke::new(1.5, tokens.accent));
+            p.circle_filled(c, 2.5, tokens.accent);
+        }
+        Dot::Recorded => {
+            p.circle_filled(c, 5.0, tokens.text_muted);
+        }
+        Dot::Kept => {
+            p.circle_filled(c, 5.0, tokens.text);
+        }
+        Dot::Retaken => {
+            p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.warn));
+            let k = 3.0;
+            p.line_segment(
+                [pos2(c.x - k, c.y - k), pos2(c.x + k, c.y + k)],
+                Stroke::new(1.5, tokens.warn),
+            );
+            p.line_segment(
+                [pos2(c.x - k, c.y + k), pos2(c.x + k, c.y - k)],
+                Stroke::new(1.5, tokens.warn),
+            );
+        }
+    }
+}
+
+/// One line saying what each kind of sweep dot means (a fixed-height slot).
+fn draw_dot_legend(ui: &mut egui::Ui, tokens: &Tokens) {
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(w, 22.0));
+        for (d, text) in [
+            (Dot::Kept, "done"),
+            (Dot::Playing, "playing now"),
+            (Dot::Retaken, "spoiled, redone"),
+            (Dot::Waiting, "still to do"),
+        ] {
+            let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), egui::Sense::hover());
+            paint_dot(ui.painter(), tokens, r.center(), d);
+            ui.label(
+                RichText::new(text)
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
+            ui.add_space(SPACE_SM);
         }
     });
 }

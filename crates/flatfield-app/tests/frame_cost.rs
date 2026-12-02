@@ -134,6 +134,7 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
         let t0 = Instant::now();
         h.step();
         let ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!("ACTION_FRAME {label}: {ms:.3} ms");
         worst = worst.max(ms);
         assert!(
             h.query_by_label(title).is_some(),
@@ -158,4 +159,11 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
     one(&mut h, "Back", true, "Spot 1 of 8 — Mic at your left ear");
     one(&mut h, "What you're tuning", false, "What are you tuning?");
     println!("ACTION_FRAME worst={worst:.3} ms");
+    // Every screen is laid out once, unseen, at start-up, so even the first
+    // visit is cheap (it was up to 12 ms cold).
+    let budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
+    assert!(
+        worst < budget,
+        "first frame after a click {worst:.3} ms >= {budget} ms"
+    );
 }

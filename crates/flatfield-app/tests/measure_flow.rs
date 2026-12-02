@@ -568,8 +568,7 @@ fn error_states_render_in_plain_words() {
     assert!(harness.query_by_label("Try again").is_some());
 }
 
-/// At most three offscreen wgpu screenshots (never an on-screen window):
-/// Measure mid-spot, Review with two spots, and the scenario cards.
+/// One offscreen wgpu screenshot (never an on-screen window): Measure mid-spot.
 /// Run with `--release -- --ignored --nocapture`.
 #[test]
 #[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots"]
@@ -590,10 +589,6 @@ fn render_flow_screenshots() {
     settle(&mut h);
     h.state_mut().set_theme_mode(ThemeMode::Dark);
     h.step();
-    h.render()
-        .expect("render scenario")
-        .save(out_dir.join("flow-scenario-1280x800.png"))
-        .unwrap();
     drop_cal_file(&mut h, "umik1_7103946.txt", cal_bytes);
     h.step();
     h.state_mut().set_screen(Screen::Measure);
@@ -605,20 +600,14 @@ fn render_flow_screenshots() {
     click_button(&mut h, "Measure spot 2");
     // Mid-spot: the together sweep running.
     step_until(&mut h, |s| {
-        s.spot_status()
-            .is_some_and(|st| st.headline.starts_with("Right speaker · sweep 2"))
+        s.spot_status().is_some_and(|st| {
+            st.headline.starts_with("Right speaker · sweep 2") && st.sweep_progress > 0.45
+        })
     });
     h.run_steps(2);
     h.render()
         .expect("render measure")
         .save(out_dir.join("flow-measure-1280x800.png"))
-        .unwrap();
-    step_until(&mut h, |s| !s.is_measuring());
-    h.state_mut().set_screen(Screen::Review);
-    h.run_steps(3);
-    h.render()
-        .expect("render review")
-        .save(out_dir.join("flow-review-1280x800.png"))
         .unwrap();
 }
 
@@ -652,4 +641,75 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
         assert_eq!(harness.state().screen(), screen, "after clicking {label}");
         assert!(harness.query_by_label(title).is_some(), "{title}");
     }
+}
+
+/// The rail and the Measure screen say the same thing at every spot, in the
+/// same words ("Spot 3 of 8").
+#[test]
+fn rail_and_screen_spot_wording_match_at_every_spot() {
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
+    settle(&mut h);
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    for i in 0..8 {
+        click_button(&mut h, &format!("Spot {}", i + 1));
+        h.run_steps(2);
+        let words = format!("Spot {} of 8", i + 1);
+        assert_eq!(h.state().spot_wording(), words);
+        // Rail row (exact label) and the screen heading (starts with it).
+        assert!(h.query_by_label(&words).is_some(), "rail lacks {words}");
+        assert!(
+            h.query_by_label_contains(&format!("{words} — Mic at your"))
+                .is_some(),
+            "screen lacks {words}"
+        );
+    }
+}
+
+/// A fake sweep reports progress continuously (many distinct values), and
+/// every speaker row, "All speakers together" included, shows exactly the
+/// number of dots the engine plans for it.
+#[test]
+fn fake_sweep_progress_moves_and_dots_match_the_engine() {
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(|cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_countdown_s(0.0);
+            a
+        });
+    settle(&mut h);
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    click_button(&mut h, "Measure spot 1");
+    let mut values: Vec<u64> = Vec::new();
+    let mut rows = 0;
+    for _ in 0..FRAME_CAP {
+        harness_step(&mut h);
+        if let Some(s) = h.state().spot_status() {
+            if s.freq_hz.is_some() {
+                let v = (s.sweep_progress * 1e6) as u64;
+                if !values.contains(&v) {
+                    values.push(v);
+                }
+            }
+            rows = rows.max(s.targets.len());
+            for t in &s.targets {
+                assert_eq!(
+                    t.dots.len(),
+                    flatfield_audio::spot::DEFAULT_REPEATS,
+                    "{}",
+                    t.label
+                );
+            }
+        }
+        if !h.state().is_measuring() {
+            break;
+        }
+    }
+    assert_eq!(rows, 3, "Left, Right and All together");
+    assert!(values.len() >= 10, "only {} distinct values", values.len());
+    assert!(h.query_by_label_contains("still to do").is_some());
 }

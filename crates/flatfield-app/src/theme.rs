@@ -187,6 +187,31 @@ fn mono_light_family() -> FontFamily {
 }
 
 /// Install bundled OFL-1.1 Inter and JetBrains Mono font families.
+/// Rasterize every glyph the screens use, once, at start-up: the first frame
+/// of each screen would otherwise pay for it (SPEC: no slow first frame).
+pub fn warm_glyphs(ctx: &egui::Context) {
+    let text: String = (' '..='~').chain("—–·…×✓°µ±≈→↓←↑•".chars()).collect();
+    let digits = "0123456789.,-+% ".to_string();
+    let styles = [
+        (FontFamily::Proportional, vec![11.0, 12.0, 13.0, 14.0]),
+        (semibold_family(), vec![14.0, 18.0, 28.0]),
+        (FontFamily::Monospace, vec![12.0, 14.0, 18.0]),
+    ];
+    ctx.fonts_mut(|f| {
+        for (family, sizes) in &styles {
+            for &size in sizes {
+                let id = FontId::new(size, family.clone());
+                f.layout_no_wrap(text.clone(), id, Color32::WHITE);
+            }
+        }
+        f.layout_no_wrap(
+            digits,
+            FontId::new(96.0, mono_light_family()),
+            Color32::WHITE,
+        );
+    });
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
