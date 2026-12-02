@@ -137,6 +137,8 @@ pub struct LevelOutcome {
     pub stopped: bool,
     /// Ended before playing anything because the room is too loud.
     pub room_too_loud: bool,
+    /// Raw room-silence recording captured before playback (for session autosave).
+    pub noise_capture: crate::Capture,
 }
 
 /// First and last FFT bin of the octave band around `fc` (inclusive).
@@ -346,6 +348,7 @@ pub fn run_level(
             last: update,
             stopped: false,
             room_too_loud: true,
+            noise_capture: silence,
         });
     }
     on_update(&update);
@@ -354,6 +357,7 @@ pub fn run_level(
             last: update,
             stopped: req.stop.is_stopped(),
             room_too_loud: false,
+            noise_capture: silence,
         });
     }
 
@@ -424,6 +428,7 @@ pub fn run_level(
         last: update,
         stopped: req.stop.is_stopped(),
         room_too_loud: false,
+        noise_capture: silence,
     })
 }
 
