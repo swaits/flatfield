@@ -18,6 +18,8 @@ use flatfield_audio::{
 };
 use flatfield_cal::Calibration;
 use flatfield_dsp::correction::{ChannelMode, Correction};
+use flatfield_dsp::deconv::Ir;
+use flatfield_dsp::fdw::FdwParams;
 use flatfield_dsp::optimize::LINK_HZ;
 use flatfield_dsp::refine::{
     MAX_PASSES, PassResult, RefineInput, behaviour_line, refine_pass, result_line,
@@ -154,10 +156,34 @@ pub fn channel_curves(
         .collect()
 }
 
-/// Review's default settings (nearfield target and rules from the sweep's lower
-/// edge), realized for the PipeWire output.
+/// Each of `measured`'s speakers' combined impulse responses, one per spot in `spots`
+/// order (what Refine predicts the corrected measurement from), or `None` if a spot
+/// has none for one of them.
 #[must_use]
-pub fn default_input(measured: Vec<ChannelMeasurements>) -> RefineInput {
+pub fn channel_irs(
+    spots: &[&SpotMeasurement],
+    measured: &[ChannelMeasurements],
+) -> Option<Vec<Vec<Ir>>> {
+    measured
+        .iter()
+        .map(|m| {
+            spots
+                .iter()
+                .map(|s| {
+                    s.curves
+                        .iter()
+                        .find(|c| c.label == m.name)
+                        .and_then(|c| c.ir.as_deref().cloned())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Review's default settings (nearfield target and rules from the sweep's lower
+/// edge), realized for the PipeWire output. `plain_irs` as [`channel_irs`] gives them.
+#[must_use]
+pub fn default_input(measured: Vec<ChannelMeasurements>, plain_irs: Vec<Vec<Ir>>) -> RefineInput {
     let constraints = flatfield_export::builtin_profiles()
         .into_iter()
         .find(|p| p.id == "pipewire")
@@ -171,6 +197,9 @@ pub fn default_input(measured: Vec<ChannelMeasurements>) -> RefineInput {
     RefineInput {
         freqs: grid(),
         measured,
+        plain_irs,
+        // As Measure reads every curve (`MeasuredCurve::from_ir`).
+        fdw: FdwParams::nearfield(),
         target: Target::nearfield(),
         rules: Rules {
             low_limit_hz: NEARFIELD_F1_HZ,
@@ -350,7 +379,11 @@ impl RefineState {
             if chans.is_empty() {
                 return;
             }
-            let input = Arc::new(default_input(chans));
+            let Some(irs) = channel_irs(&spots, &chans) else {
+                self.note = Some("Measure the spots again to check the correction.".into());
+                return;
+            };
+            let input = Arc::new(default_input(chans, irs));
             let slot: Slot<(Arc<RefineInput>, Correction)> = Arc::new(Mutex::new(None));
             let tx = Arc::clone(&slot);
             let c = ctx.clone();

@@ -6,21 +6,29 @@
 //! measurement, `C` the correction's filter curve and `M_p` the measurement through the
 //! correction (all dB on [`crate::target::grid`]):
 //!
-//! * predicted `P_p = U_p + C̃` (`C̃`: `C` smoothed as a measured curve is); the mismatch `M_p − P_p` (less its mid-band mean, which
-//!   is only how far the mic moved) is what the maths did not foresee;
-//! * the speaker as it really behaves under this correction is `E_p = M_p − C`. Linear
-//!   speakers give `E_p = U_p`; a speaker that compresses where it is boosted gives a
-//!   deeper `E_p` there.
+//! * predicted `P_p = A(u_p ∗ c)`: the spot's plain impulse response `u_p` played
+//!   through the correction's exact filters `c` and read by the very analysis `A` a
+//!   measurement goes through (frequency-dependent window, smoothing). `C̃_p = P_p − U_p`
+//!   is the correction as a measurement sees it: short windows cut a sharp filter's
+//!   ringing, so near such a filter `C̃_p` is not `C`, and comparing against `U_p + C`
+//!   would blame the speaker for the analysis;
+//! * the mismatch `M_p − P_p` (less its mid-band mean, which is only how far the mic
+//!   moved) is what the maths did not foresee;
+//! * the speaker as it really behaves under this correction is `E_p = M_p − C̃_p`.
+//!   Linear speakers give `E_p = U_p`; a speaker that compresses where it is boosted
+//!   gives a deeper `E_p` there.
 //!
-//! [`refine_pass`] re-solves the correction on `E` with the plain solve's target,
-//! limits and weights (ideal, then this output's
-//! realization), and keeps whichever of the current and re-solved corrections has the
-//! lower position-weighted error on `E`. It recommends another pass only while one
+//! When some speaker did not match the prediction, [`refine_pass`] re-solves the
+//! correction on `E` with the plain solve's target, limits and weights (ideal, then
+//! this output's realization), and keeps whichever of the current and re-solved
+//! corrections has the lower position-weighted error on `E`. It recommends another pass only while one
 //! improves that error by at least [`STOP_IMPROVEMENT_DB`], and never past
 //! [`MAX_PASSES`].
 
 use crate::biquad::Cascade;
 use crate::correction::{ChannelMode, Constraints, Correction};
+use crate::deconv::Ir;
+use crate::fdw::{FdwParams, fdw_response_with_params};
 use crate::optimize::{ideal, realize};
 use crate::target::{
     ChannelMeasurements, ChannelRegion, MID_BAND_HZ, Rules, Target, prepare, smoothed_db,
@@ -40,6 +48,11 @@ pub struct RefineInput {
     pub freqs: Vec<f64>,
     /// Each channel's plain (uncorrected) measurements, calibrated, one per spot.
     pub measured: Vec<ChannelMeasurements>,
+    /// Each channel's plain combined impulse responses, one per spot in `measured`'s
+    /// order (uncalibrated: calibration cancels in `P_p − U_p`).
+    pub plain_irs: Vec<Vec<Ir>>,
+    /// The window every measured curve was read with.
+    pub fdw: FdwParams,
     pub target: Target,
     pub rules: Rules,
     /// The output the correction is realized for (its exact limits and rounding).
@@ -55,10 +68,27 @@ impl RefineInput {
         realize(&self.freqs, &regions, &id, &self.constraints, self.mode).correction
     }
 
-    fn smoothed_filter_curve(&self, corr: &Correction, ch: usize) -> Vec<f64> {
-        let cascade = Cascade::from_specs(&corr.filters_for(ch), self.constraints.sample_rate);
-        let resp: Vec<_> = self.freqs.iter().map(|&f| cascade.response(f)).collect();
-        smoothed_db(&self.freqs, &resp)
+    /// `C̃_p` for each spot of channel `ch`: the plain response played through the
+    /// correction's filters (preamp and trim left out, as in [`Self::filter_curve`]),
+    /// read as a measurement is, less the plain response read the same way, dB.
+    fn seen_correction(&self, corr: &Correction, ch: usize) -> Vec<Vec<f64>> {
+        let read = |ir: &Ir| {
+            let r = fdw_response_with_params(&ir.samples, ir.fs, ir.t0, &self.freqs, &self.fdw);
+            smoothed_db(&self.freqs, &r)
+        };
+        let specs = corr.filters_for(ch);
+        self.plain_irs[ch]
+            .iter()
+            .map(|ir| {
+                let mut through = ir.clone();
+                Cascade::from_specs(&specs, ir.fs).process(&mut through.samples);
+                read(&through)
+                    .into_iter()
+                    .zip(read(ir))
+                    .map(|(a, b)| a - b)
+                    .collect()
+            })
+            .collect()
     }
 
     fn filter_curve(&self, corr: &Correction, ch: usize) -> Vec<f64> {
@@ -143,7 +173,8 @@ fn region_error(regions: &[ChannelRegion], curves: &[Vec<f64>]) -> f64 {
 ///
 /// # Panics
 ///
-/// Panics if `corrected` does not have the shape of `input.measured`.
+/// Panics if `corrected` or `input.plain_irs` does not have the shape of
+/// `input.measured`.
 pub fn refine_pass(
     input: &RefineInput,
     current: &Correction,
@@ -157,29 +188,41 @@ pub fn refine_pass(
         input.measured.len(),
         "one entry per channel"
     );
+    assert_eq!(
+        input.plain_irs.len(),
+        input.measured.len(),
+        "one set of impulse responses per channel"
+    );
     let plain = prepare(freqs, &input.measured, &input.target, &input.rules);
+    // The correction as each spot's measurement sees it (`C̃_p`).
+    let seen: Vec<Vec<Vec<f64>>> = (0..input.measured.len())
+        .map(|ch| input.seen_correction(current, ch))
+        .collect();
     let curves: Vec<Vec<f64>> = (0..input.measured.len())
         .map(|ch| input.filter_curve(current, ch))
         .collect();
 
-    // The speaker as it behaves under this correction: measured minus the correction.
+    // The speaker as it behaves under this correction: measured minus the correction
+    // as the measurement sees it.
     let effective: Vec<ChannelMeasurements> = input
         .measured
         .iter()
         .zip(corrected)
-        .zip(&curves)
-        .map(|((m, got), c)| {
+        .zip(&seen)
+        .map(|((m, got), s)| {
             assert_eq!(
                 got.len(),
                 m.positions.len(),
                 "{}: one curve per spot",
                 m.name
             );
+            assert_eq!(s.len(), m.positions.len(), "{}: one IR per spot", m.name);
             ChannelMeasurements {
                 name: m.name.clone(),
                 positions: got
                     .iter()
-                    .map(|p| p.iter().zip(c).map(|(a, b)| a - b).collect())
+                    .zip(s)
+                    .map(|(p, c)| p.iter().zip(c).map(|(a, b)| a - b).collect())
                     .collect(),
                 weights: m.weights.clone(),
             }
@@ -214,18 +257,23 @@ pub fn refine_pass(
     let channels: Vec<ChannelCheck> = (0..input.measured.len())
         .map(|ch| {
             let (m, reg) = (&input.measured[ch], &plain[ch]);
-            // Compared as the measurement sees it: the correction smoothed like a
-            // measured curve, so its sharp filters are not mistaken for the speaker.
-            let c = &input.smoothed_filter_curve(current, ch);
             let wsum: f64 = m.weights.iter().sum::<f64>().max(f64::MIN_POSITIVE);
             let mut before = vec![0.0; n];
             let mut predicted = vec![0.0; n];
             let mut measured = vec![0.0; n];
             let mut diff_mean = vec![0.0; n];
+            // Spot-averaged correction as the measurement sees it.
+            let mut c = vec![0.0; n];
             let (mut num, mut den) = (0.0, 0.0);
-            for ((u, got), w) in m.positions.iter().zip(&corrected[ch]).zip(&m.weights) {
+            for (((u, got), s), w) in m
+                .positions
+                .iter()
+                .zip(&corrected[ch])
+                .zip(&seen[ch])
+                .zip(&m.weights)
+            {
                 let v = w / wsum;
-                let pred: Vec<f64> = u.iter().zip(c).map(|(a, b)| a + b).collect();
+                let pred: Vec<f64> = u.iter().zip(s).map(|(a, b)| a + b).collect();
                 let raw: Vec<f64> = got.iter().zip(&pred).map(|(a, b)| a - b).collect();
                 let level = mid_mean(freqs, &raw);
                 for i in 0..n {
@@ -234,6 +282,7 @@ pub fn refine_pass(
                     predicted[i] += v * pred[i];
                     measured[i] += v * (pred[i] + d);
                     diff_mean[i] += v * d;
+                    c[i] += v * s[i];
                     if reg.in_range[i] {
                         num += reg.weight[i] * v * d * d;
                     }
@@ -259,8 +308,8 @@ pub fn refine_pass(
             }
             ChannelCheck {
                 name: m.name.clone(),
-                predicted_error_db: reg.rms_error_db(c),
-                measured_error_db: eff[ch].rms_error_db(c),
+                predicted_error_db: reg.rms_error_db(&c),
+                measured_error_db: eff[ch].rms_error_db(&c),
                 mismatch_db: if den > 0.0 { (num / den).sqrt() } else { 0.0 },
                 worst_hz,
                 worst_db,
@@ -272,18 +321,26 @@ pub fn refine_pass(
         .collect();
 
     let measured_error_db = region_error(&eff, &curves);
-    let id = ideal(freqs, &eff);
-    let re = realize(freqs, &eff, &id, &input.constraints, input.mode).correction;
-    let re_curves: Vec<Vec<f64>> = (0..input.measured.len())
-        .map(|ch| input.filter_curve(&re, ch))
-        .collect();
-    let re_error = region_error(&eff, &re_curves);
-    let changed = measured_error_db - re_error >= STOP_IMPROVEMENT_DB;
-    let (correction, expected_error_db) = if changed {
-        (re, re_error)
-    } else {
-        (current.clone(), measured_error_db)
-    };
+    // Re-solve only when the measurement taught something: when every speaker matched
+    // the prediction, `E` is `U` and the plain solve already answered it. The optimizer
+    // is not continuous in its input (measured: a 0.016 dB nudge moved a linear laptop's
+    // correction by 2.9 dB), so re-solving then would only reshuffle its choices.
+    let re = channels
+        .iter()
+        .any(|c| !c.matched())
+        .then(|| {
+            let id = ideal(freqs, &eff);
+            let re = realize(freqs, &eff, &id, &input.constraints, input.mode).correction;
+            let re_curves: Vec<Vec<f64>> = (0..input.measured.len())
+                .map(|ch| input.filter_curve(&re, ch))
+                .collect();
+            let re_error = region_error(&eff, &re_curves);
+            (re, re_error)
+        })
+        .filter(|(_, e)| measured_error_db - e >= STOP_IMPROVEMENT_DB);
+    let changed = re.is_some();
+    let (correction, expected_error_db) =
+        re.unwrap_or_else(|| (current.clone(), measured_error_db));
     let max_change_db = if changed {
         (0..input.measured.len())
             .map(|ch| {

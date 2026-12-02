@@ -3,7 +3,7 @@
 //! correction alone (SPEC §4 step 6b).
 
 use flatfield_app::SpotMeasurement;
-use flatfield_app::refine_step::{channel_curves, default_input, sweep_filters};
+use flatfield_app::refine_step::{channel_curves, channel_irs, default_input, sweep_filters};
 use flatfield_audio::spot::{SpotChannel, SpotRequest, TOGETHER_LABEL, measure_spot};
 use flatfield_audio::{FakeBackend, MeasureRequest};
 use flatfield_dsp::refine::{behaviour_line, refine_pass, result_line};
@@ -45,7 +45,9 @@ fn linear_speaker_through_the_real_path_matches_and_stays() {
     };
     let plain: Vec<SpotMeasurement> = (0..2).map(|_| spot(None)).collect();
     let plain_refs: Vec<&SpotMeasurement> = plain.iter().collect();
-    let input = default_input(channel_curves(&plain_refs, &labels, None));
+    let measured = channel_curves(&plain_refs, &labels, None);
+    let irs = channel_irs(&plain_refs, &measured).expect("every spot keeps its IRs");
+    let input = default_input(measured, irs);
     assert_eq!(input.measured.len(), 2);
     let corr = input.solve();
     let filters = sweep_filters(&corr, &channels());

@@ -1,11 +1,30 @@
 use super::*;
 use crate::biquad::{Cascade, FilterSpec};
-use crate::response::db;
+use crate::deconv::Ir;
+use crate::fdw::fdw_response_with_params;
 use crate::target::grid;
 
-fn curve(specs: &[FilterSpec], freqs: &[f64]) -> Vec<f64> {
-    let c = Cascade::from_specs(specs, 192_000.0);
-    freqs.iter().map(|&f| db(c.response(f))).collect()
+const FS: f64 = 48_000.0;
+/// Time zero inside each impulse response, samples.
+const T0: usize = 2_000;
+
+/// A speaker's impulse response: `specs` at `level_db`, long enough for the 1 s bass
+/// window.
+fn speaker_ir(specs: &[FilterSpec], level_db: f64) -> Ir {
+    let mut samples = vec![0.0; T0 + 48_000];
+    samples[T0] = 10f64.powf(level_db / 20.0);
+    Cascade::from_specs(specs, FS).process(&mut samples);
+    Ir {
+        samples,
+        fs: FS,
+        t0: T0 as f64,
+    }
+}
+
+/// `ir` read as a measurement is (window, smoothing), dB on `freqs`.
+fn read(inp: &RefineInput, ir: &Ir) -> Vec<f64> {
+    let r = fdw_response_with_params(&ir.samples, ir.fs, ir.t0, &inp.freqs, &inp.fdw);
+    smoothed_db(&inp.freqs, &r)
 }
 
 fn pk(f0: f64, gain_db: f64, q: f64) -> FilterSpec {
@@ -15,38 +34,30 @@ fn pk(f0: f64, gain_db: f64, q: f64) -> FilterSpec {
 /// A laptop-like pair: a broad 2.5 dB dip around 150 Hz the correction will boost, a few
 /// mid/high features, small differences between spots.
 fn input() -> RefineInput {
-    let freqs = grid();
-    let measured = (0..2)
+    let plain_irs: Vec<Vec<Ir>> = (0..2)
         .map(|ch| {
-            let base = curve(
-                &[
-                    FilterSpec::Highpass { f0: 50.0, q: 0.7 },
-                    pk(150.0, -2.5, 1.4),
-                    pk(1_200.0, 4.0, 3.0),
-                    pk(4_000.0, -3.0, 2.0),
-                    pk(if ch == 0 { 600.0 } else { 700.0 }, 3.0, 4.0),
-                ],
-                &freqs,
-            );
-            let positions = (0..4)
+            (0..4)
                 .map(|p| {
-                    let wob = curve(&[pk(5_000.0 + 700.0 * p as f64, -2.0, 5.0)], &freqs);
-                    base.iter()
-                        .zip(&wob)
-                        .map(|(b, w)| b + w - 30.0 + 0.3 * p as f64)
-                        .collect()
+                    speaker_ir(
+                        &[
+                            FilterSpec::Highpass { f0: 50.0, q: 0.7 },
+                            pk(150.0, -2.5, 1.4),
+                            pk(1_200.0, 4.0, 3.0),
+                            pk(4_000.0, -3.0, 2.0),
+                            pk(if ch == 0 { 600.0 } else { 700.0 }, 3.0, 4.0),
+                            pk(5_000.0 + 700.0 * p as f64, -2.0, 5.0),
+                        ],
+                        -30.0 + 0.3 * p as f64,
+                    )
                 })
-                .collect();
-            ChannelMeasurements {
-                name: ["Left", "Right"][ch].into(),
-                positions,
-                weights: vec![1.0; 4],
-            }
+                .collect()
         })
         .collect();
-    RefineInput {
-        freqs,
-        measured,
+    let mut inp = RefineInput {
+        freqs: grid(),
+        measured: Vec::new(),
+        plain_irs,
+        fdw: FdwParams::nearfield(),
         target: Target::nearfield(),
         rules: Rules::nearfield(),
         constraints: Constraints {
@@ -66,31 +77,45 @@ fn input() -> RefineInput {
             delay: true,
         },
         mode: ChannelMode::LinkedHf { link_hz: 500.0 },
-    }
+    };
+    inp.measured = inp
+        .plain_irs
+        .iter()
+        .enumerate()
+        .map(|(ch, irs)| ChannelMeasurements {
+            name: ["Left", "Right"][ch].into(),
+            positions: irs.iter().map(|ir| read(&inp, ir)).collect(),
+            weights: vec![1.0; irs.len()],
+        })
+        .collect();
+    inp
 }
 
-/// Measure every spot through `corr` with a speaker model: `extra(f, C(f))` dB is
-/// added to the linear result `U + C`; each spot's mic also sits 0.7 dB louder (moved).
+/// Measure every spot through `corr` with a speaker model: the plain impulse response
+/// played through the correction's filters and gain and read as a measurement is, plus
+/// `extra(f, C(f))` dB; each spot's mic also sits 0.7 dB louder (moved).
 fn measure(
     inp: &RefineInput,
     corr: &Correction,
     extra: &dyn Fn(f64, f64) -> f64,
 ) -> Vec<Vec<Vec<f64>>> {
-    inp.measured
+    inp.plain_irs
         .iter()
         .enumerate()
-        .map(|(ch, m)| {
-            let full = corr.response_db(ch, inp.constraints.sample_rate, &inp.freqs);
+        .map(|(ch, irs)| {
             let c = inp.filter_curve(corr, ch);
-            m.positions
-                .iter()
+            let gain = corr.preamp_db + corr.channels[ch].gain_db;
+            irs.iter()
                 .enumerate()
-                .map(|(p, u)| {
+                .map(|(p, ir)| {
+                    let mut through = ir.clone();
+                    Cascade::from_specs(&corr.filters_for(ch), ir.fs).process(&mut through.samples);
+                    let m = read(inp, &through);
                     (0..inp.freqs.len())
                         .map(|i| {
                             // Tiny deterministic noise, like a real re-measurement.
                             let noise = 0.02 * ((i * 7 + p * 13) as f64).sin();
-                            u[i] + full[i] + extra(inp.freqs[i], c[i]) + 0.7 + noise
+                            m[i] + gain + extra(inp.freqs[i], c[i]) + 0.7 + noise
                         })
                         .collect()
                 })

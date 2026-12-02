@@ -1384,7 +1384,11 @@ impl FlatfieldApp {
                     .flat_map(|m| m.curves.iter().filter(|c| c.label == label))
                     .map(|c| &c.curve)
                     .collect();
-                average_curve(&curves, cal).map(|curve| SpeakerCurve { label, curve })
+                average_curve(&curves, cal).map(|curve| SpeakerCurve {
+                    label,
+                    curve,
+                    ir: None,
+                })
             })
             .collect();
     }
