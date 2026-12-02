@@ -622,12 +622,15 @@ impl FlatfieldApp {
         self.level_note = None;
         self.level_view = None;
 
-        let req = level_request(
+        let mut req = level_request(
             output_device,
             input_device,
             self.output_channel,
             self.calibration.as_ref().map(|c| &c.cal),
         );
+        // The noise plays on every channel of the device at the same level
+        // (both laptop speakers), so the level is the real listening level.
+        req.output_channels = (0..self.selected_output_max_channels().min(8)).collect();
         let stop = req.stop.clone();
         let shared = Arc::new(Mutex::new(LevelShared::default()));
         let tx = Arc::clone(&shared);
@@ -1532,49 +1535,27 @@ impl FlatfieldApp {
         // Summary strip (monospace `readout` 18 px).
         card_frame(tokens, if compact { 10 } else { 16 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.columns(4, |cols| {
-                draw_readout_tile(
-                    &mut cols[0],
-                    tokens,
-                    "Arrival",
-                    &format!("{:.2} ms", m.result.arrival_s * 1e3),
-                    None,
-                    false,
-                );
-                let drift_note = if m.result.drift_corrected {
-                    Some("corrected")
-                } else {
-                    None
-                };
-                draw_readout_tile(
-                    &mut cols[1],
-                    tokens,
-                    "Clock drift",
-                    &format!("{:+.1} ppm", m.result.drift_ppm),
-                    drift_note,
-                    false,
-                );
-                draw_readout_tile(
-                    &mut cols[2],
-                    tokens,
-                    "SNR",
-                    &format!("{:.1} dB", m.result.snr_db),
-                    None,
-                    false,
-                );
-                let clip_note = if m.result.clipping {
-                    Some("clipping")
-                } else {
-                    None
-                };
-                draw_readout_tile(
-                    &mut cols[3],
-                    tokens,
-                    "Peak",
-                    &format!("{:.1} dBFS", m.result.peak_dbfs),
-                    clip_note,
-                    m.result.clipping,
-                );
+            let mut tiles: Vec<(&str, String, Option<&str>, bool)> = Vec::new();
+            if let Some(delay) = arrival_text(m.result.arrival_s) {
+                tiles.push(("Delay vs reference", delay, None, false));
+            }
+            tiles.push((
+                "Clock drift",
+                format!("{:+.1} ppm", m.result.drift_ppm),
+                m.result.drift_corrected.then_some("corrected"),
+                false,
+            ));
+            tiles.push(("SNR", format!("{:.1} dB", m.result.snr_db), None, false));
+            tiles.push((
+                "Peak",
+                format!("{:.1} dBFS", m.result.peak_dbfs),
+                m.result.clipping.then_some("clipping"),
+                m.result.clipping,
+            ));
+            ui.columns(tiles.len(), |cols| {
+                for (col, (label, value, note, warn)) in cols.iter_mut().zip(&tiles) {
+                    draw_readout_tile(col, tokens, label, value, *note, *warn);
+                }
             });
         });
     }
@@ -1926,6 +1907,20 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
+/// The arrival readout, or `None` when it carries no meaning for a person.
+///
+/// `arrival_s` is the onset of the sweep's response measured against the
+/// timing-reference chirp, which plays through the same speaker and mic, so
+/// for a single speaker it is zero by construction: what is left is
+/// sub-millisecond alignment jitter of either sign ("-0.15 ms"), not a
+/// distance, and the real speaker-to-mic delay is not recoverable from it.
+/// It is shown only when the reference came from another channel and the
+/// difference exceeds 1 ms, as a signed delay of the measured channel.
+#[must_use]
+pub fn arrival_text(arrival_s: f64) -> Option<String> {
+    (arrival_s.abs() >= 1e-3).then(|| format!("{:+.1} ms", arrival_s * 1e3))
+}
+
 fn channel_label(ch: usize) -> String {
     match ch {
         0 => "Ch 1 (L)".to_string(),
@@ -2042,6 +2037,15 @@ fn draw_level_meter(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrival_is_hidden_unless_it_means_something() {
+        assert_eq!(super::arrival_text(-0.15e-3), None);
+        assert_eq!(super::arrival_text(0.0), None);
+        assert_eq!(super::arrival_text(0.4e-3), None);
+        assert_eq!(super::arrival_text(2.5e-3).as_deref(), Some("+2.5 ms"));
+        assert_eq!(super::arrival_text(-2.5e-3).as_deref(), Some("-2.5 ms"));
+    }
+
     use super::*;
     use flatfield_audio::level::{BandReading, LevelJudge};
 

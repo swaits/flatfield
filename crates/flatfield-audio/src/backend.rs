@@ -75,6 +75,13 @@ pub struct LoopStreamRequest {
     /// Mono loop, f64, played seamlessly over and over from sample 0.
     pub loop_samples: Vec<f64>,
     pub output_channel: usize,
+    /// Every output channel to play on, all at the same level. Empty means
+    /// `output_channel` alone.
+    pub output_channels: Vec<usize>,
+    /// Output underruns so far (the sound card asked for samples we had not
+    /// supplied yet). The backend adds to it while the stream runs; keep a
+    /// clone to read it.
+    pub underruns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub input_channel: usize,
     pub sample_rate: u32,
     /// Hard output peak ceiling, dBFS (SPEC §11).
@@ -85,10 +92,22 @@ pub struct LoopStreamRequest {
 }
 
 impl LoopStreamRequest {
+    /// The channels to play on: `output_channels`, else `output_channel`.
+    #[must_use]
+    pub fn channels(&self) -> Vec<usize> {
+        if self.output_channels.is_empty() {
+            vec![self.output_channel]
+        } else {
+            self.output_channels.clone()
+        }
+    }
+
     pub fn new(loop_samples: Vec<f64>, sample_rate: u32) -> Self {
         Self {
             loop_samples,
             output_channel: 0,
+            output_channels: Vec::new(),
+            underruns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             input_channel: 0,
             sample_rate,
             ceiling_dbfs: DEFAULT_CEILING_DBFS,
