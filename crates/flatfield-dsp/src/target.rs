@@ -1,0 +1,409 @@
+//! What a correction aims at, and with what weight (SPEC §6 item 2, §7.1, §7.2).
+//!
+//! [`prepare`] turns each channel's measured responses (one smoothed dB curve per
+//! position, on the shared 48 points/octave grid) into a [`ChannelRegion`]: the target
+//! curve, every position's deviation from it, a per-frequency weight, and the per-frequency
+//! limits on the correction. The rules of §7.2 live here as plain data; the optimizer
+//! ([`crate::optimize`]) only minimizes the weighted error inside those limits.
+//! Rationale and references: `docs/dsp-rationale.md`, "Correction optimizer".
+
+use crate::deconv::Ir;
+use crate::fdw::{FdwParams, fdw_response_with_params};
+use crate::response::log_grid;
+use crate::smoothing;
+use num_complex::Complex64;
+
+/// Band whose level anchors the target and matches channels (SPEC §6 item 4).
+pub const MID_BAND_HZ: (f64, f64) = (500.0, 2_000.0);
+
+/// The analysis grid every curve here lives on: 20 Hz–20 kHz, 48 points/octave.
+pub fn grid() -> Vec<f64> {
+    log_grid(20.0, 20_000.0, 48)
+}
+
+/// Power-domain variable smoothing (§6 item 3) of a complex response on `freqs`, in dB.
+pub fn smoothed_db(freqs: &[f64], response: &[Complex64]) -> Vec<f64> {
+    let power: Vec<f64> = response.iter().map(|c| c.norm_sqr()).collect();
+    smoothing::variable(freqs, &power)
+        .iter()
+        .map(|&p| 10.0 * p.max(1e-24).log10())
+        .collect()
+}
+
+/// One position's optimizer input from its combined IR (the `ir` of
+/// [`crate::repeats::Combined`]): FDW response on [`grid`], variable-smoothed, in dB.
+/// Microphone calibration (`flatfield-cal`) is added by the caller, in dB, afterwards.
+pub fn position_db(ir: &Ir, fdw: &FdwParams) -> Vec<f64> {
+    let freqs = grid();
+    let r = fdw_response_with_params(&ir.samples, ir.fs, ir.t0, &freqs, fdw);
+    smoothed_db(&freqs, &r)
+}
+
+/// Target curve settings (§7.1). The person adjusts bass level and tilt only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    /// Shelf below ~[`BASS_SHELF_HZ`], dB (positive = more bass).
+    pub bass_db: f64,
+    /// Slope above 1 kHz, dB per octave (negative = darker).
+    pub tilt_db_per_octave: f64,
+}
+
+/// Corner of the bass-level shelf.
+pub const BASS_SHELF_HZ: f64 = 120.0;
+
+impl Target {
+    /// Flat.
+    pub fn flat() -> Self {
+        Target {
+            bass_db: 0.0,
+            tilt_db_per_octave: 0.0,
+        }
+    }
+
+    /// Nearfield (laptop/desktop): flat with a gentle −0.5 dB/octave tilt above 1 kHz.
+    pub fn nearfield() -> Self {
+        Target {
+            bass_db: 0.0,
+            tilt_db_per_octave: -0.5,
+        }
+    }
+
+    /// Shape in dB at `f` before anchoring.
+    pub fn shape_db(&self, f: f64) -> f64 {
+        let shelf = self.bass_db / (1.0 + (f / BASS_SHELF_HZ).powi(2));
+        let tilt = self.tilt_db_per_octave * (f / 1_000.0).log2().max(0.0);
+        shelf + tilt
+    }
+}
+
+/// The non-negotiable defaults of §7.2, as data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rules {
+    /// Largest boost of the combined correction, dB (6 nearfield, 3 rooms).
+    pub boost_cap_db: f64,
+    /// Deepest cut of the combined correction, dB (negative).
+    pub cut_floor_db: f64,
+    /// No data below this (the sweep's lower edge): no weight, no boost.
+    pub low_limit_hz: f64,
+    /// Full correction below this; above it see `broad_above_limit`. `None` = 20 kHz.
+    pub upper_limit_hz: Option<f64>,
+    /// Above the upper limit: `true` corrects only broad (octave-smoothed) tonal balance,
+    /// `false` corrects nothing.
+    pub broad_above_limit: bool,
+    /// Distortion guard: `true` at a grid point forbids boost there (from THD vs
+    /// frequency once it is measured). Must match the grid length.
+    pub no_boost: Option<Vec<bool>>,
+    /// No null-filling: give narrow dips and position-dependent regions near-zero weight.
+    pub null_weighting: bool,
+}
+
+impl Rules {
+    /// Laptop/desktop defaults: 6 dB boost cap, cuts to −15 dB, broad-only above 10 kHz.
+    pub fn nearfield() -> Self {
+        Rules {
+            boost_cap_db: 6.0,
+            cut_floor_db: -15.0,
+            low_limit_hz: 20.0,
+            upper_limit_hz: Some(10_000.0),
+            broad_above_limit: true,
+            no_boost: None,
+            null_weighting: true,
+        }
+    }
+
+    /// Room defaults: as nearfield with a 3 dB boost cap.
+    pub fn room() -> Self {
+        Rules {
+            boost_cap_db: 3.0,
+            ..Rules::nearfield()
+        }
+    }
+}
+
+/// Spread across positions (dB, weighted standard deviation) at which a frequency keeps
+/// half its weight; weight falls as `1 / (1 + (σ/σ₀)⁴)`.
+pub const SPREAD_DB: f64 = 1.5;
+/// Depth below the one-octave running median at which a dip keeps half its weight.
+pub const DIP_DB: f64 = 2.0;
+
+/// One channel as measured: a smoothed dB curve per position on the grid, and weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelMeasurements {
+    pub name: String,
+    /// `positions[p][i]`: dB at grid point `i` for position `p`.
+    pub positions: Vec<Vec<f64>>,
+    /// Weight of each position (any positive scale).
+    pub weights: Vec<f64>,
+}
+
+/// One channel, ready to optimize: everything the error depends on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelRegion {
+    pub name: String,
+    /// Measured mid-band level, dB (position-weighted mean over [`MID_BAND_HZ`]).
+    pub anchor_db: f64,
+    /// Natural LF −6 dB point (Hz); no boost below it.
+    pub lf_cutoff_hz: f64,
+    /// Target in dB at each grid point.
+    pub target_db: Vec<f64>,
+    /// Each position's level-normalized response minus the target, dB.
+    pub deviation_db: Vec<Vec<f64>>,
+    /// Position weights, summing to 1.
+    pub position_weights: Vec<f64>,
+    /// Frequency weight in [0, 1].
+    pub weight: Vec<f64>,
+    /// Lowest and highest allowed correction at each grid point, dB.
+    pub min_db: Vec<f64>,
+    pub max_db: Vec<f64>,
+    /// Inside the correction range (low limit to upper limit): counts in error reports.
+    pub in_range: Vec<bool>,
+}
+
+impl ChannelRegion {
+    /// Error of a correction curve `corr_db` (dB at each grid point), position-weighted
+    /// RMS over the correction range, frequency-weighted by [`Self::weight`].
+    pub fn rms_error_db(&self, corr_db: &[f64]) -> f64 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for (i, &c) in corr_db.iter().enumerate() {
+            if !self.in_range[i] {
+                continue;
+            }
+            for (d, &v) in self.deviation_db.iter().zip(&self.position_weights) {
+                let e = d[i] + c;
+                num += self.weight[i] * v * e * e;
+            }
+            den += self.weight[i];
+        }
+        if den > 0.0 { (num / den).sqrt() } else { 0.0 }
+    }
+}
+
+fn mid_band_mean(freqs: &[f64], x: &[f64]) -> f64 {
+    let (mut s, mut n) = (0.0, 0usize);
+    for (f, v) in freqs.iter().zip(x) {
+        if *f >= MID_BAND_HZ.0 && *f <= MID_BAND_HZ.1 {
+            s += v;
+            n += 1;
+        }
+    }
+    assert!(n > 0, "grid has no points in the mid band");
+    s / n as f64
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+/// Natural LF −6 dB point: scanning down from the mid band, the first frequency where the
+/// 1/3-octave smoothed power average drops 6 dB below the mid-band level. `freqs[0]` when
+/// it never does.
+pub fn lf_cutoff_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 {
+    let start = freqs.partition_point(|&f| f < MID_BAND_HZ.0);
+    (0..start)
+        .rev()
+        .find(|&i| avg_third_db[i] < anchor_db - 6.0)
+        .map_or(freqs[0], |i| freqs[i])
+}
+
+/// Apply targets and rules to every channel (positions are kept separate throughout).
+///
+/// # Panics
+///
+/// Panics if a channel has no positions, or curve lengths do not match `freqs`.
+pub fn prepare(
+    freqs: &[f64],
+    channels: &[ChannelMeasurements],
+    target: &Target,
+    rules: &Rules,
+) -> Vec<ChannelRegion> {
+    channels
+        .iter()
+        .map(|ch| prepare_channel(freqs, ch, target, rules))
+        .collect()
+}
+
+fn prepare_channel(
+    freqs: &[f64],
+    ch: &ChannelMeasurements,
+    target: &Target,
+    rules: &Rules,
+) -> ChannelRegion {
+    let n = freqs.len();
+    assert!(!ch.positions.is_empty(), "{}: no positions", ch.name);
+    assert_eq!(
+        ch.positions.len(),
+        ch.weights.len(),
+        "one weight per position"
+    );
+    assert!(
+        ch.positions.iter().all(|p| p.len() == n),
+        "curve length != grid"
+    );
+    let wsum: f64 = ch.weights.iter().sum();
+    assert!(wsum > 0.0, "position weights must sum above zero");
+    let v: Vec<f64> = ch.weights.iter().map(|w| w / wsum).collect();
+    let upper = rules.upper_limit_hz.unwrap_or(f64::INFINITY);
+
+    // Level-normalize every position to the channel's mid-band level (§6 item 2).
+    let mids: Vec<f64> = ch
+        .positions
+        .iter()
+        .map(|p| mid_band_mean(freqs, p))
+        .collect();
+    let anchor: f64 = mids.iter().zip(&v).map(|(m, w)| m * w).sum();
+    let mut x: Vec<Vec<f64>> = ch
+        .positions
+        .iter()
+        .zip(&mids)
+        .map(|(p, m)| p.iter().map(|d| d - m + anchor).collect())
+        .collect();
+
+    // Power average across positions, and its 1/3-octave smoothing for the LF cutoff.
+    let avg_power: Vec<f64> = (0..n)
+        .map(|i| {
+            x.iter()
+                .zip(&v)
+                .map(|(p, w)| w * 10f64.powf(p[i] / 10.0))
+                .sum()
+        })
+        .collect();
+    let avg_db: Vec<f64> = avg_power.iter().map(|p| 10.0 * p.log10()).collect();
+    let third_db: Vec<f64> = smoothing::fractional_octave(freqs, &avg_power, 3.0)
+        .iter()
+        .map(|p| 10.0 * p.log10())
+        .collect();
+    let lf_cutoff = lf_cutoff_hz(freqs, &third_db, anchor);
+
+    // Weights: spread across positions and depth below the one-octave running median.
+    let weight: Vec<f64> = (0..n)
+        .map(|i| {
+            let f = freqs[i];
+            if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) {
+                return 0.0;
+            }
+            if !rules.null_weighting {
+                return 1.0;
+            }
+            let mean: f64 = x.iter().zip(&v).map(|(p, w)| w * p[i]).sum();
+            let var: f64 = x
+                .iter()
+                .zip(&v)
+                .map(|(p, w)| w * (p[i] - mean).powi(2))
+                .sum();
+            let lo = freqs.partition_point(|&g| g < f / 2f64.sqrt());
+            let hi = freqs.partition_point(|&g| g <= f * 2f64.sqrt());
+            let depth = (median(avg_db[lo..hi].to_vec()) - avg_db[i]).max(0.0);
+            let spread_w = 1.0 / (1.0 + (var.sqrt() / SPREAD_DB).powi(4));
+            let dip_w = 1.0 / (1.0 + (depth / DIP_DB).powi(4));
+            spread_w * dip_w
+        })
+        .collect();
+
+    // Above the upper limit only broad tonal balance: octave-smoothed data there.
+    if rules.broad_above_limit && upper < freqs[n - 1] {
+        for p in &mut x {
+            let power: Vec<f64> = p.iter().map(|d| 10f64.powf(d / 10.0)).collect();
+            let broad = smoothing::fractional_octave(freqs, &power, 1.0);
+            for i in 0..n {
+                if freqs[i] > upper {
+                    p[i] = 10.0 * broad[i].log10();
+                }
+            }
+        }
+    }
+
+    // Target: anchored to the mid band; below the LF cutoff it follows the roll-off.
+    let shape: Vec<f64> = freqs.iter().map(|&f| target.shape_db(f)).collect();
+    let shape_mid = mid_band_mean(freqs, &shape);
+    let target_db: Vec<f64> = (0..n)
+        .map(|i| {
+            if freqs[i] < lf_cutoff {
+                third_db[i]
+            } else {
+                anchor + shape[i] - shape_mid
+            }
+        })
+        .collect();
+
+    let mut min_db = vec![rules.cut_floor_db; n];
+    let mut max_db = vec![rules.boost_cap_db; n];
+    for i in 0..n {
+        let f = freqs[i];
+        let masked = rules.no_boost.as_ref().is_some_and(|m| m[i]);
+        if f < lf_cutoff || f < rules.low_limit_hz || masked {
+            max_db[i] = 0.0;
+        }
+        if f > upper && !rules.broad_above_limit {
+            max_db[i] = 0.0;
+            min_db[i] = 0.0;
+        }
+        // No null-filling: weight alone only stops the pull, so a de-weighted frequency
+        // may also only be boosted in proportion to its weight.
+        if rules.null_weighting {
+            max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i]);
+        }
+    }
+    if let Some(m) = &rules.no_boost {
+        assert_eq!(m.len(), n, "no_boost mask length != grid");
+    }
+
+    ChannelRegion {
+        name: ch.name.clone(),
+        anchor_db: anchor,
+        lf_cutoff_hz: lf_cutoff,
+        deviation_db: x
+            .iter()
+            .map(|p| p.iter().zip(&target_db).map(|(a, t)| a - t).collect())
+            .collect(),
+        target_db,
+        position_weights: v,
+        weight,
+        min_db,
+        max_db,
+        in_range: freqs
+            .iter()
+            .map(|&f| f >= rules.low_limit_hz && f <= upper.min(freqs[n - 1]))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_is_anchored_to_mid_band_level() {
+        let freqs = grid();
+        let ch = ChannelMeasurements {
+            name: "L".into(),
+            positions: vec![vec![-7.0; freqs.len()], vec![-9.0; freqs.len()]],
+            weights: vec![1.0, 1.0],
+        };
+        let r = &prepare(&freqs, &[ch], &Target::nearfield(), &Rules::nearfield())[0];
+        assert!((r.anchor_db + 8.0).abs() < 1e-12);
+        assert!((mid_band_mean(&freqs, &r.target_db) + 8.0).abs() < 1e-12);
+        // Nearfield tilt: 10 kHz is −0.5 · log2(10) below 1 kHz.
+        let at = |f: f64| r.target_db[freqs.partition_point(|&g| g < f)];
+        let drop = at(1_000.0) - at(9_990.0);
+        assert!(
+            (drop - 0.5 * (9_990f64 / 1_000.0).log2()).abs() < 0.05,
+            "{drop}"
+        );
+    }
+
+    #[test]
+    fn bass_knob_raises_lows_only() {
+        let t = Target {
+            bass_db: 4.0,
+            tilt_db_per_octave: 0.0,
+        };
+        assert!((t.shape_db(20.0) - 4.0 / (1.0 + (20.0f64 / 120.0).powi(2))).abs() < 1e-12);
+        assert!(t.shape_db(5_000.0) < 0.01);
+    }
+}

@@ -9,12 +9,14 @@ pub mod fdw;
 pub mod fft;
 pub mod level;
 pub mod onset;
+pub mod optimize;
 pub mod repeats;
 pub mod resample;
 pub mod response;
 pub mod sim;
 pub mod smoothing;
 pub mod sweep;
+pub mod target;
 pub mod timing;
 
 pub use num_complex::Complex64;
