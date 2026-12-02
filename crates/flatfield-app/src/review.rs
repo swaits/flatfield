@@ -31,8 +31,8 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, ideal, realize};
-use flatfield_export::Profile;
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
+use flatfield_export::Profile;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -513,6 +513,8 @@ impl ReviewState {
 
             let mut changed = false;
             let mut dragging = false;
+            // Sliders fill the column (the value readout sits above, not beside them).
+            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(120.0);
 
             // 1. Bass (± dB)
             let bass_lbl = ui
@@ -668,7 +670,8 @@ impl ReviewState {
 
             if changed {
                 if dragging {
-                    self.debounce_until = Some(Instant::now() + Duration::from_millis(self.debounce_ms));
+                    self.debounce_until =
+                        Some(Instant::now() + Duration::from_millis(self.debounce_ms));
                 } else {
                     self.debounce_until = None;
                 }
@@ -906,7 +909,7 @@ fn draw_speaker_plot(ui: &mut egui::Ui, tokens: &Tokens, sp: &SpeakerReviewPlot,
         tokens.data_measured.r(),
         tokens.data_measured.g(),
         tokens.data_measured.b(),
-        55,
+        90,
     );
 
     ui.scope(|ui| {

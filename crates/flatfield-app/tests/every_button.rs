@@ -271,7 +271,11 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
         .clone();
 
     // Bass, Treble tilt and Correct up to each change the knob state and reach the solve.
-    for (label, value) in [("Bass", 2.0), ("Treble tilt", -1.0), ("Correct up to", 8000.0)] {
+    for (label, value) in [
+        ("Bass", 2.0),
+        ("Treble tilt", -1.0),
+        ("Correct up to", 8000.0),
+    ] {
         h.get_all_by_label(label)
             .find(|n| n.accesskit_node().role() == egui::Role::Slider)
             .unwrap_or_else(|| panic!("{label} slider"))
@@ -282,9 +286,15 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
     let d = h.state().decisions().clone();
     assert!((d.bass_db - 2.0).abs() < 1e-9, "bass {}", d.bass_db);
     assert!((d.treble_tilt_db_per_oct + 1.0).abs() < 1e-9);
-    assert!((d.correct_up_to_hz - 8000.0).abs() < 1.0, "{}", d.correct_up_to_hz);
+    assert!(
+        (d.correct_up_to_hz - 8000.0).abs() < 1.0,
+        "{}",
+        d.correct_up_to_hz
+    );
     step_until(&mut h, |s| {
-        !s.is_solving() && s.solved_review().is_some_and(|r| r.decisions == *s.decisions())
+        !s.is_solving()
+            && s.solved_review()
+                .is_some_and(|r| r.decisions == *s.decisions())
     });
     let solved_now = h.state().solved_review().unwrap();
     assert!(solved_now.generation > g0);
@@ -294,7 +304,10 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
         .zip(&target_before)
         .map(|(a, b)| (a.y - b.y).abs())
         .fold(0.0, f64::max);
-    assert!(moved > 0.5, "bass and tilt must move the target, moved {moved} dB");
+    assert!(
+        moved > 0.5,
+        "bass and tilt must move the target, moved {moved} dB"
+    );
 
     // A drag: moving the knob only marks "Updating…"; the solve starts on release.
     h.state_mut().review_state_mut().set_debounce_ms(600_000);
@@ -316,8 +329,14 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
         h.step();
     }
     let dragged_to = h.state().decisions().max_boost_db;
-    assert!(dragged_to < 6.0, "drag should lower the boost, got {dragged_to}");
-    assert!(h.state().is_solving(), "an unsettled knob shows as updating");
+    assert!(
+        dragged_to < 6.0,
+        "drag should lower the boost, got {dragged_to}"
+    );
+    assert!(
+        h.state().is_solving(),
+        "an unsettled knob shows as updating"
+    );
     assert!(h.query_by_label("Updating…").is_some());
     assert_eq!(
         h.state().solved_review().unwrap().generation,
@@ -564,28 +583,33 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(st(&h), Screen::Export);
     assert!(h.query_by_label("Verify isn't built yet.").is_some());
     wait_export_ready(&mut h);
-    assert!(
-        h.query_by_label_contains("built into Linux, works with every app")
-            .is_some()
-    );
-    // Every profile row shows how close that app can get.
-    assert_eq!(
-        h.query_all_by_label_contains("of the best possible correction")
-            .count(),
-        h.state().export_state().profiles().len()
-    );
-
-    // Save files to a temporary directory on Export, then click Open folder and instruction tabs.
+    // One primary action; saving writes every format, then asks before overwriting.
     let tmp = std::env::temp_dir().join(format!("flatfield-every-btn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    h.state_mut().export_state_mut().set_folder(&tmp);
-    click(&mut h, "Equalizer APO", false);
-    click(&mut h, "Save files", true);
+    h.state_mut().export_state_mut().set_parent_folder(&tmp);
+    h.state_mut().export_state_mut().set_name("Every button");
+    h.step();
+    click(&mut h, "Save all formats", true);
     assert!(h.state().export_state().has_saved());
+    assert!(h.query_by_label_contains("Saved to ").is_some());
     assert!(h.query_by_label("Open folder").is_some());
     click_scrolled(&mut h, "Open folder", true);
-    click_scrolled(&mut h, "Equalizer APO steps", false);
-    click_scrolled(&mut h, "PipeWire steps", false);
+    // Saving again into the same folder asks first; Cancel keeps things as they are.
+    click(&mut h, "Save all formats", true);
+    assert!(h.state().export_state().is_asking_to_overwrite());
+    assert!(
+        h.query_by_label_contains("already has files in it")
+            .is_some()
+    );
+    click_scrolled(&mut h, "Cancel", true);
+    assert!(!h.state().export_state().is_asking_to_overwrite());
+    click(&mut h, "Save all formats", true);
+    click_scrolled(&mut h, "Save over them", true);
+    assert!(!h.state().export_state().is_asking_to_overwrite());
+    assert!(h.state().export_state().has_saved());
+    // "Change folder…" opens the folder field.
+    click_scrolled(&mut h, "Change folder…", false);
+    assert!(h.query_by_label("Save inside this folder").is_some());
     let _ = std::fs::remove_dir_all(&tmp);
 
     // Back from every step.
@@ -617,10 +641,8 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(h.state().measured_spots(), 2);
 }
 
-/// A busy or missing mic says what happened and what to do, and "Try
-/// again" runs the step again.
 #[test]
-fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
+fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_others() {
     let mut h = app(Laptop::new(0, None));
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     click(&mut h, "Measure", false);
@@ -634,30 +656,41 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
     click(&mut h, "Review", false);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-
     click(&mut h, "Next: Export", true);
     assert_eq!(h.state().screen(), Screen::Export);
     wait_export_ready(&mut h);
 
-    // PipeWire is pre-ticked on Linux; tick Equalizer APO too.
-    assert!(h.state().export_state().is_selected("pipewire"));
-    click(&mut h, "Equalizer APO", false);
-    assert!(h.state().export_state().is_selected("equalizer-apo"));
+    // The default name is "<date> Laptop" and the folder sits under ~/Documents/Flatfield.
+    let default_name = h.state().export_state().name().to_string();
+    assert!(default_name.ends_with(" Laptop"), "{default_name}");
+    assert!(
+        h.state()
+            .export_state()
+            .folder()
+            .ends_with(format!("Documents/Flatfield/{default_name}"))
+    );
 
-    let tmp1 = std::env::temp_dir().join(format!("flatfield-export-test-1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp1);
-    h.state_mut().export_state_mut().set_folder(&tmp1);
+    let tmp = std::env::temp_dir().join(format!("flatfield-export-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    h.state_mut().export_state_mut().set_parent_folder(&tmp);
+    h.state_mut().export_state_mut().set_name("All formats");
     h.step();
-    click(&mut h, "Save files", true);
+    click(&mut h, "Save all formats", true);
     h.step();
 
+    let root = tmp.join("All formats");
+    let profiles = h.state().export_state().profiles().len();
     let results = h.state().export_state().results().to_vec();
-    assert_eq!(results.len(), 2);
+    assert_eq!(results.len(), profiles);
+    assert!(profiles >= 6);
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md written");
+    assert_eq!(readme, h.state().export_state().readme());
     for res in &results {
         let ok = res
             .outcome
             .as_ref()
             .unwrap_or_else(|e| panic!("{} failed: {e}", res.profile_id));
+        assert!(root.join(&res.plain_name).is_dir(), "no folder for {}", res.plain_name);
         for path in &ok.written_files {
             assert!(path.exists(), "missing {}", path.display());
         }
@@ -666,91 +699,58 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
             .as_ref()
             .unwrap_or_else(|e| panic!("verify {}: {e}", res.profile_id));
         assert!(ver.passed, "{} verify failed: {ver:?}", res.profile_id);
-        let prof = flatfield_export::builtin_profiles()
-            .into_iter()
-            .find(|p| p.id == res.profile_id)
-            .unwrap();
-        let corr = &h
-            .state()
-            .export_state()
-            .realization(&res.profile_id)
-            .expect("realization")
-            .correction;
-        let direct_ver = flatfield_export::verify(corr, &prof, &ok.written_files).unwrap();
-        assert!(direct_ver.passed);
+        // The README has this app's section, its steps and how close it gets.
+        assert!(readme.contains(&format!("\n## {}\n", res.plain_name)), "{}", res.plain_name);
+        assert!(readme.contains("of the best possible correction"));
     }
-    // Instruction text is shown on screen.
-    assert!(
-        h.query_by_label_contains("Installing your Flatfield correction:")
-            .is_some()
-    );
-    // One round-trip check line per saved profile (PipeWire and Equalizer APO).
-    assert_eq!(
-        h.query_all_by_label_contains("Checked: saved file matches the correction within")
-            .count(),
-        2
-    );
+    assert!(readme.contains("Installing your Flatfield correction:"));
+    assert!(readme.contains("across your 2 listening spots") || readme.contains("2 listening spots"));
+    // The README is shown on screen, and the folder is announced.
+    assert!(h.query_by_label_contains("Installing your Flatfield correction:").is_some());
+    assert!(h.query_by_label_contains("Saved to ").is_some());
+    assert!(h.query_by_label("Open folder").is_some());
 
-    // Now also tick EasyEffects and ensure Left and Right have different level trims
-    // so EasyEffects refuses while PipeWire and Equalizer APO still save and verify.
-    click(&mut h, "EasyEffects", false);
-    assert!(h.state().export_state().is_selected("easyeffects"));
-    let mut corr_with_trim = h
-        .state()
-        .solved_review()
-        .unwrap()
-        .primary
-        .correction
-        .clone();
-    corr_with_trim.channels[0].gain_db = 0.0;
-    corr_with_trim.channels[1].gain_db = -1.5;
-    h.state_mut()
-        .export_state_mut()
-        .set_override_correction(Some(corr_with_trim));
-
-    let tmp2 = std::env::temp_dir().join(format!("flatfield-export-test-2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp2);
-    h.state_mut().export_state_mut().set_folder(&tmp2);
+    // Left and Right with different levels: EasyEffects refuses, everything else saves.
+    let mut corr = h.state().solved_review().unwrap().primary.correction.clone();
+    corr.channels[0].gain_db = 0.0;
+    corr.channels[1].gain_db = -1.5;
+    h.state_mut().export_state_mut().set_override_correction(Some(corr));
+    h.state_mut().export_state_mut().set_name("With refusal");
     h.step();
-    click(&mut h, "Save files", true);
+    click(&mut h, "Save all formats", true);
     h.step();
-
+    let root2 = tmp.join("With refusal");
     let results2 = h.state().export_state().results().to_vec();
-    assert_eq!(results2.len(), 3);
-    let ee = results2
-        .iter()
-        .find(|r| r.profile_id == "easyeffects")
-        .unwrap();
-    let ee_err = ee
-        .outcome
-        .as_ref()
-        .expect_err("EasyEffects must refuse separate L/R level");
+    for res in &results2 {
+        if res.profile_id == "easyeffects" {
+            let err = res.outcome.as_ref().expect_err("EasyEffects must refuse");
+            assert!(err.contains("EasyEffects can't take a separate left/right level"), "{err}");
+            assert!(!root2.join(&res.plain_name).exists(), "refused app must not leave files");
+        } else {
+            let ok = res
+                .outcome
+                .as_ref()
+                .unwrap_or_else(|e| panic!("{} should still save: {e}", res.profile_id));
+            assert!(root2.join(&res.plain_name).is_dir());
+            assert!(ok.verification.as_ref().unwrap().passed);
+        }
+    }
+    let readme2 = std::fs::read_to_string(root2.join("README.md")).unwrap();
+    assert!(readme2.contains("## EasyEffects\n"));
     assert!(
-        ee_err.contains("EasyEffects can't take a separate left/right level"),
-        "{ee_err}"
+        readme2.contains("Not saved: EasyEffects can't take a separate left/right level"),
+        "README must carry the refusal"
     );
     assert!(
         h.query_by_label_contains("EasyEffects can't take a separate left/right level")
             .is_some(),
-        "EasyEffects refusal message must be shown on screen"
+        "the refusal is shown on screen"
     );
-
-    for id in ["pipewire", "equalizer-apo"] {
-        let r = results2.iter().find(|r| r.profile_id == id).unwrap();
-        let ok = r
-            .outcome
-            .as_ref()
-            .unwrap_or_else(|e| panic!("{id} should still save when EasyEffects refuses: {e}"));
-        for p in &ok.written_files {
-            assert!(p.exists(), "{id} file missing: {}", p.display());
-        }
-        assert!(ok.verification.as_ref().unwrap().passed);
-    }
-
-    let _ = std::fs::remove_dir_all(&tmp1);
-    let _ = std::fs::remove_dir_all(&tmp2);
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A busy or missing mic says what happened and what to do, and "Try
+/// again" runs the step again.
 #[test]
 fn device_error_says_what_to_do_and_try_again_works() {
     let mut h = app(Laptop::new(1, None));
@@ -775,4 +775,62 @@ fn device_error_says_what_to_do_and_try_again_works() {
             .is_some_and(|a| a.instruction.is_settled())
     });
     assert_eq!(h.state().error_message(), None);
+}
+
+/// Two offscreen wgpu screenshots (never an on-screen window): Review and Export
+/// with 8 laptop spots. Writes to `$FLATFIELD_SHOTS` (default the system temp dir).
+/// Run with `-- --ignored`.
+#[test]
+#[ignore = "writes screenshots; run by hand"]
+fn render_review_and_export_screenshots() {
+    let out = std::path::PathBuf::from(
+        std::env::var("FLATFIELD_SHOTS")
+            .unwrap_or_else(|_| std::env::temp_dir().display().to_string()),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let backend = Laptop::new(0, None);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_render_cursor(false)
+        .wgpu()
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, backend, true);
+            a.set_countdown_s(0.0);
+            a
+        });
+    for _ in 0..200 {
+        h.step();
+        if !h.state().devices_loading() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.state_mut().set_theme_mode(flatfield_app::ThemeMode::Dark);
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    click(&mut h, "Measure", false);
+    for _ in 0..8 {
+        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
+        click(&mut h, &lbl, true);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+        if h.query_by_label("Next spot").is_some() {
+            click(&mut h, "Next spot", true);
+        }
+    }
+    click(&mut h, "Review", false);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.run_steps(3);
+    if std::env::var_os("FLATFIELD_SHOT_SKIP_REVIEW").is_none() {
+        h.render()
+            .expect("render review")
+            .save(out.join("review.png"))
+            .unwrap();
+    }
+    click(&mut h, "Next: Export", true);
+    wait_export_ready(&mut h);
+    h.run_steps(3);
+    h.render()
+        .expect("render export")
+        .save(out.join("export.png"))
+        .unwrap();
 }
