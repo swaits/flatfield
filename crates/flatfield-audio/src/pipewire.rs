@@ -93,6 +93,11 @@ pub struct PwGraph {
     pub clock_rate: Option<u32>,
     /// Rates the graph may switch to (empty = unknown).
     pub allowed_rates: Vec<u32>,
+    /// Per hardware node id: its card's active profile and the active
+    /// route (port) behind that node, e.g. "profile 1 output:analog-stereo;
+    /// route 2 analog-output-speaker". Plugging in headphones switches the
+    /// route; a run must not continue across that.
+    pub card_routes: Vec<(u64, String)>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -126,6 +131,9 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
         .map_err(|e| AudioError::Backend(format!("cannot read the PipeWire graph: {e}")))?;
     let mut g = PwGraph::default();
     let mut clients: Vec<(u64, u32)> = Vec::new();
+    // Node id -> (card device id, card.profile.device); card id -> params.
+    let mut node_cards: Vec<(u64, u64, Option<u64>)> = Vec::new();
+    let mut cards: std::collections::HashMap<u64, &Value> = std::collections::HashMap::new();
     for o in all.as_array().into_iter().flatten() {
         let ty = o.get("type").and_then(Value::as_str).unwrap_or("");
         let id = o.get("id").and_then(Value::as_u64).unwrap_or(0);
@@ -136,6 +144,10 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                 let Some(name) = s(p, "node.name") else {
                     continue;
                 };
+                if let Some(dev) = s(p, "device.id").and_then(|d| d.parse().ok()) {
+                    let pd = s(p, "card.profile.device").and_then(|d| d.parse().ok());
+                    node_cards.push((id, dev, pd));
+                }
                 let mut node = PwNode {
                     id,
                     name,
@@ -189,6 +201,9 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                 }
                 g.nodes.push(node);
             }
+            "PipeWire:Interface:Device" => {
+                cards.insert(id, &o["info"]["params"]);
+            }
             "PipeWire:Interface:Client" => {
                 if let Some(pid) =
                     s(&o["info"]["props"], "application.process.id").and_then(|c| c.parse().ok())
@@ -239,6 +254,13 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
             _ => {}
         }
     }
+    for (node, card, pd) in node_cards {
+        let sig = cards.get(&card).map_or_else(
+            || "card not reported".to_string(),
+            |p| route_signature(p, pd),
+        );
+        g.card_routes.push((node, sig));
+    }
     for n in &mut g.nodes {
         if n.pid.is_none() {
             n.pid = clients
@@ -248,6 +270,29 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
         }
     }
     Ok(g)
+}
+
+/// A card's active profile and the active route of its PCM device `pd`
+/// (from the Device's `Profile` and `Route` params), as one string. A
+/// route's volume and mute are left out: those are the person's to turn.
+fn route_signature(params: &Value, pd: Option<u64>) -> String {
+    let profile = params["Profile"]
+        .as_array()
+        .and_then(|a| a.first())
+        .map_or_else(
+            || "none".to_string(),
+            |p| format!("{} {}", p["index"], p["name"].as_str().unwrap_or("")),
+        );
+    let route = params["Route"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["device"].as_u64() == pd)
+        .map_or_else(
+            || "none".to_string(),
+            |r| format!("{} {}", r["index"], r["name"].as_str().unwrap_or("")),
+        );
+    format!("profile {profile}; route {route}")
 }
 
 /// The ALSA-style name of a hardware node's card PCM (`front:CARD=PCH,
@@ -306,6 +351,28 @@ impl PwGraph {
     }
 
     /// The node with this id.
+    /// The active card route behind hardware node `id` (see
+    /// [`Self::card_routes`]); `None` if the node names no card.
+    #[must_use]
+    pub fn card_route(&self, id: u64) -> Option<&str> {
+        self.card_routes
+            .iter()
+            .find(|(n, _)| *n == id)
+            .map(|(_, r)| r.as_str())
+    }
+
+    /// The card routes behind the hardware nodes of `expect`, to compare
+    /// at every recheck.
+    #[must_use]
+    pub fn card_routes_of(&self, expect: &[(u64, bool)]) -> CardRoutes {
+        CardRoutes(
+            expect
+                .iter()
+                .map(|(id, _)| (*id, self.card_route(*id).map(str::to_string)))
+                .collect(),
+        )
+    }
+
     pub fn node_by_id(&self, id: u64) -> Option<&PwNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
@@ -589,6 +656,11 @@ pub trait GraphSource: Send + Sync {
     fn monitor(&self, _pid: u32, _hw: &[u64]) -> Option<GraphMonitor> {
         None
     }
+    /// Watch the sound server's own dropout (xrun) counters while a sweep
+    /// plays, or `None` if this source cannot.
+    fn xruns(&self) -> Option<XrunWatch> {
+        None
+    }
 }
 
 /// The live PipeWire server.
@@ -617,13 +689,214 @@ impl GraphSource for LivePipeWire {
     fn monitor(&self, pid: u32, hw: &[u64]) -> Option<GraphMonitor> {
         Some(GraphMonitor::spawn(pid, hw))
     }
+    fn xruns(&self) -> Option<XrunWatch> {
+        Some(XrunWatch::spawn())
+    }
+}
+
+/// The sound server's own dropout counters (pw-top's ERR column: a node
+/// that missed its deadline in a cycle), read from one `pw-top -b` per
+/// sweep. A dropout on our stream or the chosen hardware node during a
+/// sweep corrupts it, and our own stream callbacks never see one that
+/// happens inside the server (measured 2026-12-01 under load ~10: 5 on our
+/// stream, 1 on the speakers, none seen by our underrun counter).
+pub struct XrunWatch {
+    state: std::sync::Arc<std::sync::Mutex<XrunState>>,
+    child: Option<std::process::Child>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct XrunState {
+    /// Each node's last reported count and when it was read.
+    last: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    /// Counts when watching began, per watched node.
+    base: std::collections::HashMap<u64, u64>,
+    /// The first rise seen: (node, from, to).
+    rise: Option<(u64, u64, u64)>,
+    ended: Option<String>,
+}
+
+impl XrunState {
+    /// One `pw-top -b` line.
+    fn line(&mut self, l: &str, at: std::time::Instant) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let (Some(id), Some(err)) = (
+            f.get(1).and_then(|v| v.parse::<u64>().ok()),
+            f.get(8).and_then(|v| v.parse::<u64>().ok()),
+        ) else {
+            return;
+        };
+        self.last.insert(id, (err, at));
+        if let Some(&b) = self.base.get(&id)
+            && err > b
+            && self.rise.is_none()
+        {
+            self.rise = Some((id, b, err));
+        }
+    }
+}
+
+/// How long [`XrunWatch::finish`] waits for the counters read after a
+/// sweep (pw-top prints once a second).
+const XRUN_FINISH: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl XrunWatch {
+    /// Start `stdbuf -oL pw-top -b` (line-buffered, so each table arrives
+    /// as printed). One that cannot start reports itself ended.
+    #[must_use]
+    pub fn spawn() -> Self {
+        use std::process::{Command, Stdio};
+        let child = Command::new("stdbuf")
+            .args(["-oL", "pw-top", "-b"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut c) => match c.stdout.take() {
+                Some(out) => {
+                    let mut w = Self::from_reader(out);
+                    w.child = Some(c);
+                    w
+                }
+                None => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    Self::ended("pw-top gave no output")
+                }
+            },
+            Err(e) => Self::ended(&format!("pw-top did not start: {e}")),
+        }
+    }
+
+    /// A watch reading `pw-top -b` output from `r`.
+    pub fn from_reader(r: impl std::io::Read + Send + 'static) -> Self {
+        use std::io::BufRead;
+        let state = std::sync::Arc::new(std::sync::Mutex::new(XrunState::default()));
+        let st = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("flatfield-pw-xruns".into())
+            .spawn(move || {
+                for l in std::io::BufReader::new(r).lines() {
+                    let Ok(l) = l else { break };
+                    let Ok(mut s) = st.lock() else { return };
+                    s.line(&l, std::time::Instant::now());
+                }
+                if let Ok(mut s) = st.lock() {
+                    s.ended = Some("pw-top exited".into());
+                }
+            });
+        match thread {
+            Ok(t) => Self {
+                state,
+                child: None,
+                thread: Some(t),
+            },
+            Err(e) => Self::ended(&format!("xrun thread did not start: {e}")),
+        }
+    }
+
+    /// A watch that has already ended with `why`.
+    #[must_use]
+    pub fn ended(why: &str) -> Self {
+        let st = XrunState {
+            ended: Some(why.into()),
+            ..XrunState::default()
+        };
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(st)),
+            child: None,
+            thread: None,
+        }
+    }
+
+    /// Begin counting dropouts on `ids` from their last reported counts (a
+    /// node not reported yet, such as a fresh stream, starts at 0).
+    pub fn watch(&self, ids: &[u64]) {
+        if let Ok(mut s) = self.state.lock() {
+            for id in ids {
+                let b = s.last.get(id).map_or(0, |v| v.0);
+                s.base.insert(*id, b);
+            }
+        }
+    }
+
+    /// `Some(why)` once a watched node's count rose, or the watch ended
+    /// (a sweep it cannot vouch for).
+    #[must_use]
+    pub fn spoiled(&self) -> Option<String> {
+        let Ok(s) = self.state.lock() else {
+            return Some("xrun watch failed".into());
+        };
+        if let Some((id, a, b)) = s.rise {
+            return Some(format!(
+                "sound server dropout on node {id} ({a} -> {b} xruns)"
+            ));
+        }
+        s.ended
+            .as_ref()
+            .map(|e| format!("cannot watch for dropouts: {e}"))
+    }
+
+    /// After a sweep: wait until every watched node has been reported
+    /// again (pw-top's next table), then judge. A dropout in the sweep's
+    /// last second is seen only then.
+    #[must_use]
+    pub fn finish(&self) -> Option<String> {
+        let t = std::time::Instant::now();
+        loop {
+            let done = match self.state.lock() {
+                Ok(s) => {
+                    s.rise.is_some()
+                        || s.ended.is_some()
+                        || s.base
+                            .keys()
+                            .all(|id| s.last.get(id).is_some_and(|v| v.1 > t))
+                }
+                Err(_) => true,
+            };
+            if done {
+                return self.spoiled();
+            }
+            if t.elapsed() > XRUN_FINISH {
+                return Some("cannot watch for dropouts: no xrun counts after the sweep".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for XrunWatch {
+    fn drop(&mut self) {
+        // Our own child, by handle; its pipe then closes and the reader
+        // thread ends.
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// What a [`GraphMonitor`] reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// The first full graph has been read: changes from here on are seen.
+    /// The first list `pw-dump --monitor` printed has been read. On
+    /// PipeWire 1.6.9 that list is the whole initial graph (measured: 111
+    /// objects in one list, then one list per change), but pw-dump offers
+    /// no "initial dump complete" marker, so the route watcher does not
+    /// trust this alone: it judges only after the echo of a heartbeat
+    /// client started after `Ready` (see [`GraphMonitor::ping`]); the
+    /// server announces objects in order, so every object that existed
+    /// before that client has been printed by then.
     Ready,
+    /// A client of process `pid` appeared or changed (the echo of a
+    /// [`GraphMonitor::ping`]; other apps' clients are reported too and
+    /// ignored by the watcher).
+    Echo(u32),
     /// Something that could change our route or volume changed: our own
     /// streams, a link touching them, a node we do not know, or a hardware
     /// node's properties. Recheck now.
@@ -644,6 +917,53 @@ pub struct GraphMonitor {
     rx: std::sync::mpsc::Receiver<Change>,
     child: Option<std::process::Child>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Starts one heartbeat client and returns its process id; `None` for
+    /// monitors fed by hand.
+    pinger: Option<Pinger>,
+}
+
+/// Starts a heartbeat client (see [`GraphMonitor::ping`]).
+pub type Pinger = Box<dyn FnMut() -> std::result::Result<u32, String> + Send>;
+
+/// Heartbeat clients started by a live pinger; killed and reaped, by
+/// handle, when the monitor drops.
+struct PwCliKids(Vec<std::process::Child>);
+
+impl Drop for PwCliKids {
+    fn drop(&mut self) {
+        for c in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// A live pinger: an idle interactive `pw-cli` (it connects and waits on
+/// its input; it changes nothing). Its client appears in the monitor
+/// within milliseconds. It stays connected until the next ping ends it (at
+/// most one runs): a `pw-cli info 0` that exits at once was sometimes gone
+/// before the monitor read its properties, under load, and its echo never
+/// came.
+pub fn live_pinger() -> Pinger {
+    let mut kids = PwCliKids(Vec::new());
+    Box::new(move || {
+        use std::process::{Command, Stdio};
+        // The previous heartbeat client has done its job: end it, by
+        // handle (closing its input alone did not always end it).
+        for mut c in kids.0.drain(..) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let c = Command::new("pw-cli")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("heartbeat pw-cli did not start: {e}"))?;
+        let id = c.id();
+        kids.0.push(c);
+        Ok(id)
+    })
 }
 
 impl GraphMonitor {
@@ -663,6 +983,7 @@ impl GraphMonitor {
                 Some(out) => {
                     let mut m = Self::from_reader(out, pid, hw);
                     m.child = Some(c);
+                    m.pinger = Some(live_pinger());
                     m
                 }
                 None => {
@@ -689,6 +1010,11 @@ impl GraphMonitor {
                     let msg = match v {
                         Ok(Value::Array(objs)) => {
                             let relevant = seen.apply(&objs);
+                            for p in std::mem::take(&mut seen.echoes) {
+                                if tx.send(Change::Echo(p)).is_err() {
+                                    return;
+                                }
+                            }
                             if std::mem::take(&mut first) {
                                 Some(Change::Ready)
                             } else {
@@ -718,6 +1044,7 @@ impl GraphMonitor {
             rx,
             child: None,
             thread,
+            pinger: None,
         }
     }
 
@@ -736,7 +1063,24 @@ impl GraphMonitor {
             rx,
             child: None,
             thread: None,
+            pinger: None,
         }
+    }
+
+    /// This monitor with `pinger` for its heartbeat (tests).
+    #[must_use]
+    pub fn with_pinger(mut self, pinger: Pinger) -> Self {
+        self.pinger = Some(pinger);
+        self
+    }
+
+    /// Heartbeat: start one short-lived client whose appearance the monitor
+    /// must report as [`Change::Echo`] of the returned process id. Proves
+    /// the monitor still delivers without any full graph read and without
+    /// touching any volume. `Ok(None)` for monitors fed by hand without a
+    /// pinger.
+    pub fn ping(&mut self) -> std::result::Result<Option<u32>, String> {
+        self.pinger.as_mut().map(|p| p()).transpose()
     }
 
     /// The next change, waiting up to `limit`; `None` if nothing changed.
@@ -766,6 +1110,34 @@ impl Drop for GraphMonitor {
     }
 }
 
+/// The active card route behind each chosen hardware node at run start
+/// (see [`PwGraph::card_routes_of`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardRoutes(pub Vec<(u64, Option<String>)>);
+
+/// A card's profile and routes without their volumes, to tell a port or
+/// profile switch from the person turning the volume.
+fn card_layout(params: &Value) -> Option<String> {
+    let strip = |k: &str| -> Option<Vec<String>> {
+        let a = params.get(k)?.as_array()?;
+        Some(
+            a.iter()
+                .map(|r| {
+                    format!(
+                        "{} {} {} {}",
+                        r["index"],
+                        r["device"],
+                        r["direction"],
+                        r["name"].as_str().unwrap_or("")
+                    )
+                })
+                .collect(),
+        )
+    };
+    let (p, r) = (strip("Profile"), strip("Route"));
+    (p.is_some() || r.is_some()).then(|| format!("{p:?} {r:?}"))
+}
+
 /// What the monitor has seen so far, to tell a change that could matter
 /// from one that cannot.
 struct Seen {
@@ -781,6 +1153,13 @@ struct Seen {
     our_clients: std::collections::HashSet<u64>,
     /// This process's own nodes (our streams).
     ours: std::collections::HashSet<u64>,
+    /// Cards (Device ids) behind the hardware nodes.
+    hw_cards: std::collections::HashSet<u64>,
+    /// Each card's last profile and routes, volumes left out.
+    layouts: std::collections::HashMap<u64, String>,
+    /// Process ids of clients that appeared in the last list (heartbeat
+    /// echoes).
+    echoes: Vec<u32>,
 }
 
 impl Seen {
@@ -792,6 +1171,9 @@ impl Seen {
             ignored: std::collections::HashSet::new(),
             our_clients: std::collections::HashSet::new(),
             ours: std::collections::HashSet::new(),
+            hw_cards: std::collections::HashSet::new(),
+            layouts: std::collections::HashMap::new(),
+            echoes: Vec::new(),
         }
     }
 
@@ -827,6 +1209,9 @@ impl Seen {
                 let ours =
                     pid == Some(self.pid) || client.is_some_and(|c| self.our_clients.contains(&c));
                 if self.hw.contains(&id) {
+                    if let Some(card) = s(p, "device.id").and_then(|c| c.parse::<u64>().ok()) {
+                        self.hw_cards.insert(card);
+                    }
                     // Their volume is the person's to turn; only their
                     // properties (what kind of device it is) matter.
                     let mask = info["change-mask"].as_array();
@@ -866,10 +1251,13 @@ impl Seen {
                 self.watched.contains(&id) || !self.ignored.contains(&id)
             }
             Some("PipeWire:Interface:Client") => {
-                if s(&info["props"], "application.process.id").and_then(|c| c.parse::<u32>().ok())
-                    == Some(self.pid)
-                {
+                let pid =
+                    s(&info["props"], "application.process.id").and_then(|c| c.parse::<u32>().ok());
+                if pid == Some(self.pid) {
                     self.our_clients.insert(id);
+                }
+                if let Some(p) = pid {
+                    self.echoes.push(p);
                 }
                 self.ignored.insert(id);
                 false
@@ -888,12 +1276,28 @@ impl Seen {
                     None => self.watched.contains(&id) || !self.ignored.contains(&id),
                 }
             }
-            // A device's own volume (the person's to turn) and defaults
-            // cannot move our pinned streams; any real move shows up as a
-            // link or node change.
+            // A card's profile or port switching (headphones plugged in)
+            // changes where the hardware node's sound goes without any
+            // node or link change: that matters. Its volume (the person's
+            // to turn) does not.
+            Some("PipeWire:Interface:Device") => {
+                let changed = match card_layout(&info["params"]) {
+                    Some(l) => self
+                        .layouts
+                        .insert(id, l.clone())
+                        .is_some_and(|old| old != l),
+                    None => false,
+                };
+                let props = info["change-mask"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("props")));
+                self.ignored.insert(id);
+                self.hw_cards.contains(&id) && (changed || props)
+            }
+            // Defaults cannot move our pinned streams; any real move shows
+            // up as a link or node change.
             Some(
-                "PipeWire:Interface:Device"
-                | "PipeWire:Interface:Metadata"
+                "PipeWire:Interface:Metadata"
                 | "PipeWire:Interface:Module"
                 | "PipeWire:Interface:Factory"
                 | "PipeWire:Interface:Core"
@@ -951,6 +1355,13 @@ pub enum Refusal {
         mute: Option<bool>,
         channels: Vec<f64>,
     },
+    /// The card behind a chosen hardware node switched profile or port
+    /// (e.g. headphones plugged in) since the run started.
+    CardRouteChanged {
+        id: u64,
+        was: Option<String>,
+        now: Option<String>,
+    },
     /// The graph could not be read during or at the end of a run.
     UnreadableDuringRun,
     /// The route changed during a run (the inner cause says how).
@@ -987,6 +1398,7 @@ impl Refusal {
             | Self::StreamUnlinked { .. }
             | Self::ExtraStreams { .. }
             | Self::HardwareGone { .. } => CANNOT_CHECK.into(),
+            Self::CardRouteChanged { .. } => ROUTE_CHANGED.into(),
             Self::WrongPeer { capture, peer, .. } => wrong_route(peer, *capture),
             Self::NotHardware { capture, name, .. } => wrong_route(name, *capture),
             Self::VolumeNotUnity { .. } | Self::VolumeUnknown { .. } => CANNOT_SET_VOLUME.into(),
@@ -1051,6 +1463,12 @@ impl std::fmt::Display for Refusal {
             } => write!(
                 f,
                 "stream {stream} volume not reported: volume {volume:?}, mute {mute:?}, channel volumes {channels:?}"
+            ),
+            Self::CardRouteChanged { id, was, now } => write!(
+                f,
+                "card behind node {id} switched from {} to {}",
+                was.as_deref().unwrap_or("no card"),
+                now.as_deref().unwrap_or("no card")
             ),
             Self::UnreadableDuringRun => {
                 f.write_str("sound server graph unreadable during the run")
@@ -1307,16 +1725,20 @@ pub fn verify_streams_for(
 pub fn recheck_streams(
     src: &dyn GraphSource,
     expect: &[(u64, bool)],
-) -> std::result::Result<(), Refusal> {
-    recheck_streams_for(src, std::process::id(), expect)
+    routes: &CardRoutes,
+) -> std::result::Result<Vec<u64>, Refusal> {
+    recheck_streams_for(src, std::process::id(), expect, routes)
 }
 
-/// [`recheck_streams`] for streams of `pid`.
+/// [`recheck_streams`] for streams of `pid`. Also refuses if the card
+/// behind a chosen hardware node switched profile or port since `routes`
+/// was read. Returns our stream ids.
 pub fn recheck_streams_for(
     src: &dyn GraphSource,
     pid: u32,
     expect: &[(u64, bool)],
-) -> std::result::Result<(), Refusal> {
+    routes: &CardRoutes,
+) -> std::result::Result<Vec<u64>, Refusal> {
     let Server::Graph(g) = src.snapshot() else {
         return Err(Refusal::UnreadableDuringRun);
     };
@@ -1324,11 +1746,21 @@ pub fn recheck_streams_for(
         Route::Direct => {}
         Route::Pending(r) | Route::Wrong(r) => return Err(Refusal::RouteChanged(Box::new(r))),
     }
+    for (id, was) in &routes.0 {
+        let now = g.card_route(*id).map(str::to_string);
+        if now != *was {
+            return Err(Refusal::RouteChanged(Box::new(Refusal::CardRouteChanged {
+                id: *id,
+                was: was.clone(),
+                now,
+            })));
+        }
+    }
     if let Some(r) = g.streams_of(pid).find_map(gain_refusal) {
         debug_assert!(r.is_volume());
         return Err(Refusal::VolumeChanged(Box::new(r)));
     }
-    Ok(())
+    Ok(g.streams_of(pid).map(|n| n.id).collect())
 }
 
 /// Set `PIPEWIRE_PROPS` for this process once, before the first PipeWire
@@ -1583,7 +2015,7 @@ mod tests {
             let src = Settable::new(Some(g.clone()), true);
             assert_eq!(verify_streams_for(&src, pid, &expect, VERIFY_WAIT), Ok(()));
             assert_eq!(src.sets(), 1, "{class}: set once, not every poll");
-            assert_eq!(recheck_streams_for(&src, pid, &expect), Ok(()));
+            assert!(recheck_streams_for(&src, pid, &expect, &CardRoutes::default()).is_ok());
 
             // The server never reports channel volumes: still refused, and
             // the refusal says exactly why.
@@ -1595,7 +2027,7 @@ mod tests {
             assert!(r.to_user_text().contains("Details: stream "), "{r}");
             assert!(
                 matches!(
-                    recheck_streams_for(&src, pid, &expect),
+                    recheck_streams_for(&src, pid, &expect, &CardRoutes::default()).map(|_| ()),
                     Err(Refusal::VolumeChanged(_))
                 ),
                 "{class}"
@@ -1892,6 +2324,9 @@ mod tests {
         let mut out = Vec::new();
         while let Some(c) = m.next(std::time::Duration::from_secs(2)) {
             let end = matches!(c, Change::Ended(_));
+            if matches!(c, Change::Echo(_)) {
+                continue;
+            }
             out.push(c);
             if end {
                 break;
@@ -1901,7 +2336,8 @@ mod tests {
     }
 
     const INITIAL: &str = r#"[
-      {"id": 59, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_output.x", "device.api": "alsa"}}},
+      {"id": 49, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["props", "params"], "props": {"device.name": "alsa_card.x"}, "params": {"Profile": [{"index": 1, "name": "output:analog-stereo"}], "Route": [{"index": 2, "direction": "Output", "device": 7, "name": "analog-output-speaker", "props": {"volume": 0.5}}]}}},
+      {"id": 59, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_output.x", "device.api": "alsa", "device.id": "49", "card.profile.device": "7"}}},
       {"id": 70, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_playback.ff", "application.process.id": "900"}}},
       {"id": 80, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "music", "application.process.id": "123"}}},
       {"id": 90, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 70, "input-node-id": 59}},
@@ -1924,6 +2360,11 @@ mod tests {
             // Another app's stream changes, its link goes.
             r#"[{"id": 80, "type": "PipeWire:Interface:Node", "info": {"change-mask": ["params"], "props": {"application.process.id": "123"}}}]"#,
             r#"[{"id": 91, "info": null}]"#,
+            // The person turns the card's own volume (route props only).
+            r#"[{"id": 49, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["params"], "params": {"Profile": [{"index": 1, "name": "output:analog-stereo"}], "Route": [{"index": 2, "direction": "Output", "device": 7, "name": "analog-output-speaker", "props": {"volume": 0.2}}]}}}]"#,
+            // Another card switches ports.
+            r#"[{"id": 48, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["params"], "params": {"Route": [{"index": 0, "device": 1, "name": "a"}]}}}]
+               [{"id": 48, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["params"], "params": {"Route": [{"index": 5, "device": 1, "name": "b"}]}}}]"#,
         ];
         let loud = [
             // Our stream's volume.
@@ -1939,6 +2380,11 @@ mod tests {
             r#"[{"id": 300, "type": "PipeWire:Interface:Something"}]"#,
             // A new stream of this process.
             r#"[{"id": 71, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "x", "application.process.id": "900"}}}]"#,
+            // Headphones plugged in: the card behind the speakers switches
+            // its route (no node or link changes).
+            r#"[{"id": 49, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["params"], "params": {"Profile": [{"index": 1, "name": "output:analog-stereo"}], "Route": [{"index": 3, "direction": "Output", "device": 7, "name": "analog-output-headphones", "props": {"volume": 0.5}}]}}}]"#,
+            // Or its profile.
+            r#"[{"id": 49, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["params"], "params": {"Profile": [{"index": 4, "name": "output:hdmi-stereo"}], "Route": [{"index": 2, "direction": "Output", "device": 7, "name": "analog-output-speaker", "props": {"volume": 0.5}}]}}}]"#,
         ];
         for q in quiet {
             let got = monitored(&format!("{INITIAL}\n{q}"));
@@ -1969,5 +2415,128 @@ mod tests {
             matches!(got.last(), Some(Change::Ended(w)) if w.contains("unreadable")),
             "{got:?}"
         );
+    }
+
+    /// Heartbeat: every client that appears is echoed with its process
+    /// id, so the watcher can prove the monitor still delivers.
+    #[test]
+    fn monitor_echoes_each_new_client() {
+        let lists = format!(
+            "{INITIAL}\n{}",
+            r#"[{"id": 120, "type": "PipeWire:Interface:Client", "info": {"change-mask": ["props"], "props": {"application.process.id": "4321"}}}]"#
+        );
+        let m = GraphMonitor::from_reader(std::io::Cursor::new(lists), 900, &[59]);
+        let mut got = Vec::new();
+        while let Some(c) = m.next(std::time::Duration::from_secs(2)) {
+            let end = matches!(c, Change::Ended(_));
+            got.push(c);
+            if end {
+                break;
+            }
+        }
+        assert!(got.contains(&Change::Echo(4321)), "{got:?}");
+        assert!(
+            got.contains(&Change::Echo(555)),
+            "initial clients too: {got:?}"
+        );
+    }
+
+    /// The recorded graph names the card route behind each hardware node;
+    /// a recheck refuses once that route differs from the run's start
+    /// (headphones plugged in), and passes while it is unchanged.
+    #[test]
+    fn recheck_refuses_a_switched_card_route() {
+        let g = parse_dump(FRESH).unwrap();
+        let spk = hw(&g, SPK);
+        assert!(
+            g.card_route(spk).is_some_and(|r| r.contains("route ")),
+            "{:?}",
+            g.card_routes
+        );
+        let pid = pid_of(&g, "Stream/Output/Audio");
+        let expect = [(spk, false)];
+        let routes = g.card_routes_of(&expect);
+        let src = Settable::new(Some(g.clone()), true);
+        let _ = verify_streams_for(&src, pid, &expect, VERIFY_WAIT);
+        let ok = recheck_streams_for(&src, pid, &expect, &routes);
+        assert!(ok.is_ok(), "{ok:?}");
+        let mut moved = g.clone();
+        for r in &mut moved.card_routes {
+            if r.0 == spk {
+                r.1 = "profile 1 output:analog-stereo; route 3 analog-output-headphones".into();
+            }
+        }
+        let src = Settable::new(Some(moved), true);
+        let _ = verify_streams_for(&src, pid, &expect, VERIFY_WAIT);
+        let r = recheck_streams_for(&src, pid, &expect, &routes).unwrap_err();
+        assert!(
+            matches!(&r, Refusal::RouteChanged(b) if matches!(**b, Refusal::CardRouteChanged { .. })),
+            "{r:?}"
+        );
+        assert_eq!(r.message(), ROUTE_CHANGED);
+        assert!(r.to_user_text().contains("headphones"), "{r}");
+    }
+
+    /// pw-top lines: a rise in a watched node's ERR count after watching
+    /// began spoils the sweep; other nodes' and earlier counts do not; a
+    /// watch whose pw-top ended cannot vouch for a sweep.
+    #[test]
+    fn xrun_rise_on_a_watched_node_spoils_the_sweep() {
+        let (r, w) = std::io::pipe().unwrap();
+        let x = XrunWatch::from_reader(r);
+        // Declared after the watch: the writer closes first, so a failed
+        // assertion never leaves the reader waiting.
+        let mut w = w;
+        use std::io::Write;
+        let table = |hw: u64, ours: u64, other: u64| {
+            format!(
+                "S   ID  QUANT   RATE    WAIT    BUSY   W/Q   B/Q  ERR FORMAT           NAME \n\
+                 R   59   1024  48000  16.2us  67.1us  0.00  0.00  {hw}    S32LE 2 48000 alsa_output.x\n\
+                 R  140      0  48000 130.6us  42.2us  0.01  0.00  {ours}    F32LE 2 48000  + alsa_playback.flatfield\n\
+                 R   83      0  48000 130.6us  42.2us  0.01  0.00  {other}    S16LE 2 48000  + music\n\
+                 S   29      0      0    ---     ---   ---   ---     0                  Dummy-Driver\n"
+            )
+        };
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(50));
+        w.write_all(table(395, 2, 10).as_bytes()).unwrap();
+        settle();
+        x.watch(&[59, 140]);
+        w.write_all(table(395, 2, 99).as_bytes()).unwrap();
+        settle();
+        assert_eq!(x.spoiled(), None, "another app's xruns and earlier counts");
+        w.write_all(table(395, 3, 99).as_bytes()).unwrap();
+        settle();
+        let m = x.spoiled().expect("our stream's xrun spoils the sweep");
+        assert!(m.contains("node 140 (2 -> 3"), "{m}");
+        drop(w);
+        // A watch whose pw-top could not start never passes a sweep.
+        let gone = XrunWatch::ended("pw-top did not start: not found");
+        assert!(gone.spoiled().is_some_and(|m| m.contains("did not start")));
+        assert!(gone.finish().is_some());
+    }
+
+    /// A sweep's last second is judged from the next counts: `finish`
+    /// waits for them, and a watch that gets none fails.
+    #[test]
+    fn xrun_finish_waits_for_counts_after_the_sweep() {
+        let (r, w) = std::io::pipe().unwrap();
+        let x = XrunWatch::from_reader(r);
+        // Declared after the watch: the writer closes first, so a failed
+        // assertion never leaves the reader waiting.
+        let mut w = w;
+        use std::io::Write;
+        w.write_all(b"R 59 1024 48000 1us 1us 0 0 7 S32LE 2 48000 alsa_output.x\n")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        x.watch(&[59]);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            w.write_all(b"R 59 1024 48000 1us 1us 0 0 8 S32LE 2 48000 alsa_output.x\n")
+                .unwrap();
+            w
+        });
+        let m = x.finish().expect("a rise in the last second is seen");
+        assert!(m.contains("7 -> 8"), "{m}");
+        drop(t.join().unwrap());
     }
 }

@@ -244,6 +244,7 @@ pub fn measure_spot(
             let mut takes: Vec<MeasureResult> = Vec::new();
             let mut planned = repeats;
             let mut retakes = 0;
+            let mut dropouts = 0;
             let cfg = CombineConfig {
                 want: repeats,
                 ..CombineConfig::default()
@@ -288,7 +289,27 @@ pub fn measure_spot(
                     let mut r = req.base.clone();
                     r.output_channel = primary;
                     r.ref_channel = primary;
-                    let res = measure_take(backend, r, also, Some(progress))?;
+                    let res = match measure_take(backend, r, also, Some(progress)) {
+                        // A dropout spoils the sweep, never the spot: take
+                        // it again (capped, so a machine that is always too
+                        // busy ends with the error).
+                        Err(MeasureError::Audio(crate::AudioError::Backend(m)))
+                            if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
+                        {
+                            dropouts += 1;
+                            send(
+                                label,
+                                k,
+                                planned,
+                                Phase::Retake {
+                                    reason: DROPOUT_RETAKE.into(),
+                                },
+                                None,
+                            );
+                            continue;
+                        }
+                        r => r?,
+                    };
                     clock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -342,6 +363,20 @@ pub fn measure_spot(
     };
     send("", 0, 0, Phase::Done, None);
     Ok(SpotResult { channels, together })
+}
+
+/// Sweeps per target that may be taken again after a dropout.
+pub const MAX_DROPOUT_RETAKES: usize = 5;
+
+/// Plain words shown when a dropout spoiled a sweep.
+pub const DROPOUT_RETAKE: &str =
+    "The sound dropped out for a moment (the computer was busy); measuring that sweep again.";
+
+/// True if a backend error says the sound dropped out (the sweep is
+/// spoiled, not the measurement).
+#[must_use]
+pub fn is_dropout(m: &str) -> bool {
+    m.starts_with(crate::cpal_backend::DROPOUT)
 }
 
 /// Plain words for why another sweep is needed.
@@ -404,6 +439,78 @@ mod tests {
             }
             y
         })
+    }
+
+    /// A backend whose play-and-record calls listed in `drop_on` (1-based)
+    /// report a dropout; the rest go to the simulated system.
+    struct Dropping {
+        inner: FakeBackend,
+        calls: AtomicUsize,
+        drop_on: Vec<usize>,
+    }
+    impl Backend for Dropping {
+        fn devices(&self) -> crate::Result<Vec<crate::DeviceInfo>> {
+            self.inner.devices()
+        }
+        fn play_record(
+            &self,
+            o: &str,
+            i: &str,
+            req: PlayRecordRequest,
+        ) -> crate::Result<crate::Capture> {
+            let k = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.drop_on.contains(&k) {
+                return Err(crate::AudioError::Backend(format!(
+                    "{}: sound server dropout on node 70 (0 -> 1 xruns)",
+                    crate::cpal_backend::DROPOUT
+                )));
+            }
+            self.inner.play_record(o, i, req)
+        }
+        fn record(&self, i: &str, req: crate::RecordRequest) -> crate::Result<crate::Capture> {
+            self.inner.record(i, req)
+        }
+    }
+
+    /// A sweep with a dropout is taken again, with a plain reason, and the
+    /// spot still ends with the planned number of good sweeps; a machine
+    /// that drops out every time ends with the error after the cap.
+    #[test]
+    fn a_dropout_spoils_only_that_sweep() {
+        let mut req = request();
+        req.together = false;
+        req.channels.truncate(1);
+        let be = Dropping {
+            inner: sim_backend(&[]),
+            calls: AtomicUsize::new(0),
+            drop_on: vec![2],
+        };
+        let (tx, rx) = mpsc::channel();
+        let res = measure_spot(&be, &req, &tx).expect("spot succeeds");
+        drop(tx);
+        assert_eq!(res.channels[0].takes.len(), 3, "three good sweeps");
+        assert_eq!(be.calls.load(Ordering::SeqCst), 4, "one taken again");
+        let reasons: Vec<String> = rx
+            .iter()
+            .filter_map(|e| match e.phase {
+                Phase::Retake { reason } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, vec![DROPOUT_RETAKE.to_string()]);
+
+        let always = Dropping {
+            inner: sim_backend(&[]),
+            calls: AtomicUsize::new(0),
+            drop_on: (1..100).collect(),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let err = measure_spot(&always, &req, &tx).unwrap_err();
+        assert!(
+            matches!(&err, MeasureError::Audio(crate::AudioError::Backend(m)) if is_dropout(m)),
+            "{err:?}"
+        );
+        assert_eq!(always.calls.load(Ordering::SeqCst), MAX_DROPOUT_RETAKES + 1);
     }
 
     fn request() -> SpotRequest {

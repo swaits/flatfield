@@ -12,7 +12,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-const PERIOD_FRAMES: i64 = 1024;
+/// Period (frames per transfer). Measurement needs no low latency; a long
+/// period also asks the sound server for a long cycle (`node.latency`).
+const PERIOD_FRAMES: i64 = 2048;
+/// Periods in the ring: 24576 frames, 512 ms at 48 kHz. A busy computer
+/// (load ~10 from parallel builds) starved the old 85 ms ring and dropped
+/// audio mid-sweep; half a second rides that out. The extra latency costs
+/// nothing: the timing-reference chirps cancel it, and a run waits
+/// [`MAX_BUFFER_FRAMES`] longer so the tail is never cut.
+const BUFFER_PERIODS: i64 = 12;
+/// The largest ring we accept (a larger grant would outlast the extra wait
+/// a run allows for it).
+pub(crate) const MAX_BUFFER_FRAMES: usize = (PERIOD_FRAMES * BUFFER_PERIODS) as usize;
 
 use crate::cpal_backend::PwCb as Cb;
 
@@ -51,9 +62,16 @@ pub(crate) fn open(node: &str, input: bool, rate: u32, channels: u16) -> Result<
         hwp.set_rate(rate, ValueOr::Nearest).map_err(err)?;
         hwp.set_period_size_near(PERIOD_FRAMES, ValueOr::Nearest)
             .map_err(err)?;
-        hwp.set_buffer_size_near(PERIOD_FRAMES * 4).map_err(err)?;
+        hwp.set_buffer_size_near(PERIOD_FRAMES * BUFFER_PERIODS)
+            .map_err(err)?;
         pcm.hw_params(&hwp).map_err(err)?;
         let cur = pcm.hw_params_current().map_err(err)?;
+        let buffer = cur.get_buffer_size().map_err(err)?;
+        if buffer as usize > MAX_BUFFER_FRAMES || buffer < PERIOD_FRAMES * 2 {
+            return Err(AudioError::Backend(format!(
+                "sound server gave a {buffer}-frame buffer (want {MAX_BUFFER_FRAMES})"
+            )));
+        }
         let got = cur.get_rate().map_err(err)?;
         if got != rate {
             return Err(AudioError::SampleRateMismatch {

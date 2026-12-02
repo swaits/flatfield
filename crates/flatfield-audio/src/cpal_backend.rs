@@ -37,6 +37,12 @@ const SCRATCH: usize = 4096;
 const CONTROLLER_POLL: Duration = Duration::from_millis(2);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(10);
 
+/// The longest ring a PipeWire stream may have (frames).
+#[cfg(target_os = "linux")]
+const PW_RING_FRAMES: usize = crate::alsa_stream::MAX_BUFFER_FRAMES;
+#[cfg(not(target_os = "linux"))]
+const PW_RING_FRAMES: usize = 0;
+
 /// How often a running stream's route is checked again while it plays.
 const RECHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -189,7 +195,19 @@ struct RouteWatch {
     armed: Arc<AtomicBool>,
     failed: Arc<Mutex<Option<String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The sound server's dropout counters for our streams and the
+    /// hardware nodes (sweeps only).
+    xruns: Option<Arc<pipewire::XrunWatch>>,
 }
+
+/// The start of every dropout error: a sweep with a dropout is spoiled and
+/// the spot engine takes it again.
+pub const DROPOUT: &str = "the sound dropped out for a moment (the computer was busy)";
+
+/// How often the heartbeat checks that the monitor still delivers, and
+/// how long its echo may take (measured ~8 ms idle).
+const HEARTBEAT_EVERY: Duration = Duration::from_millis(2500);
+const HEARTBEAT_ECHO: Duration = Duration::from_millis(1500);
 
 /// How long the monitor may take to read the graph the first time.
 const MONITOR_READY: Duration = Duration::from_secs(5);
@@ -197,21 +215,48 @@ const MONITOR_READY: Duration = Duration::from_secs(5);
 impl RouteWatch {
     /// Start watching (before the sound starts); judging begins at
     /// [`Self::arm`].
-    fn start(src: Arc<dyn GraphSource>, expect: &[(u64, bool)], every: Duration) -> Self {
+    fn start(
+        src: Arc<dyn GraphSource>,
+        expect: &[(u64, bool)],
+        routes: &pipewire::CardRoutes,
+        every: Duration,
+        sweep: bool,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let armed = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(Mutex::new(None));
+        let xruns = (sweep && !expect.is_empty())
+            .then(|| src.xruns())
+            .flatten()
+            .map(Arc::new);
         let thread = (!expect.is_empty()).then(|| {
             let hw: Vec<u64> = expect.iter().map(|e| e.0).collect();
             let monitor = src.monitor(std::process::id(), &hw);
-            let (stop, armed, failed, expect) =
-                (stop.clone(), armed.clone(), failed.clone(), expect.to_vec());
+            let (stop, armed, failed, expect, routes, xr) = (
+                stop.clone(),
+                armed.clone(),
+                failed.clone(),
+                expect.to_vec(),
+                routes.clone(),
+                xruns.clone(),
+            );
             std::thread::spawn(move || {
-                let check =
-                    || pipewire::recheck_streams(&*src, &expect).map_err(|r| r.to_user_text());
+                let mut first = true;
+                let check = || {
+                    let ours = pipewire::recheck_streams(&*src, &expect, &routes)
+                        .map_err(|r| r.to_user_text())?;
+                    // The first check names our streams: count their
+                    // dropouts (and the hardware nodes') from here on.
+                    if std::mem::take(&mut first)
+                        && let Some(x) = &xr
+                    {
+                        x.watch(&[ours, hw.clone()].concat());
+                    }
+                    Ok(())
+                };
                 let outcome = match monitor {
-                    Some(m) => watch_monitor(&m, &stop, &armed, &check),
-                    None => watch_poll(every, &stop, &armed, &check),
+                    Some(mut m) => watch_monitor(&mut m, &stop, &armed, check),
+                    None => watch_poll(every, &stop, &armed, check),
                 };
                 if let Err(m) = outcome
                     && let Ok(mut f) = failed.lock()
@@ -225,7 +270,22 @@ impl RouteWatch {
             armed,
             failed,
             thread,
+            xruns,
         }
+    }
+
+    /// A sound-server dropout seen so far in this sweep, as an error.
+    fn dropout(&self) -> Option<AudioError> {
+        let x = self.xruns.as_ref()?;
+        x.spoiled()
+            .map(|m| AudioError::Backend(format!("{DROPOUT}: {m}")))
+    }
+
+    /// After a sweep: wait for the server's counters read after it.
+    fn finish(&self) -> Option<AudioError> {
+        let x = self.xruns.as_ref()?;
+        x.finish()
+            .map(|m| AudioError::Backend(format!("{DROPOUT}: {m}")))
     }
 
     /// The route was verified and the run starts now: begin judging.
@@ -261,26 +321,42 @@ fn monitor_ended(why: &str) -> String {
 }
 
 /// Judge on every relevant change the monitor reports. `Ok` once told to
-/// stop; `Err` with the refusal otherwise.
+/// stop; `Err` with the refusal otherwise. Every [`HEARTBEAT_EVERY`] it
+/// starts a heartbeat client whose echo must come back within
+/// [`HEARTBEAT_ECHO`], so a monitor that stays alive but stops delivering
+/// stops the run at once instead of at the end-of-run check.
 fn watch_monitor(
-    m: &pipewire::GraphMonitor,
+    m: &mut pipewire::GraphMonitor,
     stop: &AtomicBool,
     armed: &AtomicBool,
-    check: &dyn Fn() -> std::result::Result<(), String>,
+    mut check: impl FnMut() -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     use pipewire::Change;
     let t0 = Instant::now();
     let tick = Duration::from_millis(10);
+    // Ready = the first list was read and the echo of a heartbeat started
+    // after it came back: everything before it has been printed.
+    let mut listed = false;
     let mut ready = false;
-    // Wait for the monitor's first full read and for the arm.
+    let mut pending: Option<(u32, Instant)> = None;
     while !(ready && armed.load(Ordering::Relaxed)) {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         match m.next(tick) {
-            Some(Change::Ready) => ready = true,
+            Some(Change::Ready) => {
+                listed = true;
+                match m.ping().map_err(|e| monitor_ended(&e))? {
+                    Some(p) => pending = Some((p, Instant::now())),
+                    None => ready = true,
+                }
+            }
+            Some(Change::Echo(p)) if listed && pending.is_some_and(|q| q.0 == p) => {
+                pending = None;
+                ready = true;
+            }
             Some(Change::Ended(why)) => return Err(monitor_ended(&why)),
-            Some(Change::Relevant) | None => {}
+            Some(Change::Relevant | Change::Echo(_)) | None => {}
         }
         if !ready && t0.elapsed() > MONITOR_READY {
             return Err(monitor_ended("no first read in time"));
@@ -289,24 +365,46 @@ fn watch_monitor(
     // One full check now covers every change before the monitor's first
     // read; from here on each change is reported.
     check()?;
+    let mut next_ping = Instant::now() + HEARTBEAT_EVERY;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+        if let Some((_, at)) = pending
+            && at.elapsed() > HEARTBEAT_ECHO
+        {
+            return Err(monitor_ended(
+                "monitor stopped delivering (no heartbeat echo)",
+            ));
+        }
+        if pending.is_none() && Instant::now() >= next_ping {
+            if let Some(p) = m.ping().map_err(|e| monitor_ended(&e))? {
+                pending = Some((p, Instant::now()));
+            }
+            next_ping = Instant::now() + HEARTBEAT_EVERY;
+        }
+        let mut echo = |c: &Change| {
+            if let Change::Echo(p) = c
+                && pending.is_some_and(|q| q.0 == *p)
+            {
+                pending = None;
+            }
+        };
         match m.next(tick) {
             Some(Change::Relevant) => {
                 // Take every change already queued, then check once.
                 loop {
                     match m.next(Duration::ZERO) {
                         Some(Change::Ended(why)) => return Err(monitor_ended(&why)),
-                        Some(_) => {}
+                        Some(c) => echo(&c),
                         None => break,
                     }
                 }
                 check()?;
             }
             Some(Change::Ended(why)) => return Err(monitor_ended(&why)),
-            Some(Change::Ready) | None => {}
+            Some(c) => echo(&c),
+            None => {}
         }
     }
 }
@@ -316,7 +414,7 @@ fn watch_poll(
     every: Duration,
     stop: &AtomicBool,
     armed: &AtomicBool,
-    check: &dyn Fn() -> std::result::Result<(), String>,
+    mut check: impl FnMut() -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     loop {
         let wake = Instant::now() + every;
@@ -722,16 +820,29 @@ impl CpalBackend {
     /// After a run, while the streams are still open: the route and our
     /// full volume must not have changed (a router can move a stream
     /// mid-run).
-    fn recheck(&self, expect: &[(u64, bool)]) -> Result<()> {
+    fn recheck(&self, expect: &[(u64, bool)], routes: &pipewire::CardRoutes) -> Result<()> {
         if expect.is_empty() {
             return Ok(());
         }
-        pipewire::recheck_streams(&*self.source, expect).map_err(refused)
+        pipewire::recheck_streams(&*self.source, expect, routes)
+            .map(|_| ())
+            .map_err(refused)
     }
 
     /// Recheck the route every few seconds while a run plays.
-    fn watch(&self, expect: &[(u64, bool)]) -> RouteWatch {
-        RouteWatch::start(self.source.clone(), expect, self.recheck_every)
+    fn watch(
+        &self,
+        expect: &[(u64, bool)],
+        routes: &pipewire::CardRoutes,
+        sweep: bool,
+    ) -> RouteWatch {
+        RouteWatch::start(
+            self.source.clone(),
+            expect,
+            routes,
+            self.recheck_every,
+            sweep,
+        )
     }
 
     /// With effects on the default route, the Devices-page note is shown
@@ -803,6 +914,10 @@ impl Backend for CpalBackend {
         let play_on = req.output_channels();
         let graph = self.graph_for(&[output_name, input_name])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
+        let routes = graph
+            .as_ref()
+            .map(|g| g.card_routes_of(&expect))
+            .unwrap_or_default();
         let flags = Flags::new();
         let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
         let (mut out_prod, out_cons) = rtrb::RingBuffer::<f32>::new(OUTPUT_RING);
@@ -837,19 +952,26 @@ impl Backend for CpalBackend {
         // route is verified and the pre-roll is captured.
         // The watcher starts before any sound, so its own first read of the
         // graph never lands while the signal plays; it judges once armed.
-        let watch = self.watch(&expect);
+        let watch = self.watch(&expect, &routes, true);
         self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
         watch.arm();
 
         let in_scale = in_rate as f64 / req.sample_rate as f64;
         let cross = in_rate as f64 / out_rate as f64;
         let pre_roll_in = (req.pre_roll_samples as f64 * in_scale) as usize;
-        let after_start = ((req.stimulus.len() + req.tail_samples) as f64 * cross) as usize;
+        // A PipeWire stream's long ring delays the sound by up to its
+        // length: wait that much longer so the tail is never cut.
+        let ring = if out_stream.is_pw() {
+            PW_RING_FRAMES
+        } else {
+            0
+        };
+        let after_start = ((req.stimulus.len() + req.tail_samples + ring) as f64 * cross) as usize;
         let capacity = pre_roll_in + after_start + in_rate as usize;
         let mut samples: Vec<f64> = Vec::with_capacity(capacity);
         let deadline = Instant::now()
             + Duration::from_secs_f64(
-                (req.pre_roll_samples + req.stimulus.len() + req.tail_samples) as f64
+                (req.pre_roll_samples + req.stimulus.len() + req.tail_samples + ring) as f64
                     / req.sample_rate as f64,
             )
             + TIMEOUT_SLACK;
@@ -864,7 +986,14 @@ impl Backend for CpalBackend {
                 break Err(AudioError::NotDirect(m));
             }
             if flags.errored.load(Ordering::Relaxed) {
-                break Err(AudioError::Backend("audio stream reported an error".into()));
+                // Samples lost or late in our own stream: this sweep is
+                // spoiled.
+                break Err(AudioError::Backend(format!(
+                    "{DROPOUT}: our audio stream reported an xrun"
+                )));
+            }
+            if let Some(e) = watch.dropout() {
+                break Err(e);
             }
             if Instant::now() > deadline {
                 break Err(AudioError::Backend(
@@ -902,8 +1031,11 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
+        // A dropout in the sweep's last second shows in the server's next
+        // count; the sound has finished, so waiting for it is silent.
+        let result = result.and_then(|()| watch.finish().map_or(Ok(()), Err));
         drop(watch);
-        let result = result.and_then(|()| self.recheck(&expect));
+        let result = result.and_then(|()| self.recheck(&expect, &routes));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -927,6 +1059,10 @@ impl Backend for CpalBackend {
         let play_on = req.channels();
         let graph = self.graph_for(&[output_name, input_name])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
+        let routes = graph
+            .as_ref()
+            .map(|g| g.card_routes_of(&expect))
+            .unwrap_or_default();
         let flags = Flags::new();
         let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
         let (mut out_prod, out_cons) = rtrb::RingBuffer::<f32>::new(OUTPUT_RING);
@@ -981,7 +1117,7 @@ impl Backend for CpalBackend {
         // loop is fed only afterwards.
         // The watcher starts before any sound, so its own first read of the
         // graph never lands while the signal plays; it judges once armed.
-        let watch = self.watch(&expect);
+        let watch = self.watch(&expect, &routes, false);
         self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
         watch.arm();
         if pw {
@@ -1022,7 +1158,7 @@ impl Backend for CpalBackend {
             std::thread::sleep(CONTROLLER_POLL);
         };
         drop(watch);
-        let result = result.and_then(|()| self.recheck(&expect));
+        let result = result.and_then(|()| self.recheck(&expect, &routes));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1032,6 +1168,10 @@ impl Backend for CpalBackend {
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
         let graph = self.graph_for(&[input_name])?;
         let expect = expected(graph.as_ref(), &[(input_name, true)])?;
+        let routes = graph
+            .as_ref()
+            .map(|g| g.card_routes_of(&expect))
+            .unwrap_or_default();
         let flags = Flags::new();
         let (in_prod, mut in_cons) = rtrb::RingBuffer::<f32>::new(INPUT_RING);
         // No output stream is opened by this path.
@@ -1046,7 +1186,7 @@ impl Backend for CpalBackend {
         let in_rate = input.rate;
         check_rates(req.sample_rate, in_rate, in_rate, req.allow_rate_mismatch)?;
         let mut in_stream = input.stream;
-        let watch = self.watch(&expect);
+        let watch = self.watch(&expect, &routes, false);
         self.start(&mut [&mut in_stream], &expect)?;
         watch.arm();
 
@@ -1079,7 +1219,7 @@ impl Backend for CpalBackend {
             std::thread::sleep(CONTROLLER_POLL);
         };
         drop(watch);
-        let result = result.and_then(|()| self.recheck(&expect));
+        let result = result.and_then(|()| self.recheck(&expect, &routes));
         in_stream.stop();
         result?;
         flags.check_overflow()?;
@@ -1451,7 +1591,13 @@ pub(crate) mod tests {
     /// never leaves the run unwatched and passing.
     #[test]
     fn a_dead_watcher_fails_the_run() {
-        let w = RouteWatch::start(Arc::new(Panics), &[(1, true)], Duration::from_millis(10));
+        let w = RouteWatch::start(
+            Arc::new(Panics),
+            &[(1, true)],
+            &Default::default(),
+            Duration::from_millis(10),
+            false,
+        );
         w.arm();
         let t0 = Instant::now();
         while w.failed().is_none() && t0.elapsed() < Duration::from_secs(2) {
@@ -1691,7 +1837,9 @@ pub(crate) mod tests {
         let w = RouteWatch::start(
             src.clone(),
             &[(SPK_ID, false), (MIC_ID, true)],
+            &Default::default(),
             Duration::from_millis(10),
+            false,
         );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(src.snaps.load(Ordering::Relaxed), 0, "read before arm");
@@ -1710,7 +1858,9 @@ pub(crate) mod tests {
         let w = RouteWatch::start(
             src.clone(),
             &[(SPK_ID, false), (MIC_ID, true)],
+            &Default::default(),
             Duration::from_secs(3600),
+            false,
         );
         w.arm();
         std::thread::sleep(Duration::from_millis(50));
@@ -1730,7 +1880,13 @@ pub(crate) mod tests {
     #[test]
     fn an_ended_monitor_fails_the_run() {
         let src = Monitored::new();
-        let w = RouteWatch::start(src.clone(), &[(SPK_ID, false)], Duration::from_secs(3600));
+        let w = RouteWatch::start(
+            src.clone(),
+            &[(SPK_ID, false)],
+            &Default::default(),
+            Duration::from_secs(3600),
+            false,
+        );
         w.arm();
         std::thread::sleep(Duration::from_millis(50));
         src.send(pipewire::Change::Ended("pw-dump --monitor exited".into()));
@@ -1741,11 +1897,95 @@ pub(crate) mod tests {
         let w = RouteWatch::start(
             Arc::new(NoMonitor),
             &[(SPK_ID, false)],
+            &Default::default(),
             Duration::from_secs(3600),
+            false,
         );
         w.arm();
         let m = wait_failed(&w).expect("a monitor that cannot start must fail the run");
         assert!(m.contains("did not start"), "{m}");
+    }
+
+    /// A monitor whose heartbeat clients are echoed only while `echo` is
+    /// set (and then with the right pid, or a stranger's if `wrong`).
+    struct Pinged {
+        inner: Arc<Monitored>,
+        echo: Arc<AtomicBool>,
+        wrong: bool,
+        pings: Arc<AtomicUsize>,
+    }
+    impl GraphSource for Pinged {
+        fn snapshot(&self) -> Server {
+            self.inner.snapshot()
+        }
+        fn set_unity(&self, n: &PwNode) {
+            self.inner.set_unity(n);
+        }
+        fn monitor(&self, pid: u32, hw: &[u64]) -> Option<pipewire::GraphMonitor> {
+            let m = self.inner.monitor(pid, hw)?;
+            let tx = self.inner.tx.lock().unwrap().clone().unwrap();
+            let (echo, wrong, pings) = (self.echo.clone(), self.wrong, self.pings.clone());
+            Some(m.with_pinger(Box::new(move || {
+                let n = 1000 + pings.fetch_add(1, Ordering::Relaxed) as u32;
+                if echo.load(Ordering::Relaxed) {
+                    let _ = tx.send(pipewire::Change::Echo(if wrong { 7 } else { n }));
+                }
+                Ok(n)
+            })))
+        }
+    }
+
+    /// F1: a monitor that is alive but silent stops the run within a
+    /// heartbeat period plus its echo limit, not at the end-of-run check.
+    /// Echoes keep a run going; a stranger's client is not an echo; no
+    /// first echo means the watcher never starts judging.
+    #[test]
+    fn a_silent_monitor_is_caught_by_the_heartbeat() {
+        let start = |echo: bool, wrong: bool| {
+            let src = Arc::new(Pinged {
+                inner: Monitored::new(),
+                echo: Arc::new(AtomicBool::new(echo)),
+                wrong,
+                pings: Arc::default(),
+            });
+            let w = RouteWatch::start(
+                src.clone(),
+                &[(SPK_ID, false)],
+                &Default::default(),
+                Duration::from_secs(3600),
+                false,
+            );
+            w.arm();
+            (src, w)
+        };
+        // Echoed: two heartbeats later still running.
+        let (src, w) = start(true, false);
+        std::thread::sleep(HEARTBEAT_EVERY * 2 + Duration::from_millis(300));
+        assert_eq!(w.failed(), None);
+        assert!(src.pings.load(Ordering::Relaxed) >= 3, "first + 2 beats");
+        // Goes silent mid-run: caught within one period + the echo limit.
+        src.echo.store(false, Ordering::Relaxed);
+        let t = Instant::now();
+        let m = loop {
+            if let Some(m) = w.failed() {
+                break m;
+            }
+            assert!(t.elapsed() < HEARTBEAT_EVERY + HEARTBEAT_ECHO + Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(m.contains("no heartbeat echo"), "{m}");
+        assert!(m.starts_with(pipewire::CHECK_FAILED), "{m}");
+        // A stranger's client never counts as our echo: never ready.
+        let (_src, w) = start(true, true);
+        let t = Instant::now();
+        let m = loop {
+            if let Some(m) = w.failed() {
+                break m;
+            }
+            assert!(t.elapsed() < MONITOR_READY + Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(m.contains("no first read in time"), "{m}");
     }
 
     struct NoMonitor;
