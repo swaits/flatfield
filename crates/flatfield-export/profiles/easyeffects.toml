@@ -8,13 +8,13 @@ format = "easyeffects"
 # EasyEffects equalizer supports up to 32 bands per channel.
 max_filters = 32
 shelves = true
-# Safe Q range well inside LSP Equalizer's accepted bounds (0.01..100.0).
+# The LSP manual does not state an accepted Q range; we use a conservative subset.
 q_min = 0.1
 q_max = 20.0
-# LSP Equalizer band gain range is -36..+36 dB.
+# The LSP manual does not state a band gain range; we use a conservative subset.
 gain_min_db = -36.0
 gain_max_db = 36.0
-# LSP Equalizer covers 10 Hz..24 kHz; capped at 22 kHz for 48 kHz Nyquist safety.
+# Capped at 22 kHz for 48 kHz Nyquist safety.
 freq_min_hz = 10.0
 freq_max_hz = 22000.0
 freq_decimals = 2

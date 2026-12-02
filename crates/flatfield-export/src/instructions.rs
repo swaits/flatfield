@@ -71,9 +71,32 @@ pub(crate) fn render(
         out,
         "- **Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp so boosted frequencies never distort or clip. Your maximum volume will be about {preamp_abs} dB quieter than before — that is normal and safe."
     );
-    out.push_str(
-        "- **Added latency:** **0 ms** (standard minimum-phase EQ, safe for videos, calls, and games).\n",
-    );
+    match profile.format {
+        FormatId::Camilladsp => {
+            // Buffering from the emitted chunksize (1024) at the profile sample rate.
+            let ms = 1024.0 / profile.constraints.sample_rate * 1000.0;
+            let _ = writeln!(
+                out,
+                "- **Added latency:** The EQ filters add no delay themselves; CamillaDSP's buffering (chunksize 1024 at {} Hz) adds about {:.0} ms.",
+                profile.constraints.sample_rate as u64, ms
+            );
+        }
+        FormatId::Pipewire => {
+            out.push_str(
+                "- **Added latency:** The EQ filters add no delay themselves; PipeWire's filter-chain adds a few milliseconds of buffering.\n",
+            );
+        }
+        FormatId::Easyeffects => {
+            out.push_str(
+                "- **Added latency:** The EQ filters add no delay themselves; EasyEffects adds a few milliseconds of buffering.\n",
+            );
+        }
+        FormatId::EqualizerApo | FormatId::GenericPeq | FormatId::GraphicEq => {
+            out.push_str(
+                "- **Added latency:** The EQ filters add no delay themselves, and this format adds none.\n",
+            );
+        }
+    }
     out.push_str(&delay_summary(&q, profile));
     out.push('\n');
 
@@ -92,15 +115,15 @@ pub(crate) fn render(
                 "4. Open your sound settings and pick **Flatfield Speaker Correction** as your output device.\n",
             );
             out.push_str(
-                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+                "5. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
             );
         }
         FormatId::Easyeffects => {
-            out.push_str("1. Make sure the EasyEffects output preset folder exists:\n");
+            out.push_str("1. Make sure the EasyEffects output preset folder for your version exists (EasyEffects 8.x: `~/.local/share/easyeffects/output`, EasyEffects 7.x: `~/.config/easyeffects/output`, Flatpak: `~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/output`):\n");
             out.push_str("   ```sh\n   mkdir -p ~/.local/share/easyeffects/output\n   ```\n");
             let _ = writeln!(
                 out,
-                "2. Copy `{primary}` into `~/.local/share/easyeffects/output/{primary}`."
+                "2. Copy `{primary}` into that folder (for example `~/.local/share/easyeffects/output/{primary}`)."
             );
             out.push_str(
                 "3. Open **EasyEffects**, click **Presets** (top left) -> **Output**, and click **Load** next to `flatfield`.\n",
@@ -109,30 +132,33 @@ pub(crate) fn render(
                 "4. Make sure EasyEffects' global bypass button is **off** (processing active) and no other equalizer plugin is added after it.\n",
             );
             out.push_str(
-                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+                "5. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
             );
         }
         FormatId::EqualizerApo => {
             out.push_str(
-                "1. Install **Equalizer APO** (and optionally **Peace**) on Windows and enable it on your playback device using Equalizer APO's **Configurator**, then reboot if prompted.\n",
+                "1. Requires Equalizer APO 1.2.1 or newer. Install **Equalizer APO** (and optionally **Peace**) on Windows and enable it on your playback device using Equalizer APO's **Configurator**, then reboot if prompted.\n",
             );
             let _ = writeln!(
                 out,
-                "2. Copy `{primary}` into `C:\\Program Files\\EqualizerAPO\\config\\{primary}` (replacing the existing file, or add `Include: {primary}` to your main `config.txt`)."
+                "2. Copy `{primary}` into `C:\\Program Files\\EqualizerAPO\\config\\{primary}`."
             );
             out.push_str(
-                "3. Equalizer APO reloads `config.txt` automatically as soon as you save it.\n",
+                "3. Open the main `config.txt` in that same folder and add the line `Include: flatfield.txt` at the end of it. This keeps your existing config; to undo, delete that line.\n",
             );
             out.push_str(
-                "4. Turn off any built-in Windows audio enhancements or vendor EQ apps (Dolby, Waves, Realtek EQ) so they do not stack with Equalizer APO.\n",
+                "4. Equalizer APO reloads `config.txt` automatically as soon as you save it.\n",
             );
             out.push_str(
-                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+                "5. Turn off any built-in Windows audio enhancements or vendor EQ apps (Dolby, Waves, Realtek EQ) so they do not stack with Equalizer APO.\n",
+            );
+            out.push_str(
+                "6. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
             );
         }
         FormatId::Camilladsp => {
             out.push_str(
-                "1. Create your CamillaDSP folder if needed (for example `~/.config/camilladsp/`).\n",
+                "1. Requires CamillaDSP v4 or newer. Create your CamillaDSP folder if needed (for example `~/.config/camilladsp/`).\n",
             );
             let _ = writeln!(
                 out,
@@ -146,7 +172,7 @@ pub(crate) fn render(
                 "4. Start or restart CamillaDSP pointing at `~/.config/camilladsp/{primary}` (for example `systemctl --user restart camilladsp` or `camilladsp ~/.config/camilladsp/{primary}`)."
             );
             out.push_str(
-                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+                "5. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
             );
         }
         FormatId::GenericPeq => {
@@ -164,7 +190,7 @@ pub(crate) fn render(
                 "3. Check that your app also applied the `Preamp:` line ({preamp_str} dB); if your app ignores `Preamp:` lines, set its input gain/preamp to {preamp_str} dB by hand."
             );
             out.push_str(
-                "4. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+                "4. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
             );
         }
         FormatId::GraphicEq => {
@@ -184,7 +210,7 @@ pub(crate) fn render(
                 "3. The clip-safe preamp is already baked into the curve values in the file, so you do not need to add a second preamp on top.\n",
             );
             out.push_str(
-                "4. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+                "4. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
             );
         }
     }

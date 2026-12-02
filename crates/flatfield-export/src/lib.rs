@@ -164,8 +164,10 @@ pub fn export(
     Ok(written)
 }
 
-/// Parse the exported files back, rebuild the correction, and compare its magnitude response
-/// against the quantized correction on a 48-points/octave log grid (20 Hz–20 kHz).
+/// Check that the written file matches the predicted correction: parse the exported
+/// files back, rebuild the correction, and compare its magnitude response (and, where
+/// the profile supports it, delay) against the quantized correction on a
+/// 48-points/octave log grid (20 Hz–20 kHz).
 pub fn verify(
     correction: &Correction,
     profile: &Profile,
@@ -279,8 +281,12 @@ pub fn verify(
         });
     }
 
+    let delay_failed = profile.constraints.delay
+        && ch_reports
+            .iter()
+            .any(|c| c.delay_error_ms.is_some_and(|e| e > 0.001));
     Ok(VerificationReport {
-        passed: overall_max <= ROUND_TRIP_TOLERANCE_DB,
+        passed: overall_max <= ROUND_TRIP_TOLERANCE_DB && !delay_failed,
         tolerance_db: ROUND_TRIP_TOLERANCE_DB,
         max_error_db: overall_max,
         channels: ch_reports,

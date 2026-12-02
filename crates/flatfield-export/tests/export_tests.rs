@@ -443,7 +443,8 @@ fn round_trip_and_golden_pipewire() {
 fn round_trip_and_golden_easyeffects() {
     let profile = find_profile("easyeffects");
     for (mode_label, corr) in [
-        ("per_channel", sample_per_channel_correction()),
+        // Per-channel trim is refused for EasyEffects (fix8); use the no-trim variant.
+        ("per_channel", no_trim_per_channel()),
         ("global", sample_global_correction()),
     ] {
         let out = temp_dir(&format!("ee-{mode_label}"));
@@ -570,6 +571,12 @@ fn round_trip_linked_hf_across_all_writers() {
     let corr = sample_linked_hf_correction();
     for profile in builtin_profiles() {
         let out = temp_dir(&format!("linked-{}", profile.id));
+        if profile.id == "easyeffects" {
+            // LinkedHf has a separate L/R trim, which EasyEffects refuses (fix8).
+            assert!(export(&corr, &profile, &out).is_err());
+            cleanup_dir(&out);
+            continue;
+        }
         let paths = export(&corr, &profile, &out)
             .unwrap_or_else(|e| panic!("export failed for {}: {e}", profile.id));
         let report = verify(&corr, &profile, &paths)
@@ -588,6 +595,11 @@ fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
     let corr = sample_per_channel_correction();
     for profile in builtin_profiles() {
         let out = temp_dir(&format!("inst-{}", profile.id));
+        let corr = if profile.id == "easyeffects" {
+            no_trim_per_channel()
+        } else {
+            corr.clone()
+        };
         let paths = export(&corr, &profile, &out).expect("export");
         let md = instructions(&corr, &profile, &paths);
 
@@ -646,7 +658,7 @@ fn verify_detects_tampered_export() {
     let corr = sample_per_channel_correction();
     let out = temp_dir("tamper");
     let paths = export(&corr, &profile, &out).expect("export");
-    let cfg = out.join("config.txt");
+    let cfg = out.join("flatfield.txt");
     let original = fs::read_to_string(&cfg).unwrap();
     let tampered = original.replacen("-5.40", "-2.40", 1);
     assert_ne!(original, tampered);
@@ -660,6 +672,260 @@ fn verify_detects_tampered_export() {
         report.max_error_db
     );
     cleanup_dir(&out);
+}
+
+fn empty_global_correction() -> Correction {
+    Correction {
+        mode: ChannelMode::Global,
+        preamp_db: -3.5,
+        shared: vec![
+            FilterSpec::Peaking {
+                f0: 420.0,
+                q: 2.5,
+                gain_db: -4.2,
+            },
+            FilterSpec::HighShelf {
+                f0: 10000.0,
+                q: 0.707,
+                gain_db: -1.5,
+            },
+        ],
+        channels: vec![],
+    }
+}
+
+fn no_trim_per_channel() -> Correction {
+    let mut c = sample_per_channel_correction();
+    for ch in &mut c.channels {
+        ch.gain_db = 0.0;
+    }
+    c
+}
+
+#[test]
+fn fix1_camilladsp_s32_le_and_v4_sheet() {
+    let profile = find_profile("camilladsp");
+    let out = temp_dir("fix1-cdsp");
+    let corr = sample_global_correction();
+    let paths = export(&corr, &profile, &out).expect("export");
+    let yml = fs::read_to_string(out.join("camilladsp.yml")).unwrap();
+    assert!(yml.contains("format: S32_LE"), "{yml}");
+    assert!(!yml.contains("S32LE"), "old S32LE must be gone: {yml}");
+    let md = instructions(&corr, &profile, &paths);
+    assert!(md.contains("CamillaDSP v4 or newer"), "{md}");
+    cleanup_dir(&out);
+}
+
+#[test]
+fn fix2_pipewire_always_explicit_inputs_outputs() {
+    let profile = find_profile("pipewire");
+    for corr in [sample_global_correction(), sample_per_channel_correction()] {
+        let out = temp_dir("fix2-pw");
+        let paths = export(&corr, &profile, &out).expect("export");
+        let conf = fs::read_to_string(out.join("flatfield-eq.conf")).unwrap();
+        let inputs_line = conf
+            .lines()
+            .find(|l| l.contains("inputs ="))
+            .expect("inputs line");
+        let outputs_line = conf
+            .lines()
+            .find(|l| l.contains("outputs ="))
+            .expect("outputs line");
+        assert_eq!(inputs_line.matches('"').count() / 2, 2, "{inputs_line}");
+        assert_eq!(outputs_line.matches('"').count() / 2, 2, "{outputs_line}");
+        assert!(conf.contains("audio.channels = 2"), "{conf}");
+        let _ = paths;
+        cleanup_dir(&out);
+    }
+}
+
+#[test]
+fn fix3_verify_fails_on_tampered_delay() {
+    let profile = find_profile("equalizer-apo");
+    let corr = sample_per_channel_correction();
+    let out = temp_dir("fix3-tamper-delay");
+    let paths = export(&corr, &profile, &out).expect("export");
+    // APO fixture still config.txt before fix5; handle either name.
+    let cfg = if out.join("flatfield.txt").exists() {
+        out.join("flatfield.txt")
+    } else {
+        out.join("config.txt")
+    };
+    let original = fs::read_to_string(&cfg).unwrap();
+    assert!(original.contains("Delay: 0.625 ms"), "{original}");
+    fs::write(
+        &cfg,
+        original.replacen("Delay: 0.625 ms", "Delay: 2.625 ms", 1),
+    )
+    .unwrap();
+    let report = verify(&corr, &profile, &paths).expect("verify parses");
+    assert!(!report.passed, "tampered delay must fail: {report:?}");
+    assert!(
+        report
+            .channels
+            .iter()
+            .any(|c| c.delay_error_ms.unwrap_or(0.0) > 0.001)
+    );
+    cleanup_dir(&out);
+}
+
+#[test]
+fn fix4_global_empty_channels_expands_to_stereo() {
+    let corr = empty_global_correction();
+    // PipeWire
+    let profile = find_profile("pipewire");
+    let out = temp_dir("fix4-pw");
+    let paths = export(&corr, &profile, &out).expect("pipewire export");
+    let conf = fs::read_to_string(out.join("flatfield-eq.conf")).unwrap();
+    assert!(conf.contains("audio.channels = 2"), "{conf}");
+    assert!(!conf.contains("AUX0"), "must not invent AUX0: {conf}");
+    assert!(conf.contains("FL") && conf.contains("FR"), "{conf}");
+    assert!(verify(&corr, &profile, &paths).expect("verify").passed);
+    cleanup_dir(&out);
+    // CamillaDSP
+    let profile = find_profile("camilladsp");
+    let out = temp_dir("fix4-cdsp");
+    let paths = export(&corr, &profile, &out).expect("camilladsp export");
+    let yml = fs::read_to_string(out.join("camilladsp.yml")).unwrap();
+    assert_eq!(yml.matches("channels: 2").count(), 2, "{yml}");
+    assert!(verify(&corr, &profile, &paths).expect("verify").passed);
+    cleanup_dir(&out);
+}
+
+#[test]
+fn fix5_equalizer_apo_flatfield_txt_and_include_sheet() {
+    let profile = find_profile("equalizer-apo");
+    let corr = sample_global_correction();
+    let out = temp_dir("fix5-apo");
+    let paths = export(&corr, &profile, &out).expect("export");
+    assert!(
+        out.join("flatfield.txt").exists(),
+        "must write flatfield.txt: {paths:?}"
+    );
+    assert!(!out.join("config.txt").exists());
+    let md = instructions(&corr, &profile, &paths);
+    assert!(
+        md.contains("C:\\Program Files\\EqualizerAPO\\config\\"),
+        "{md}"
+    );
+    assert!(md.contains("Include: flatfield.txt"), "{md}");
+    assert!(md.contains("Equalizer APO 1.2.1 or newer"), "{md}");
+    cleanup_dir(&out);
+}
+
+#[test]
+fn fix6_latency_lines_are_per_format_and_honest() {
+    let corr = sample_per_channel_correction();
+    for profile in builtin_profiles() {
+        // EasyEffects refuses this trim correction after fix8; use no-trim variant there.
+        let c = if profile.id == "easyeffects" {
+            no_trim_per_channel()
+        } else {
+            corr.clone()
+        };
+        let out = temp_dir(&format!("fix6-{}", profile.id));
+        let paths = export(&c, &profile, &out).expect("export");
+        let md = instructions(&c, &profile, &paths);
+        let line = md
+            .lines()
+            .find(|l| l.to_lowercase().contains("latency"))
+            .expect("latency line");
+        match profile.id.as_str() {
+            "camilladsp" => {
+                assert!(line.contains("21 ms"), "{line}");
+                assert!(line.contains("1024"), "{line}");
+            }
+            "pipewire" | "easyeffects" => {
+                assert!(line.contains("a few milliseconds"), "{line}");
+                assert!(line.contains("no delay"), "{line}");
+            }
+            _ => {
+                assert!(
+                    line.contains("no delay") || line.contains("adds none"),
+                    "{line}"
+                );
+            }
+        }
+        cleanup_dir(&out);
+    }
+}
+
+#[test]
+fn fix7_verify_wording_is_remeasure_not_confirmation() {
+    let corr = no_trim_per_channel();
+    for profile in builtin_profiles() {
+        let out = temp_dir(&format!("fix7-{}", profile.id));
+        let c = corr.clone();
+        let paths = export(&c, &profile, &out).expect("export");
+        let md = instructions(&c, &profile, &paths);
+        assert!(
+            md.contains("Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working."),
+            "{}: {md}",
+            profile.id
+        );
+        assert!(
+            !md.contains("confirms the correction is active"),
+            "{}",
+            profile.id
+        );
+        cleanup_dir(&out);
+    }
+}
+
+#[test]
+fn fix8_easyeffects_delay_keys_and_trim_refusal() {
+    let profile = find_profile("easyeffects");
+    // Delay-only (no trim) exports without wet/dry/invert keys, keeps time-*.
+    let corr = no_trim_per_channel();
+    let out = temp_dir("fix8-ee");
+    let paths = export(&corr, &profile, &out).expect("export");
+    let json = fs::read_to_string(out.join("flatfield.json")).unwrap();
+    assert!(!json.contains("wet-"), "{json}");
+    assert!(!json.contains("dry-"), "{json}");
+    assert!(!json.contains("invert-phase"), "{json}");
+    assert!(json.contains("time-r"), "{json}");
+    assert!(verify(&corr, &profile, &paths).expect("verify").passed);
+    cleanup_dir(&out);
+    // Sheet mentions all preset folders.
+    let md = instructions(&corr, &profile, &paths);
+    assert!(md.contains("~/.local/share/easyeffects/output"), "{md}");
+    assert!(md.contains("~/.config/easyeffects/output"), "{md}");
+    assert!(
+        md.contains("~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/output"),
+        "{md}"
+    );
+    // Per-channel trim refuses.
+    let out2 = temp_dir("fix8-ee-refuse");
+    let err = export(&sample_per_channel_correction(), &profile, &out2)
+        .expect_err("per-channel trim must refuse for EasyEffects");
+    let msg = err.to_string();
+    assert!(msg.contains("EasyEffects"), "{msg}");
+    assert!(msg.contains("separate left/right level"), "{msg}");
+    assert!(msg.contains("PipeWire"), "{msg}");
+    cleanup_dir(&out2);
+}
+
+#[test]
+fn fix9_profile_comment_nits() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles");
+    let generic = fs::read_to_string(dir.join("generic-peq.toml")).unwrap();
+    assert!(
+        generic.contains("-120") && generic.contains("+30"),
+        "{generic}"
+    );
+    assert!(
+        generic.to_lowercase().contains("conservative subset"),
+        "{generic}"
+    );
+    let ee = fs::read_to_string(dir.join("easyeffects.toml")).unwrap();
+    assert!(
+        !ee.contains("-36..+36"),
+        "must not claim LSP gain range: {ee}"
+    );
+    assert!(
+        !ee.contains("0.01..100"),
+        "must not claim LSP Q range: {ee}"
+    );
 }
 
 #[test]
@@ -733,6 +999,12 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
     ] {
         for profile in builtin_profiles() {
             let out = temp_dir(&format!("{label}-{}", profile.id));
+            if profile.id == "easyeffects" {
+                // Both cases have a separate L/R trim, which EasyEffects refuses (fix8).
+                assert!(export(&corr, &profile, &out).is_err());
+                cleanup_dir(&out);
+                continue;
+            }
             let paths = export(&corr, &profile, &out).expect("export");
             let report = verify(&corr, &profile, &paths).expect("verify");
             assert!(

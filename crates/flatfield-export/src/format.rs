@@ -223,14 +223,23 @@ pub(crate) fn write_text(path: &Path, content: &str) -> Result<PathBuf, ExportEr
 }
 
 /// Effective channel list for evaluation/export when a Global correction has an empty `channels` vec.
+/// Expands to Left/Right stereo so no mono `ALL`/AUX0 device is invented.
 pub(crate) fn effective_channels(correction: &Correction) -> Vec<ChannelCorrection> {
     if correction.channels.is_empty() {
-        vec![ChannelCorrection {
-            name: "ALL".into(),
-            gain_db: 0.0,
-            delay_ms: 0.0,
-            filters: vec![],
-        }]
+        vec![
+            ChannelCorrection {
+                name: "Left".into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![],
+            },
+            ChannelCorrection {
+                name: "Right".into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![],
+            },
+        ]
     } else {
         correction.channels.clone()
     }

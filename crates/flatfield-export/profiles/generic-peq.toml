@@ -10,7 +10,7 @@ shelves = true
 # Safe Q range compatible with REW Generic equaliser and common PEQ importers.
 q_min = 0.5
 q_max = 20.0
-# REW Generic equaliser gain range is -20..+20 dB.
+# REW documents a gain range of -120..+30 dB; we use a conservative subset (-20..+20 dB).
 gain_min_db = -20.0
 gain_max_db = 20.0
 freq_min_hz = 20.0

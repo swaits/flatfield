@@ -1,4 +1,4 @@
-//! Equalizer APO / Peace `config.txt` writer and parser.
+//! Equalizer APO / Peace `flatfield.txt` writer and parser (included from `config.txt`).
 //!
 //! Format documentation:
 //! https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/
@@ -107,7 +107,7 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let path = out_dir.join("config.txt");
+    let path = out_dir.join("flatfield.txt");
     let content = render(correction, profile);
     Ok(vec![write_text(&path, &content)?])
 }
