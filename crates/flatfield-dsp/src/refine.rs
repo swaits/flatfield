@@ -12,7 +12,8 @@
 //!   speakers give `E_p = U_p`; a speaker that compresses where it is boosted gives a
 //!   deeper `E_p` there.
 //!
-//! [`refine_pass`] re-solves the correction on `E` (ideal, then this output's
+//! [`refine_pass`] re-solves the correction on `E` with the plain solve's target,
+//! limits and weights (ideal, then this output's
 //! realization), and keeps whichever of the current and re-solved corrections has the
 //! lower position-weighted error on `E`. It recommends another pass only while one
 //! improves that error by at least [`STOP_IMPROVEMENT_DB`], and never past
@@ -166,7 +167,31 @@ pub fn refine_pass(
             }
         })
         .collect();
-    let eff = prepare(freqs, &effective, &input.target, &input.rules);
+    // Same target, limits and weights as the plain solve (the speaker's natural
+    // roll-off and the rules come from the plain measurement); only each position's
+    // deviation is the effective one. Re-deriving them from `E` would read a band that
+    // compresses as a roll-off and forbid the boost it needs.
+    let eff: Vec<ChannelRegion> = prepare(freqs, &effective, &input.target, &input.rules)
+        .into_iter()
+        .zip(&plain)
+        .map(|(e, p)| {
+            let deviation_db = e
+                .deviation_db
+                .iter()
+                .map(|d| {
+                    (0..n)
+                        .map(|i| {
+                            d[i] + (e.target_db[i] - e.anchor_db) - (p.target_db[i] - p.anchor_db)
+                        })
+                        .collect()
+                })
+                .collect();
+            ChannelRegion {
+                deviation_db,
+                ..p.clone()
+            }
+        })
+        .collect();
 
     let channels: Vec<ChannelCheck> = (0..input.measured.len())
         .map(|ch| {

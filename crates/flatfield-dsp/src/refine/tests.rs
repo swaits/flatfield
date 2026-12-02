@@ -12,7 +12,7 @@ fn pk(f0: f64, gain_db: f64, q: f64) -> FilterSpec {
     FilterSpec::Peaking { f0, q, gain_db }
 }
 
-/// A laptop-like pair: a broad 4 dB dip around 150 Hz the correction will boost, a few
+/// A laptop-like pair: a broad 2.5 dB dip around 150 Hz the correction will boost, a few
 /// mid/high features, small differences between spots.
 fn input() -> RefineInput {
     let freqs = grid();
@@ -20,8 +20,8 @@ fn input() -> RefineInput {
         .map(|ch| {
             let base = curve(
                 &[
-                    FilterSpec::Highpass { f0: 70.0, q: 0.7 },
-                    pk(150.0, -4.0, 1.4),
+                    FilterSpec::Highpass { f0: 50.0, q: 0.7 },
+                    pk(150.0, -2.5, 1.4),
                     pk(1_200.0, 4.0, 3.0),
                     pk(4_000.0, -3.0, 2.0),
                     pk(if ch == 0 { 600.0 } else { 700.0 }, 3.0, 4.0),
@@ -151,6 +151,16 @@ fn compressing_band_is_found_and_refined() {
         }
     };
     let c0 = inp.solve();
+    let boost = |c: &Correction| {
+        let k = inp.filter_curve(c, 0);
+        inp.freqs
+            .iter()
+            .zip(&k)
+            .filter(|(f, _)| (110.0..=200.0).contains(*f))
+            .map(|(_, v)| *v)
+            .fold(f64::MIN, f64::max)
+    };
+    eprintln!("unrefined boost near 150 Hz: {:.2} dB", boost(&c0));
     let before = heard_error(&inp, &c0, &compress);
     let mut corr = c0.clone();
     let mut passes = 0;
@@ -194,6 +204,7 @@ fn compressing_band_is_found_and_refined() {
         );
     }
     assert!(first.changed, "the first pass adjusts");
+    eprintln!("refined boost near 150 Hz: {:.2} dB", boost(&corr));
     let after = heard_error(&inp, &corr, &compress);
     eprintln!("heard: unrefined ±{before:.3} dB, refined ±{after:.3} dB in {passes} passes");
     assert!(after < before - 0.1, "refined {after} vs unrefined {before}");
