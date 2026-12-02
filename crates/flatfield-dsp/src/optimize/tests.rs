@@ -718,3 +718,409 @@ fn emitted_correction_respects_limits_all_modes() {
     );
     assert!(worst.0 <= 0.05 && worst.1 <= 0.05, "{worst:?}");
 }
+
+/// A laptop measured around both ears: every spot differs from the others by ~5 dB at
+/// every frequency (spot-to-spot spread is the nature of nearfield measurements), on top
+/// of errors every spot shares: a +6 dB peak at 3 kHz and a −8 dB treble shortfall from
+/// 6 kHz. The shared errors must still be corrected (owner's session 2026-12-02: a 1.5 dB
+/// absolute spread scale gave every frequency ~1% weight, so nothing above 700 Hz was
+/// corrected; docs/findings/2026-12-02-laptop.md).
+#[test]
+fn shared_errors_corrected_despite_nearfield_spread() {
+    let freqs = grid();
+    let base = curve(
+        &[
+            pk(3_000.0, 6.0, 2.0),
+            FilterSpec::HighShelf {
+                f0: 6_000.0,
+                q: 0.9,
+                gain_db: -8.0,
+            },
+        ],
+        &freqs,
+    );
+    // Four ± pairs: zero mean across spots, ~5 dB spread.
+    let positions: Vec<Vec<f64>> = (0..8)
+        .map(|p| {
+            let (k, s) = ((p / 2) as f64, if p % 2 == 0 { 1.0 } else { -1.0 });
+            freqs
+                .iter()
+                .zip(&base)
+                .map(|(f, b)| {
+                    let ph = 2.0 * std::f64::consts::PI * (0.6 + 0.3 * k) * f.log2() + k;
+                    b + s * 7.0 * ph.sin() - 40.0
+                })
+                .collect()
+        })
+        .collect();
+    let regions = prepare(
+        &freqs,
+        &one_channel(positions),
+        &Target::flat(),
+        &Rules::nearfield(),
+    );
+    let id = ideal(&freqs, &regions);
+    let c = &id.curves_db[0];
+    let peak_cut = at(&freqs, c, 3_000.0);
+    let treble = at(&freqs, c, 8_000.0);
+    eprintln!("correction at 3 kHz {peak_cut:.2} dB, at 8 kHz {treble:.2} dB");
+    assert!(peak_cut < -4.0, "3 kHz peak left alone: {peak_cut:.2} dB");
+    assert!(treble > 4.0, "treble shortfall left alone: {treble:.2} dB");
+}
+
+/// Analysis of a real session (docs/findings/2026-12-02-laptop.md): reads the optimizer
+/// input dumped from a session (`FLATFIELD_SESSION_DUMP`, one `channel <name> <n>` line
+/// per channel then one line of grid values per spot) and prints the tables there.
+mod session_analysis {
+    use super::*;
+
+    pub(super) fn load() -> Vec<ChannelMeasurements> {
+        let path = std::env::var("FLATFIELD_SESSION_DUMP").expect("set FLATFIELD_SESSION_DUMP");
+        let text = std::fs::read_to_string(path).expect("read dump");
+        let mut out: Vec<ChannelMeasurements> = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("channel ") {
+                let name = rest.split(' ').next().unwrap_or("").to_string();
+                out.push(ChannelMeasurements {
+                    name,
+                    positions: Vec::new(),
+                    weights: Vec::new(),
+                });
+            } else if let Some(ch) = out.last_mut() {
+                ch.positions.push(
+                    line.split(' ')
+                        .map(|x| x.parse().expect("number"))
+                        .collect(),
+                );
+                ch.weights.push(1.0);
+            }
+        }
+        out
+    }
+
+    pub(super) const BANDS: [f64; 9] = [
+        63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
+    ];
+
+    fn band_of(f: f64) -> usize {
+        BANDS
+            .iter()
+            .position(|&c| f < c * 2f64.sqrt())
+            .unwrap_or(BANDS.len() - 1)
+    }
+
+    /// Plain (unweighted) RMS of `d_p + c` over in-range points, per spot and per band.
+    pub(super) fn per_spot_band(
+        freqs: &[f64],
+        r: &ChannelRegion,
+        corr: &[f64],
+    ) -> (Vec<f64>, Vec<Vec<f64>>) {
+        let nb = BANDS.len();
+        let mut overall = Vec::new();
+        let mut bands = Vec::new();
+        for d in &r.deviation_db {
+            let (mut s, mut n) = (0.0, 0.0);
+            let (mut bs, mut bn) = (vec![0.0; nb], vec![0.0; nb]);
+            for i in 0..freqs.len() {
+                if !r.in_range[i] || freqs[i] < r.lf_cutoff_hz {
+                    continue;
+                }
+                let e = (d[i] + corr[i]).powi(2);
+                s += e;
+                n += 1.0;
+                let b = band_of(freqs[i]);
+                bs[b] += e;
+                bn[b] += 1.0;
+            }
+            overall.push((s / n).sqrt());
+            bands.push(
+                bs.iter()
+                    .zip(&bn)
+                    .map(|(s, n)| if *n > 0.0 { (s / n).sqrt() } else { f64::NAN })
+                    .collect(),
+            );
+        }
+        (overall, bands)
+    }
+
+    pub(super) fn pipewire() -> Constraints {
+        Constraints {
+            max_filters: 32,
+            shelves: true,
+            q_min: 0.1,
+            q_max: 20.0,
+            gain_min_db: -24.0,
+            gain_max_db: 24.0,
+            freq_min_hz: 10.0,
+            freq_max_hz: 22_000.0,
+            freq_decimals: Some(2),
+            gain_decimals: Some(2),
+            q_decimals: Some(3),
+            sample_rate: 48_000.0,
+            per_channel: true,
+            delay: true,
+        }
+    }
+
+    /// The app's default Review decisions for a laptop.
+    pub(super) fn app_rules() -> Rules {
+        Rules {
+            low_limit_hz: 50.0,
+            ..Rules::nearfield()
+        }
+    }
+
+    fn row(label: &str, v: &[f64]) {
+        let cells: Vec<String> = v.iter().map(|x| format!("{x:6.2}")).collect();
+        eprintln!("{label:>14} {}", cells.join(" "));
+    }
+
+    /// Correction curve of channel `ci` without preamp and trim, on `freqs`.
+    pub(super) fn corr_curve(r: &Realized, ci: usize, fs: f64, freqs: &[f64]) -> Vec<f64> {
+        let off = r.correction.preamp_db + r.correction.channels[ci].gain_db;
+        r.correction
+            .response_db(ci, fs, freqs)
+            .iter()
+            .map(|x| x - off)
+            .collect()
+    }
+
+    pub(super) fn describe(freqs: &[f64], regions: &[ChannelRegion], r: &Realized, fs: f64) {
+        eprintln!(
+            "{:>14} {}",
+            "band Hz",
+            BANDS.map(|b| format!("{b:6.0}")).join(" ")
+        );
+        for (ci, reg) in regions.iter().enumerate() {
+            eprintln!(
+                "== {}: anchor {:.1} dB, LF cutoff {:.0} Hz, report {:.2} dB (vs ideal {:.2})",
+                reg.name,
+                reg.anchor_db,
+                reg.lf_cutoff_hz,
+                r.channels[ci].error_vs_target_db,
+                r.channels[ci].error_vs_ideal_db
+            );
+            let nb = BANDS.len();
+            let avg = |v: &dyn Fn(usize) -> f64| -> Vec<f64> {
+                let (mut s, mut n) = (vec![0.0; nb], vec![0.0; nb]);
+                for i in 0..freqs.len() {
+                    if freqs[i] < 50.0 {
+                        continue;
+                    }
+                    s[band_of(freqs[i])] += v(i);
+                    n[band_of(freqs[i])] += 1.0;
+                }
+                s.iter().zip(&n).map(|(s, n)| s / n).collect()
+            };
+            let np = reg.deviation_db.len() as f64;
+            let mean = |i: usize| reg.deviation_db.iter().map(|d| d[i]).sum::<f64>() / np;
+            let sd = |i: usize| {
+                let m = mean(i);
+                (reg.deviation_db
+                    .iter()
+                    .map(|d| (d[i] - m).powi(2))
+                    .sum::<f64>()
+                    / np)
+                    .sqrt()
+            };
+            let c = corr_curve(r, ci, fs, freqs);
+            row("mean dev", &avg(&|i| mean(i)));
+            row("spread sd", &avg(&sd));
+            row("weight", &avg(&|i| reg.weight[i]));
+            row("max boost", &avg(&|i| reg.max_db[i]));
+            row("correction", &avg(&|i| c[i]));
+            let zero = vec![0.0; freqs.len()];
+            let (b_all, b_band) = per_spot_band(freqs, reg, &zero);
+            let (a_all, a_band) = per_spot_band(freqs, reg, &c);
+            for p in 0..b_all.len() {
+                eprintln!(
+                    "  spot {}: {:.2} -> {:.2} dB RMS (plain, LF cutoff..upper limit)",
+                    p + 1,
+                    b_all[p],
+                    a_all[p]
+                );
+                row(&format!("s{} before", p + 1), &b_band[p]);
+                row(&format!("s{} after", p + 1), &a_band[p]);
+            }
+        }
+        eprintln!("{:#?}", r.correction);
+    }
+
+    /// Solve the dumped session with the app's defaults and print everything.
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_as_app_solves_it() {
+        let chans = load();
+        let freqs = grid();
+        let regions = prepare(&freqs, &chans, &Target::nearfield(), &app_rules());
+        let id = ideal(&freqs, &regions);
+        let c = pipewire();
+        let r = realize(
+            &freqs,
+            &regions,
+            &id,
+            &c,
+            ChannelMode::LinkedHf { link_hz: LINK_HZ },
+        );
+        describe(&freqs, &regions, &r, c.sample_rate);
+    }
+
+    /// Plain RMS over spots and grid points (LF cutoff..upper limit) of the full regions
+    /// with each channel's correction curve.
+    fn score(freqs: &[f64], full: &[ChannelRegion], curves: &[Vec<f64>]) -> (f64, Vec<f64>) {
+        let mut per = Vec::new();
+        let mut sq = 0.0;
+        for (reg, c) in full.iter().zip(curves) {
+            let (all, _) = per_spot_band(freqs, reg, c);
+            sq += all.iter().map(|x| x * x).sum::<f64>();
+            per.extend(all);
+        }
+        ((sq / per.len() as f64).sqrt(), per)
+    }
+
+    /// Spot-count study: solve from a subset, score against all spots.
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_spot_count() {
+        let chans = load();
+        let freqs = grid();
+        let full = prepare(&freqs, &chans, &Target::nearfield(), &app_rules());
+        let zero: Vec<Vec<f64>> = full.iter().map(|_| vec![0.0; freqs.len()]).collect();
+        let (b, _) = score(&freqs, &full, &zero);
+        eprintln!("uncorrected: {b:.2} dB RMS over all spots and both speakers");
+        let c = pipewire();
+        for subset in [
+            vec![0, 4],
+            vec![0, 1, 4, 5],
+            vec![0, 1, 2, 4, 5, 6],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+        ] {
+            let sub: Vec<ChannelMeasurements> = chans
+                .iter()
+                .map(|ch| ChannelMeasurements {
+                    name: ch.name.clone(),
+                    positions: subset.iter().map(|&p| ch.positions[p].clone()).collect(),
+                    weights: vec![1.0; subset.len()],
+                })
+                .collect();
+            let regs = prepare(&freqs, &sub, &Target::nearfield(), &app_rules());
+            let id = ideal(&freqs, &regs);
+            let r = realize(
+                &freqs,
+                &regs,
+                &id,
+                &c,
+                ChannelMode::LinkedHf { link_hz: LINK_HZ },
+            );
+            let curves: Vec<Vec<f64>> = (0..full.len())
+                .map(|ci| corr_curve(&r, ci, c.sample_rate, &freqs))
+                .collect();
+            let (a, per) = score(&freqs, &full, &curves);
+            let worst = per.iter().copied().fold(0.0, f64::max);
+            eprintln!(
+                "spots {:?}: {a:.2} dB RMS over all 8 spots, worst spot {worst:.2}; per spot {:?}",
+                subset.iter().map(|p| p + 1).collect::<Vec<_>>(),
+                per.iter()
+                    .map(|x| (x * 100.0).round() / 100.0)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Loudness: pink noise (equal power per octave) over 100 Hz–10 kHz, through the
+    /// whole correction (preamp, filters, trim), compared with no correction; electrically
+    /// (flat source) and acoustically (through the speaker's mean measured response).
+    fn loudness_db(freqs: &[f64], corr_db: &[f64], speaker_db: Option<&[f64]>) -> f64 {
+        let (mut on, mut off) = (0.0, 0.0);
+        for i in 0..freqs.len() {
+            if freqs[i] < 100.0 || freqs[i] > 10_000.0 {
+                continue;
+            }
+            let s = speaker_db.map_or(0.0, |s| s[i]);
+            on += 10f64.powf((s + corr_db[i]) / 10.0);
+            off += 10f64.powf(s / 10.0);
+        }
+        10.0 * (on / off).log10()
+    }
+
+    fn report_loudness(
+        label: &str,
+        freqs: &[f64],
+        full: &[ChannelRegion],
+        corr: &Correction,
+        fs: f64,
+    ) {
+        for (ci, reg) in full.iter().enumerate() {
+            let c = corr.response_db(ci, fs, freqs);
+            let np = reg.deviation_db.len() as f64;
+            let speaker: Vec<f64> = (0..freqs.len())
+                .map(|i| {
+                    let p: f64 = reg
+                        .deviation_db
+                        .iter()
+                        .map(|d| 10f64.powf((d[i] + reg.target_db[i]) / 10.0))
+                        .sum::<f64>()
+                        / np;
+                    10.0 * p.log10()
+                })
+                .collect();
+            let peak = c.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            eprintln!(
+                "{label} {}: preamp {:.2} dB, trim {:.2} dB, loudest point {:.2} dB; pink noise 100 Hz-10 kHz: electrical {:.2} dB, through the speaker {:.2} dB",
+                reg.name,
+                corr.preamp_db,
+                corr.channels[ci].gain_db,
+                peak,
+                loudness_db(freqs, &c, None),
+                loudness_db(freqs, &c, Some(&speaker))
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_loudness() {
+        let chans = load();
+        let freqs = grid();
+        let full = prepare(&freqs, &chans, &Target::nearfield(), &app_rules());
+        let pk = |f0: f64, q: f64, gain_db: f64| FilterSpec::Peaking { f0, q, gain_db };
+        // The exported correction (PipeWire/flatfield-eq.conf, 2026-12-02).
+        let shared = vec![pk(643.16, 7.201, -3.90)];
+        let exported = Correction {
+            mode: ChannelMode::LinkedHf { link_hz: LINK_HZ },
+            preamp_db: -0.5,
+            shared,
+            channels: vec![
+                ChannelCorrection {
+                    name: "Left".into(),
+                    gain_db: 20.0 * 0.838_494f64.log10() + 0.5,
+                    delay_ms: 0.0,
+                    filters: vec![],
+                },
+                ChannelCorrection {
+                    name: "Right".into(),
+                    gain_db: 20.0 * 0.944_061f64.log10() + 0.5,
+                    delay_ms: 0.0,
+                    filters: vec![
+                        pk(121.31, 6.409, -15.0),
+                        pk(70.85, 4.841, -4.04),
+                        pk(166.92, 6.896, -11.43),
+                        pk(136.12, 1.335, 1.76),
+                        pk(65.99, 2.901, 1.22),
+                    ],
+                },
+            ],
+        };
+        report_loudness("exported", &freqs, &full, &exported, 48_000.0);
+        let id = ideal(&freqs, &full);
+        let c = pipewire();
+        let r = realize(
+            &freqs,
+            &full,
+            &id,
+            &c,
+            ChannelMode::LinkedHf { link_hz: LINK_HZ },
+        );
+        report_loudness("fixed", &freqs, &full, &r.correction, c.sample_rate);
+    }
+}
