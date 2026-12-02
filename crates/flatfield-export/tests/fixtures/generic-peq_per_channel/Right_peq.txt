@@ -1,0 +1,9 @@
+# Flatfield Generic PEQ Export (REW-compatible)
+# Docs: https://www.roomeqwizard.com/help/help_en-GB/html/eqfilters.html
+# Channel: Right
+# Sample rate: 48000 Hz
+# Note: channel delay (0.625 ms) is not supported by Generic PEQ text.
+Preamp: -5.75 dB
+Filter 1: ON LSQ Fc 90.00 Hz Gain 2.20 dB Q 0.750
+Filter 2: ON PK Fc 310.00 Hz Gain -4.80 dB Q 4.100
+Filter 3: ON HSQ Fc 9200.00 Hz Gain -2.00 dB Q 0.707

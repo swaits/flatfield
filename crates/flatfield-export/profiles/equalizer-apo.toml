@@ -1,0 +1,23 @@
+# Equalizer APO / Peace config.txt (Preamp, Filter PK/LSC/HSC, Channel, Delay).
+# Docs: https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/
+id = "equalizer-apo"
+name = "Equalizer APO / Peace (Windows)"
+format = "equalizer-apo"
+
+# Equalizer APO has no hard documented filter limit; 32 per channel is a safe default.
+max_filters = 32
+shelves = true
+# Equalizer APO accepts arbitrary positive Q floats; 0.1..20.0 avoids degenerate filters.
+q_min = 0.1
+q_max = 20.0
+# Safe gain bounds for speaker/room correction; docs impose no hard limit.
+gain_min_db = -24.0
+gain_max_db = 24.0
+freq_min_hz = 10.0
+freq_max_hz = 22000.0
+freq_decimals = 2
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+per_channel = true
+delay = true

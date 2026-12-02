@@ -1,15 +1,297 @@
-//! Flatfield export: constraint profiles and serializers for every export target
-//! (SPEC section 8).
+//! Flatfield export: constraint profiles, serializers, round-trip verification,
+//! and plain-language installation instructions for every export target (SPEC §8).
 
-/// Crate name, used as a trivial smoke value.
-pub const NAME: &str = "flatfield-export";
+mod camilladsp;
+mod easyeffects;
+mod equalizer_apo;
+mod format;
+mod generic_peq;
+mod graphic_eq;
+mod instructions;
+mod pipewire;
+mod profile;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+use std::path::{Path, PathBuf};
 
-    #[test]
-    fn name_is_set() {
-        assert_eq!(NAME, "flatfield-export");
+use flatfield_dsp::correction::{Constraints, Correction};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum allowed magnitude difference (dB) between exported parameters and the
+/// quantized correction on the round-trip check (SPEC §8.5).
+pub const ROUND_TRIP_TOLERANCE_DB: f64 = 0.05;
+
+/// Built-in serializer format identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FormatId {
+    Pipewire,
+    Easyeffects,
+    EqualizerApo,
+    Camilladsp,
+    GenericPeq,
+    GraphicEq,
+}
+
+/// Export target profile loaded from built-in or user TOML data (SPEC §8.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub format: FormatId,
+    pub constraints: Constraints,
+}
+
+/// Plain-language errors returned by profile loading, export, and round-trip verification.
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("could not read profile file {path}: {reason}")]
+    ProfileIo { path: PathBuf, reason: String },
+
+    #[error("invalid profile in {path}: {reason}")]
+    InvalidProfile { path: PathBuf, reason: String },
+
+    #[error(
+        "{profile} supports at most {max} filters per channel, but channel \"{channel}\" has {count}. Re-optimize for this target instead of dropping filters."
+    )]
+    TooManyFilters {
+        profile: String,
+        channel: String,
+        count: usize,
+        max: usize,
+    },
+
+    #[error(
+        "{profile} does not support shelf filters, but the correction contains a {filter_kind}."
+    )]
+    ShelvesUnsupported {
+        profile: String,
+        filter_kind: &'static str,
+    },
+
+    #[error(
+        "{profile} only supports a single global EQ across all channels, not independent per-channel filters."
+    )]
+    PerChannelUnsupported { profile: String },
+
+    #[error("{profile} does not support this correction: {reason}")]
+    UnsupportedCorrection { profile: String, reason: String },
+
+    #[error("could not write export file {path}: {reason}")]
+    WriteFailed { path: PathBuf, reason: String },
+
+    #[error("could not read export file {path} for verification: {reason}")]
+    ReadFailed { path: PathBuf, reason: String },
+
+    #[error("could not parse {format} export file {path}: {reason}")]
+    ParseFailed {
+        format: String,
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+/// Round-trip verification result for one channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelVerification {
+    pub channel_name: String,
+    /// Maximum |exported - quantized| magnitude error in dB on the verification grid
+    /// (for GraphicEQ, at the GraphicEQ's own sampled frequencies).
+    pub max_error_db: f64,
+    /// For GraphicEQ only: maximum |interpolated - quantized| magnitude error in dB
+    /// across the 48-points/octave log grid between the GraphicEQ's sampled points.
+    pub interpolation_max_error_db: Option<f64>,
+    /// Maximum |exported - expected| delay difference in ms when the profile supports delay.
+    pub delay_error_ms: Option<f64>,
+}
+
+/// Round-trip verification result across all channels of an export (SPEC §8.1, §8.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerificationReport {
+    pub passed: bool,
+    pub tolerance_db: f64,
+    pub max_error_db: f64,
+    pub channels: Vec<ChannelVerification>,
+}
+
+/// Return all built-in export target profiles embedded in this crate.
+pub fn builtin_profiles() -> Vec<Profile> {
+    profile::builtin_profiles()
+}
+
+/// Return built-in profiles merged with user profiles from `$XDG_CONFIG_HOME/flatfield/profiles/*.toml`.
+pub fn list_profiles() -> Result<Vec<Profile>, ExportError> {
+    profile::list_profiles()
+}
+
+/// Return built-in profiles merged with any `*.toml` user profiles in `dir`.
+/// A missing directory returns only the built-in profiles.
+pub fn load_profiles_from_dir(dir: &Path) -> Result<Vec<Profile>, ExportError> {
+    profile::load_profiles_from_dir(dir)
+}
+
+/// Quantize a correction's filters and gains according to `constraints`.
+pub fn quantize_correction(correction: &Correction, constraints: &Constraints) -> Correction {
+    format::quantize_correction(correction, constraints)
+}
+
+/// Generate a 48-points/octave logarithmic frequency grid from `f_min` to `f_max` Hz.
+pub fn log_grid_48ppo(f_min: f64, f_max: f64) -> Vec<f64> {
+    format::log_grid_48ppo(f_min, f_max)
+}
+
+/// Export `correction` using `profile` into `out_dir`, returning every written file path
+/// (config file(s) plus the plain-language instruction sheet).
+pub fn export(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, ExportError> {
+    format::validate_correction(correction, profile)?;
+
+    let mut written = match profile.format {
+        FormatId::Pipewire => pipewire::write(correction, profile, out_dir)?,
+        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir)?,
+        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir)?,
+        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir)?,
+        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir)?,
+        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir)?,
+    };
+
+    let md = instructions(correction, profile, &written);
+    let md_path = out_dir.join(format!("{}-instructions.md", profile.id));
+    written.push(format::write_text(&md_path, &md)?);
+    Ok(written)
+}
+
+/// Parse the exported files back, rebuild the correction, and compare its magnitude response
+/// against the quantized correction on a 48-points/octave log grid (20 Hz–20 kHz).
+pub fn verify(
+    correction: &Correction,
+    profile: &Profile,
+    written_paths: &[PathBuf],
+) -> Result<VerificationReport, ExportError> {
+    let config_paths: Vec<PathBuf> = written_paths
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("md"))
+        .cloned()
+        .collect();
+    if config_paths.is_empty() {
+        return Err(ExportError::ParseFailed {
+            format: profile.name.clone(),
+            path: PathBuf::new(),
+            reason: "no exported config files were provided to verify".into(),
+        });
     }
+
+    let quantized = quantize_correction(correction, &profile.constraints);
+    let expected_channels = format::effective_channels(&quantized);
+    let eval_quantized = Correction {
+        mode: quantized.mode,
+        preamp_db: quantized.preamp_db,
+        shared: quantized.shared.clone(),
+        channels: expected_channels.clone(),
+    };
+    let expected_names: Vec<String> = expected_channels.iter().map(|c| c.name.clone()).collect();
+    let fs = profile.constraints.sample_rate;
+    let grid48 = log_grid_48ppo(20.0, 20_000.0);
+
+    if profile.format == FormatId::GraphicEq {
+        let parsed = graphic_eq::parse_channels(&config_paths, &expected_names)?;
+        let mut ch_reports = Vec::with_capacity(parsed.len());
+        let mut overall_max = 0.0f64;
+        for (idx, (ch_name, pts)) in parsed.into_iter().enumerate() {
+            let freqs: Vec<f64> = pts.iter().map(|&(f, _)| f).collect();
+            let expected_at_pts = eval_quantized.response_db(idx, fs, &freqs);
+            let max_err_pts = pts
+                .iter()
+                .zip(expected_at_pts.iter())
+                .map(|(&(_, g), &exp)| (g - exp).abs())
+                .fold(0.0f64, f64::max);
+
+            let expected_grid = eval_quantized.response_db(idx, fs, &grid48);
+            let max_err_interp = grid48
+                .iter()
+                .zip(expected_grid.iter())
+                .map(|(&f, &exp)| (graphic_eq::interpolate_log_db(&pts, f) - exp).abs())
+                .fold(0.0f64, f64::max);
+
+            overall_max = overall_max.max(max_err_pts);
+            ch_reports.push(ChannelVerification {
+                channel_name: ch_name,
+                max_error_db: max_err_pts,
+                interpolation_max_error_db: Some(max_err_interp),
+                delay_error_ms: None,
+            });
+        }
+        return Ok(VerificationReport {
+            passed: overall_max <= ROUND_TRIP_TOLERANCE_DB,
+            tolerance_db: ROUND_TRIP_TOLERANCE_DB,
+            max_error_db: overall_max,
+            channels: ch_reports,
+        });
+    }
+
+    let rebuilt = match profile.format {
+        FormatId::Pipewire => pipewire::parse(&config_paths[0], &expected_names)?,
+        FormatId::Easyeffects => easyeffects::parse(&config_paths[0], &expected_names)?,
+        FormatId::EqualizerApo => equalizer_apo::parse(&config_paths[0], &expected_names)?,
+        FormatId::Camilladsp => camilladsp::parse(&config_paths[0], &expected_names)?,
+        FormatId::GenericPeq => generic_peq::parse(&config_paths, &expected_names)?,
+        FormatId::GraphicEq => unreachable!(),
+    };
+
+    if rebuilt.channels.len() != eval_quantized.channels.len() {
+        return Err(ExportError::ParseFailed {
+            format: profile.name.clone(),
+            path: config_paths[0].clone(),
+            reason: format!(
+                "expected {} channels after parse, found {}",
+                eval_quantized.channels.len(),
+                rebuilt.channels.len()
+            ),
+        });
+    }
+
+    let mut ch_reports = Vec::with_capacity(eval_quantized.channels.len());
+    let mut overall_max = 0.0f64;
+    for (idx, exp_ch) in eval_quantized.channels.iter().enumerate() {
+        let exp_resp = eval_quantized.response_db(idx, fs, &grid48);
+        let got_resp = rebuilt.response_db(idx, fs, &grid48);
+        let max_err = exp_resp
+            .iter()
+            .zip(got_resp.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        overall_max = overall_max.max(max_err);
+
+        let delay_err = if profile.constraints.delay {
+            Some((rebuilt.channels[idx].delay_ms - exp_ch.delay_ms).abs())
+        } else {
+            None
+        };
+
+        ch_reports.push(ChannelVerification {
+            channel_name: exp_ch.name.clone(),
+            max_error_db: max_err,
+            interpolation_max_error_db: None,
+            delay_error_ms: delay_err,
+        });
+    }
+
+    Ok(VerificationReport {
+        passed: overall_max <= ROUND_TRIP_TOLERANCE_DB,
+        tolerance_db: ROUND_TRIP_TOLERANCE_DB,
+        max_error_db: overall_max,
+        channels: ch_reports,
+    })
+}
+
+/// Build the plain-language Markdown instruction sheet for installing `written_files`.
+pub fn instructions(
+    correction: &Correction,
+    profile: &Profile,
+    written_files: &[PathBuf],
+) -> String {
+    instructions::render(correction, profile, written_files)
 }

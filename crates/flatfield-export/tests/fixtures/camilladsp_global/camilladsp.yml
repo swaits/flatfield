@@ -1,0 +1,54 @@
+# Flatfield speaker correction for CamillaDSP
+# Docs: https://github.com/HEnquist/camilladsp#configuration
+# Update the capture and playback devices below to match your audio hardware.
+---
+devices:
+  samplerate: 48000
+  chunksize: 1024
+  capture:
+    type: Alsa
+    channels: 2
+    device: "hw:Loopback,1,0"
+    format: S32LE
+  playback:
+    type: Alsa
+    channels: 2
+    device: "hw:0,0"
+    format: S32LE
+
+filters:
+  preamp:
+    type: Gain
+    parameters:
+      gain: -3.50
+      scale: dB
+  shared_1:
+    type: Biquad
+    parameters:
+      type: Lowshelf
+      freq: 100.00
+      gain: 2.80
+      q: 0.707
+  shared_2:
+    type: Biquad
+    parameters:
+      type: Peaking
+      freq: 420.00
+      gain: -4.20
+      q: 2.500
+  shared_3:
+    type: Biquad
+    parameters:
+      type: Highshelf
+      freq: 10000.00
+      gain: -1.50
+      q: 0.707
+
+pipeline:
+  - type: Filter
+    channels: [0, 1]
+    names:
+      - preamp
+      - shared_1
+      - shared_2
+      - shared_3

@@ -1,0 +1,24 @@
+# Generic PEQ filter text (REW Generic equaliser compatible).
+# Docs: https://www.roomeqwizard.com/help/help_en-GB/html/eqfilters.html
+id = "generic-peq"
+name = "Generic Parametric EQ Text (REW-compatible)"
+format = "generic-peq"
+
+# REW's Generic equaliser supports up to 20 filters per channel.
+max_filters = 20
+shelves = true
+# Safe Q range compatible with REW Generic equaliser and common PEQ importers.
+q_min = 0.5
+q_max = 20.0
+# REW Generic equaliser gain range is -20..+20 dB.
+gain_min_db = -20.0
+gain_max_db = 20.0
+freq_min_hz = 20.0
+freq_max_hz = 20000.0
+freq_decimals = 2
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+per_channel = true
+# Plain PEQ text files carry no delay command.
+delay = false

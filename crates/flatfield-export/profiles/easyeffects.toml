@@ -1,0 +1,25 @@
+# EasyEffects output preset JSON (LSP Parametric Equalizer x32 + Delay Compensator).
+# Docs: https://wwmm.github.io/easyeffects/guide_1.html
+# LSP Equalizer manual: https://lsp-plug.in/?page=manuals&section=para_equalizer_x32_lr
+id = "easyeffects"
+name = "EasyEffects Output Preset (Linux)"
+format = "easyeffects"
+
+# EasyEffects equalizer supports up to 32 bands per channel.
+max_filters = 32
+shelves = true
+# Safe Q range well inside LSP Equalizer's accepted bounds (0.01..100.0).
+q_min = 0.1
+q_max = 20.0
+# LSP Equalizer band gain range is -36..+36 dB.
+gain_min_db = -36.0
+gain_max_db = 36.0
+# LSP Equalizer covers 10 Hz..24 kHz; capped at 22 kHz for 48 kHz Nyquist safety.
+freq_min_hz = 10.0
+freq_max_hz = 22000.0
+freq_decimals = 2
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+per_channel = true
+delay = true
