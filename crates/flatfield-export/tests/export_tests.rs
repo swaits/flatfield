@@ -443,7 +443,7 @@ fn round_trip_and_golden_pipewire() {
 fn round_trip_and_golden_easyeffects() {
     let profile = find_profile("easyeffects");
     for (mode_label, corr) in [
-        // Per-channel trim is refused for EasyEffects (fix8); use the no-trim variant.
+        // No-trim variant: separate levels are covered in easyeffects_lr.rs.
         ("per_channel", no_trim_per_channel()),
         ("global", sample_global_correction()),
     ] {
@@ -571,12 +571,6 @@ fn round_trip_linked_hf_across_all_writers() {
     let corr = sample_linked_hf_correction();
     for profile in builtin_profiles() {
         let out = temp_dir(&format!("linked-{}", profile.id));
-        if profile.id == "easyeffects" {
-            // LinkedHf has a separate L/R trim, which EasyEffects refuses (fix8).
-            assert!(export(&corr, &profile, &out).is_err());
-            cleanup_dir(&out);
-            continue;
-        }
         let paths = export(&corr, &profile, &out)
             .unwrap_or_else(|e| panic!("export failed for {}: {e}", profile.id));
         let report = verify(&corr, &profile, &paths)
@@ -817,7 +811,7 @@ fn fix5_equalizer_apo_flatfield_txt_and_include_sheet() {
 fn fix6_latency_lines_are_per_format_and_honest() {
     let corr = sample_per_channel_correction();
     for profile in builtin_profiles() {
-        // EasyEffects refuses this trim correction after fix8; use no-trim variant there.
+        // EasyEffects uses the no-trim variant, which also has a delay.
         let c = if profile.id == "easyeffects" {
             no_trim_per_channel()
         } else {
@@ -873,7 +867,7 @@ fn fix7_verify_wording_is_remeasure_not_confirmation() {
 }
 
 #[test]
-fn fix8_easyeffects_delay_keys_and_trim_refusal() {
+fn fix8_easyeffects_delay_keys_and_separate_levels() {
     let profile = find_profile("easyeffects");
     // Delay-only (no trim) exports without wet/dry/invert keys, keeps time-*.
     let corr = no_trim_per_channel();
@@ -894,14 +888,11 @@ fn fix8_easyeffects_delay_keys_and_trim_refusal() {
         md.contains("~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/output"),
         "{md}"
     );
-    // Per-channel trim refuses.
-    let out2 = temp_dir("fix8-ee-refuse");
-    let err = export(&sample_per_channel_correction(), &profile, &out2)
-        .expect_err("per-channel trim must refuse for EasyEffects");
-    let msg = err.to_string();
-    assert!(msg.contains("EasyEffects"), "{msg}");
-    assert!(msg.contains("separate left/right level"), "{msg}");
-    assert!(msg.contains("PipeWire"), "{msg}");
+    // Per-channel level saves and round-trips (details in easyeffects_lr.rs).
+    let corr = sample_per_channel_correction();
+    let out2 = temp_dir("fix8-ee-levels");
+    let paths = export(&corr, &profile, &out2).expect("separate levels export");
+    assert!(verify(&corr, &profile, &paths).expect("verify").passed);
     cleanup_dir(&out2);
 }
 
@@ -999,12 +990,6 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
     ] {
         for profile in builtin_profiles() {
             let out = temp_dir(&format!("{label}-{}", profile.id));
-            if profile.id == "easyeffects" {
-                // Both cases have a separate L/R trim, which EasyEffects refuses (fix8).
-                assert!(export(&corr, &profile, &out).is_err());
-                cleanup_dir(&out);
-                continue;
-            }
             let paths = export(&corr, &profile, &out).expect("export");
             let report = verify(&corr, &profile, &paths).expect("verify");
             assert!(

@@ -6,7 +6,8 @@
 //! is, the summary result, and one section per app (what it is for, how close it gets to
 //! the best possible correction, its files, the install steps, the check result, or the
 //! plain reason it was not saved). The README is also shown on screen. An app that refuses
-//! (e.g. EasyEffects with separate left/right levels) says so while the others still save.
+//! (e.g. EasyEffects with a left/right level difference too big for it) says so while the
+//! others still save.
 //! If the folder already exists the person is asked before anything is overwritten; the
 //! files Flatfield saved there last time (listed in `.flatfield-files`) are removed first,
 //! so no stale file survives, and nothing else is deleted. Writing and checking happen on
@@ -225,7 +226,8 @@ impl ExportState {
     }
 
     /// Test hook: add `db` to the last speaker's level in every app's own fitted
-    /// correction (so Left and Right differ and EasyEffects refuses).
+    /// correction (so Left and Right differ; a big enough difference makes EasyEffects
+    /// refuse).
     #[doc(hidden)]
     pub fn set_level_difference_db(&mut self, db: f64) {
         self.level_difference_db = db;

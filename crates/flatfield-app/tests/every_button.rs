@@ -837,10 +837,11 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     assert!(h.query_by_label_contains("Saved to ").is_some());
     assert!(h.query_by_label("Open folder").is_some());
 
-    // Left and Right with different levels: EasyEffects refuses, everything else saves.
+    // Left and Right levels further apart than EasyEffects' bands hold: it refuses,
+    // everything else saves.
     h.state_mut()
         .export_state_mut()
-        .set_level_difference_db(-1.5);
+        .set_level_difference_db(-40.0);
     h.state_mut().export_state_mut().set_name("With refusal");
     h.step();
     click(&mut h, "Save all formats", true);
@@ -852,7 +853,7 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
         if res.profile_id == "easyeffects" {
             let err = res.outcome.as_ref().expect_err("EasyEffects must refuse");
             assert!(
-                err.contains("EasyEffects can't take a separate left/right level"),
+                err.contains("EasyEffects can't hold a left/right level difference"),
                 "{err}"
             );
             assert!(
@@ -872,12 +873,12 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     assert!(readme2.contains("## EasyEffects\n"));
     assert!(
         readme2.contains(
-            "Not saved: EasyEffects can't take a separate left/right level here — pick the PipeWire export instead\n"
+            "Not saved: EasyEffects can't hold a left/right level difference of 40.00 dB — pick the PipeWire export instead\n"
         ),
         "README must carry the refusal: {readme2}"
     );
     assert!(
-        h.query_by_label_contains("EasyEffects can't take a separate left/right level")
+        h.query_by_label_contains("EasyEffects can't hold a left/right level difference")
             .is_some(),
         "the refusal is shown on screen"
     );
@@ -978,7 +979,7 @@ fn export_saving_over_removes_only_the_files_flatfield_wrote() {
 
     h.state_mut()
         .export_state_mut()
-        .set_level_difference_db(-1.5);
+        .set_level_difference_db(-40.0);
     click(&mut h, "Save all formats", true);
     h.step();
     click_scrolled(&mut h, "Save over them", true);
@@ -1008,7 +1009,7 @@ fn export_saving_over_removes_only_the_files_flatfield_wrote() {
     std::fs::write(root.join("EasyEffects/mine.json"), "mine").unwrap();
     h.state_mut()
         .export_state_mut()
-        .set_level_difference_db(-1.5);
+        .set_level_difference_db(-40.0);
     click(&mut h, "Save all formats", true);
     h.step();
     click_scrolled(&mut h, "Save over them", true);
