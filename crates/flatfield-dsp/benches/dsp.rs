@@ -9,14 +9,17 @@
 use std::hint::black_box;
 
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
+use flatfield_dsp::correction::{ChannelMode, Constraints};
 use flatfield_dsp::deconv::{self, FullIr, Ir, Method};
 use flatfield_dsp::fdw::{self, FdwParams};
+use flatfield_dsp::optimize::{self, Ideal, LINK_HZ, Realized};
 use flatfield_dsp::sim::{SimRig, SimSystem};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
+use flatfield_dsp::target::{self, ChannelMeasurements, ChannelRegion, Rules, Target};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
 use flatfield_dsp::{Complex64, repeats, resample, response, smoothing, sweep};
 use gungraun::prelude::*;
-use gungraun::{Callgrind, EventKind, LibraryBenchmarkConfig};
+use gungraun::{Callgrind, EventKind, LibraryBenchmarkConfig, OutputFormat};
 
 const FS: f64 = 48_000.0;
 
@@ -354,6 +357,126 @@ fn bench_combine_repeats(takes: Vec<Ir>) -> repeats::Combined {
     ))
 }
 
+// --- 9. Correction optimizer ----------------------------------------------------
+
+/// dB response of a cascade on the grid at 192 kHz.
+fn curve_db(specs: &[FilterSpec], freqs: &[f64]) -> Vec<f64> {
+    let c = Cascade::from_specs(specs, 192_000.0);
+    freqs.iter().map(|&f| response::db(c.response(f))).collect()
+}
+
+fn pk(f0: f64, gain_db: f64, q: f64) -> FilterSpec {
+    FilterSpec::Peaking { f0, q, gain_db }
+}
+
+/// The laptop-size optimizer input: 2 channels × 8 positions on the 48 points/octave
+/// grid (laptop roll-off, resonances, channel differences below 500 Hz, a dip that moves
+/// with position, per-position tilt and level). Same shape as the optimizer's tests.
+fn laptop_regions() -> (Vec<f64>, Vec<ChannelRegion>) {
+    let freqs = target::grid();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut unit = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let chans: Vec<ChannelMeasurements> = (0..2)
+        .map(|ch| {
+            let mut specs = vec![
+                FilterSpec::Highpass { f0: 180.0, q: 0.8 },
+                pk(900.0, 5.0, 3.0),
+                pk(2_500.0, -4.0, 2.0),
+                pk(5_000.0, 6.0, 4.0),
+                FilterSpec::HighShelf {
+                    f0: 8_000.0,
+                    q: 0.7,
+                    gain_db: -3.0,
+                },
+            ];
+            specs.push(if ch == 0 {
+                pk(250.0, 4.0, 5.0)
+            } else {
+                pk(320.0, 5.0, 4.0)
+            });
+            let base = curve_db(&specs, &freqs);
+            let mut positions = Vec::new();
+            for _ in 0..8 {
+                let f = 3_000.0 * 2f64.powf(unit());
+                let (tilt, level) = (unit() - 0.5, 2.0 * unit());
+                let d = curve_db(&[pk(f, -8.0, 6.0)], &freqs);
+                let mut p = Vec::with_capacity(freqs.len());
+                for i in 0..freqs.len() {
+                    p.push(base[i] + d[i] + tilt * (freqs[i] / 1_000.0).log2() + level - 30.0);
+                }
+                positions.push(p);
+            }
+            ChannelMeasurements {
+                name: ["Left", "Right"][ch].into(),
+                positions,
+                weights: vec![1.0; 8],
+            }
+        })
+        .collect();
+    let regions = target::prepare(&freqs, &chans, &Target::nearfield(), &Rules::nearfield());
+    (freqs, regions)
+}
+
+fn peq10() -> Constraints {
+    Constraints {
+        max_filters: 10,
+        shelves: true,
+        q_min: 0.5,
+        q_max: 10.0,
+        gain_min_db: -15.0,
+        gain_max_db: 6.0,
+        freq_min_hz: 20.0,
+        freq_max_hz: 20_000.0,
+        freq_decimals: Some(0),
+        gain_decimals: Some(1),
+        q_decimals: Some(2),
+        sample_rate: 44_100.0,
+        per_channel: true,
+        delay: true,
+    }
+}
+
+/// The optimizer runs on scoped threads. Gungraun counts spawned threads only through
+/// an extra toggle, so these benchmarks also collect every thread from its std entry
+/// point. Setup (`laptop_regions`) spawns no threads, so nothing outside the measured
+/// call is counted.
+fn threaded() -> LibraryBenchmarkConfig {
+    LibraryBenchmarkConfig::default()
+        .tool(Callgrind::with_args([
+            "--toggle-collect=*::Thread>::new::thread_start",
+        ]))
+        .output_format(OutputFormat::default().show_intermediate(true))
+        .clone()
+}
+
+#[library_benchmark(config = threaded())]
+#[bench::laptop_2ch_8pos(laptop_regions())]
+fn bench_ideal(input: (Vec<f64>, Vec<ChannelRegion>)) -> Ideal {
+    let (freqs, regions) = input;
+    black_box(optimize::ideal(black_box(&freqs), black_box(&regions)))
+}
+
+// The whole solve for one output: the ideal, then its realization as 10 quantized PEQ
+// filters in LinkedHf mode. Realization alone is this minus `bench_ideal`.
+#[library_benchmark(config = threaded())]
+#[bench::linked_hf_peq10(laptop_regions())]
+fn bench_solve(input: (Vec<f64>, Vec<ChannelRegion>)) -> Realized {
+    let (freqs, regions) = input;
+    let ideal = optimize::ideal(black_box(&freqs), black_box(&regions));
+    black_box(optimize::realize(
+        black_box(&freqs),
+        black_box(&regions),
+        &ideal,
+        black_box(&peq10()),
+        black_box(ChannelMode::LinkedHf { link_hz: LINK_HZ }),
+    ))
+}
+
 // --- Groups ------------------------------------------------------------------------
 
 library_benchmark_group!(
@@ -379,6 +502,7 @@ library_benchmark_group!(
     benchmarks = [bench_smoothing_variable, bench_smoothing_third_octave]
 );
 library_benchmark_group!(name = repeat_combine, benchmarks = [bench_combine_repeats]);
+library_benchmark_group!(name = optimizer, benchmarks = [bench_ideal, bench_solve]);
 library_benchmark_group!(
     name = biquad,
     benchmarks = [bench_cascade_response, bench_cascade_process]
@@ -397,6 +521,7 @@ main!(
         fdw_response,
         power_smoothing,
         biquad,
-        repeat_combine
+        repeat_combine,
+        optimizer
     ]
 );

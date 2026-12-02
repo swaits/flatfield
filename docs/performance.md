@@ -21,7 +21,7 @@ target (`crates/flatfield-dsp/benches/dsp.rs`, `harness = false`).
 ## Running
 
 ```sh
-just bench                     # all 8 groups, 16 benchmarks
+just bench                     # all 9 groups, 18 benchmarks
 ```
 
 which runs `prlimit --core=1:1 -- nice -n 19 cargo bench -p flatfield-dsp`.
@@ -68,6 +68,7 @@ latency, **100 ppm** mic drift and 60 dB SNR, and a 480-point log grid
 | `power_smoothing` | variable and 1/3-octave smoothing of a measured power spectrum |
 | `biquad` | 10-section cascade response on the grid (the future optimizer's inner loop); cascade processing of 1 s of audio |
 | `repeat_combine` | `repeats::combine` on 3 takes (65,536-sample linear IRs): noise scores, onsets, alignment, per-bin median, smoothed deviations |
+| `optimizer` | correction solve on a laptop-size input (2 channels × 8 positions, 480-point grid, nearfield target and rules): `optimize::ideal`; the whole solve for one output, ideal then `optimize::realize` as 10 quantized PEQ filters at 44.1 kHz in LinkedHf mode |
 
 ## Baseline
 
@@ -97,11 +98,15 @@ running when the task time limit was reached and are marked **not run
 | `biquad::bench_cascade_response::grid480_10filters` * | 864,569 | 1,120,326 |
 | `biquad::bench_cascade_process::one_second` * | 7,920,259 | 9,120,839 |
 | `repeat_combine::bench_combine_repeats::three_takes` † | 71,215,304 | 105,481,126 |
+| `optimizer::bench_ideal::laptop_2ch_8pos` ‡ | 10,247,042,516 | 14,726,844,840 |
+| `optimizer::bench_solve::linked_hf_peq10` ‡ | 13,053,264,265 | 18,675,452,410 |
 
 \* Measured in a separate filtered run (`dsp::biquad::*`) of the same binary;
 Callgrind counts are deterministic, so the full suite reproduces them exactly.
 
 † Measured 2026-12-01 in a filtered run (`dsp::repeat_combine::*`), valgrind 3.25.1: combining one channel's three sweeps costs about 71 M instructions, under a tenth of one deconvolution, so it adds nothing noticeable per spot.
+
+‡ Measured 2026-12-02 in a filtered run (`dsp::optimizer::*`), valgrind 3.25.1, all threads included (see the note on threads below). The ideal costs about 10.2 G instructions, the realization about 2.8 G more (13.05 G − 10.25 G), of which 0.86 G runs on the calling thread (the joint re-optimization on the data, quantizing and the coordinate search) and the rest in the fits' parallel starts. Natively the ideal takes about 0.4 s and the ideal plus all four channel modes 1.4–1.6 s wall clock (machine under other load) in release (`optimize::tests::laptop_speed`, run with `--ignored`), because the starts and channels run on parallel threads. The instruction counts are the same on every run as long as the solver is deterministic, which `optimize::tests::deterministic` checks; only the thread numbering in the per-thread breakdown can differ.
 
 Reading the table: drift resampling is by far the most expensive single step
 (~5 G instructions for one ~7 s capture, and it runs again inside
@@ -152,6 +157,16 @@ or open the `.out` file in kcachegrind. Gungraun also writes per-benchmark
 Callgrind logs next to the profiles.
 
 ## Notes for future benchmarks
+
+- **Threads.** Callgrind treats every thread as its own unit, and gungraun's default
+  entry point (the benchmark function) only switches collection on in the calling
+  thread, so work done on spawned threads counts as **zero** unless you add a toggle.
+  The optimizer benchmarks add `--toggle-collect=*::Thread>::new::thread_start` (the
+  std thread entry as Callgrind names it, `<std::sys::thread::unix::Thread>::new::thread_start`
+  with rustc 1.100) and `show_intermediate(true)` to print each thread. That toggle
+  counts every thread the process starts, so setup must not spawn threads: build any
+  input that needs the optimizer inside the measured function, as `bench_solve` does.
+  Without the toggle the ideal measured 81 k instructions instead of 10.2 G.
 
 - Wrap inputs and outputs in `std::hint::black_box`, and keep setup in the
   `#[bench::…]` argument expressions or `setup =` functions so it is not
