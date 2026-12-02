@@ -4,7 +4,7 @@
 use crate::plot::MeasuredCurve;
 use flatfield_audio::spot::{Phase, SpotEvent, SpotResult, TOGETHER_LABEL};
 use flatfield_cal::Calibration;
-use flatfield_dsp::repeats::{ self, CombineConfig, Verdict};
+use flatfield_dsp::repeats::{self, CombineConfig, Verdict};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
 use flatfield_session::{CaptureKind, SessionCapture};
@@ -388,10 +388,8 @@ impl SpotMeasurement {
                 let reference = ref_params.signal();
                 let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
                 let start = cap.entry.playback_start_sample.min(cap.samples.len());
-                let trimmed: Vec<f64> = cap.samples[start..]
-                    .iter()
-                    .map(|&s| f64::from(s))
-                    .collect();
+                let trimmed: Vec<f64> =
+                    cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
                 if let Ok(analysis) =
                     timing::analyze(&trimmed, &plan, &sweep, &reference, &timing_cfg)
                 {

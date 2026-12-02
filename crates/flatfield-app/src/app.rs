@@ -41,8 +41,8 @@ use flatfield_dsp::timing::RefParams;
 use flatfield_session::{
     AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
     DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
-    SessionCapture, SessionDevices, SpotSpec, StimulusParams, TimingObservation, i24_to_f32,
-    now_utc_iso8601, work_dir_for,
+    SessionCapture, SessionDevices, SpotSpec, StimulusParams, TimingObservation, now_utc_iso8601,
+    work_dir_for,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -180,9 +180,9 @@ impl Scenario {
     pub const fn from_session_kind(k: ScenarioKind) -> Self {
         match k {
             ScenarioKind::Laptop => Self::Laptop,
-            ScenarioKind::Desktop
-            | ScenarioKind::DesktopWorkstation
-            | ScenarioKind::StereoRoom => Self::Desktop,
+            ScenarioKind::Desktop | ScenarioKind::DesktopWorkstation | ScenarioKind::StereoRoom => {
+                Self::Desktop
+            }
             ScenarioKind::HomeTheater => Self::HomeTheater,
             ScenarioKind::Car | ScenarioKind::Van => Self::Car,
         }
@@ -318,6 +318,22 @@ fn default_sessions_dir() -> Option<PathBuf> {
                 .map(PathBuf::from)
         })?;
     Some(base.join("flatfield").join("sessions"))
+}
+
+/// `2026-12-02T14:30:45Z` as a plain, file-name-safe `2026-12-02 14-30`.
+fn readable_timestamp(iso: &str) -> String {
+    let date = iso.get(..10).unwrap_or(iso);
+    let time = iso.get(11..16).unwrap_or("").replace(':', "-");
+    if time.is_empty() {
+        date.to_string()
+    } else {
+        format!("{date} {time}")
+    }
+}
+
+/// The date part of an ISO-8601 timestamp, for the Home list.
+fn recent_date(iso: &str) -> &str {
+    iso.get(..10).unwrap_or(iso)
 }
 
 /// Top-level `eframe::App` state.
@@ -517,9 +533,7 @@ impl FlatfieldApp {
                                 0,
                                 RecentEntry {
                                     path: target_path.clone(),
-                                    title: target_name
-                                        .trim_end_matches(".flatfield")
-                                        .to_string(),
+                                    title: target_name.trim_end_matches(".flatfield").to_string(),
                                     scenario: opened.session.manifest.scenario,
                                     spots_measured,
                                     last_opened_at: opened.session.manifest.updated_at.clone(),
@@ -536,6 +550,18 @@ impl FlatfieldApp {
             }
         }
         self.recent_list = list;
+    }
+
+    /// Record `session` in the recents list. An autosave's in-memory
+    /// manifest does not list its captures (they are synced only when
+    /// written to disk), so sync the capture entries first — otherwise
+    /// Home would say "0 spots measured" for a session in progress.
+    fn record_recent(&self, path: &Path, session: &Session) {
+        if let Some(recents) = &self.recent_sessions {
+            let mut manifest = session.manifest.clone();
+            manifest.captures = session.captures.iter().map(|c| c.entry.clone()).collect();
+            let _ = recents.record(path, &Session::new(manifest));
+        }
     }
 
     /// Recent sessions currently listed on Home.
@@ -657,8 +683,20 @@ impl FlatfieldApp {
         }
         self.finish_autosave();
 
+        // Accept either the `.flatfield` file or its `.flatfield.work`
+        // autosave directory; work with the file's path either way.
         let path = path.as_ref().to_path_buf();
-        let unfinished = work_dir_for(&path).is_dir() || path.is_dir();
+        let path = if path.is_dir()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".flatfield.work"))
+        {
+            let s = path.to_string_lossy();
+            PathBuf::from(s.strip_suffix(".work").unwrap_or(&s).to_string())
+        } else {
+            path
+        };
+        let unfinished = work_dir_for(&path).is_dir();
 
         let (opened, resumed_auto) = if unfinished {
             match AutosaveSession::resume(&path) {
@@ -715,11 +753,7 @@ impl FlatfieldApp {
         self.spots = rebuilt_spots;
         self.rebuild_overall();
         self.review_spot = None;
-        self.current_spot = self
-            .spots
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(0);
+        self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
         self.spot_status = None;
 
         if let Some(recents) = &self.recent_sessions {
@@ -736,7 +770,9 @@ impl FlatfieldApp {
             return;
         };
         let auto = match Arc::try_unwrap(arc) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner),
+            Ok(mutex) => mutex
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             Err(shared) => {
                 // Spot worker still holds a reference; keep it alive.
                 self.autosave = Some(shared);
@@ -745,9 +781,7 @@ impl FlatfieldApp {
         };
         let sess = auto.session().clone();
         if let Ok(final_path) = auto.finish() {
-            if let Some(recents) = &self.recent_sessions {
-                let _ = recents.record(&final_path, &sess);
-            }
+            self.record_recent(&final_path, &sess);
             self.active_session_path = Some(final_path);
             self.refresh_recents();
         }
@@ -853,6 +887,17 @@ impl FlatfieldApp {
             }
             return Some(Arc::clone(auto));
         }
+        // Measuring again in a session that was already finished (zipped on
+        // leaving Review) or opened from disk: unpack and keep going in the
+        // same file instead of starting a second, half-empty one.
+        if let Some(path) = self.active_session_path.clone()
+            && (path.is_file() || work_dir_for(&path).is_dir())
+            && let Ok((auto, _)) = AutosaveSession::resume(&path)
+        {
+            let shared = Arc::new(Mutex::new(auto));
+            self.autosave = Some(Arc::clone(&shared));
+            return Some(shared);
+        }
         let dir = self.sessions_dir.as_ref()?.clone();
         let _ = std::fs::create_dir_all(&dir);
         let ts = readable_timestamp(&now_utc_iso8601());
@@ -871,9 +916,7 @@ impl FlatfieldApp {
             let q = SessionCapture::from_f64_samples(entry.clone(), &noise.samples);
             let _ = auto.record_capture(entry, &q.samples);
         }
-        if let Some(recents) = &self.recent_sessions {
-            let _ = recents.record(&target_path, auto.session());
-        }
+        self.record_recent(&target_path, auto.session());
         self.active_session_path = Some(target_path);
         let shared = Arc::new(Mutex::new(auto));
         self.autosave = Some(Arc::clone(&shared));
@@ -1369,70 +1412,77 @@ impl FlatfieldApp {
             let auto_verdicts = Arc::clone(&autosave);
             let base_req = base;
             req.observer = Some(TakeObserver {
-                on_take: Arc::new(move |label: &str, played: &[usize], take: usize, res: &MeasureResult| {
-                    let fs = f64::from(res.output_sample_rate);
-                    let eff = res.effective_level_dbfs;
-                    let amp = dbfs_to_linear(eff);
-                    let sweep = base_req.preset.params(fs, amp);
-                    let mut ref_p = RefParams::default_at(fs);
-                    ref_p.amplitude = amp;
-                    let stim = StimulusParams::standard(
-                        sweep,
-                        ref_p,
-                        base_req.tail_s,
-                        eff,
-                        base_req.ceiling_dbfs,
-                    );
-                    let mut entry = CaptureEntry::sweep(
-                        spot_idx,
-                        label,
-                        played.to_vec(),
-                        take,
-                        res.input_sample_rate,
-                        stim,
-                    );
-                    entry.output_sample_rate_hz = res.output_sample_rate;
-                    entry.playback_start_sample = res.capture.playback_start;
-                    entry.timing = Some(TimingObservation {
-                        ref_arrivals_samples: None,
-                        drift_ppm: Some(res.drift_ppm),
-                        drift_corrected: res.drift_corrected,
-                        latency_s: Some(res.latency_s),
-                        arrival_s: Some(res.arrival_s),
-                        snr_db: Some(res.snr_db),
-                        peak_dbfs: Some(res.peak_dbfs),
-                        clipping: res.clipping,
-                    });
-                    let q = SessionCapture::from_f64_samples(entry.clone(), &res.capture.samples);
-                    if let Ok(mut g) = auto_take.lock() {
-                        let _ = g.record_capture(entry, &q.samples);
-                    }
-                }),
+                on_take: Arc::new(
+                    move |label: &str, played: &[usize], take: usize, res: &MeasureResult| {
+                        let fs = f64::from(res.output_sample_rate);
+                        let eff = res.effective_level_dbfs;
+                        let amp = dbfs_to_linear(eff);
+                        let sweep = base_req.preset.params(fs, amp);
+                        let mut ref_p = RefParams::default_at(fs);
+                        ref_p.amplitude = amp;
+                        let stim = StimulusParams::standard(
+                            sweep,
+                            ref_p,
+                            base_req.tail_s,
+                            eff,
+                            base_req.ceiling_dbfs,
+                        );
+                        let mut entry = CaptureEntry::sweep(
+                            spot_idx,
+                            label,
+                            played.to_vec(),
+                            take,
+                            res.input_sample_rate,
+                            stim,
+                        );
+                        entry.output_sample_rate_hz = res.output_sample_rate;
+                        entry.playback_start_sample = res.capture.playback_start;
+                        entry.timing = Some(TimingObservation {
+                            ref_arrivals_samples: None,
+                            drift_ppm: Some(res.drift_ppm),
+                            drift_corrected: res.drift_corrected,
+                            latency_s: Some(res.latency_s),
+                            arrival_s: Some(res.arrival_s),
+                            snr_db: Some(res.snr_db),
+                            peak_dbfs: Some(res.peak_dbfs),
+                            clipping: res.clipping,
+                        });
+                        let q =
+                            SessionCapture::from_f64_samples(entry.clone(), &res.capture.samples);
+                        if let Ok(mut g) = auto_take.lock() {
+                            let _ = g.record_capture(entry, &q.samples);
+                        }
+                    },
+                ),
                 on_verdicts: Arc::new(move |label: &str, reports: &[TakeReport]| {
                     if let Ok(mut g) = auto_verdicts.lock() {
-                        let _ = g.update_manifest(|m| {
-                            for (i, rep) in reports.iter().enumerate() {
-                                let take_num = i + 1;
-                                if let Some(c) = m.captures.iter_mut().find(|c| {
-                                    c.spot_index == Some(spot_idx)
-                                        && c.target_label == label
-                                        && c.take == take_num
-                                }) {
-                                    match rep.verdict {
-                                        Verdict::Kept => {
-                                            c.spoiled = false;
-                                            c.spoiled_reason = None;
-                                        }
-                                        Verdict::Spoiled { excess_db } => {
-                                            c.spoiled = true;
-                                            c.spoiled_reason = Some(format!(
-                                                "noise {excess_db:.0} dB above the other sweeps"
-                                            ));
-                                        }
-                                    }
-                                }
+                        // The manifest's capture list is synced from the
+                        // session's captures, so a spoiled verdict is written
+                        // by re-recording that take with its flag set (kept
+                        // takes already carry the default).
+                        for (i, rep) in reports.iter().enumerate() {
+                            let Verdict::Spoiled { excess_db } = rep.verdict else {
+                                continue;
+                            };
+                            let take_num = i + 1;
+                            let cap = g
+                                .session()
+                                .captures
+                                .iter()
+                                .find(|c| {
+                                    c.entry.spot_index == Some(spot_idx)
+                                        && c.entry.target_label == label
+                                        && c.entry.take == take_num
+                                })
+                                .cloned();
+                            if let Some(cap) = cap {
+                                let mut entry = cap.entry;
+                                entry.spoiled = true;
+                                entry.spoiled_reason =
+                                    Some(format!("noise {excess_db:.0} dB above the other sweeps"));
+                                let _ = g.record_capture(entry, &cap.samples);
                             }
-                        });
+                        }
                     }
                 }),
             });
@@ -1505,13 +1555,10 @@ impl FlatfieldApp {
                 }
                 self.spots[spot] = Some(m);
                 self.rebuild_overall();
-                if let (Some(recents), Some(path), Some(auto)) = (
-                    &self.recent_sessions,
-                    &self.active_session_path,
-                    &self.autosave,
-                ) && let Ok(g) = auto.lock()
+                if let (Some(path), Some(auto)) = (&self.active_session_path, &self.autosave)
+                    && let Ok(g) = auto.lock()
                 {
-                    let _ = recents.record(path, g.session());
+                    self.record_recent(path, g.session());
                 }
             }
             Err(MeasureError::Stopped) => {
@@ -1649,6 +1696,9 @@ impl FlatfieldApp {
         self.active_level = None;
         match res {
             Ok(out) => {
+                // Kept so the first spot's autosave includes the raw
+                // room-silence recording (SPEC §5.5).
+                self.noise_capture = Some(out.noise_capture);
                 self.level_view = Some(out.last.clone());
                 if continue_after {
                     self.level_dbfs = out.last.digital_dbfs;
@@ -1727,7 +1777,20 @@ impl FlatfieldApp {
 
     /// Whether a step is finished (its rail checkmark).
     fn step_done(&self, s: Screen) -> bool {
+        // A session opened from disk already went through the measurement
+        // steps (SPEC §4); a resumed unfinished one still has to finish
+        // Measure before it counts as done.
+        if self.opened_from_disk {
+            return match s {
+                Screen::Home | Screen::Review => false,
+                Screen::Measure => {
+                    self.autosave.is_none() || self.spots.iter().all(Option::is_some)
+                }
+                Screen::Scenario | Screen::Connect | Screen::Level => true,
+            };
+        }
         match s {
+            Screen::Home => false,
             Screen::Scenario => self.scenario_confirmed,
             Screen::Connect => {
                 self.selected_output.is_some()
@@ -1746,6 +1809,8 @@ impl FlatfieldApp {
     fn primary(&self) -> Option<(String, bool, Action)> {
         let next = |s: Screen| format!("Next: {}", s.label());
         match self.screen {
+            // Home's one primary action is its own "New measurement" button.
+            Screen::Home => None,
             Screen::Scenario => Some((next(Screen::Connect), true, Action::Go(Screen::Connect))),
             Screen::Connect => Some((
                 next(Screen::Level),
@@ -1893,7 +1958,11 @@ impl FlatfieldApp {
                             .max_rect(inner)
                             .layout(Layout::left_to_right(Align::Center)),
                         |ui| {
-                            paint_step_indicator(ui, 18.0, active, completed, built, tokens);
+                            if target == Some(Screen::Home) {
+                                paint_home_indicator(ui, 18.0, active, tokens);
+                            } else {
+                                paint_step_indicator(ui, 18.0, active, completed, built, tokens);
+                            }
                             if !collapsed {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(label).color(text_color));
@@ -2005,6 +2074,10 @@ impl FlatfieldApp {
 
     fn draw_header(&self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let (title, subtitle) = match self.screen {
+            Screen::Home => (
+                "Home",
+                "Start a new measurement, or open one you measured before.".to_string(),
+            ),
             Screen::Scenario => (
                 "What are you tuning?",
                 "Pick the speakers you want to sound right.".to_string(),
@@ -2163,6 +2236,113 @@ impl FlatfieldApp {
             });
         if let Some(a) = action {
             self.run_action(a, ctx);
+        }
+    }
+
+    /// Home: start a new measurement, or open a saved one (SPEC §4).
+    fn draw_home_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        let pad = if compact { 12 } else { CARD_PADDING as i8 };
+        let mut start_new = false;
+        let mut open: Option<PathBuf> = None;
+
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Measure your speakers")
+                    .text_style(heading_style())
+                    .color(tokens.text),
+            );
+            ui.add_space(SPACE_XS);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Flatfield listens to your speakers where you sit and builds a \
+                         correction for them. A measurement takes about ten minutes.",
+                    )
+                    .color(tokens.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(SPACE_SM);
+            let btn = egui::Button::new(
+                RichText::new("New measurement")
+                    .color(tokens.accent_on)
+                    .strong(),
+            )
+            .fill(tokens.accent)
+            .corner_radius(CornerRadius::same(RADIUS_CARD))
+            .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
+            if ui.add_enabled(!self.is_measuring(), btn).clicked() {
+                start_new = true;
+            }
+        });
+
+        ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
+        ui.label(
+            RichText::new("Recent measurements")
+                .text_style(heading_style())
+                .color(tokens.text),
+        );
+        ui.add_space(SPACE_SM);
+        if self.recent_list.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Nothing measured yet. Every measurement is saved as you go, \
+                         so you can open it here again without measuring again.",
+                    )
+                    .color(tokens.text_muted),
+                )
+                .wrap(),
+            );
+        }
+        for entry in self.recent_list.clone() {
+            let unfinished = work_dir_for(&entry.path).is_dir();
+            card_frame(tokens, pad).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&entry.title).color(tokens.text));
+                        let spots = if entry.spots_measured == 1 {
+                            "1 spot measured".to_string()
+                        } else {
+                            format!("{} spots measured", entry.spots_measured)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                recent_date(&entry.last_opened_at),
+                                entry.scenario.title(),
+                                spots
+                            ))
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                        );
+                        if unfinished {
+                            ui.label(
+                                RichText::new("Unfinished — open to keep going")
+                                    .text_style(TextStyle::Small)
+                                    .color(tokens.warn),
+                            );
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn =
+                            egui::Button::new("Open").min_size(vec2(96.0, PRIMARY_BTN_HEIGHT));
+                        if ui.add_enabled(!self.is_measuring(), btn).clicked() {
+                            open = Some(entry.path.clone());
+                        }
+                    });
+                });
+            });
+            ui.add_space(SPACE_SM);
+        }
+
+        if start_new {
+            self.start_new_measurement();
+        }
+        if let Some(path) = open {
+            self.open_session(path);
         }
     }
 
@@ -2454,6 +2634,7 @@ impl FlatfieldApp {
                     .invisible()
                     .sizing_pass(),
                 |ui| match screen {
+                    Screen::Home => self.draw_home_screen(ui, tokens, compact),
                     Screen::Scenario => self.draw_scenario_screen(ui, tokens, compact),
                     Screen::Connect => self.draw_connect_screen(ui, ctx, tokens, compact),
                     Screen::Level => self.draw_level_screen(ui, ctx, tokens, compact),
@@ -2581,6 +2762,10 @@ impl FlatfieldApp {
 
     fn draw_review_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
+        if let Some(notice) = &self.recovery_notice {
+            ui.add(egui::Label::new(RichText::new(notice).color(tokens.text)).wrap());
+            ui.add_space(SPACE_SM);
+        }
         if self.measured_spots() == 0 {
             card_frame(tokens, pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2991,6 +3176,9 @@ impl eframe::App for FlatfieldApp {
                                     ui.add_space(SPACE_SM);
                                 }
                                 match self.screen {
+                                    Screen::Home => {
+                                        self.draw_home_screen(ui, &tokens, compact);
+                                    }
                                     Screen::Scenario => {
                                         self.draw_scenario_screen(ui, &tokens, compact);
                                     }
@@ -3014,6 +3202,12 @@ impl eframe::App for FlatfieldApp {
                             });
                     });
             });
+    }
+
+    fn on_exit(&mut self) {
+        // Zip the autosave into its `.flatfield` file; if this does not
+        // run (crash, power loss) the unpacked autosave still resumes.
+        self.finish_autosave();
     }
 }
 
