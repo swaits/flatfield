@@ -3,7 +3,9 @@
 //! Format documentation:
 //! https://github.com/HEnquist/camilladsp#configuration
 //!
-//! Emits a complete CamillaDSP v2/v3 YAML configuration with `devices`, `filters`
+//! Requires CamillaDSP v4 or newer.
+//!
+//! Emits a complete CamillaDSP v4 YAML configuration with `devices`, `filters`
 //! (`Biquad` `Peaking`/`Lowshelf`/`Highshelf` using `q`, `Gain` with `scale: dB`,
 //! `Delay` with `unit: ms` and `subsample: true`), and per-channel `pipeline` steps.
 
@@ -87,12 +89,12 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
     out.push_str("    type: Alsa\n");
     let _ = writeln!(out, "    channels: {ch_count}");
     out.push_str("    device: \"hw:Loopback,1,0\"\n");
-    out.push_str("    format: S32LE\n");
+    out.push_str("    format: S32_LE\n");
     out.push_str("  playback:\n");
     out.push_str("    type: Alsa\n");
     let _ = writeln!(out, "    channels: {ch_count}");
     out.push_str("    device: \"hw:0,0\"\n");
-    out.push_str("    format: S32LE\n");
+    out.push_str("    format: S32_LE\n");
     out.push('\n');
 
     out.push_str("filters:\n");

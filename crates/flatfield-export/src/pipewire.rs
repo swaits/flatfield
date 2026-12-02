@@ -17,9 +17,7 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 
-use crate::format::{
-    all_channels_identical, effective_channels, fmt_num, quantize_correction, write_text,
-};
+use crate::format::{effective_channels, fmt_num, quantize_correction, write_text};
 use crate::{ExportError, Profile};
 
 /// PipeWire standard channel position token for a plain channel name.
@@ -150,18 +148,28 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
     let mut links: Vec<(String, String)> = Vec::new();
     let mut inputs: Vec<String> = Vec::new();
     let mut outputs: Vec<String> = Vec::new();
-    let mono_global = all_channels_identical(&q);
 
-    if mono_global {
-        let first_gain = channels.first().map(|c| c.gain_db).unwrap_or(0.0);
-        let first_delay = channels.first().map(|c| c.delay_ms).unwrap_or(0.0);
+    // Always emit identical per-channel chains with explicit inputs/outputs
+    // (length == audio.channels), including for Global corrections.
+    let eval = Correction {
+        mode: q.mode,
+        preamp_db: q.preamp_db,
+        shared: q.shared.clone(),
+        channels: channels.clone(),
+    };
+    for (idx, ch) in channels.iter().enumerate() {
+        let prefix = positions[idx].to_ascii_lowercase();
+        let filters = eval.filters_for(idx);
         let chain = build_chain_nodes(
-            "all",
-            q.preamp_db + first_gain,
-            &q.shared,
-            first_delay,
+            &prefix,
+            q.preamp_db + ch.gain_db,
+            &filters,
+            ch.delay_ms,
             &profile.constraints,
         );
+        inputs.push(format!("{}:{}", chain[0].name, chain[0].input_port));
+        let last = chain.last().expect("non-empty chain");
+        outputs.push(format!("{}:{}", last.name, last.output_port));
         for pair in chain.windows(2) {
             links.push((
                 format!("{}:{}", pair[0].name, pair[0].output_port),
@@ -169,28 +177,6 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
             ));
         }
         all_nodes.extend(chain);
-    } else {
-        for (idx, ch) in channels.iter().enumerate() {
-            let prefix = positions[idx].to_ascii_lowercase();
-            let filters = q.filters_for(idx);
-            let chain = build_chain_nodes(
-                &prefix,
-                q.preamp_db + ch.gain_db,
-                &filters,
-                ch.delay_ms,
-                &profile.constraints,
-            );
-            inputs.push(format!("{}:{}", chain[0].name, chain[0].input_port));
-            let last = chain.last().expect("non-empty chain");
-            outputs.push(format!("{}:{}", last.name, last.output_port));
-            for pair in chain.windows(2) {
-                links.push((
-                    format!("{}:{}", pair[0].name, pair[0].output_port),
-                    format!("{}:{}", pair[1].name, pair[1].input_port),
-                ));
-            }
-            all_nodes.extend(chain);
-        }
     }
 
     let mut out = String::new();

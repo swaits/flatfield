@@ -3,16 +3,8 @@
     "blocklist": [],
     "delay#0": {
       "bypass": false,
-      "dry-l": -100.0,
-      "dry-r": -100.0,
-      "input-gain": 0.0,
-      "invert-phase-l": false,
-      "invert-phase-r": false,
-      "output-gain": 0.0,
       "time-l": 0.0,
-      "time-r": 0.625,
-      "wet-l": 0.0,
-      "wet-r": -1.5
+      "time-r": 0.625
     },
     "equalizer#0": {
       "balance": 0.0,

@@ -6,9 +6,9 @@
 //!
 //! Uses EasyEffects' `equalizer#0` plugin (LSP Parametric Equalizer x32 in `APO (DR)` mode
 //! with `Bell`, `Lo-shelf`, `Hi-shelf` bands and `input-gain` as the clip-safe preamp),
-//! and includes `delay#0` (LSP Delay Compensator) when per-channel level trim (`wet-l`/`wet-r`
-//! in dB with `dry-l`/`dry-r` muted at -100 dB) or per-channel delay (`time-l`/`time-r` in ms)
-//! is non-zero.
+//! and includes `delay#0` only when a per-channel delay is non-zero, using the documented
+//! `time-l`/`time-r` keys in ms: https://wwmm.github.io/easyeffects/plugins/delay.html
+//! A non-zero separate left/right level trim cannot be represented here and is refused.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,10 +117,17 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     let left_delay = channels.first().map(|c| c.delay_ms).unwrap_or(0.0);
     let right_delay = channels.get(1).map(|c| c.delay_ms).unwrap_or(left_delay);
 
-    let needs_delay_block = left_gain.abs() > 1e-9
-        || right_gain.abs() > 1e-9
-        || left_delay > 1e-9
-        || right_delay > 1e-9;
+    // No documented per-channel level mechanism exists here; refuse separate L/R trim.
+    // An identical trim on both channels folds into the global input-gain below.
+    if (left_gain - right_gain).abs() > 1e-9 {
+        return Err(ExportError::UnsupportedCorrection {
+            profile: profile.name.clone(),
+            reason: "EasyEffects can't take a separate left/right level here — pick the PipeWire export instead".into(),
+        });
+    }
+    let common_trim = left_gain;
+
+    let needs_delay_block = left_delay > 1e-9 || right_delay > 1e-9;
 
     let mut plugins_order = vec![Value::String("equalizer#0".into())];
     let mut output_obj = Map::new();
@@ -129,7 +136,7 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     let eq_obj = json!({
         "balance": 0.0,
         "bypass": false,
-        "input-gain": round_to(q.preamp_db, profile.constraints.gain_decimals),
+        "input-gain": round_to(q.preamp_db + common_trim, profile.constraints.gain_decimals),
         "left": build_channel_bands(&left_filters, num_bands, &profile.constraints),
         "mode": "IIR",
         "num-bands": num_bands,
@@ -145,16 +152,8 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
         plugins_order.push(Value::String("delay#0".into()));
         let delay_obj = json!({
             "bypass": false,
-            "dry-l": -100.0,
-            "dry-r": -100.0,
-            "input-gain": 0.0,
-            "invert-phase-l": false,
-            "invert-phase-r": false,
-            "output-gain": 0.0,
             "time-l": round_to(left_delay, Some(3)),
             "time-r": round_to(right_delay, Some(3)),
-            "wet-l": round_to(left_gain, profile.constraints.gain_decimals),
-            "wet-r": round_to(right_gain, profile.constraints.gain_decimals),
         });
         output_obj.insert("delay#0".into(), delay_obj);
     }
@@ -282,21 +281,12 @@ pub(crate) fn parse(
         left_filters.clone()
     };
 
+    // Trim is folded into equalizer input-gain (see render), so channel gains are 0.
     let (left_gain, right_gain, left_delay, right_delay) =
         if let Some(delay) = output.get("delay#0") {
-            let d_in = delay
-                .get("input-gain")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let d_out = delay
-                .get("output-gain")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let wl = delay.get("wet-l").and_then(Value::as_f64).unwrap_or(0.0) + d_in + d_out;
-            let wr = delay.get("wet-r").and_then(Value::as_f64).unwrap_or(0.0) + d_in + d_out;
             let tl = delay.get("time-l").and_then(Value::as_f64).unwrap_or(0.0);
             let tr = delay.get("time-r").and_then(Value::as_f64).unwrap_or(0.0);
-            (wl, wr, tl, tr)
+            (0.0, 0.0, tl, tr)
         } else {
             (0.0, 0.0, 0.0, 0.0)
         };
