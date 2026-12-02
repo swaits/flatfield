@@ -21,7 +21,7 @@ use egui::{
 };
 use flatfield_dsp::optimize::Realized;
 use flatfield_export::{FormatId, Profile, VerificationReport};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

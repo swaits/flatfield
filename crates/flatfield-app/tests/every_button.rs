@@ -690,7 +690,11 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
             .outcome
             .as_ref()
             .unwrap_or_else(|e| panic!("{} failed: {e}", res.profile_id));
-        assert!(root.join(&res.plain_name).is_dir(), "no folder for {}", res.plain_name);
+        assert!(
+            root.join(&res.plain_name).is_dir(),
+            "no folder for {}",
+            res.plain_name
+        );
         for path in &ok.written_files {
             assert!(path.exists(), "missing {}", path.display());
         }
@@ -700,21 +704,39 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
             .unwrap_or_else(|e| panic!("verify {}: {e}", res.profile_id));
         assert!(ver.passed, "{} verify failed: {ver:?}", res.profile_id);
         // The README has this app's section, its steps and how close it gets.
-        assert!(readme.contains(&format!("\n## {}\n", res.plain_name)), "{}", res.plain_name);
+        assert!(
+            readme.contains(&format!("\n## {}\n", res.plain_name)),
+            "{}",
+            res.plain_name
+        );
         assert!(readme.contains("of the best possible correction"));
     }
     assert!(readme.contains("Installing your Flatfield correction:"));
-    assert!(readme.contains("across your 2 listening spots") || readme.contains("2 listening spots"));
-    // The README is shown on screen, and the folder is announced.
-    assert!(h.query_by_label_contains("Installing your Flatfield correction:").is_some());
+    assert!(
+        readme.contains("across your 2 listening spots") || readme.contains("2 listening spots")
+    );
+    // The README is shown on screen (steps for every app), and the folder is announced.
+    assert_eq!(
+        h.query_all_by_label_contains("Installing your Flatfield correction:")
+            .count(),
+        profiles
+    );
     assert!(h.query_by_label_contains("Saved to ").is_some());
     assert!(h.query_by_label("Open folder").is_some());
 
     // Left and Right with different levels: EasyEffects refuses, everything else saves.
-    let mut corr = h.state().solved_review().unwrap().primary.correction.clone();
+    let mut corr = h
+        .state()
+        .solved_review()
+        .unwrap()
+        .primary
+        .correction
+        .clone();
     corr.channels[0].gain_db = 0.0;
     corr.channels[1].gain_db = -1.5;
-    h.state_mut().export_state_mut().set_override_correction(Some(corr));
+    h.state_mut()
+        .export_state_mut()
+        .set_override_correction(Some(corr));
     h.state_mut().export_state_mut().set_name("With refusal");
     h.step();
     click(&mut h, "Save all formats", true);
@@ -724,8 +746,14 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     for res in &results2 {
         if res.profile_id == "easyeffects" {
             let err = res.outcome.as_ref().expect_err("EasyEffects must refuse");
-            assert!(err.contains("EasyEffects can't take a separate left/right level"), "{err}");
-            assert!(!root2.join(&res.plain_name).exists(), "refused app must not leave files");
+            assert!(
+                err.contains("EasyEffects can't take a separate left/right level"),
+                "{err}"
+            );
+            assert!(
+                !root2.join(&res.plain_name).exists(),
+                "refused app must not leave files"
+            );
         } else {
             let ok = res
                 .outcome
