@@ -3,6 +3,7 @@
 //! sub integration. Fully unit-testable. All processing is `f64`.
 
 pub mod biquad;
+pub mod correction;
 pub mod deconv;
 pub mod fdw;
 pub mod fft;
