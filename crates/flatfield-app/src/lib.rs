@@ -3,6 +3,7 @@
 pub mod app;
 pub mod icons;
 pub mod plot;
+pub mod refine_step;
 pub mod spot_diagram;
 mod spots;
 pub mod theme;

@@ -167,3 +167,74 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
         "first frame after a click {worst:.3} ms >= {budget} ms"
     );
 }
+
+fn median_frame_ms(h: &mut Harness<'_, FlatfieldApp>, frames: usize) -> f64 {
+    let mut t = Vec::new();
+    for _ in 0..frames {
+        let t0 = Instant::now();
+        h.step();
+        t.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    t.sort_by(f64::total_cmp);
+    t[frames / 2]
+}
+
+/// Refine stays cheap to draw: ready, while a corrected sweep plays, and with the
+/// result and both overlays shown. The optimizer and analysis run off the UI thread.
+#[test]
+fn refine_frame_cost() {
+    let (mut h, _) = harness();
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    for _ in 0..2 {
+        let label = format!("Measure spot {}", h.state().current_spot() + 1);
+        click_button(&mut h, &label);
+        h.step();
+        while h.state().is_measuring() {
+            h.step();
+        }
+        h.step();
+        click_button(&mut h, "Next spot");
+        h.step();
+    }
+    h.state_mut().set_screen(Screen::Refine);
+    let mut solving = Vec::new();
+    while h.state().refine().spots_planned() == 0 || h.state().refine().is_busy() {
+        let t0 = Instant::now();
+        h.step();
+        solving.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    solving.sort_by(f64::total_cmp);
+    let mut worst = solving[solving.len() / 2];
+    println!("FRAME_COST refine solving: median={worst:.3} ms");
+    let ready = median_frame_ms(&mut h, 100);
+    println!("FRAME_COST refine ready: median={ready:.3} ms");
+    worst = worst.max(ready);
+    for spot in 1..=2 {
+        click_button(&mut h, &format!("Measure spot {spot}"));
+        h.step();
+        let mut t = Vec::new();
+        while h.state().is_measuring() {
+            let t0 = Instant::now();
+            h.step();
+            t.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        t.sort_by(f64::total_cmp);
+        let m = t[t.len() / 2];
+        println!("FRAME_COST refine playing spot {spot}: median={m:.3} ms");
+        worst = worst.max(m);
+        h.step();
+        if spot == 1 {
+            click_button(&mut h, "Next spot");
+            h.step();
+        }
+    }
+    while h.state().refine().last_pass().is_none() {
+        h.step();
+    }
+    let result = median_frame_ms(&mut h, 100);
+    println!("FRAME_COST refine result: median={result:.3} ms");
+    worst = worst.max(result);
+    let budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
+    assert!(worst < budget, "median frame {worst:.3} ms >= {budget} ms");
+}

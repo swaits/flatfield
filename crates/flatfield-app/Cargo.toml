@@ -10,6 +10,7 @@ repository.workspace = true
 flatfield-audio.workspace = true
 flatfield-cal.workspace = true
 flatfield-dsp.workspace = true
+flatfield-export.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_plot.workspace = true

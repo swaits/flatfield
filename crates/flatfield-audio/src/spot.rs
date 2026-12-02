@@ -13,7 +13,7 @@ use flatfield_dsp::sweep::SweepParams;
 use flatfield_dsp::timing::{RefParams, StimulusPlan};
 
 use crate::backend::CaptureProgress;
-use crate::measure::{MeasureError, MeasureRequest, MeasureResult, measure_take};
+use crate::measure::{MeasureError, MeasureRequest, MeasureResult, SweepFilter, measure_take};
 use crate::{Backend, PlayRecordRequest, linear_to_dbfs};
 
 /// Default sweeps per channel per spot (SPEC §5.1, decision 12).
@@ -47,6 +47,11 @@ pub struct SpotRequest {
     pub start_delay_s: f64,
     /// Short soft beeps when 3, 2 and 1 seconds of the countdown are left.
     pub countdown_beeps: bool,
+    /// Refine (SPEC §4 step 6b): each channel's sweep played through its correction,
+    /// one per entry of `channels`. `None` (the default) plays plain sweeps. The
+    /// together sweep plays one stimulus on every channel, so it runs only when every
+    /// channel's correction is the same.
+    pub sweep_filters: Option<Vec<SweepFilter>>,
 }
 
 impl SpotRequest {
@@ -60,11 +65,29 @@ impl SpotRequest {
             together: true,
             start_delay_s: 0.0,
             countdown_beeps: true,
+            sweep_filters: None,
         }
     }
 
     fn has_together(&self) -> bool {
-        self.together && self.channels.len() > 1
+        self.together && self.channels.len() > 1 && self.together_filter().is_some()
+    }
+
+    /// The correction for channel `i` (`None` for plain sweeps).
+    fn filter_for(&self, i: usize) -> Option<SweepFilter> {
+        self.sweep_filters.as_ref().and_then(|f| f.get(i).cloned())
+    }
+
+    /// The together sweep's correction: `Some(None)` for plain sweeps, `Some(f)` when
+    /// every channel shares `f`, `None` when they differ (no together sweep).
+    fn together_filter(&self) -> Option<Option<SweepFilter>> {
+        match &self.sweep_filters {
+            None => Some(None),
+            Some(f) => {
+                let first = f.first()?;
+                f.iter().all(|x| x == first).then(|| Some(first.clone()))
+            }
+        }
     }
 }
 
@@ -288,8 +311,11 @@ pub fn measure_spot(
         std::thread::sleep(Duration::from_secs_f64(left.min(0.02)));
     }
 
-    let run_target =
-        |label: &str, primary: usize, also: &[usize]| -> Result<TargetResult, MeasureError> {
+    let run_target = |label: &str,
+                      primary: usize,
+                      also: &[usize],
+                      filter: Option<SweepFilter>|
+     -> Result<TargetResult, MeasureError> {
             let mut takes: Vec<MeasureResult> = Vec::new();
             let mut planned = repeats;
             let mut retakes = 0;
@@ -338,6 +364,7 @@ pub fn measure_spot(
                     let mut r = req.base.clone();
                     r.output_channel = primary;
                     r.ref_channel = primary;
+                    r.sweep_filter.clone_from(&filter);
                     let res = match measure_take(backend, r, also, Some(progress)) {
                         // A dropout spoils the sweep, never the spot: take
                         // it again (capped, so a machine that is always too
@@ -401,12 +428,17 @@ pub fn measure_spot(
         };
 
     let mut channels = Vec::with_capacity(req.channels.len());
-    for ch in &req.channels {
-        channels.push(run_target(&ch.label, ch.index, &[])?);
+    for (i, ch) in req.channels.iter().enumerate() {
+        channels.push(run_target(&ch.label, ch.index, &[], req.filter_for(i))?);
     }
-    let together = if req.has_together() {
+    let together = if let (true, Some(filter)) = (req.has_together(), req.together_filter()) {
         let rest: Vec<usize> = req.channels[1..].iter().map(|c| c.index).collect();
-        Some(run_target(TOGETHER_LABEL, req.channels[0].index, &rest)?)
+        Some(run_target(
+            TOGETHER_LABEL,
+            req.channels[0].index,
+            &rest,
+            filter,
+        )?)
     } else {
         None
     };

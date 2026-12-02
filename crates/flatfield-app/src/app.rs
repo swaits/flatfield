@@ -10,6 +10,7 @@ use crate::icons::{
     paint_warn_glyph,
 };
 use crate::plot::{Series, draw_response_plot_multi};
+use crate::refine_step::{RefineAction, RefineEnv, RefineState};
 use crate::spot_diagram;
 use crate::spots::{
     Dot, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
@@ -61,15 +62,17 @@ pub enum Screen {
     Level,
     Measure,
     Review,
+    Refine,
 }
 
 impl Screen {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Scenario,
         Self::Connect,
         Self::Level,
         Self::Measure,
         Self::Review,
+        Self::Refine,
     ];
 
     /// Name in the left rail.
@@ -81,6 +84,7 @@ impl Screen {
             Self::Level => "Level",
             Self::Measure => "Measure",
             Self::Review => "Review",
+            Self::Refine => "Refine",
         }
     }
 
@@ -264,6 +268,7 @@ enum Action {
     LevelNext,
     MeasureSpot,
     GoSpot(usize),
+    Refine(RefineAction),
 }
 
 /// Top-level `eframe::App` state.
@@ -308,6 +313,8 @@ pub struct FlatfieldApp {
     overall: Vec<SpeakerCurve>,
     /// Review shows this spot, or all spots when `None`.
     review_spot: Option<usize>,
+    /// The Refine step (SPEC §4 step 6b).
+    refine: RefineState,
 }
 
 /// The action an error banner's "Try again" button repeats.
@@ -369,6 +376,7 @@ impl FlatfieldApp {
             screens_warm: false,
             overall: Vec::new(),
             review_spot: None,
+            refine: RefineState::new(),
         };
         app.refresh_devices();
         app
@@ -399,7 +407,43 @@ impl FlatfieldApp {
     /// Whether a spot is being measured.
     #[must_use]
     pub fn is_measuring(&self) -> bool {
-        self.spot_run.is_some()
+        self.spot_run.is_some() || self.refine.is_running()
+    }
+
+    /// The Refine step: its result and the correction Export should write
+    /// ([`RefineState::correction_for_export`]).
+    #[must_use]
+    pub fn refine(&self) -> &RefineState {
+        &self.refine
+    }
+
+    /// The Refine step, e.g. to hand it Review's solved correction
+    /// ([`RefineState::set_source`]).
+    pub fn refine_mut(&mut self) -> &mut RefineState {
+        &mut self.refine
+    }
+
+    fn refine_env(&self) -> RefineEnv<'_> {
+        RefineEnv {
+            backend: &self.backend,
+            output: self.selected_output.as_deref(),
+            input: self.selected_input.as_deref(),
+            level_dbfs: self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS),
+            countdown_s: self.countdown_s,
+            cal: self.calibration.as_ref().map(|c| &c.cal),
+            channels: self.spot_channels(),
+            labels: self.spot_labels(),
+            spots: &self.spots,
+        }
+    }
+
+    fn draw_refine_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        let mut refine = std::mem::take(&mut self.refine);
+        let err = refine.draw(ui, tokens, compact, &self.refine_env());
+        self.refine = refine;
+        if let Some(e) = err {
+            self.show_error(e, None);
+        }
     }
 
     /// Current screen.
@@ -1017,6 +1061,7 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
+        self.refine.stop();
     }
 
     fn start_level(&mut self, ctx: &egui::Context) {
@@ -1132,6 +1177,16 @@ impl FlatfieldApp {
         self.poll_devices();
         self.poll_level(ctx);
         self.poll_spot(ctx);
+        match self.refine.poll(ctx) {
+            Some(MeasureError::Stopped) => {
+                self.error_message = Some("Measurement stopped.".to_string());
+            }
+            Some(err) => {
+                let msg = self.plain_error(&err);
+                self.show_error(msg, None);
+            }
+            None => {}
+        }
 
         if let Some(mut fut) = self.pending_file_pick.take() {
             let waker = repaint_waker(ctx);
@@ -1202,6 +1257,7 @@ impl FlatfieldApp {
             Screen::Level => self.level_setting.is_some(),
             Screen::Measure => self.spots.iter().all(Option::is_some),
             Screen::Review => false,
+            Screen::Refine => self.refine.passes() > 0 || self.refine.skipped(),
         }
     }
 
@@ -1233,7 +1289,17 @@ impl FlatfieldApp {
                     None => (next(Screen::Review), true, Action::Go(Screen::Review)),
                 })
             }
-            Screen::Review => None,
+            Screen::Review => Some((next(Screen::Refine), true, Action::Go(Screen::Refine))),
+            Screen::Refine => {
+                if let Some((label, ok, a)) = self.refine.primary() {
+                    return Some((label, ok, Action::Refine(a)));
+                }
+                Some(match self.screen.next() {
+                    Some(s) => (next(s), true, Action::Go(s)),
+                    // Export is not built yet: shown, not enterable.
+                    None => ("Next: Export".to_string(), false, Action::Go(Screen::Refine)),
+                })
+            }
         }
     }
 
@@ -1243,6 +1309,14 @@ impl FlatfieldApp {
             Action::LevelNext => self.continue_to_measure(),
             Action::MeasureSpot => self.start_spot(ctx),
             Action::GoSpot(i) => self.go_spot(i),
+            Action::Refine(r) => {
+                let mut refine = std::mem::take(&mut self.refine);
+                let err = refine.act(r, &self.refine_env(), ctx);
+                self.refine = refine;
+                if let Some(e) = err {
+                    self.show_error(e, None);
+                }
+            }
         }
         // The bar and rail were drawn before this click: draw the frame again
         // so everything shows the new state in this same frame.
@@ -1494,6 +1568,7 @@ impl FlatfieldApp {
                 "Review",
                 "How your speakers sound at each spot, before any correction.".to_string(),
             ),
+            Screen::Refine => ("Refine", crate::refine_step::EXPLAIN.to_string()),
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -1554,6 +1629,14 @@ impl FlatfieldApp {
         let mut action: Option<Action> = None;
         let status = match self.screen {
             Screen::Review => "Export and Verify aren't built yet.".to_string(),
+            Screen::Refine => {
+                let s = self.refine.status_line();
+                if s.is_empty() {
+                    "Export and Verify aren't built yet.".to_string()
+                } else {
+                    s
+                }
+            }
             _ => match (&self.selected_output, &self.selected_input) {
                 (Some(o), Some(i)) => {
                     let mic = self
@@ -1922,6 +2005,7 @@ impl FlatfieldApp {
                     Screen::Level => self.draw_level_screen(ui, ctx, tokens, compact),
                     Screen::Measure => self.draw_measure_screen(ui, tokens, compact),
                     Screen::Review => self.draw_review_screen(ui, tokens, compact),
+                    Screen::Refine => self.draw_refine_screen(ui, tokens, compact),
                 },
             );
         }
@@ -2469,6 +2553,9 @@ impl eframe::App for FlatfieldApp {
                                     Screen::Review => {
                                         self.draw_review_screen(ui, &tokens, compact);
                                     }
+                                    Screen::Refine => {
+                                        self.draw_refine_screen(ui, &tokens, compact);
+                                    }
                                 }
                                 if !self.screens_warm {
                                     self.screens_warm = true;
@@ -2650,7 +2737,7 @@ fn format_freq(f: f64) -> String {
 /// Live spot status: headline and time left, sweep progress with the
 /// frequency playing, a mic meter, one dot per sweep and a plain note. Every
 /// slot has a fixed size, so the card never changes height.
-fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running: bool) {
+pub(crate) fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running: bool) {
     let w = ui.available_width();
     let mono = egui::FontId::new(14.0, egui::FontFamily::Monospace);
     let small = egui::FontId::proportional(12.0);
@@ -2929,7 +3016,7 @@ fn room_noise(view: &LevelUpdate) -> (f64, f64) {
     (noise, limit)
 }
 
-fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
+pub(crate) fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
     Frame::new()
         .fill(tokens.surface_card)
         .stroke(Stroke::new(1.0, tokens.border))

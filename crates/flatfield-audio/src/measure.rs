@@ -17,6 +17,7 @@ use crate::{
     AudioError, Backend, Capture, PlayRecordRequest, StopHandle, dbfs_to_linear, linear_to_dbfs,
     measure_meters,
 };
+use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::deconv::{FullIr, Ir};
 use flatfield_dsp::onset::{DEFAULT_THRESHOLD_DB, arrival_s};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
@@ -78,6 +79,57 @@ pub struct MeasureRequest {
     pub timing: TimingConfig,
     /// Stop handle shared with UI/CLI panic-stop controls.
     pub stop: StopHandle,
+    /// Play the sweep through this correction (Refine, SPEC §4 step 6b). `None` (the
+    /// default) plays the plain sweep, exactly as Measure always has.
+    pub sweep_filter: Option<SweepFilter>,
+}
+
+/// A correction the sweep is played through (SPEC §4 step 6b): the exact filters and
+/// gain (preamp plus channel trim) an export writes. Only the sweep is filtered; the
+/// timing references play as always, and the result's IR is that of the speaker heard
+/// through the correction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepFilter {
+    pub filters: Vec<FilterSpec>,
+    /// Preamp plus channel trim, dB (≤ 0 for a clip-safe correction).
+    pub gain_db: f64,
+}
+
+impl SweepFilter {
+    /// Filter `x` (in place) at sample rate `fs`.
+    pub fn apply(&self, fs: f64, x: &mut [f64]) {
+        Cascade::from_specs(&self.filters, fs).process(x);
+        let g = dbfs_to_linear(self.gain_db);
+        for v in x.iter_mut() {
+            *v *= g;
+        }
+    }
+}
+
+/// Filter the sweep and its decay gap (`[plan.sweep_pos, plan.end_ref_pos)`) of a
+/// rendered `stimulus` through `f`. If the filtered sweep would peak above `max_peak`
+/// (the plain sweep's peak), it is scaled down to it. Returns that scale (≤ 1) so the
+/// measured IR can be scaled back.
+fn filter_sweep(
+    stimulus: &mut [f64],
+    plan: &StimulusPlan,
+    f: &SweepFilter,
+    fs: f64,
+    max_peak: f64,
+) -> f64 {
+    let seg = &mut stimulus[plan.sweep_pos..plan.end_ref_pos];
+    f.apply(fs, seg);
+    let peak = seg.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if peak > max_peak && peak > 0.0 {
+        // A hair under, so rounding can never leave it a bit above the plain peak.
+        let k = max_peak / peak * (1.0 - 1e-9);
+        for v in seg.iter_mut() {
+            *v *= k;
+        }
+        k
+    } else {
+        1.0
+    }
 }
 
 impl MeasureRequest {
@@ -99,6 +151,7 @@ impl MeasureRequest {
             tail_s: DEFAULT_PLAN_TAIL_S,
             timing: TimingConfig::default(),
             stop: StopHandle::new(),
+            sweep_filter: None,
         }
     }
 }
@@ -265,11 +318,16 @@ pub fn measure_take(
     let reference = ref_params.signal();
 
     let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, req.tail_s);
-    let stimulus = plan
+    let mut stimulus = plan
         .render(&sweep, &reference)
         .into_iter()
         .next()
         .unwrap_or_default();
+    // Refine: the sweep through the correction, never louder than the plain sweep.
+    let sweep_scale = match &req.sweep_filter {
+        Some(f) => filter_sweep(&mut stimulus, &plan, f, fs, amp),
+        None => 1.0,
+    };
 
     let mut play_req = PlayRecordRequest::new(stimulus, req.sample_rate);
     play_req.output_channel = req.output_channel;
@@ -286,13 +344,20 @@ pub fn measure_take(
     }
 
     let meters = measure_meters(&cap.samples);
-    let analysis = timing::analyze(
+    let mut analysis = timing::analyze(
         cap.trimmed_to_playback(),
         &plan,
         &sweep,
         &reference,
         &req.timing,
     )?;
+    if sweep_scale < 1.0 {
+        // Deconvolved against the plain sweep: undo the clip-safety scale so the IR is
+        // the speaker heard through exactly the correction.
+        for v in analysis.ir.samples.iter_mut().chain(&mut analysis.full.data) {
+            *v /= sweep_scale;
+        }
+    }
     let arrival = arrival_s(
         &analysis.ir.samples,
         analysis.ir.fs,
@@ -457,6 +522,123 @@ mod tests {
         let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
         let err = measure(&be, req).unwrap_err();
         assert_eq!(err, MeasureError::Stopped);
+    }
+
+    /// Delegates to a gain/delay fake and keeps the peak of every stimulus it is asked
+    /// to play.
+    struct PeakSpy {
+        inner: FakeBackend,
+        peaks: std::sync::Mutex<Vec<f64>>,
+    }
+
+    impl Backend for PeakSpy {
+        fn devices(&self) -> crate::Result<Vec<crate::DeviceInfo>> {
+            self.inner.devices()
+        }
+        fn play_record(
+            &self,
+            o: &str,
+            i: &str,
+            req: PlayRecordRequest,
+        ) -> crate::Result<crate::Capture> {
+            let peak = req.stimulus.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            self.peaks.lock().unwrap().push(peak);
+            self.inner.play_record(o, i, req)
+        }
+        fn record(&self, i: &str, req: crate::RecordRequest) -> crate::Result<crate::Capture> {
+            self.inner.record(i, req)
+        }
+    }
+
+    fn spy() -> PeakSpy {
+        PeakSpy {
+            inner: FakeBackend::delay_gain(240, 0.5),
+            peaks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Strong boosts and cuts with the §7.2 preamp, and the same boosts with no preamp
+    /// at all: the corrected sweep never plays louder than the plain one.
+    #[test]
+    fn corrected_sweep_never_peaks_above_the_plain_sweep() {
+        let boosts = vec![
+            FilterSpec::Peaking {
+                f0: 120.0,
+                q: 4.0,
+                gain_db: 6.0,
+            },
+            FilterSpec::Peaking {
+                f0: 3_000.0,
+                q: 8.0,
+                gain_db: 6.0,
+            },
+            FilterSpec::LowShelf {
+                f0: 200.0,
+                q: 0.7,
+                gain_db: 4.0,
+            },
+            FilterSpec::Peaking {
+                f0: 800.0,
+                q: 2.0,
+                gain_db: -12.0,
+            },
+        ];
+        let be = spy();
+        let plain = measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-1"))
+            .expect("plain sweep");
+        let plain_peak = be.peaks.lock().unwrap()[0];
+        for gain_db in [-6.5, 0.0] {
+            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            req.sweep_filter = Some(SweepFilter {
+                filters: boosts.clone(),
+                gain_db,
+            });
+            measure(&be, req).expect("corrected sweep");
+            let peak = *be.peaks.lock().unwrap().last().unwrap();
+            eprintln!("preamp {gain_db} dB: corrected peak {peak:.6}, plain {plain_peak:.6}");
+            assert!(peak <= plain_peak, "{peak} > plain {plain_peak}");
+        }
+        // The plain request still plays exactly the plain sweep.
+        assert!((plain.effective_level_dbfs - DEFAULT_LEVEL_DBFS).abs() < 1e-12);
+    }
+
+    /// Through a linear system the corrected measurement is the plain one plus the
+    /// correction, even when the clip-safety scale had to act (no preamp).
+    #[test]
+    fn corrected_sweep_measures_speaker_plus_correction() {
+        let filters = vec![
+            FilterSpec::Peaking {
+                f0: 1_000.0,
+                q: 1.5,
+                gain_db: 5.0,
+            },
+            FilterSpec::Peaking {
+                f0: 6_000.0,
+                q: 3.0,
+                gain_db: -6.0,
+            },
+        ];
+        let grid = log_grid(100.0, 15_000.0, 24);
+        let at = |res: &MeasureResult| response(&res.ir.samples, res.ir.fs, res.ir.t0, &grid);
+        let be = spy();
+        let plain = at(&measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-1")).unwrap());
+        for gain_db in [-5.5, 0.0] {
+            let f = SweepFilter {
+                filters: filters.clone(),
+                gain_db,
+            };
+            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            req.sweep_filter = Some(f.clone());
+            let got = at(&measure(&be, req).unwrap());
+            let corr = Cascade::from_specs(&f.filters, 48_000.0);
+            let worst = grid
+                .iter()
+                .zip(got.iter().zip(&plain))
+                .map(|(&fr, (g, p))| (db(*g) - db(*p) - (db(corr.response(fr)) + gain_db)).abs())
+                .fold(0.0f64, f64::max);
+            eprintln!("preamp {gain_db} dB: worst {worst:.4} dB");
+            assert!(worst < 0.1, "preamp {gain_db}: worst {worst} dB");
+        }
     }
 
     #[test]
