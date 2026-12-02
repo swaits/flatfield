@@ -583,6 +583,12 @@ pub trait GraphSource: Send + Sync {
     /// Set one of our own streams to 100 % and unmuted (that stream only;
     /// nothing system-wide changes).
     fn set_unity(&self, node: &PwNode);
+    /// Watch for changes to `pid`'s streams and the `hw` nodes while a
+    /// run plays, or `None` if this source cannot (the route watcher then
+    /// polls [`Self::snapshot`]).
+    fn monitor(&self, _pid: u32, _hw: &[u64]) -> Option<GraphMonitor> {
+        None
+    }
 }
 
 /// The live PipeWire server.
@@ -607,6 +613,298 @@ impl GraphSource for LivePipeWire {
             &["set-param", &n.id.to_string(), "Props", &props],
             TOOL_TIMEOUT,
         );
+    }
+    fn monitor(&self, pid: u32, hw: &[u64]) -> Option<GraphMonitor> {
+        Some(GraphMonitor::spawn(pid, hw))
+    }
+}
+
+/// What a [`GraphMonitor`] reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The first full graph has been read: changes from here on are seen.
+    Ready,
+    /// Something that could change our route or volume changed: our own
+    /// streams, a link touching them, a node we do not know, or a hardware
+    /// node's properties. Recheck now.
+    Relevant,
+    /// The monitor stopped or printed something unreadable (the reason):
+    /// the run is no longer watched.
+    Ended(String),
+}
+
+/// One `pw-dump --monitor` connection, kept open for a whole run. It costs
+/// the sound server nothing while the graph is still; each change arrives
+/// at once. (Polling a full `pw-dump` every few seconds instead made the
+/// server miss deadlines and drop audio under load: the pulsing heard
+/// during the level step.) It only says *that* something relevant changed;
+/// the route guard then reads one full snapshot and decides from that, so
+/// a wrong guess here costs one snapshot, never a missed change.
+pub struct GraphMonitor {
+    rx: std::sync::mpsc::Receiver<Change>,
+    child: Option<std::process::Child>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GraphMonitor {
+    /// Start `pw-dump --monitor` watching `pid`'s streams and the `hw`
+    /// nodes. A monitor that cannot start reports [`Change::Ended`].
+    #[must_use]
+    pub fn spawn(pid: u32, hw: &[u64]) -> Self {
+        use std::process::{Command, Stdio};
+        let child = Command::new("pw-dump")
+            .args(["--monitor", "--no-colors"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut c) => match c.stdout.take() {
+                Some(out) => {
+                    let mut m = Self::from_reader(out, pid, hw);
+                    m.child = Some(c);
+                    m
+                }
+                None => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    Self::ended("pw-dump --monitor gave no output")
+                }
+            },
+            Err(e) => Self::ended(&format!("pw-dump --monitor did not start: {e}")),
+        }
+    }
+
+    /// A monitor reading `pw-dump --monitor` output from `r`.
+    pub fn from_reader(r: impl std::io::Read + Send + 'static, pid: u32, hw: &[u64]) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hw = hw.to_vec();
+        let thread = std::thread::Builder::new()
+            .name("flatfield-pw-monitor".into())
+            .spawn(move || {
+                let mut seen = Seen::new(pid, hw);
+                let r = std::io::BufReader::new(r);
+                let mut first = true;
+                for v in serde_json::Deserializer::from_reader(r).into_iter::<Value>() {
+                    let msg = match v {
+                        Ok(Value::Array(objs)) => {
+                            let relevant = seen.apply(&objs);
+                            if std::mem::take(&mut first) {
+                                Some(Change::Ready)
+                            } else {
+                                relevant.then_some(Change::Relevant)
+                            }
+                        }
+                        Ok(_) => Some(Change::Ended("pw-dump --monitor printed a non-list".into())),
+                        Err(e) => Some(Change::Ended(format!("pw-dump --monitor unreadable: {e}"))),
+                    };
+                    let end = matches!(msg, Some(Change::Ended(_)));
+                    if let Some(m) = msg
+                        && tx.send(m).is_err()
+                    {
+                        return;
+                    }
+                    if end {
+                        return;
+                    }
+                }
+                let _ = tx.send(Change::Ended("pw-dump --monitor exited".into()));
+            });
+        let thread = match thread {
+            Ok(t) => Some(t),
+            Err(e) => return Self::ended(&format!("monitor thread did not start: {e}")),
+        };
+        Self {
+            rx,
+            child: None,
+            thread,
+        }
+    }
+
+    /// A monitor that has already ended with `why`.
+    #[must_use]
+    pub fn ended(why: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Change::Ended(why.into()));
+        Self::from_channel(rx)
+    }
+
+    /// A monitor fed by hand (tests and fakes).
+    #[must_use]
+    pub fn from_channel(rx: std::sync::mpsc::Receiver<Change>) -> Self {
+        Self {
+            rx,
+            child: None,
+            thread: None,
+        }
+    }
+
+    /// The next change, waiting up to `limit`; `None` if nothing changed.
+    /// A monitor that stopped reports [`Change::Ended`].
+    #[must_use]
+    pub fn next(&self, limit: std::time::Duration) -> Option<Change> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.rx.recv_timeout(limit) {
+            Ok(c) => Some(c),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Change::Ended("monitor stopped".into())),
+        }
+    }
+}
+
+impl Drop for GraphMonitor {
+    fn drop(&mut self) {
+        // Our own child, by handle; its pipe then closes and the reader
+        // thread ends.
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What the monitor has seen so far, to tell a change that could matter
+/// from one that cannot.
+struct Seen {
+    pid: u32,
+    hw: Vec<u64>,
+    /// Ids that matter when they change or go: our streams, our links and
+    /// the hardware nodes.
+    watched: std::collections::HashSet<u64>,
+    /// Ids known not to matter (other apps' nodes and links, clients,
+    /// modules and the like).
+    ignored: std::collections::HashSet<u64>,
+    /// Clients of this process (a node may name its client, not its pid).
+    our_clients: std::collections::HashSet<u64>,
+    /// This process's own nodes (our streams).
+    ours: std::collections::HashSet<u64>,
+}
+
+impl Seen {
+    fn new(pid: u32, hw: Vec<u64>) -> Self {
+        Self {
+            pid,
+            watched: hw.iter().copied().collect(),
+            hw,
+            ignored: std::collections::HashSet::new(),
+            our_clients: std::collections::HashSet::new(),
+            ours: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Record `objs` (one `pw-dump --monitor` list); true if any of them
+    /// could change our route or volume.
+    fn apply(&mut self, objs: &[Value]) -> bool {
+        let mut relevant = false;
+        for o in objs {
+            relevant |= self.one(o);
+        }
+        relevant
+    }
+
+    fn one(&mut self, o: &Value) -> bool {
+        let Some(id) = o.get("id").and_then(Value::as_u64) else {
+            return true;
+        };
+        let info = o.get("info");
+        if info.is_none_or(Value::is_null) {
+            // Removed: matters unless we know it never did.
+            self.ours.remove(&id);
+            let watched = self.watched.remove(&id);
+            let ignored = self.ignored.remove(&id);
+            return watched || !ignored;
+        }
+        let info = &o["info"];
+        let ty = o.get("type").and_then(Value::as_str);
+        match ty {
+            Some("PipeWire:Interface:Node") => {
+                let p = &info["props"];
+                let pid = s(p, "application.process.id").and_then(|c| c.parse::<u32>().ok());
+                let client = s(p, "client.id").and_then(|c| c.parse::<u64>().ok());
+                let ours =
+                    pid == Some(self.pid) || client.is_some_and(|c| self.our_clients.contains(&c));
+                if self.hw.contains(&id) {
+                    // Their volume is the person's to turn; only their
+                    // properties (what kind of device it is) matter.
+                    let mask = info["change-mask"].as_array();
+                    return mask.is_none_or(|m| m.iter().any(|v| v.as_str() == Some("props")));
+                }
+                if ours || self.ours.contains(&id) {
+                    self.ours.insert(id);
+                    self.watched.insert(id);
+                    return true;
+                }
+                if pid.is_some() || client.is_some() {
+                    self.ignored.insert(id);
+                    return false;
+                }
+                // A node update without props names no owner: unless we
+                // already know it is someone else's, it might be ours.
+                !self.ignored.contains(&id)
+            }
+            Some("PipeWire:Interface:Link") => {
+                let ends = [
+                    info.get("output-node-id").and_then(Value::as_u64),
+                    info.get("input-node-id").and_then(Value::as_u64),
+                ];
+                if ends
+                    .iter()
+                    .any(|e| e.is_some_and(|n| self.ours.contains(&n)))
+                {
+                    self.watched.insert(id);
+                    return true;
+                }
+                if ends.iter().all(Option::is_some) {
+                    // A link between nodes that are not ours. If one end
+                    // later turns out ours, its own update says so.
+                    self.ignored.insert(id);
+                    return false;
+                }
+                self.watched.contains(&id) || !self.ignored.contains(&id)
+            }
+            Some("PipeWire:Interface:Client") => {
+                if s(&info["props"], "application.process.id").and_then(|c| c.parse::<u32>().ok())
+                    == Some(self.pid)
+                {
+                    self.our_clients.insert(id);
+                }
+                self.ignored.insert(id);
+                false
+            }
+            Some("PipeWire:Interface:Port") => {
+                let node = s(&info["props"], "node.id").and_then(|c| c.parse::<u64>().ok());
+                match node {
+                    Some(n) if self.ours.contains(&n) => {
+                        self.watched.insert(id);
+                        true
+                    }
+                    Some(_) => {
+                        self.ignored.insert(id);
+                        false
+                    }
+                    None => self.watched.contains(&id) || !self.ignored.contains(&id),
+                }
+            }
+            // A device's own volume (the person's to turn) and defaults
+            // cannot move our pinned streams; any real move shows up as a
+            // link or node change.
+            Some(
+                "PipeWire:Interface:Device"
+                | "PipeWire:Interface:Metadata"
+                | "PipeWire:Interface:Module"
+                | "PipeWire:Interface:Factory"
+                | "PipeWire:Interface:Core"
+                | "PipeWire:Interface:Profiler",
+            ) => {
+                self.ignored.insert(id);
+                false
+            }
+            // Anything else: recheck.
+            _ => !self.ignored.contains(&id),
+        }
     }
 }
 
@@ -1584,6 +1882,92 @@ mod tests {
         assert_eq!(
             g.devices()[0].plain_name(false),
             "HDMI / DisplayPort output 3"
+        );
+    }
+
+    /// Runs `lists` (one `pw-dump --monitor` output) through a monitor of
+    /// pid 900 with hardware node 59; returns what it reported.
+    fn monitored(lists: &str) -> Vec<Change> {
+        let m = GraphMonitor::from_reader(std::io::Cursor::new(lists.to_string()), 900, &[59]);
+        let mut out = Vec::new();
+        while let Some(c) = m.next(std::time::Duration::from_secs(2)) {
+            let end = matches!(c, Change::Ended(_));
+            out.push(c);
+            if end {
+                break;
+            }
+        }
+        out
+    }
+
+    const INITIAL: &str = r#"[
+      {"id": 59, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_output.x", "device.api": "alsa"}}},
+      {"id": 70, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_playback.ff", "application.process.id": "900"}}},
+      {"id": 80, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "music", "application.process.id": "123"}}},
+      {"id": 90, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 70, "input-node-id": 59}},
+      {"id": 91, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 80, "input-node-id": 59}},
+      {"id": 33, "type": "PipeWire:Interface:Client", "info": {"props": {"application.process.id": "555"}}}
+    ]"#;
+
+    /// Only changes that could move our streams or change their volume
+    /// ask for a recheck; another app's comings and goings, the person
+    /// turning the speaker volume, and clients never do. Anything unknown
+    /// does (a recheck is cheap; a missed change is not).
+    #[test]
+    fn monitor_reports_only_changes_that_can_matter() {
+        let quiet = [
+            // A client (e.g. our own snapshot's pw-dump) comes and goes.
+            r#"[{"id": 120, "type": "PipeWire:Interface:Client", "info": {"change-mask": ["props"], "props": {"application.process.id": "777"}}}]
+               [{"id": 120, "info": null}]"#,
+            // The person turns the speakers' volume (params only).
+            r#"[{"id": 59, "type": "PipeWire:Interface:Node", "info": {"change-mask": ["params"], "params": {"Props": [{"volume": 0.4}]}}}]"#,
+            // Another app's stream changes, its link goes.
+            r#"[{"id": 80, "type": "PipeWire:Interface:Node", "info": {"change-mask": ["params"], "props": {"application.process.id": "123"}}}]"#,
+            r#"[{"id": 91, "info": null}]"#,
+        ];
+        let loud = [
+            // Our stream's volume.
+            r#"[{"id": 70, "type": "PipeWire:Interface:Node", "info": {"change-mask": ["params"], "params": {"Props": [{"volume": 0.5}]}}}]"#,
+            // Our link goes; a new link to our stream appears.
+            r#"[{"id": 90, "info": null}]"#,
+            r#"[{"id": 95, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 70, "input-node-id": 129}}]"#,
+            // The hardware node goes, or its properties change.
+            r#"[{"id": 59, "info": null}]"#,
+            r#"[{"id": 59, "type": "PipeWire:Interface:Node", "info": {"change-mask": ["props"], "props": {}}}]"#,
+            // Something never seen goes; an object of an unknown kind.
+            r#"[{"id": 4242, "info": null}]"#,
+            r#"[{"id": 300, "type": "PipeWire:Interface:Something"}]"#,
+            // A new stream of this process.
+            r#"[{"id": 71, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "x", "application.process.id": "900"}}}]"#,
+        ];
+        for q in quiet {
+            let got = monitored(&format!("{INITIAL}\n{q}"));
+            assert_eq!(
+                got,
+                vec![
+                    Change::Ready,
+                    Change::Ended("pw-dump --monitor exited".into())
+                ],
+                "{q}"
+            );
+        }
+        for l in loud {
+            let got = monitored(&format!("{INITIAL}\n{l}"));
+            assert_eq!(
+                got,
+                vec![
+                    Change::Ready,
+                    Change::Relevant,
+                    Change::Ended("pw-dump --monitor exited".into())
+                ],
+                "{l}"
+            );
+        }
+        // Unreadable output ends the watch.
+        let got = monitored(&format!("{INITIAL}\n[{{ broken"));
+        assert!(
+            matches!(got.last(), Some(Change::Ended(w)) if w.contains("unreadable")),
+            "{got:?}"
         );
     }
 }
