@@ -97,7 +97,7 @@ fn owner_path_on_real_umik() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, false));
     step_until(&mut h, |s| !s.devices_loading());
-    click(&mut h, "Devices", false);
+    click(&mut h, "Connect", false);
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     h.step();
     assert!(h.query_by_label_contains("CARD=").is_none());
@@ -133,7 +133,7 @@ fn owner_path_on_real_umik() {
         );
         assert!(h.query_by_label_contains("isn't answering").is_none());
         // Owner step 3: back to Devices, refresh the list.
-        click(&mut h, "Devices", false);
+        click(&mut h, "Connect", false);
         click(&mut h, "Refresh", true);
     }
 }
@@ -206,4 +206,48 @@ fn unserialized_race_shows_the_old_failure() {
         }
     }
     eprintln!("unserialized errors: {errors}/10");
+}
+
+/// The new Connect step on the real devices, silent (capture-only backend):
+/// plain names, the UMIK-2 picked by itself, its calibration stored and
+/// loaded again by a fresh app, Next: Level enabled.
+#[test]
+#[ignore = "needs the owner's UMIK-2 plugged in"]
+fn connect_step_on_real_devices() {
+    let store = std::env::temp_dir().join(format!("flatfield-real-cal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    let make = |store: std::path::PathBuf| {
+        let backend: Arc<dyn Backend> = Arc::new(CaptureOnly(CpalBackend::new()));
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .build_eframe(move |cc| {
+                let mut a = FlatfieldApp::new(cc, backend, false);
+                a.set_cal_store(Some(flatfield_app::CalStore::at(store)));
+                a
+            });
+        step_until(&mut h, |s| !s.devices_loading());
+        click(&mut h, "Next: Connect", true);
+        assert_eq!(h.state().screen(), Screen::Connect);
+        h
+    };
+    let mut h = make(store.clone());
+    assert!(h.query_by_label_contains("CARD=").is_none());
+    assert!(h.query_by_value("UMIK-2 measurement microphone").is_some());
+    eprintln!(
+        "speakers picked: {:?}; EasyEffects line shown: {}",
+        h.query_by_value("Built-in speakers").is_some(),
+        h.query_by_label_contains("EasyEffects is on").is_some()
+    );
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.step();
+    let line = "Using calibration for UMIK-2 #8107550";
+    assert!(h.query_by_label(line).is_some());
+    drop(h);
+    let mut h = make(store.clone());
+    assert_eq!(h.state().calibration_line().as_deref(), Some(line));
+    eprintln!("fresh app: {line}");
+    click(&mut h, "Next: Level", true);
+    assert_eq!(h.state().screen(), Screen::Level);
+    assert_eq!(h.state().error_message(), None);
+    let _ = std::fs::remove_dir_all(&store);
 }

@@ -1,59 +1,155 @@
-//! Main Flatfield M1 eframe application.
+//! Main Flatfield eframe application: a visible path of steps (SPEC §4).
+//!
+//! The steps are listed in the left rail with checkmarks; each screen has one
+//! thing to do and one primary "Next: …" button in the bottom bar. Back always
+//! works, finished steps can be reopened, and Stop is visible whenever sound
+//! can play.
 
 use crate::icons::{
-    StepKind, paint_brand_mark, paint_status_dot, paint_step_indicator, paint_stop_glyph,
-    paint_theme_glyph, paint_warn_glyph,
+    paint_brand_mark, paint_status_dot, paint_step_indicator, paint_stop_glyph, paint_theme_glyph,
+    paint_warn_glyph,
 };
-use crate::plot::{MeasuredCurve, draw_response_plot};
+use crate::plot::{Series, draw_response_plot_multi};
+use crate::spots::{
+    Dot, Ear, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
+    max_difference_db, speaker_name,
+};
 use crate::theme::{
-    CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
-    RADIUS_CARD, RADIUS_CHIP, RAIL_COLLAPSE_BREAKPOINT, RAIL_COLLAPSED_WIDTH, RAIL_WIDTH, SPACE_MD,
-    SPACE_SM, SPACE_XS, ThemeMode, Tokens, apply_theme, apply_theme_to_ui, heading_style,
-    install_fonts, readout_style, readout_xl_style,
+    BOTTOM_BAR_HEIGHT, CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT,
+    PRIMARY_BTN_MIN_WIDTH, RADIUS_CARD, RADIUS_CHIP, RAIL_COLLAPSE_BREAKPOINT,
+    RAIL_COLLAPSED_WIDTH, RAIL_WIDTH, SPACE_MD, SPACE_SM, SPACE_XS, ThemeMode, Tokens, apply_theme,
+    apply_theme_to_ui, heading_style, install_fonts, readout_xl_style,
 };
 use egui::{
-    Align, Color32, ComboBox, CornerRadius, DragValue, Frame, Key, Layout, Margin, RichText,
-    ScrollArea, Stroke, TextStyle, Vec2, vec2,
+    Align, Color32, ComboBox, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
+    Stroke, TextStyle, Vec2, pos2, vec2,
 };
 use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
+use flatfield_audio::spot::{SpotChannel, SpotEvent, SpotRequest, TOGETHER_LABEL, measure_spot};
 use flatfield_audio::{
     AudioError, Backend, DEFAULT_LEVEL_DBFS, DeviceInfo, Exclusive, Instruction, LevelOutcome,
-    LevelRequest, LevelTargets, LevelUpdate, MeasureError, MeasureRequest, MeasureResult,
-    NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, measure, run_level,
+    LevelRequest, LevelTargets, LevelUpdate, MeasureError, MeasureRequest,
+    NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, run_level,
 };
-use flatfield_cal::Calibration;
+use flatfield_cal::{CalStore, Calibration, StoredCal};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
 
 const MIN_LEVEL_DBFS: f64 = -80.0;
+/// Countdown before the first sound at each spot (SPEC §4 step 5).
+pub const DEFAULT_COUNTDOWN_S: f64 = 3.0;
 
 #[derive(Clone, Debug)]
 struct LoadedCalibration {
     file_name: String,
     cal: Calibration,
+    /// Flatfield's own stored copy, once there is one.
+    stored: Option<StoredCal>,
 }
 
-#[derive(Clone, Debug)]
-pub struct CompletedMeasurement {
-    pub result: MeasureResult,
-    pub curve: MeasuredCurve,
-}
-
-struct ActiveMeasure {
-    stop: StopHandle,
-    outcome: Arc<Mutex<Option<Result<CompletedMeasurement, MeasureError>>>>,
-}
-
-/// Which wizard screen is shown.
+/// One screen of the path, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
-    Devices,
+    Scenario,
+    Connect,
     Level,
     Measure,
+    Review,
+}
+
+impl Screen {
+    pub const ALL: [Self; 5] = [
+        Self::Scenario,
+        Self::Connect,
+        Self::Level,
+        Self::Measure,
+        Self::Review,
+    ];
+
+    /// Name in the left rail.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Scenario => "What you're tuning",
+            Self::Connect => "Connect",
+            Self::Level => "Level",
+            Self::Measure => "Measure",
+            Self::Review => "Review",
+        }
+    }
+
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        let i = Self::ALL.iter().position(|s| *s == self)?;
+        Self::ALL.get(i + 1).copied()
+    }
+
+    #[must_use]
+    pub fn prev(self) -> Option<Self> {
+        let i = Self::ALL.iter().position(|s| *s == self)?;
+        i.checked_sub(1).map(|j| Self::ALL[j])
+    }
+}
+
+/// Steps listed in the rail that are not built yet: shown, never entered.
+pub const NOT_BUILT: [&str; 2] = ["Export", "Verify"];
+
+/// What is being tuned (SPEC §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    Laptop,
+    Desktop,
+    HomeTheater,
+    Car,
+}
+
+impl Scenario {
+    pub const ALL: [Self; 4] = [Self::Laptop, Self::Desktop, Self::HomeTheater, Self::Car];
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Laptop => "Laptop",
+            Self::Desktop => "Desktop speakers",
+            Self::HomeTheater => "Home theater",
+            Self::Car => "Car",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Laptop => "The speakers built into your laptop.",
+            Self::Desktop => "Speakers or monitors on your desk.",
+            Self::HomeTheater => "A TV or receiver with several speakers and a subwoofer.",
+            Self::Car => "Your car's sound system, at the seats you choose.",
+        }
+    }
+
+    /// Plain words for what is not built yet, `None` when fully built.
+    #[must_use]
+    pub const fn not_built(self) -> Option<&'static str> {
+        match self {
+            Self::Laptop => None,
+            Self::Desktop => Some(
+                "Desktop speakers aren't fully built yet. You can go on: Flatfield measures \
+                 them like a laptop, at spots around each ear.",
+            ),
+            Self::HomeTheater => Some(
+                "Home theater isn't built yet. You can go on, but Flatfield measures only the \
+                 first two speakers, like a laptop, at spots around one seat.",
+            ),
+            Self::Car => Some(
+                "Car isn't built yet. You can go on, but Flatfield measures only the first two \
+                 speakers, like a laptop, at spots around the driver's head.",
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -65,15 +161,23 @@ struct LevelShared {
 struct ActiveLevel {
     stop: StopHandle,
     shared: Arc<Mutex<LevelShared>>,
-    /// Stopped because the person pressed Continue (not Stop / Esc).
+    /// Stopped because the person pressed Next (not Stop / Esc).
     continue_after: bool,
+}
+
+/// A spot being measured on a worker thread.
+struct SpotRun {
+    spot: usize,
+    stop: StopHandle,
+    events: Receiver<SpotEvent>,
+    outcome: Arc<Mutex<Option<Result<SpotMeasurement, MeasureError>>>>,
 }
 
 /// "Good" means the reading is within this many dB of the target. The drawn
 /// target window and the Good decision both use it (no hysteresis band that
 /// makes a reading inside the window say "turn it up").
 const LEVEL_GOOD_DB: f64 = 1.0;
-/// Level-step targets for the M1 (laptop) scenario.
+/// Level-step targets for the laptop scenario.
 const LEVEL_TARGETS: LevelTargets = LevelTargets {
     good_enter_db: LEVEL_GOOD_DB,
     good_exit_db: LEVEL_GOOD_DB,
@@ -152,7 +256,16 @@ fn repaint_waker(ctx: &egui::Context) -> Waker {
     unsafe { Waker::from_raw(raw) }
 }
 
-/// Top-level `eframe::App` state for Flatfield M1.
+/// What a bottom-bar button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Go(Screen),
+    LevelNext,
+    MeasureSpot,
+    GoSpot(usize),
+}
+
+/// Top-level `eframe::App` state.
 pub struct FlatfieldApp {
     backend: Arc<dyn Backend>,
     is_fake_audio: bool,
@@ -160,14 +273,16 @@ pub struct FlatfieldApp {
     devices: Vec<DeviceInfo>,
     selected_output: Option<String>,
     selected_input: Option<String>,
-    output_channel: usize,
     level_dbfs: f64,
     calibration: Option<LoadedCalibration>,
-    active_measure: Option<ActiveMeasure>,
-    last_measurement: Option<CompletedMeasurement>,
+    cal_store: Option<CalStore>,
+    /// Stored calibrations for the connected mic model, last used first.
+    stored_cals: Vec<StoredCal>,
     error_message: Option<String>,
     pending_file_pick: Option<FilePickFuture>,
     screen: Screen,
+    scenario: Scenario,
+    scenario_confirmed: bool,
     active_level: Option<ActiveLevel>,
     level_view: Option<LevelUpdate>,
     level_setting: Option<LevelUpdate>,
@@ -179,6 +294,15 @@ pub struct FlatfieldApp {
     repaint_ctx: egui::Context,
     /// What the error banner's "Try again" button repeats.
     retry: Option<Retry>,
+    countdown_s: f64,
+    current_spot: usize,
+    spots: Vec<Option<SpotMeasurement>>,
+    spot_run: Option<SpotRun>,
+    spot_status: Option<SpotStatus>,
+    /// Each speaker's mean over the measured spots (precomputed for Review).
+    overall: Vec<SpeakerCurve>,
+    /// Review shows this spot, or all spots when `None`.
+    review_spot: Option<usize>,
 }
 
 /// The action an error banner's "Try again" button repeats.
@@ -191,6 +315,9 @@ enum Retry {
 
 impl FlatfieldApp {
     /// Construct the app with an injected audio [`Backend`] (real or fake).
+    /// With real audio, calibration files are remembered in the user's data
+    /// folder; with simulated audio nothing is stored unless
+    /// [`Self::set_cal_store`] says where.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         backend: Arc<dyn Backend>,
@@ -208,14 +335,19 @@ impl FlatfieldApp {
             devices: Vec::new(),
             selected_output: None,
             selected_input: None,
-            output_channel: 0,
             level_dbfs: DEFAULT_LEVEL_DBFS,
             calibration: None,
-            active_measure: None,
-            last_measurement: None,
+            cal_store: if is_fake_audio {
+                None
+            } else {
+                CalStore::default_location()
+            },
+            stored_cals: Vec::new(),
             error_message: None,
             pending_file_pick: None,
-            screen: Screen::Measure,
+            screen: Screen::Scenario,
+            scenario: Scenario::Laptop,
+            scenario_confirmed: false,
             active_level: None,
             level_view: None,
             level_setting: None,
@@ -223,9 +355,27 @@ impl FlatfieldApp {
             pending_devices: None,
             effects_note: None,
             repaint_ctx: cc.egui_ctx.clone(),
+            countdown_s: DEFAULT_COUNTDOWN_S,
+            current_spot: 0,
+            spots: vec![None; LAPTOP_SPOTS.len()],
+            spot_run: None,
+            spot_status: None,
+            overall: Vec::new(),
+            review_spot: None,
         };
         app.refresh_devices();
         app
+    }
+
+    /// Where calibration copies are kept (`None`: nowhere).
+    pub fn set_cal_store(&mut self, store: Option<CalStore>) {
+        self.cal_store = store;
+        self.sync_cal_store();
+    }
+
+    /// Seconds of countdown before each spot's first sound.
+    pub fn set_countdown_s(&mut self, s: f64) {
+        self.countdown_s = s.max(0.0);
     }
 
     /// Force dark or light theme (used by tests/screenshots and manual toggle).
@@ -239,23 +389,36 @@ impl FlatfieldApp {
         self.pending_devices.is_some()
     }
 
-    /// Whether a measurement is currently playing/recording.
+    /// Whether a spot is being measured.
     #[must_use]
     pub fn is_measuring(&self) -> bool {
-        self.active_measure.is_some()
+        self.spot_run.is_some()
     }
 
-    /// Current wizard screen.
+    /// Current screen.
     #[must_use]
     pub fn screen(&self) -> Screen {
         self.screen
     }
 
-    /// Switch screens (ignored while sound is playing).
+    #[must_use]
+    pub fn scenario(&self) -> Scenario {
+        self.scenario
+    }
+
+    /// Switch screens. Ignored while a spot is being measured; stops the
+    /// level test sound if it is playing.
     pub fn set_screen(&mut self, screen: Screen) {
-        if !self.is_playing() {
-            self.screen = screen;
+        if self.is_measuring() || screen == self.screen {
+            return;
         }
+        if self.screen == Screen::Scenario {
+            self.scenario_confirmed = true;
+        }
+        if let Some(active) = &self.active_level {
+            active.stop.stop();
+        }
+        self.screen = screen;
     }
 
     /// Whether the level test sound is playing.
@@ -264,7 +427,7 @@ impl FlatfieldApp {
         self.active_level.is_some()
     }
 
-    /// Whether any sound is playing (measurement or level test).
+    /// Whether any sound is playing or about to (measuring or level test).
     #[must_use]
     pub fn is_playing(&self) -> bool {
         self.is_measuring() || self.is_level_running()
@@ -276,7 +439,7 @@ impl FlatfieldApp {
         self.level_view.as_ref()
     }
 
-    /// The level setting noted when the person pressed Continue (for Verify).
+    /// The level setting noted when the person pressed Next (for Verify).
     #[must_use]
     pub fn level_setting(&self) -> Option<&LevelUpdate> {
         self.level_setting.as_ref()
@@ -288,16 +451,50 @@ impl FlatfieldApp {
         self.level_dbfs
     }
 
-    /// Most recent completed measurement, if any.
-    #[must_use]
-    pub fn last_measurement(&self) -> Option<&CompletedMeasurement> {
-        self.last_measurement.as_ref()
-    }
-
     /// Current plain-language error banner text, if any.
     #[must_use]
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
+    }
+
+    /// The spot shown on the Measure screen (0-based).
+    #[must_use]
+    pub fn current_spot(&self) -> usize {
+        self.current_spot
+    }
+
+    /// Number of spots for the scenario.
+    #[must_use]
+    pub fn spot_count(&self) -> usize {
+        self.spots.len()
+    }
+
+    /// What was measured at spot `i`, if it was.
+    #[must_use]
+    pub fn spot_measurement(&self, i: usize) -> Option<&SpotMeasurement> {
+        self.spots.get(i).and_then(Option::as_ref)
+    }
+
+    /// How many spots are measured.
+    #[must_use]
+    pub fn measured_spots(&self) -> usize {
+        self.spots.iter().flatten().count()
+    }
+
+    /// Live status of the spot being (or last) measured.
+    #[must_use]
+    pub fn spot_status(&self) -> Option<&SpotStatus> {
+        self.spot_status.as_ref()
+    }
+
+    /// The calibration line on the Connect screen, if a calibration is in use.
+    #[must_use]
+    pub fn calibration_line(&self) -> Option<String> {
+        let loaded = self.calibration.as_ref()?;
+        Some(match &loaded.stored {
+            Some(s) => format!("Using calibration for {} #{}", s.model, s.serial),
+            None => format!("Using calibration file {}", loaded.file_name),
+        })
     }
 
     fn show_error(&mut self, msg: String, retry: Option<Retry>) {
@@ -319,7 +516,7 @@ impl FlatfieldApp {
             }
             Retry::Measure => {
                 self.screen = Screen::Measure;
-                self.start_measurement(ctx);
+                self.start_spot(ctx);
             }
         }
     }
@@ -333,6 +530,15 @@ impl FlatfieldApp {
                 || flatfield_audio::device::plain_name(name, None, input),
                 |d| d.plain_name(input),
             )
+    }
+
+    /// The connected measurement mic's model ("UMIK-2"), if one is selected.
+    fn mic_model(&self) -> Option<String> {
+        if !self.selected_input_is_umik() {
+            return None;
+        }
+        let name = self.label_of(self.selected_input.as_deref()?, true);
+        Some(name.trim_end_matches(" measurement microphone").to_string())
     }
 
     /// One line under the device pickers saying why these were chosen and
@@ -422,6 +628,7 @@ impl FlatfieldApp {
                 self.devices = devs;
                 self.effects_note = self.backend.effects_note();
                 self.reconcile_selected_devices();
+                self.sync_cal_store();
             }
             // The sound server is there but its routes can't be checked:
             // nothing is listed or selected, so nothing can be measured.
@@ -451,7 +658,7 @@ impl FlatfieldApp {
             .as_ref()
             .is_some_and(|name| outputs.iter().any(|d| &d.name == name));
         if !keep_out {
-            // The laptop's own speakers are the obvious first choice (M1).
+            // The laptop's own speakers are the obvious first choice.
             self.selected_output = outputs
                 .iter()
                 .find(|d| d.plain_name(false) == "Built-in speakers")
@@ -472,11 +679,6 @@ impl FlatfieldApp {
                 .or_else(|| inputs.iter().find(|d| d.is_default_input))
                 .or_else(|| inputs.first())
                 .map(|d| d.name.clone());
-        }
-
-        let max_ch = self.selected_output_max_channels();
-        if self.output_channel >= max_ch {
-            self.output_channel = 0;
         }
     }
 
@@ -507,6 +709,77 @@ impl FlatfieldApp {
         })
     }
 
+    /// Whether the 90° calibration fits the scenario (mic pointing at the
+    /// ceiling in rooms and cars; at the speaker for laptop and desk).
+    fn wants_ninety_deg(&self) -> bool {
+        matches!(self.scenario, Scenario::HomeTheater | Scenario::Car)
+    }
+
+    /// Keep the store and the loaded calibration in step with the connected
+    /// mic: store a loaded file not stored yet, or load the stored one when
+    /// none (or another model's) is loaded.
+    fn sync_cal_store(&mut self) {
+        let (Some(store), Some(model)) = (self.cal_store.clone(), self.mic_model()) else {
+            self.stored_cals.clear();
+            return;
+        };
+        let loaded_model = self
+            .calibration
+            .as_ref()
+            .and_then(|c| c.stored.as_ref())
+            .map(|s| s.model.clone());
+        match (&mut self.calibration, loaded_model) {
+            (Some(loaded), None) => match store.save(&model, &loaded.file_name, &loaded.cal) {
+                Ok(entry) => loaded.stored = Some(entry),
+                Err(err) => {
+                    self.error_message = Some(format!(
+                        "Couldn't keep a copy of the calibration file ({err}). It is in use \
+                         for now; load it again next time."
+                    ));
+                }
+            },
+            (Some(_), Some(m)) if m == model => {}
+            _ => {
+                if let Some(entry) = store.find(&model).into_iter().next() {
+                    self.use_stored(&entry);
+                }
+            }
+        }
+        self.stored_cals = store.find(&model);
+    }
+
+    /// Load a stored calibration and mark it used.
+    fn use_stored(&mut self, entry: &StoredCal) {
+        let Some(path) = entry.file_for(self.wants_ninety_deg()) else {
+            return;
+        };
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| Calibration::parse_bytes(&b).map_err(|e| e.to_string()))
+        {
+            Ok(cal) => {
+                if let Some(store) = &self.cal_store {
+                    let _ = store.touch(entry);
+                }
+                self.calibration = Some(LoadedCalibration {
+                    file_name: path
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    cal,
+                    stored: Some(entry.clone()),
+                });
+                self.recalibrate_curves();
+            }
+            Err(err) => {
+                self.error_message = Some(format!(
+                    "Couldn't read the stored calibration for {} #{} ({err}). Load the file \
+                     again.",
+                    entry.model, entry.serial
+                ));
+            }
+        }
+    }
+
     /// Load and parse a calibration file from raw bytes (used by drag-drop, picker, and tests).
     pub fn load_cal_bytes(&mut self, file_name: &str, bytes: &[u8]) {
         match Calibration::parse_bytes(bytes) {
@@ -515,11 +788,10 @@ impl FlatfieldApp {
                 self.calibration = Some(LoadedCalibration {
                     file_name: file_name.to_string(),
                     cal,
+                    stored: None,
                 });
-                if let Some(m) = &mut self.last_measurement {
-                    let cal_ref = self.calibration.as_ref().map(|c| &c.cal);
-                    m.curve.apply_calibration(cal_ref);
-                }
+                self.recalibrate_curves();
+                self.sync_cal_store();
             }
             Err(err) => {
                 self.error_message = Some(format!(
@@ -531,18 +803,83 @@ impl FlatfieldApp {
 
     fn clear_calibration(&mut self) {
         self.calibration = None;
-        if let Some(m) = &mut self.last_measurement {
-            m.curve.apply_calibration(None);
+        self.recalibrate_curves();
+    }
+
+    /// Re-apply the calibration to every kept curve and rebuild the overall view.
+    fn recalibrate_curves(&mut self) {
+        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
+        for m in self.spots.iter_mut().flatten() {
+            for c in &mut m.curves {
+                c.curve.apply_calibration(cal.as_ref());
+            }
+        }
+        self.rebuild_overall();
+    }
+
+    fn rebuild_overall(&mut self) {
+        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        let mut labels: Vec<String> = Vec::new();
+        for m in self.spots.iter().flatten() {
+            for c in &m.curves {
+                if !labels.contains(&c.label) {
+                    labels.push(c.label.clone());
+                }
+            }
+        }
+        self.overall = labels
+            .into_iter()
+            .filter_map(|label| {
+                let curves: Vec<_> = self
+                    .spots
+                    .iter()
+                    .flatten()
+                    .flat_map(|m| m.curves.iter().filter(|c| c.label == label))
+                    .map(|c| &c.curve)
+                    .collect();
+                average_curve(&curves, cal).map(|curve| SpeakerCurve { label, curve })
+            })
+            .collect();
+    }
+
+    /// The speakers measured at each spot ("Left", "Right"; one "Speaker"
+    /// on a mono output).
+    fn spot_channels(&self) -> Vec<SpotChannel> {
+        match self.selected_output_max_channels() {
+            1 => vec![SpotChannel {
+                index: 0,
+                label: "Speaker".into(),
+            }],
+            _ => vec![
+                SpotChannel {
+                    index: 0,
+                    label: "Left".into(),
+                },
+                SpotChannel {
+                    index: 1,
+                    label: "Right".into(),
+                },
+            ],
         }
     }
 
-    fn start_measurement(&mut self, ctx: &egui::Context) {
-        if self.active_measure.is_some() {
+    fn spot_labels(&self) -> Vec<String> {
+        let ch = self.spot_channels();
+        let mut l: Vec<String> = ch.iter().map(|c| c.label.clone()).collect();
+        if ch.len() > 1 {
+            l.push(TOGETHER_LABEL.to_string());
+        }
+        l
+    }
+
+    /// Measure the current spot: countdown, each speaker ×3, all together.
+    fn start_spot(&mut self, ctx: &egui::Context) {
+        if self.is_playing() {
             return;
         }
         let Some(output_device) = self.selected_output.clone() else {
             self.show_error(
-                "No speaker output is selected. Pick one on the Devices page.".to_string(),
+                "No speakers are selected. Pick them on the Connect page.".to_string(),
                 None,
             );
             return;
@@ -554,45 +891,121 @@ impl FlatfieldApp {
             );
             return;
         };
-
         self.error_message = None;
         self.retry = None;
         let stop = StopHandle::new();
-        let clamped_level = self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
-        self.level_dbfs = clamped_level;
+        self.level_dbfs = self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
+        let mut base = MeasureRequest::new(output_device, input_device);
+        base.level_dbfs = self.level_dbfs;
+        base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
+        base.preset = SweepPreset::Laptop;
+        base.stop = stop.clone();
+        let mut req = SpotRequest::new(base, self.spot_channels());
+        req.start_delay_s = self.countdown_s;
+        self.spot_status = Some(SpotStatus::new(
+            &self.spot_labels(),
+            req.repeats,
+            self.countdown_s,
+        ));
 
-        let mut req = MeasureRequest::new(output_device, input_device);
-        req.output_channel = self.output_channel;
-        req.ref_channel = self.output_channel;
-        req.level_dbfs = clamped_level;
-        req.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        req.preset = SweepPreset::Laptop;
-        req.stop = stop.clone();
-
-        let cal_snapshot = self.calibration.as_ref().map(|c| c.cal.clone());
+        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
         let outcome = Arc::new(Mutex::new(None));
         let outcome_tx = Arc::clone(&outcome);
         let backend = Arc::clone(&self.backend);
         let ctx_clone = ctx.clone();
-
+        let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let res = measure(&*backend, req).map(|result| {
-                let curve = MeasuredCurve::from_ir(&result.ir, cal_snapshot.as_ref());
-                CompletedMeasurement { result, curve }
-            });
-            if let Ok(mut guard) = outcome_tx.lock() {
-                *guard = Some(res);
+            let res = measure_spot(&*backend, &req, &tx)
+                .map(|r| SpotMeasurement::from_result(&r, cal.as_ref()));
+            if let Ok(mut g) = outcome_tx.lock() {
+                *g = Some(res);
             }
             ctx_clone.request_repaint();
         });
-
-        self.active_measure = Some(ActiveMeasure { stop, outcome });
+        self.spot_run = Some(SpotRun {
+            spot: self.current_spot,
+            stop,
+            events: rx,
+            outcome,
+        });
         ctx.request_repaint();
     }
 
+    fn poll_spot(&mut self, ctx: &egui::Context) {
+        let Some(run) = &self.spot_run else {
+            return;
+        };
+        if let Some(status) = &mut self.spot_status {
+            for e in run.events.try_iter() {
+                status.apply(&e);
+            }
+        }
+        // Stopped during the countdown: nothing is playing, so the spot ends
+        // now even if the worker is still setting up. The worker checks its
+        // stop before each sound and returns; a sweep caught starting at that
+        // instant hears the stop and fades out at once (SPEC §11).
+        let silent_stop = run.stop.is_stopped()
+            && self
+                .spot_status
+                .as_ref()
+                .is_some_and(|s| s.countdown_s.is_some());
+        let finished = if silent_stop {
+            Some(Err(MeasureError::Stopped))
+        } else {
+            run.outcome.lock().ok().and_then(|mut g| g.take())
+        };
+        let Some(res) = finished else {
+            ctx.request_repaint_after(Duration::from_millis(30));
+            return;
+        };
+        let spot = run.spot;
+        self.spot_run = None;
+        match res {
+            Ok(m) => {
+                self.error_message = None;
+                if let Some(s) = &mut self.spot_status {
+                    s.headline = format!("Spot {} measured", spot + 1);
+                    s.targets.clone_from(&m.targets);
+                }
+                self.spots[spot] = Some(m);
+                self.rebuild_overall();
+            }
+            Err(MeasureError::Stopped) => {
+                self.error_message = Some("Measurement stopped.".to_string());
+                if let Some(s) = &mut self.spot_status {
+                    s.headline = "Stopped".to_string();
+                    s.countdown_s = None;
+                }
+            }
+            Err(err) => {
+                let msg = self.plain_error(&err);
+                self.show_error(msg, Some(Retry::Measure));
+                self.spot_status = None;
+            }
+        }
+    }
+
+    /// Show spot `i` on the Measure screen.
+    fn go_spot(&mut self, i: usize) {
+        if self.is_measuring() || i >= self.spots.len() {
+            return;
+        }
+        self.current_spot = i;
+        self.spot_status = None;
+        self.error_message = None;
+    }
+
+    /// The first spot after the current one (wrapping) not measured yet.
+    fn next_unmeasured(&self) -> Option<usize> {
+        let n = self.spots.len();
+        (1..=n)
+            .map(|k| (self.current_spot + k) % n)
+            .find(|&i| self.spots[i].is_none())
+    }
+
     fn trigger_stop(&self) {
-        if let Some(active) = &self.active_measure {
-            active.stop.stop();
+        if let Some(run) = &self.spot_run {
+            run.stop.stop();
         }
         if let Some(active) = &self.active_level {
             active.stop.stop();
@@ -605,7 +1018,7 @@ impl FlatfieldApp {
         }
         let Some(output_device) = self.selected_output.clone() else {
             self.show_error(
-                "No speaker output is selected. Pick one on the Devices page.".to_string(),
+                "No speakers are selected. Pick them on the Connect page.".to_string(),
                 None,
             );
             return;
@@ -625,7 +1038,7 @@ impl FlatfieldApp {
         let mut req = level_request(
             output_device,
             input_device,
-            self.output_channel,
+            0,
             self.calibration.as_ref().map(|c| &c.cal),
         );
         // The noise plays on every channel of the device at the same level
@@ -656,16 +1069,21 @@ impl FlatfieldApp {
         ctx.request_repaint();
     }
 
-    /// Note the current setting and move on to Measure at the same digital level.
+    /// Note the current setting and move on to Measure at the same digital
+    /// level (the noted setting is what Verify returns to).
     fn continue_to_measure(&mut self) {
         if let Some(active) = &mut self.active_level {
             active.continue_after = true;
             active.stop.stop();
-        } else if let Some(view) = self.level_view.clone() {
+            return;
+        }
+        if let Some(view) = self.level_view.clone()
+            && view.assessment.is_some()
+        {
             self.level_dbfs = view.digital_dbfs;
             self.level_setting = Some(view);
-            self.screen = Screen::Measure;
         }
+        self.screen = Screen::Measure;
     }
 
     fn poll_level(&mut self, ctx: &egui::Context) {
@@ -706,31 +1124,7 @@ impl FlatfieldApp {
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_devices();
         self.poll_level(ctx);
-        if let Some(active) = &self.active_measure {
-            let finished = active
-                .outcome
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
-            if let Some(res) = finished {
-                self.active_measure = None;
-                match res {
-                    Ok(completed) => {
-                        self.error_message = None;
-                        self.last_measurement = Some(completed);
-                    }
-                    Err(MeasureError::Stopped) => {
-                        self.error_message = Some("Measurement stopped.".to_string());
-                    }
-                    Err(err) => {
-                        let msg = self.plain_error(&err);
-                        self.show_error(msg, Some(Retry::Measure));
-                    }
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-        }
+        self.poll_spot(ctx);
 
         if let Some(mut fut) = self.pending_file_pick.take() {
             let waker = repaint_waker(ctx);
@@ -787,6 +1181,67 @@ impl FlatfieldApp {
         ctx.request_repaint();
     }
 
+    /// Whether a step is finished (its rail checkmark).
+    fn step_done(&self, s: Screen) -> bool {
+        match s {
+            Screen::Scenario => self.scenario_confirmed,
+            Screen::Connect => {
+                self.selected_output.is_some()
+                    && self.selected_input.is_some()
+                    && (self.calibration.is_some() || !self.selected_input_is_umik())
+                    && self.screen != Screen::Connect
+                    && self.scenario_confirmed
+            }
+            Screen::Level => self.level_setting.is_some(),
+            Screen::Measure => self.spots.iter().all(Option::is_some),
+            Screen::Review => false,
+        }
+    }
+
+    /// The bottom bar's primary button: label, enabled, action.
+    fn primary(&self) -> Option<(String, bool, Action)> {
+        let next = |s: Screen| format!("Next: {}", s.label());
+        match self.screen {
+            Screen::Scenario => Some((next(Screen::Connect), true, Action::Go(Screen::Connect))),
+            Screen::Connect => Some((
+                next(Screen::Level),
+                self.selected_output.is_some() && self.selected_input.is_some(),
+                Action::Go(Screen::Level),
+            )),
+            Screen::Level => Some((next(Screen::Measure), true, Action::LevelNext)),
+            Screen::Measure => {
+                if self.is_measuring() {
+                    return Some(("Measuring…".to_string(), false, Action::MeasureSpot));
+                }
+                if self.spots[self.current_spot].is_none() {
+                    let ok = self.selected_output.is_some() && self.selected_input.is_some();
+                    return Some((
+                        format!("Measure spot {}", self.current_spot + 1),
+                        ok,
+                        Action::MeasureSpot,
+                    ));
+                }
+                Some(match self.next_unmeasured() {
+                    Some(i) => ("Next spot".to_string(), true, Action::GoSpot(i)),
+                    None => (next(Screen::Review), true, Action::Go(Screen::Review)),
+                })
+            }
+            Screen::Review => None,
+        }
+    }
+
+    fn run_action(&mut self, a: Action, ctx: &egui::Context) {
+        match a {
+            Action::Go(s) => self.set_screen(s),
+            Action::LevelNext => self.continue_to_measure(),
+            Action::MeasureSpot => self.start_spot(ctx),
+            Action::GoSpot(i) => self.go_spot(i),
+        }
+        // The bar and rail were drawn before this click: draw the frame again
+        // so everything shows the new state in this same frame.
+        ctx.request_discard("bottom bar action");
+    }
+
     fn draw_rail(&mut self, ui: &mut egui::Ui, tokens: &Tokens, window_width: f32) {
         let collapsed = window_width < RAIL_COLLAPSE_BREAKPOINT;
         let width = if collapsed {
@@ -830,37 +1285,17 @@ impl FlatfieldApp {
                 });
                 ui.add_space(20.0);
 
-                // Wizard steps.
-                let has_devices = self.selected_output.is_some() && self.selected_input.is_some();
-                let has_measurement = self.last_measurement.is_some();
-
-                for step in StepKind::ALL {
-                    let enabled = step.enabled_in_m1();
-                    let target_screen = match step {
-                        StepKind::Devices => Some(Screen::Devices),
-                        StepKind::Level => Some(Screen::Level),
-                        StepKind::Measure => Some(Screen::Measure),
-                        _ => None,
-                    };
-                    let active = target_screen == Some(self.screen);
-                    let completed = match step {
-                        StepKind::Devices => has_devices && has_measurement,
-                        StepKind::Level => self.level_setting.is_some(),
-                        StepKind::Measure => has_measurement && !self.is_measuring(),
-                        _ => false,
-                    };
-
-                    let row_fill = if active {
-                        tokens.accent_tint
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let row_stroke = if active {
-                        Stroke::new(1.0, tokens.accent)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let text_color = if active || enabled {
+                let measured = self.measured_spots();
+                let rows: Vec<(&str, Option<Screen>)> = Screen::ALL
+                    .iter()
+                    .map(|s| (s.label(), Some(*s)))
+                    .chain(NOT_BUILT.iter().map(|l| (*l, None)))
+                    .collect();
+                for (label, target) in rows {
+                    let active = target == Some(self.screen);
+                    let built = target.is_some();
+                    let completed = target.is_some_and(|s| self.step_done(s));
+                    let text_color = if built {
                         tokens.text
                     } else {
                         tokens.text_muted.gamma_multiply(0.6)
@@ -870,7 +1305,7 @@ impl FlatfieldApp {
                     // the very first click lands (no one-frame sense delay).
                     let row_h = 40.0;
                     let row_w = ui.available_width();
-                    let sense = if target_screen.is_some() {
+                    let sense = if built && !self.is_measuring() {
                         egui::Sense::click()
                     } else {
                         egui::Sense::hover()
@@ -878,13 +1313,18 @@ impl FlatfieldApp {
                     let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), sense);
                     if collapsed {
                         // Expanded rows are named by their visible label.
+                        let name = if built {
+                            label.to_string()
+                        } else {
+                            format!("{label} — not built yet")
+                        };
                         resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, enabled, step.label())
+                            egui::WidgetInfo::labeled(egui::Role::Button, built, &name)
                         });
                     }
                     let fill = if active {
-                        row_fill
-                    } else if resp.hovered() && target_screen.is_some() {
+                        tokens.accent_tint
+                    } else if resp.hovered() && built && !self.is_measuring() {
                         tokens.border.gamma_multiply(0.25)
                     } else {
                         Color32::TRANSPARENT
@@ -893,7 +1333,11 @@ impl FlatfieldApp {
                         rect,
                         CornerRadius::same(RADIUS_CARD),
                         fill,
-                        row_stroke,
+                        if active {
+                            Stroke::new(1.0, tokens.accent)
+                        } else {
+                            Stroke::NONE
+                        },
                         egui::StrokeKind::Inside,
                     );
                     let pad_x = if collapsed { 8.0 } else { 12.0 };
@@ -906,20 +1350,35 @@ impl FlatfieldApp {
                             .max_rect(inner)
                             .layout(Layout::left_to_right(Align::Center)),
                         |ui| {
-                            paint_step_indicator(ui, 18.0, active, completed, enabled, tokens);
+                            paint_step_indicator(ui, 18.0, active, completed, built, tokens);
                             if !collapsed {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(step.label()).color(text_color));
+                                ui.label(RichText::new(label).color(text_color));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let note = match target {
+                                        None => "Not built yet".to_string(),
+                                        Some(Screen::Measure) if measured > 0 => {
+                                            format!("{measured} of {}", self.spots.len())
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    if !note.is_empty() {
+                                        ui.label(
+                                            RichText::new(note)
+                                                .text_style(TextStyle::Small)
+                                                .color(tokens.text_muted),
+                                        );
+                                    }
+                                });
                             }
                         },
                     );
 
-                    if let Some(target) = target_screen {
-                        if resp.clicked() {
-                            self.set_screen(target);
-                        }
-                    } else if !enabled {
-                        resp.on_hover_text("Available in a later milestone");
+                    if let Some(t) = target
+                        && resp.clicked()
+                    {
+                        self.set_screen(t);
+                        ui.ctx().request_discard("rail click");
                     }
                     ui.add_space(4.0);
                 }
@@ -1005,9 +1464,13 @@ impl FlatfieldApp {
 
     fn draw_header(&self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let (title, subtitle) = match self.screen {
-            Screen::Devices => (
-                "Choose devices",
-                "Pick the speaker output and the microphone, and load the mic's calibration file."
+            Screen::Scenario => (
+                "What are you tuning?",
+                "Pick the speakers you want to sound right.".to_string(),
+            ),
+            Screen::Connect => (
+                "Connect",
+                "Plug in your measurement mic. Flatfield picks the speakers and mic for you."
                     .to_string(),
             ),
             Screen::Level => (
@@ -1016,12 +1479,16 @@ impl FlatfieldApp {
                     .to_string(),
             ),
             Screen::Measure => (
-                "Measure response",
-                if let Some(rate_info) = self.selected_input_rate_text() {
-                    format!("Nearfield sweep · 50 Hz–20 kHz · {rate_info}")
-                } else {
-                    "Single-channel nearfield sweep · 50 Hz–20 kHz".to_string()
-                },
+                "Measure",
+                format!(
+                    "Flatfield plays a sweep from each speaker at {} spots and listens through \
+                     the mic.",
+                    self.spots.len()
+                ),
+            ),
+            Screen::Review => (
+                "Review",
+                "How your speakers sound at each spot, before any correction.".to_string(),
             ),
         };
         ui.horizontal(|ui| {
@@ -1077,7 +1544,118 @@ impl FlatfieldApp {
         });
     }
 
-    fn draw_devices_card(
+    /// Bottom bar: Back on the left, status in the middle, the one primary
+    /// "Next: …" on the right (plus "Measure this spot again" after a spot).
+    fn draw_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tokens: &Tokens) {
+        let mut action: Option<Action> = None;
+        let status = match self.screen {
+            Screen::Review => "Export and Verify aren't built yet.".to_string(),
+            _ => match (&self.selected_output, &self.selected_input) {
+                (Some(o), Some(i)) => {
+                    let mic = self
+                        .selected_input_rate_text()
+                        .unwrap_or_else(|| self.label_of(i, true));
+                    format!("{} → {mic}", self.label_of(o, false))
+                }
+                _ => String::new(),
+            },
+        };
+        egui::Panel::bottom("bottom_bar")
+            .exact_size(BOTTOM_BAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(tokens.bg)
+                    .inner_margin(Margin::symmetric(24, 14)),
+            )
+            .show(ui, |ui| {
+                let r = ui.max_rect().expand2(vec2(24.0, 14.0));
+                ui.painter().line_segment(
+                    [r.left_top(), r.right_top()],
+                    Stroke::new(1.0, tokens.border),
+                );
+                ui.horizontal_centered(|ui| {
+                    if let Some(prev) = self.screen.prev() {
+                        let back =
+                            egui::Button::new("Back").min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                        if ui.add_enabled(!self.is_measuring(), back).clicked() {
+                            action = Some(Action::Go(prev));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some((label, enabled, a)) = self.primary() {
+                            let btn = egui::Button::new(
+                                RichText::new(label).color(tokens.accent_on).strong(),
+                            )
+                            .fill(tokens.accent)
+                            .corner_radius(CornerRadius::same(RADIUS_CARD))
+                            .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
+                            if ui.add_enabled(enabled, btn).clicked() {
+                                action = Some(a);
+                            }
+                        }
+                        if self.screen == Screen::Measure
+                            && !self.is_measuring()
+                            && self.spots[self.current_spot].is_some()
+                        {
+                            ui.add_space(SPACE_XS);
+                            let again = egui::Button::new("Measure this spot again")
+                                .min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                            if ui.add(again).clicked() {
+                                action = Some(Action::MeasureSpot);
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(SPACE_MD);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(status)
+                                        .text_style(TextStyle::Small)
+                                        .color(tokens.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            });
+        if let Some(a) = action {
+            self.run_action(a, ctx);
+        }
+    }
+
+    fn draw_scenario_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        let gap = if compact { 12.0 } else { CARD_GUTTER };
+        let w = ui.available_width();
+        let card_w = ((w - gap) / 2.0).floor();
+        let card_h = if compact { 112.0 } else { 128.0 };
+        for row in Scenario::ALL.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &sc in row {
+                    if scenario_card(ui, tokens, sc, sc == self.scenario, vec2(card_w, card_h)) {
+                        self.scenario = sc;
+                        self.sync_cal_store();
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+        // Fixed two-line slot: the page never changes height with the choice.
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(w, 44.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_min_size(vec2(w, 44.0));
+            if let Some(note) = self.scenario.not_built() {
+                ui.horizontal(|ui| {
+                    paint_warn_glyph(ui, 16.0, tokens.warn);
+                    ui.add(egui::Label::new(RichText::new(note).color(tokens.text)).wrap());
+                });
+            }
+        });
+    }
+
+    fn draw_connect_screen(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
@@ -1085,7 +1663,6 @@ impl FlatfieldApp {
         compact: bool,
     ) {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
-        let is_measuring = self.is_measuring();
         let outputs: Vec<DeviceInfo> = self
             .devices
             .iter()
@@ -1098,15 +1675,14 @@ impl FlatfieldApp {
             .filter(|d| d.is_input)
             .cloned()
             .collect();
-        let max_channels = self.selected_output_max_channels();
         let input_is_umik = self.selected_input_is_umik();
+        let mut input_changed = false;
 
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Card title row.
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Devices & calibration")
+                    RichText::new("Speakers and microphone")
                         .text_style(heading_style())
                         .color(tokens.text),
                 );
@@ -1117,156 +1693,95 @@ impl FlatfieldApp {
                             .color(tokens.text),
                     )
                     .min_size(vec2(72.0, MIN_HIT_TARGET));
-                    if ui
-                        .add_enabled(!is_measuring && !self.devices_loading(), refresh)
-                        .clicked()
-                    {
+                    if ui.add_enabled(!self.devices_loading(), refresh).clicked() {
                         self.refresh_devices();
                     }
                 });
             });
-
             ui.add_space(if compact { 4.0 } else { SPACE_SM });
 
-            // Output device, output channel, and input device row.
             let avail = ui.available_width();
-            let combo_w = ((avail - 150.0) * 0.45).clamp(160.0, 320.0);
-
+            let combo_w = ((avail - 24.0) * 0.5).clamp(160.0, 360.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    let out_lbl = ui
-                        .allocate_ui_with_layout(
-                            vec2(combo_w, 18.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().interact_size.y = 18.0;
-                                ui.label(
-                                    RichText::new("Output device")
-                                        .text_style(TextStyle::Small)
-                                        .color(tokens.text_muted),
-                                )
-                            },
+                    let out_lbl = small_label_row(ui, combo_w, |ui| {
+                        ui.label(
+                            RichText::new("Speakers")
+                                .text_style(TextStyle::Small)
+                                .color(tokens.text_muted),
                         )
-                        .inner;
+                    });
                     let out_label = self.selected_output.as_deref().map_or_else(
-                        || "No output device".to_string(),
+                        || "No speakers found".to_string(),
                         |n| self.label_of(n, false),
                     );
-                    ui.add_enabled_ui(!is_measuring, |ui| {
-                        ComboBox::from_id_salt("output_device_combo")
-                            .width(combo_w)
-                            .selected_text(out_label)
-                            .show_ui(ui, |ui| {
-                                for dev in &outputs {
-                                    let selected =
-                                        self.selected_output.as_deref() == Some(dev.name.as_str());
-                                    if ui
-                                        .selectable_label(selected, dev.plain_name(false))
-                                        .on_hover_text(format!("Details: {}", dev.name))
-                                        .clicked()
-                                    {
-                                        self.selected_output = Some(dev.name.clone());
-                                        let new_max = dev.max_channels.max(1) as usize;
-                                        if self.output_channel >= new_max {
-                                            self.output_channel = 0;
-                                        }
-                                    }
+                    ComboBox::from_id_salt("output_device_combo")
+                        .width(combo_w)
+                        .selected_text(out_label)
+                        .show_ui(ui, |ui| {
+                            for dev in &outputs {
+                                let selected =
+                                    self.selected_output.as_deref() == Some(dev.name.as_str());
+                                if ui
+                                    .selectable_label(selected, dev.plain_name(false))
+                                    .on_hover_text(format!("Details: {}", dev.name))
+                                    .clicked()
+                                {
+                                    self.selected_output = Some(dev.name.clone());
                                 }
-                            })
-                            .response
-                            .labelled_by(out_lbl.id);
-                    });
+                            }
+                        })
+                        .response
+                        .labelled_by(out_lbl.id);
                 });
-
+                ui.add_space(SPACE_SM);
                 ui.vertical(|ui| {
-                    let ch_lbl = ui
-                        .allocate_ui_with_layout(
-                            vec2(96.0, 18.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().interact_size.y = 18.0;
-                                ui.label(
-                                    RichText::new("Channel")
-                                        .text_style(TextStyle::Small)
-                                        .color(tokens.text_muted),
-                                )
-                            },
-                        )
-                        .inner;
-                    let ch_label = channel_label(self.output_channel);
-                    ui.add_enabled_ui(!is_measuring, |ui| {
-                        ComboBox::from_id_salt("output_channel_combo")
-                            .width(96.0)
-                            .selected_text(ch_label)
-                            .show_ui(ui, |ui| {
-                                for ch in 0..max_channels {
-                                    ui.selectable_value(
-                                        &mut self.output_channel,
-                                        ch,
-                                        channel_label(ch),
-                                    );
-                                }
-                            })
-                            .response
-                            .labelled_by(ch_lbl.id);
+                    let in_lbl = small_label_row(ui, combo_w, |ui| {
+                        let lbl = ui.label(
+                            RichText::new("Microphone")
+                                .text_style(TextStyle::Small)
+                                .color(tokens.text_muted),
+                        );
+                        if input_is_umik {
+                            paint_status_dot(ui, 7.0, tokens.ok);
+                            ui.label(
+                                RichText::new("UMIK detected")
+                                    .text_style(TextStyle::Small)
+                                    .color(tokens.text),
+                            );
+                        } else if inputs.is_empty() {
+                            paint_status_dot(ui, 7.0, tokens.warn);
+                            ui.label(
+                                RichText::new("Not plugged in")
+                                    .text_style(TextStyle::Small)
+                                    .color(tokens.warn),
+                            );
+                        }
+                        lbl
                     });
-                });
-
-                ui.vertical(|ui| {
-                    let in_lbl = ui
-                        .allocate_ui_with_layout(
-                            vec2(combo_w, 18.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().interact_size.y = 18.0;
-                                let lbl = ui.label(
-                                    RichText::new("Input microphone")
-                                        .text_style(TextStyle::Small)
-                                        .color(tokens.text_muted),
-                                );
-                                if input_is_umik {
-                                    paint_status_dot(ui, 7.0, tokens.ok);
-                                    ui.label(
-                                        RichText::new("UMIK detected")
-                                            .text_style(TextStyle::Small)
-                                            .color(tokens.text),
-                                    );
-                                } else if inputs.is_empty() {
-                                    paint_status_dot(ui, 7.0, tokens.warn);
-                                    ui.label(
-                                        RichText::new("Not plugged in")
-                                            .text_style(TextStyle::Small)
-                                            .color(tokens.warn),
-                                    );
-                                }
-                                lbl
-                            },
-                        )
-                        .inner;
                     let in_label = self.selected_input.as_deref().map_or_else(
                         || "No microphone found".to_string(),
                         |n| self.label_of(n, true),
                     );
-                    ui.add_enabled_ui(!is_measuring, |ui| {
-                        ComboBox::from_id_salt("input_device_combo")
-                            .width(combo_w)
-                            .selected_text(in_label)
-                            .show_ui(ui, |ui| {
-                                for dev in &inputs {
-                                    let selected =
-                                        self.selected_input.as_deref() == Some(dev.name.as_str());
-                                    if ui
-                                        .selectable_label(selected, dev.plain_name(true))
-                                        .on_hover_text(format!("Details: {}", dev.name))
-                                        .clicked()
-                                    {
-                                        self.selected_input = Some(dev.name.clone());
-                                    }
+                    ComboBox::from_id_salt("input_device_combo")
+                        .width(combo_w)
+                        .selected_text(in_label)
+                        .show_ui(ui, |ui| {
+                            for dev in &inputs {
+                                let selected =
+                                    self.selected_input.as_deref() == Some(dev.name.as_str());
+                                if ui
+                                    .selectable_label(selected, dev.plain_name(true))
+                                    .on_hover_text(format!("Details: {}", dev.name))
+                                    .clicked()
+                                {
+                                    self.selected_input = Some(dev.name.clone());
+                                    input_changed = true;
                                 }
-                            })
-                            .response
-                            .labelled_by(in_lbl.id);
-                    });
+                            }
+                        })
+                        .response
+                        .labelled_by(in_lbl.id);
                 });
             });
 
@@ -1283,158 +1798,378 @@ impl FlatfieldApp {
                         .color(tokens.text_muted),
                 );
             }
-            ui.add_space(if compact { 4.0 } else { SPACE_SM });
-            ui.painter().line_segment(
-                [
-                    ui.cursor().min,
-                    ui.cursor().min + vec2(ui.available_width(), 0.0),
-                ],
-                Stroke::new(1.0, tokens.border),
+        });
+        if input_changed {
+            self.sync_cal_store();
+        }
+
+        ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
+
+        // Calibration card.
+        let mut pick = false;
+        let mut use_entry: Option<StoredCal> = None;
+        let mut clear = false;
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Mic calibration")
+                    .text_style(heading_style())
+                    .color(tokens.text),
             );
-            ui.add_space(if compact { 4.0 } else { SPACE_SM });
-
-            // Calibration row.
+            ui.add_space(SPACE_XS);
             ui.horizontal(|ui| {
-                let load_btn = egui::Button::new("Load calibration file…")
-                    .min_size(vec2(160.0, MIN_HIT_TARGET));
-                if ui.add_enabled(!is_measuring, load_btn).clicked() {
-                    self.open_cal_picker(ctx);
-                }
-
-                if let Some(loaded) = &self.calibration {
+                ui.set_min_height(MIN_HIT_TARGET);
+                if let Some(line) = self.calibration_line() {
                     paint_status_dot(ui, 7.0, tokens.ok);
-                    let mut parts = vec![loaded.file_name.clone()];
-                    if let Some(serial) = &loaded.cal.serial {
-                        parts.push(format!("S/N {serial}"));
-                    }
-                    if let Some(sens) = loaded.cal.sens_factor_db {
-                        parts.push(format!("Sens {sens:+.2} dB"));
-                    }
-                    ui.label(
-                        RichText::new(parts.join(" · "))
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text),
-                    );
-                    if ui
-                        .add_enabled(
-                            !is_measuring,
-                            egui::Button::new(
-                                RichText::new("Clear")
-                                    .text_style(TextStyle::Small)
-                                    .color(tokens.text_muted),
-                            )
-                            .min_size(vec2(48.0, MIN_HIT_TARGET)),
-                        )
-                        .clicked()
-                    {
-                        self.clear_calibration();
-                    }
+                    ui.label(RichText::new(line).color(tokens.text));
+                    ui.label(RichText::new("·").color(tokens.text_muted));
+                    ui.menu_button("Change", |ui| {
+                        let current = self
+                            .calibration
+                            .as_ref()
+                            .and_then(|c| c.stored.as_ref())
+                            .map(|s| s.serial.clone());
+                        for s in &self.stored_cals {
+                            if Some(&s.serial) != current.as_ref()
+                                && ui.button(format!("{} #{}", s.model, s.serial)).clicked()
+                            {
+                                use_entry = Some(s.clone());
+                                ui.close();
+                            }
+                        }
+                        if ui.button("Load another file…").clicked() {
+                            pick = true;
+                            ui.close();
+                        }
+                        if ui.button("Use no calibration").clicked() {
+                            clear = true;
+                            ui.close();
+                        }
+                    });
                 } else {
+                    let load_btn = egui::Button::new("Load calibration file…")
+                        .min_size(vec2(160.0, MIN_HIT_TARGET));
+                    if ui.add(load_btn).clicked() {
+                        pick = true;
+                    }
                     ui.label(
-                        RichText::new("Optional · drop .txt or .cal file here")
+                        RichText::new("or drop the .txt file from miniDSP here")
                             .text_style(TextStyle::Small)
                             .color(tokens.text_muted),
                     );
                 }
             });
-
-            ui.add_space(if compact { 4.0 } else { SPACE_SM });
-        });
-    }
-
-    fn draw_measure_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        tokens: &Tokens,
-        compact: bool,
-    ) {
-        let pad = if compact { 12 } else { CARD_PADDING as i8 };
-        let is_measuring = self.is_measuring();
-        let summary = format!(
-            "{} → {}",
-            self.selected_output.as_deref().map_or_else(
-                || "no speaker output".to_string(),
-                |n| self.label_of(n, false)
-            ),
-            self.selected_input
-                .as_deref()
-                .map_or_else(|| "no microphone".to_string(), |n| self.label_of(n, true)),
-        );
-        card_frame(tokens, pad).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.add_space(SPACE_XS);
+            let detail = match (&self.calibration, &self.cal_store) {
+                (Some(c), _) if c.stored.is_some() => {
+                    "Flatfield keeps its own copy, so it loads by itself whenever this mic is \
+                     plugged in."
+                }
+                (Some(_), Some(_)) => "Plug in the mic and Flatfield keeps a copy for next time.",
+                (Some(_), None) => "Used for this session.",
+                (None, _) => {
+                    "Each UMIK has its own file from miniDSP, named after the serial number on \
+                     the mic. Load it once; Flatfield remembers it."
+                }
+            };
             ui.label(
-                RichText::new(summary)
+                RichText::new(detail)
                     .text_style(TextStyle::Small)
                     .color(tokens.text_muted),
             );
-            ui.add_space(if compact { 4.0 } else { SPACE_SM });
-            // Level field + Primary Measure CTA row.
+        });
+        if pick {
+            self.open_cal_picker(ctx);
+        }
+        if let Some(e) = use_entry {
+            self.use_stored(&e);
+            if let (Some(store), Some(model)) = (&self.cal_store, self.mic_model()) {
+                self.stored_cals = store.find(&model);
+            }
+        }
+        if clear {
+            self.clear_calibration();
+        }
+    }
+
+    fn draw_measure_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        let pad = if compact { 12 } else { CARD_PADDING as i8 };
+        let gutter = if compact { 8.0 } else { CARD_GUTTER };
+        let n = self.spots.len();
+        let cur = self.current_spot;
+        let spot = LAPTOP_SPOTS[cur.min(LAPTOP_SPOTS.len() - 1)];
+        let mut go: Option<usize> = None;
+
+        // Where the mic goes.
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Level")
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                );
-                let drag = DragValue::new(&mut self.level_dbfs)
-                    .range(MIN_LEVEL_DBFS..=DEFAULT_CEILING_DBFS)
-                    .speed(0.5)
-                    .max_decimals(1)
-                    .suffix(" dBFS");
-                ui.add_enabled(!is_measuring, drag);
-                ui.label(
-                    RichText::new(format!("Ceiling {DEFAULT_CEILING_DBFS:.0} dBFS"))
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                );
-                let set_label = if self.level_setting.is_some() {
-                    "Level set ✓"
+                let size = if compact {
+                    vec2(200.0, 150.0)
                 } else {
-                    "Set level…"
+                    vec2(240.0, 176.0)
                 };
-                let set_btn =
-                    egui::Button::new(RichText::new(set_label).text_style(TextStyle::Small))
-                        .min_size(vec2(88.0, MIN_HIT_TARGET));
-                if ui.add_enabled(!is_measuring, set_btn).clicked() {
-                    self.screen = Screen::Level;
+                if let Some(i) = self.draw_spot_diagram(ui, tokens, size) {
+                    go = Some(i);
                 }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let measure_label = if is_measuring {
-                        "Measuring…"
-                    } else {
-                        "Measure"
-                    };
-                    let btn_fill = if is_measuring {
-                        tokens.accent_tint
-                    } else {
-                        tokens.accent
-                    };
-                    let btn_text = if is_measuring {
-                        tokens.text
-                    } else {
-                        tokens.accent_on
-                    };
-                    let measure_btn =
-                        egui::Button::new(RichText::new(measure_label).color(btn_text).strong())
-                            .fill(btn_fill)
-                            .stroke(if is_measuring {
-                                Stroke::new(1.0, tokens.accent)
-                            } else {
-                                Stroke::NONE
-                            })
-                            .corner_radius(CornerRadius::same(RADIUS_CARD))
-                            .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
-
-                    let can_measure = !is_measuring
-                        && self.selected_output.is_some()
-                        && self.selected_input.is_some();
-                    let resp = ui.add_enabled(can_measure, measure_btn);
-                    if resp.clicked() {
-                        self.start_measurement(ctx);
+                ui.add_space(SPACE_MD);
+                ui.vertical(|ui| {
+                    let mut words = spot.describe();
+                    if let Some(f) = words.get_mut(0..1) {
+                        f.make_ascii_uppercase();
                     }
+                    ui.label(
+                        RichText::new(format!("Spot {} of {n} — {words}", cur + 1))
+                            .text_style(heading_style())
+                            .color(tokens.text),
+                    );
+                    ui.add_space(SPACE_XS);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Hold the mic where that ear would be, pointing at the screen, at \
+                                 ear height. Forward means toward the screen. Keep still and \
+                                 quiet until the spot is done.",
+                            )
+                            .color(tokens.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(SPACE_XS);
+                    let done = if self.spots[cur].is_some() {
+                        "This spot is measured. Press Next spot, or measure it again."
+                    } else {
+                        "Each spot takes about a minute. Click a dot to pick another spot."
+                    };
+                    ui.label(
+                        RichText::new(done)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    );
                 });
             });
+        });
+        if let Some(i) = go {
+            self.go_spot(i);
+        }
+
+        ui.add_space(gutter);
+
+        // Live status: fixed-size slots so nothing moves while it runs.
+        let fallback;
+        let status = match &self.spot_status {
+            Some(s) => s,
+            None => {
+                let mut s = SpotStatus::new(&self.spot_labels(), 3, self.countdown_s);
+                match &self.spots[cur] {
+                    Some(m) => {
+                        s.headline = format!("Spot {} measured", cur + 1);
+                        s.targets.clone_from(&m.targets);
+                        s.overall = 1.0;
+                    }
+                    None => s.headline = format!("Ready to measure spot {}", cur + 1),
+                }
+                s.countdown_s = None;
+                fallback = s;
+                &fallback
+            }
+        };
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_spot_status(ui, tokens, status, self.is_measuring());
+        });
+    }
+
+    /// Top-down drawing: the laptop, a head, and the numbered spots around
+    /// each ear (current one ringed in amber, measured ones checked). Returns
+    /// a clicked spot.
+    fn draw_spot_diagram(&self, ui: &mut egui::Ui, tokens: &Tokens, size: Vec2) -> Option<usize> {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let p = ui.painter_at(rect);
+        let c = rect.center();
+        // Around the head to scale; the laptop is drawn closer than it is.
+        let scale = size.y / 44.0; // px per cm
+        // Laptop: base at the bottom, screen line above it.
+        let lap =
+            egui::Rect::from_center_size(pos2(c.x, rect.bottom() - 8.0), vec2(36.0 * scale, 12.0));
+        p.rect_stroke(
+            lap,
+            CornerRadius::same(3),
+            Stroke::new(1.0, tokens.text_muted),
+            egui::StrokeKind::Inside,
+        );
+        p.line_segment(
+            [lap.left_top(), lap.right_top()],
+            Stroke::new(2.0, tokens.text_muted),
+        );
+        // Head, with room for the spot 10 cm behind it.
+        let head_c = pos2(c.x, rect.top() + 14.0 + 10.0 * scale);
+        let head_r = 8.0 * scale;
+        p.circle_stroke(head_c, head_r, Stroke::new(1.0, tokens.text_muted));
+        // Nose toward the screen.
+        p.line_segment(
+            [
+                pos2(head_c.x - 1.5 * scale, head_c.y + head_r),
+                pos2(head_c.x, head_c.y + head_r + 2.0 * scale),
+            ],
+            Stroke::new(1.0, tokens.text_muted),
+        );
+        p.line_segment(
+            [
+                pos2(head_c.x + 1.5 * scale, head_c.y + head_r),
+                pos2(head_c.x, head_c.y + head_r + 2.0 * scale),
+            ],
+            Stroke::new(1.0, tokens.text_muted),
+        );
+        let mut clicked = None;
+        for (i, s) in LAPTOP_SPOTS.iter().enumerate().take(self.spots.len()) {
+            let side = match s.ear {
+                Ear::Left => -1.0,
+                Ear::Right => 1.0,
+            };
+            let at = pos2(
+                head_c.x + side * (head_r + s.out_cm * scale),
+                head_c.y + s.forward_cm * scale,
+            );
+            let r = 9.0;
+            let id = ui.scope_id().with(("spot_dot", i));
+            let resp = ui.interact(
+                egui::Rect::from_center_size(at, Vec2::splat(2.0 * r + 4.0)),
+                id,
+                if self.is_measuring() {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                },
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Spot {}", i + 1))
+            });
+            let current = i == self.current_spot;
+            let done = self.spots[i].is_some();
+            let (fill, text) = if current {
+                (tokens.accent, tokens.accent_on)
+            } else if done {
+                (tokens.surface_input, tokens.ok)
+            } else {
+                (tokens.surface_card, tokens.text_muted)
+            };
+            p.circle(
+                at,
+                r,
+                fill,
+                Stroke::new(
+                    1.0,
+                    if current {
+                        tokens.accent
+                    } else {
+                        tokens.border
+                    },
+                ),
+            );
+            p.text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                egui::FontId::proportional(11.0),
+                text,
+            );
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+        }
+        clicked
+    }
+
+    fn draw_review_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        let pad = if compact { 12 } else { CARD_PADDING as i8 };
+        if self.measured_spots() == 0 {
+            card_frame(tokens, pad).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(160.0);
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Nothing measured yet. Measure a spot first.")
+                            .color(tokens.text_muted),
+                    );
+                });
+            });
+            return;
+        }
+        // Which view: all spots, or one.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.review_spot.is_none(), "All spots")
+                .clicked()
+            {
+                self.review_spot = None;
+            }
+            for i in 0..self.spots.len() {
+                if self.spots[i].is_some()
+                    && ui
+                        .selectable_label(self.review_spot == Some(i), format!("Spot {}", i + 1))
+                        .clicked()
+                {
+                    self.review_spot = Some(i);
+                }
+            }
+        });
+        ui.add_space(SPACE_SM);
+        let curves: &[SpeakerCurve] = match self.review_spot.and_then(|i| self.spots[i].as_ref()) {
+            Some(m) => &m.curves,
+            None => &self.overall,
+        };
+        let verdict = review_verdict(
+            curves,
+            self.review_spot,
+            self.measured_spots(),
+            self.spots.len(),
+        );
+        let series: Vec<Series<'_>> = curves
+            .iter()
+            .map(|c| Series {
+                name: speaker_label_short(&c.label),
+                curve: &c.curve,
+                color: speaker_color(tokens, &c.label),
+            })
+            .collect();
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(verdict)
+                    .text_style(heading_style())
+                    .color(tokens.text),
+            );
+            ui.add_space(SPACE_XS);
+            ui.horizontal(|ui| {
+                for s in &series {
+                    let (sw, _) = ui.allocate_exact_size(vec2(18.0, 10.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [sw.left_center(), sw.right_center()],
+                        Stroke::new(2.0, s.color),
+                    );
+                    ui.label(
+                        RichText::new(s.name)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text),
+                    );
+                    ui.add_space(SPACE_SM);
+                }
+                let calibrated = curves.first().is_some_and(|c| c.curve.calibrated);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if calibrated {
+                            "Mic calibration applied"
+                        } else {
+                            "No mic calibration"
+                        })
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                    );
+                });
+            });
+            ui.add_space(SPACE_XS);
+            draw_response_plot_multi(ui, tokens, &series, if compact { 220.0 } else { 300.0 });
         });
     }
 
@@ -1472,93 +2207,6 @@ impl FlatfieldApp {
             .inner
     }
 
-    fn draw_results_area(&self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        let pad = if compact { 10 } else { CARD_PADDING as i8 };
-        let gutter = if compact { 8.0 } else { CARD_GUTTER };
-        let Some(m) = &self.last_measurement else {
-            card_frame(tokens, pad).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(if compact { 140.0 } else { 240.0 });
-                ui.centered_and_justified(|ui| {
-                    let msg = if self.is_measuring() {
-                        "Playing sweep and analysing impulse response…"
-                    } else {
-                        "Click Measure to capture a sweep and plot the frequency response."
-                    };
-                    ui.label(RichText::new(msg).color(tokens.text_muted));
-                });
-            });
-            return;
-        };
-
-        // Plot card. Fixed height per layout so content height never depends
-        // on the window's height; the content area scrolls instead.
-        let plot_height = if compact { 200.0 } else { 260.0 };
-
-        card_frame(tokens, pad).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Frequency response")
-                        .text_style(heading_style())
-                        .color(tokens.text),
-                );
-                let mut meta = "FDW nearfield (6 cycles) · variable smoothing".to_string();
-                if m.curve.calibrated {
-                    meta.push_str(" · cal applied");
-                }
-                ui.label(
-                    RichText::new(meta)
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Measured")
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text),
-                    );
-                    let (swatch, _) =
-                        ui.allocate_exact_size(vec2(18.0, 10.0), egui::Sense::hover());
-                    ui.painter().line_segment(
-                        [swatch.left_center(), swatch.right_center()],
-                        Stroke::new(2.0, tokens.data_measured),
-                    );
-                });
-            });
-            ui.add_space(if compact { 4.0 } else { SPACE_XS });
-            draw_response_plot(ui, tokens, &m.curve, plot_height);
-        });
-
-        ui.add_space(gutter);
-
-        // Summary strip (monospace `readout` 18 px).
-        card_frame(tokens, if compact { 10 } else { 16 }).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let mut tiles: Vec<(&str, String, Option<&str>, bool)> = Vec::new();
-            if let Some(delay) = arrival_text(m.result.arrival_s) {
-                tiles.push(("Delay vs reference", delay, None, false));
-            }
-            tiles.push((
-                "Clock drift",
-                format!("{:+.1} ppm", m.result.drift_ppm),
-                m.result.drift_corrected.then_some("corrected"),
-                false,
-            ));
-            tiles.push(("SNR", format!("{:.1} dB", m.result.snr_db), None, false));
-            tiles.push((
-                "Peak",
-                format!("{:.1} dBFS", m.result.peak_dbfs),
-                m.result.clipping.then_some("clipping"),
-                m.result.clipping,
-            ));
-            ui.columns(tiles.len(), |cols| {
-                for (col, (label, value, note, warn)) in cols.iter_mut().zip(&tiles) {
-                    draw_readout_tile(col, tokens, label, value, *note, *warn);
-                }
-            });
-        });
-    }
     /// The plain instruction line for the Level screen.
     fn level_instruction_text(&self) -> String {
         let running = self.is_level_running();
@@ -1673,7 +2321,8 @@ impl FlatfieldApp {
 
         ui.add_space(gutter);
 
-        // Action row.
+        // Action row: start or restart the test sound. Moving on is the
+        // bottom bar's "Next: Measure", which notes the setting.
         ui.horizontal(|ui| {
             let info = match &self.level_view {
                 Some(v) => format!(
@@ -1688,33 +2337,14 @@ impl FlatfieldApp {
                     .color(tokens.text_muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_continue = assessment
-                    .as_ref()
-                    .is_some_and(|a| a.instruction.is_settled() || a.usable);
-                let (label, enabled) = if running || can_continue {
-                    ("Continue to Measure", can_continue)
-                } else if self.level_view.is_some() {
-                    ("Start again", true)
+                let label = if self.level_view.is_some() {
+                    "Start again"
                 } else {
-                    ("Start test sound", true)
+                    "Start test sound"
                 };
-                let btn = egui::Button::new(RichText::new(label).color(tokens.accent_on).strong())
-                    .fill(tokens.accent)
-                    .corner_radius(CornerRadius::same(RADIUS_CARD))
-                    .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
-                if ui.add_enabled(enabled, btn).clicked() {
-                    if label == "Continue to Measure" {
-                        self.continue_to_measure();
-                    } else {
-                        self.start_level(ctx);
-                    }
-                }
-                if !running && can_continue {
-                    let again =
-                        egui::Button::new("Start again").min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
-                    if ui.add(again).clicked() {
-                        self.start_level(ctx);
-                    }
+                let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
+                if ui.add_enabled(!running, btn).clicked() {
+                    self.start_level(ctx);
                 }
             });
         });
@@ -1815,7 +2445,10 @@ impl eframe::App for FlatfieldApp {
         let window_size = ctx.input(|i| i.viewport_rect().size());
         let compact = window_size.y < 680.0 || window_size.x < 1040.0;
 
+        // Rail and bottom bar first, so a click there shows the new screen
+        // in this same frame.
         self.draw_rail(ui, &tokens, window_size.x);
+        self.draw_bottom_bar(ui, &ctx, &tokens);
 
         // Content: 24 px margins on every side. The scroll area runs to the
         // window's right and bottom edges (scrollbar at the edge) and carries
@@ -1855,21 +2488,420 @@ impl eframe::App for FlatfieldApp {
                                     ui.add_space(SPACE_SM);
                                 }
                                 match self.screen {
-                                    Screen::Level => {
-                                        self.draw_level_screen(ui, &ctx, &tokens, compact)
+                                    Screen::Scenario => {
+                                        self.draw_scenario_screen(ui, &tokens, compact);
                                     }
-                                    Screen::Devices => {
-                                        self.draw_devices_card(ui, &ctx, &tokens, compact);
+                                    Screen::Connect => {
+                                        self.draw_connect_screen(ui, &ctx, &tokens, compact);
+                                    }
+                                    Screen::Level => {
+                                        self.draw_level_screen(ui, &ctx, &tokens, compact);
                                     }
                                     Screen::Measure => {
-                                        self.draw_measure_card(ui, &ctx, &tokens, compact);
-                                        ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
-                                        self.draw_results_area(ui, &tokens, compact);
+                                        self.draw_measure_screen(ui, &tokens, compact);
+                                    }
+                                    Screen::Review => {
+                                        self.draw_review_screen(ui, &tokens, compact);
                                     }
                                 }
                             });
                     });
             });
+    }
+}
+
+/// A row of small label widgets in a fixed-height slot above a picker.
+fn small_label_row(
+    ui: &mut egui::Ui,
+    w: f32,
+    add: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    ui.allocate_ui_with_layout(vec2(w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().interact_size.y = 18.0;
+        add(ui)
+    })
+    .inner
+}
+
+/// One scenario card: line icon, title, one-line description; selected =
+/// amber border, amber tint and a check badge. Returns true when clicked.
+fn scenario_card(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    sc: Scenario,
+    selected: bool,
+    size: Vec2,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, sc.title())
+    });
+    let p = ui.painter_at(rect.expand(1.0));
+    let (fill, stroke) = if selected {
+        (tokens.accent_tint, Stroke::new(2.0, tokens.accent))
+    } else if resp.hovered() {
+        (tokens.surface_card, Stroke::new(1.0, tokens.text_muted))
+    } else {
+        (tokens.surface_card, Stroke::new(1.0, tokens.border))
+    };
+    p.rect(
+        rect,
+        CornerRadius::same(RADIUS_CARD),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon = egui::Rect::from_min_size(rect.min + vec2(20.0, 20.0), vec2(36.0, 28.0));
+    paint_scenario_icon(
+        &p,
+        icon,
+        sc,
+        if selected {
+            tokens.accent_text
+        } else {
+            tokens.text_muted
+        },
+    );
+    let x = icon.right() + 16.0;
+    p.text(
+        pos2(x, rect.top() + 22.0),
+        egui::Align2::LEFT_TOP,
+        sc.title(),
+        egui::FontId::new(18.0, egui::FontFamily::Name("semibold".into())),
+        tokens.text,
+    );
+    let desc_w = rect.right() - x - 20.0;
+    let galley = p.layout(
+        sc.description().to_string(),
+        egui::FontId::proportional(14.0),
+        tokens.text_muted,
+        desc_w,
+    );
+    p.galley(pos2(x, rect.top() + 50.0), galley, tokens.text_muted);
+    if sc.not_built().is_some() {
+        p.text(
+            pos2(x, rect.bottom() - 18.0),
+            egui::Align2::LEFT_CENTER,
+            "Not built yet — uses the laptop steps",
+            egui::FontId::proportional(12.0),
+            tokens.text_muted,
+        );
+    }
+    if selected {
+        let c = pos2(rect.right() - 22.0, rect.top() + 22.0);
+        p.circle_filled(c, 10.0, tokens.accent);
+        p.line(
+            vec![
+                pos2(c.x - 4.5, c.y + 0.5),
+                pos2(c.x - 1.0, c.y + 4.0),
+                pos2(c.x + 5.0, c.y - 3.5),
+            ],
+            Stroke::new(1.8, tokens.accent_on),
+        );
+    }
+    resp.clicked()
+}
+
+/// Simple line icons for the scenario cards.
+fn paint_scenario_icon(p: &egui::Painter, r: egui::Rect, sc: Scenario, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    match sc {
+        Scenario::Laptop => {
+            let screen = egui::Rect::from_min_max(
+                r.min + vec2(5.0, 0.0),
+                pos2(r.right() - 5.0, r.bottom() - 6.0),
+            );
+            p.rect_stroke(screen, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            p.line_segment(
+                [
+                    pos2(r.left(), r.bottom() - 2.0),
+                    pos2(r.right(), r.bottom() - 2.0),
+                ],
+                s,
+            );
+        }
+        Scenario::Desktop => {
+            for x in [r.left(), r.right() - 11.0] {
+                let b = egui::Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(11.0, 22.0));
+                p.rect_stroke(b, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+                p.circle_stroke(pos2(b.center().x, b.bottom() - 7.0), 3.0, s);
+            }
+        }
+        Scenario::HomeTheater => {
+            let tv = egui::Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 7.0));
+            p.rect_stroke(tv, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            p.line_segment(
+                [
+                    pos2(r.center().x - 8.0, r.bottom() - 1.0),
+                    pos2(r.center().x + 8.0, r.bottom() - 1.0),
+                ],
+                s,
+            );
+        }
+        Scenario::Car => {
+            let body = egui::Rect::from_min_max(
+                pos2(r.left(), r.top() + 11.0),
+                pos2(r.right(), r.bottom() - 6.0),
+            );
+            p.rect_stroke(body, CornerRadius::same(4), s, egui::StrokeKind::Inside);
+            p.line(
+                vec![
+                    pos2(r.left() + 7.0, body.top()),
+                    pos2(r.left() + 12.0, r.top() + 3.0),
+                    pos2(r.right() - 12.0, r.top() + 3.0),
+                    pos2(r.right() - 7.0, body.top()),
+                ],
+                s,
+            );
+            p.circle_stroke(pos2(r.left() + 9.0, r.bottom() - 5.0), 4.0, s);
+            p.circle_stroke(pos2(r.right() - 9.0, r.bottom() - 5.0), 4.0, s);
+        }
+    }
+}
+
+/// "45 s", "1 min 05 s".
+fn format_secs(s: f64) -> String {
+    let s = s.max(0.0).ceil() as u64;
+    if s >= 60 {
+        format!("{} min {:02} s", s / 60, s % 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+fn format_freq(f: f64) -> String {
+    if f >= 1_000.0 {
+        format!("{:.1} kHz", f / 1_000.0)
+    } else {
+        format!("{f:.0} Hz")
+    }
+}
+
+/// Live spot status: headline and time left, sweep progress with the
+/// frequency playing, a mic meter, one dot per sweep and a plain note. Every
+/// slot has a fixed size, so the card never changes height.
+fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running: bool) {
+    let w = ui.available_width();
+    let mono = egui::FontId::new(14.0, egui::FontFamily::Monospace);
+    let small = egui::FontId::proportional(12.0);
+
+    // Headline + spot time left.
+    ui.allocate_ui_with_layout(vec2(w, 28.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(w, 28.0));
+        ui.label(
+            RichText::new(&s.headline)
+                .text_style(heading_style())
+                .color(tokens.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let t = if running && s.events > 0 {
+                format!("{} left for this spot", format_secs(s.spot_left_s))
+            } else {
+                String::new()
+            };
+            ui.label(RichText::new(t).font(mono.clone()).color(tokens.text_muted));
+        });
+    });
+    ui.add_space(SPACE_XS);
+
+    // Sweep progress bar.
+    let (bar, _) = ui.allocate_exact_size(vec2(w, 10.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(bar, CornerRadius::same(RADIUS_CHIP), tokens.surface_input);
+    let frac = s.sweep_progress.clamp(0.0, 1.0) as f32;
+    if frac > 0.0 {
+        let filled = egui::Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
+        p.rect_filled(filled, CornerRadius::same(RADIUS_CHIP), tokens.accent);
+    }
+    let progress_text = format!("Sweep {:.0}% done", s.sweep_progress * 100.0);
+    ui.allocate_ui_with_layout(vec2(w, 20.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(w, 20.0));
+        let left = match (s.countdown_s, s.freq_hz) {
+            (Some(c), _) if running => format!("Sound starts in {}", format_secs(c)),
+            (_, Some(f)) => format!("Now playing {}", format_freq(f)),
+            _ => String::new(),
+        };
+        ui.label(
+            RichText::new(left)
+                .font(small.clone())
+                .color(tokens.text_muted),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let right = match s.sweep_left_s {
+                Some(t) if running && s.freq_hz.is_some() => {
+                    format!("{} left in this sweep", format_secs(t))
+                }
+                _ => String::new(),
+            };
+            ui.label(
+                RichText::new(right)
+                    .font(mono.clone())
+                    .color(tokens.text_muted),
+            );
+        });
+    })
+    .response
+    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &progress_text));
+    ui.add_space(SPACE_XS);
+
+    // Mic meter: -60..0 dBFS, no number on the main path.
+    ui.allocate_ui_with_layout(vec2(w, 20.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(w, 20.0));
+        ui.label(
+            RichText::new("Mic")
+                .font(small.clone())
+                .color(tokens.text_muted),
+        );
+        let (m, resp) = ui.allocate_exact_size(vec2(220.0, 8.0), egui::Sense::hover());
+        let level = s
+            .mic_peak_dbfs
+            .filter(|_| running)
+            .map_or(0.0, |db| ((db + 60.0) / 60.0).clamp(0.0, 1.0)) as f32;
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Meter,
+                true,
+                format!("Mic level {:.0}%", level * 100.0),
+            )
+        });
+        let p = ui.painter();
+        p.rect_filled(m, CornerRadius::same(4), tokens.surface_input);
+        if level > 0.0 {
+            p.rect_filled(
+                egui::Rect::from_min_size(m.min, vec2(m.width() * level, m.height())),
+                CornerRadius::same(4),
+                tokens.data_measured,
+            );
+        }
+        let loud = running && s.mic_peak_dbfs.is_some_and(|d| d > -1.0);
+        if loud {
+            paint_status_dot(ui, 7.0, tokens.warn);
+            ui.label(
+                RichText::new("Too loud for the mic — turn the volume down")
+                    .font(small.clone())
+                    .color(tokens.warn),
+            );
+        }
+    });
+    ui.add_space(SPACE_XS);
+
+    // One row of dots per speaker.
+    for t in &s.targets {
+        draw_dot_row(ui, tokens, t);
+    }
+    // Note slot (fixed height).
+    ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(w, 22.0));
+        if let Some(n) = &s.note {
+            paint_warn_glyph(ui, 14.0, tokens.warn);
+            ui.label(RichText::new(n).color(tokens.text));
+        }
+    });
+}
+
+fn draw_dot_row(ui: &mut egui::Ui, tokens: &Tokens, t: &TargetDots) {
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(w, 22.0));
+        let (name_rect, _) = ui.allocate_exact_size(vec2(180.0, 18.0), egui::Sense::hover());
+        ui.painter().text(
+            name_rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            speaker_name(&t.label),
+            egui::FontId::proportional(13.0),
+            tokens.text,
+        );
+        for (i, d) in t.dots.iter().enumerate() {
+            let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+            let word = match d {
+                Dot::Waiting => "waiting",
+                Dot::Playing => "playing",
+                Dot::Recorded => "recorded, checked when this speaker is done",
+                Dot::Kept => "kept",
+                Dot::Retaken => "spoiled, measured again",
+            };
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Image,
+                    true,
+                    format!("{} sweep {}: {word}", speaker_name(&t.label), i + 1),
+                )
+            });
+            let c = r.center();
+            let p = ui.painter();
+            match d {
+                Dot::Waiting => {
+                    p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.text_muted));
+                }
+                Dot::Playing => {
+                    p.circle_stroke(c, 5.0, Stroke::new(1.5, tokens.accent));
+                    p.circle_filled(c, 2.5, tokens.accent);
+                }
+                Dot::Recorded => {
+                    p.circle_filled(c, 5.0, tokens.text_muted);
+                }
+                Dot::Kept => {
+                    p.circle_filled(c, 5.0, tokens.text);
+                }
+                Dot::Retaken => {
+                    p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.warn));
+                    let k = 3.0;
+                    p.line_segment(
+                        [pos2(c.x - k, c.y - k), pos2(c.x + k, c.y + k)],
+                        Stroke::new(1.5, tokens.warn),
+                    );
+                    p.line_segment(
+                        [pos2(c.x - k, c.y + k), pos2(c.x + k, c.y - k)],
+                        Stroke::new(1.5, tokens.warn),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Legend name of a speaker curve.
+fn speaker_label_short(label: &str) -> &'static str {
+    match label {
+        "Left" => "Left speaker",
+        "Right" => "Right speaker",
+        TOGETHER_LABEL => "Both together",
+        _ => "Speaker",
+    }
+}
+
+fn speaker_color(tokens: &Tokens, label: &str) -> Color32 {
+    match label {
+        "Right" => tokens.data_channels[1],
+        TOGETHER_LABEL => tokens.data_channels[2],
+        _ => tokens.data_channels[0],
+    }
+}
+
+/// One plain line about what Review shows.
+fn review_verdict(
+    curves: &[SpeakerCurve],
+    spot: Option<usize>,
+    measured: usize,
+    of: usize,
+) -> String {
+    let what = match spot {
+        Some(i) => format!("Spot {}", i + 1),
+        None if measured == of => format!("All {of} spots"),
+        None => format!("{measured} of {of} spots measured"),
+    };
+    let l = curves.iter().find(|c| c.label == "Left");
+    let r = curves.iter().find(|c| c.label == "Right");
+    match (l, r) {
+        (Some(l), Some(r)) => {
+            let d = max_difference_db(&l.curve, &r.curve);
+            if d <= 3.0 {
+                format!("{what}: left and right match within {d:.1} dB from 300 Hz to 10 kHz.")
+            } else {
+                format!("{what}: left and right differ by up to {d:.1} dB from 300 Hz to 10 kHz.")
+            }
+        }
+        _ => format!("{what}: measured."),
     }
 }
 
@@ -1919,52 +2951,6 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
 #[must_use]
 pub fn arrival_text(arrival_s: f64) -> Option<String> {
     (arrival_s.abs() >= 1e-3).then(|| format!("{:+.1} ms", arrival_s * 1e3))
-}
-
-fn channel_label(ch: usize) -> String {
-    match ch {
-        0 => "Ch 1 (L)".to_string(),
-        1 => "Ch 2 (R)".to_string(),
-        n => format!("Ch {}", n + 1),
-    }
-}
-
-fn draw_readout_tile(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    label: &str,
-    value: &str,
-    badge: Option<&str>,
-    warn: bool,
-) {
-    ui.vertical(|ui| {
-        ui.label(
-            RichText::new(label)
-                .text_style(TextStyle::Small)
-                .color(tokens.text_muted),
-        );
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(value)
-                    .text_style(readout_style())
-                    .color(if warn { tokens.warn } else { tokens.text }),
-            );
-            if let Some(b) = badge {
-                Frame::new()
-                    .fill(tokens.accent_tint)
-                    .corner_radius(CornerRadius::same(RADIUS_CHIP))
-                    .inner_margin(Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(b)
-                                .text_style(TextStyle::Small)
-                                .color(tokens.accent_text),
-                        );
-                    });
-            }
-        });
-    });
 }
 
 /// Segmented level meter: one segment per dB from `METER_MIN` to `METER_MAX`,

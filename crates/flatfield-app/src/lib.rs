@@ -3,9 +3,12 @@
 pub mod app;
 pub mod icons;
 pub mod plot;
+pub mod spots;
 pub mod theme;
 
-pub use app::{CompletedMeasurement, FlatfieldApp, Screen, level_request};
+pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, NOT_BUILT, Scenario, Screen, level_request};
+pub use flatfield_cal::CalStore;
+pub use spots::{Dot, SpotMeasurement, SpotStatus};
 pub use theme::ThemeMode;
 
 use flatfield_audio::{Backend, FakeBackend};

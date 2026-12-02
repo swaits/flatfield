@@ -202,8 +202,48 @@ fn db_y_spacer(input: GridInput) -> Vec<GridMark> {
     marks
 }
 
+/// One labelled line on a response plot.
+pub struct Series<'a> {
+    pub name: &'a str,
+    pub curve: &'a MeasuredCurve,
+    pub color: Color32,
+}
+
 /// Render the frequency-response `egui_plot` card content.
 pub fn draw_response_plot(ui: &mut egui::Ui, tokens: &Tokens, curve: &MeasuredCurve, height: f32) {
+    draw_response_plot_multi(
+        ui,
+        tokens,
+        &[Series {
+            name: "Measured",
+            curve,
+            color: tokens.data_measured,
+        }],
+        height,
+    );
+}
+
+/// Render several curves on one log-frequency plot; the y range covers all.
+pub fn draw_response_plot_multi(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    series: &[Series<'_>],
+    height: f32,
+) {
+    let y_min = series
+        .iter()
+        .map(|s| s.curve.y_min)
+        .fold(f64::INFINITY, f64::min);
+    let y_max = series
+        .iter()
+        .map(|s| s.curve.y_max)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (y_min, y_max) = if y_min.is_finite() && y_max.is_finite() {
+        (y_min, y_max)
+    } else {
+        (-30.0, 10.0)
+    };
+    let f_lo = series.first().map_or(20.0, |s| s.curve.f_lo);
     let x_lo = 20.0_f64.log10();
     let x_hi = 20_000.0_f64.log10();
 
@@ -265,19 +305,21 @@ pub fn draw_response_plot(ui: &mut egui::Ui, tokens: &Tokens, curve: &MeasuredCu
             })
             .show(ui, |plot_ui| {
                 plot_ui.set_plot_bounds_x(x_lo..=x_hi);
-                plot_ui.set_plot_bounds_y(curve.y_min..=curve.y_max);
-                if curve.f_lo > 20.0 {
+                plot_ui.set_plot_bounds_y(y_min..=y_max);
+                if f_lo > 20.0 {
                     plot_ui.span(
-                        Span::new("", x_lo..=curve.f_lo.log10())
+                        Span::new("", x_lo..=f_lo.log10())
                             .fill(tokens.data_excluded)
                             .border_width(0.0),
                     );
                 }
-                plot_ui.line(
-                    Line::new("Measured", PlotPoints::Borrowed(&curve.points))
-                        .color(tokens.data_measured)
-                        .width(2.0),
-                );
+                for s in series {
+                    plot_ui.line(
+                        Line::new(s.name, PlotPoints::Borrowed(&s.curve.points))
+                            .color(s.color)
+                            .width(2.0),
+                    );
+                }
             });
     });
 }

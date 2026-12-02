@@ -211,7 +211,7 @@ pub fn measure_spot(
         send("", 0, 0, Phase::Plan { sweeps, total_s }, None);
     }
 
-    // Start delay: a visible countdown, Stop checked every 100 ms.
+    // Start delay: a visible countdown, Stop checked every 20 ms.
     let first = req.channels.first().map_or("", |c| c.label.as_str());
     let delay_end = Instant::now() + Duration::from_secs_f64(req.start_delay_s.max(0.0));
     loop {
@@ -235,7 +235,8 @@ pub fn measure_spot(
             Phase::StartDelay { remaining_s: left },
             None,
         );
-        std::thread::sleep(Duration::from_secs_f64(left.min(0.1)));
+        // 20 ms steps: Stop ends the countdown well within 100 ms.
+        std::thread::sleep(Duration::from_secs_f64(left.min(0.02)));
     }
 
     let run_target =

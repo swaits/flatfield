@@ -1,14 +1,16 @@
-//! Steady-state frame cost per page. The frame includes UI, layout and
-//! tessellation plus kittest's accesskit overhead, so it is an upper bound
-//! on `update()`. Run in release:
+//! Steady-state frame cost per page, and per-action latency: a rail click or
+//! Next/Back shows the new screen on the very next frame. The frame includes
+//! UI, layout and tessellation plus kittest's accesskit overhead, so it is an
+//! upper bound on `update()`. Run in release:
 //! `cargo test --release -p flatfield-app --test frame_cost -- --nocapture`.
 
 use egui::Vec2;
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::{FlatfieldApp, Screen};
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, PlayRecordRequest, RecordRequest, Result,
 };
+use flatfield_dsp::sim::SimSystem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -32,24 +34,55 @@ impl Backend for CountingBackend {
     }
 }
 
-#[test]
-fn frame_cost_per_page_and_no_enumeration_in_update() {
+fn harness() -> (Harness<'static, FlatfieldApp>, Arc<AtomicUsize>) {
     let enumerations = Arc::new(AtomicUsize::new(0));
     let backend = Arc::new(CountingBackend {
-        inner: FakeBackend::delay_gain(240, 0.04),
+        inner: FakeBackend::with_closure(|played| SimSystem::laptop(48_000.0).run(played, 48_000)),
         enumerations: Arc::clone(&enumerations),
     });
-    let mut harness = Harness::builder()
+    let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
-    // Let the startup enumeration finish, then count from here.
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, backend, true);
+            a.set_countdown_s(0.0);
+            a
+        });
+    // Let the startup enumeration finish.
     for _ in 0..200 {
-        harness.step();
-        if !harness.state().devices_loading() {
+        h.step();
+        if !h.state().devices_loading() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    (h, enumerations)
+}
+
+fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("{label}"))
+        .click();
+}
+
+#[test]
+fn frame_cost_per_page_and_no_enumeration_in_update() {
+    let (mut harness, enumerations) = harness();
+    // Two measured spots so Measure and Review draw real content.
+    harness.state_mut().set_screen(Screen::Measure);
+    harness.step();
+    for _ in 0..2 {
+        let label = format!("Measure spot {}", harness.state().current_spot() + 1);
+        click_button(&mut harness, &label);
+        harness.step();
+        while harness.state().is_measuring() {
+            harness.step();
+        }
+        harness.step();
+        click_button(&mut harness, "Next spot");
+        harness.step();
+    }
+    assert_eq!(harness.state().measured_spots(), 2);
     let before = enumerations.load(Ordering::SeqCst);
     let mut worst = 0.0f64;
     for (name, screen) in SCREENS {
@@ -80,7 +113,49 @@ fn frame_cost_per_page_and_no_enumeration_in_update() {
 }
 
 const SCREENS: &[(&str, Screen)] = &[
-    ("measure", Screen::Measure),
+    ("scenario", Screen::Scenario),
+    ("connect", Screen::Connect),
     ("level", Screen::Level),
-    ("devices", Screen::Devices),
+    ("measure", Screen::Measure),
+    ("review", Screen::Review),
 ];
+
+/// A rail click, Next and Back each show the new screen after exactly one
+/// frame (the frame that handles the click).
+#[test]
+fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
+    let (mut h, _) = harness();
+    let mut worst = 0.0f64;
+    let mut one = |h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool, title: &str| {
+        h.get_all_by_label(label)
+            .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
+            .unwrap_or_else(|| panic!("{label}"))
+            .click();
+        let t0 = Instant::now();
+        h.step();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        worst = worst.max(ms);
+        assert!(
+            h.query_by_label(title).is_some(),
+            "{label}: {title} not shown after one frame"
+        );
+    };
+    one(&mut h, "Next: Connect", true, "Speakers and microphone");
+    one(&mut h, "Next: Level", true, "Set the volume");
+    one(&mut h, "Back", true, "Speakers and microphone");
+    one(
+        &mut h,
+        "Measure",
+        false,
+        "Spot 1 of 8 — Mic at your left ear",
+    );
+    one(
+        &mut h,
+        "Review",
+        false,
+        "Nothing measured yet. Measure a spot first.",
+    );
+    one(&mut h, "Back", true, "Spot 1 of 8 — Mic at your left ear");
+    one(&mut h, "What you're tuning", false, "What are you tuning?");
+    println!("ACTION_FRAME worst={worst:.3} ms");
+}

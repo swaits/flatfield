@@ -30,7 +30,7 @@ Everything in a mockup must be buildable with egui + egui_plot. The image model 
 
 ## 3. Global layout
 
-- **Left rail: wizard steps** (Scenario → Devices → Check → Level → Measure → Review → Export → Verify). Current step highlighted, completed steps checked, future steps dimmed but visible. Collapses to icons at narrow widths.
+- **Left rail: the steps** (What you're tuning → Connect → Level → Measure → Review → Export → Verify; the system check runs inside Connect). Steps not built yet are listed as "Not built yet" and cannot be entered. Current step highlighted, completed steps checked, future steps dimmed but visible. Collapses to icons at narrow widths.
 - **Main content area**: one task per step.
 - **Bottom bar**: Back (secondary) on the left; primary Next/Continue on the right; status text in the middle (e.g., "UMIK-2 connected · 48 kHz").
 - **Stop button**: whenever any sound is playing, a prominent **Stop** button is visible in the same place on every screen (top-right). Esc also stops.
