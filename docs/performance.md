@@ -98,15 +98,15 @@ running when the task time limit was reached and are marked **not run
 | `biquad::bench_cascade_response::grid480_10filters` * | 864,569 | 1,120,326 |
 | `biquad::bench_cascade_process::one_second` * | 7,920,259 | 9,120,839 |
 | `repeat_combine::bench_combine_repeats::three_takes` † | 71,215,304 | 105,481,126 |
-| `optimizer::bench_ideal::laptop_2ch_8pos` ‡ | 10,247,042,516 | 14,726,844,840 |
-| `optimizer::bench_solve::linked_hf_peq10` ‡ | 13,053,264,265 | 18,675,452,410 |
+| `optimizer::bench_ideal::laptop_2ch_8pos` ‡ | 10,330,356,112 | — |
+| `optimizer::bench_solve::linked_hf_peq10` ‡ | 13,766,287,093 | — |
 
 \* Measured in a separate filtered run (`dsp::biquad::*`) of the same binary;
 Callgrind counts are deterministic, so the full suite reproduces them exactly.
 
 † Measured 2026-12-01 in a filtered run (`dsp::repeat_combine::*`), valgrind 3.25.1: combining one channel's three sweeps costs about 71 M instructions, under a tenth of one deconvolution, so it adds nothing noticeable per spot.
 
-‡ Measured 2026-12-02 in a filtered run (`dsp::optimizer::*`), valgrind 3.25.1, all threads included (see the note on threads below). The ideal costs about 10.2 G instructions, the realization about 2.8 G more (13.05 G − 10.25 G), of which 0.86 G runs on the calling thread (the joint re-optimization on the data, quantizing and the coordinate search) and the rest in the fits' parallel starts. Natively the ideal takes about 0.4 s and the ideal plus all four channel modes 1.4–1.6 s wall clock (machine under other load) in release (`optimize::tests::laptop_speed`, run with `--ignored`), because the starts and channels run on parallel threads. The instruction counts are the same on every run as long as the solver is deterministic, which `optimize::tests::deterministic` checks; only the thread numbering in the per-thread breakdown can differ.
+‡ Measured 2026-12-02 in a filtered run (`dsp::optimizer::*`), valgrind 3.25.1, all threads included (see the note on threads below); estimated cycles not recorded for this run. The ideal costs about 10.3 G instructions, the realization about 3.4 G more (13.77 G − 10.33 G), of which 1.53 G runs on the calling thread (the joint re-optimization on the data with the limits held between grid points and the Linked-HF tie, quantizing and the coordinate search) and the rest in the fits' parallel starts. History: before the limit/tie/preamp fixes the two rows were 10.25 G and 13.05 G (calling thread 0.86 G); the first version of the fixes took 13.93 G (calling thread 1.69 G), and taking the Linked-HF tie's logarithm only above the link brought that to 13.77 G (calling thread 1.53 G, −9.5%) with bit-identical results. Natively, in release (`optimize::tests::laptop_speed`, run with `--ignored`), the ideal plus all four channel modes took 3.3–4.7 s wall clock at load average 11–12 on the 8-core development laptop, and up to 10.5 s at load average 16–27; wall clock on a shared machine is not repeatable, which is why these counts are the gate. The instruction counts are the same on every run as long as the solver is deterministic, which `optimize::tests::deterministic` checks; only the thread numbering in the per-thread breakdown can differ.
 
 Reading the table: drift resampling is by far the most expensive single step
 (~5 G instructions for one ~7 s capture, and it runs again inside
@@ -182,3 +182,14 @@ Callgrind logs next to the profiles.
   against a stored baseline; that gate is not wired up yet. The runner's
   per-run comparison and the profiles under `target/gungraun/` are the manual
   equivalent today.
+## Builds must not starve the audio server (2026-12-02)
+
+Measured with the real-device test `level_loop_output_does_not_pulse` (30 s of the level loop, PipeWire monitor recorded) while three worker builds ran on this 8-core laptop (load average 13–18):
+
+| Builds ran at | Output dropouts in 30 s | PipeWire xruns (hardware sink / our stream) | 0.3–0.8 Hz swell |
+|---|---|---|---|
+| `nice -n 10` | 5 | 3 / 7 | 1.56 dB |
+| paused (SIGSTOP) | 0 | 0 / 0 | 0.000 dB |
+| `chrt --idle 0` (SCHED_IDLE) | 0, then 1 when new non-idle builds started | 0 / 0, then 1 / 2 | 0.011 dB, then 0.29 dB |
+
+So `just check` runs everything under `chrt --idle 0`, and every build or test a worker starts by hand must too. The real-device audio tests themselves run at normal priority.

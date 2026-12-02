@@ -10,6 +10,7 @@ pub mod theme;
 
 pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, NOT_BUILT, Scenario, Screen, level_request};
 pub use flatfield_cal::CalStore;
+pub use flatfield_session::RecentSessions;
 pub use spots::{Dot, SpotMeasurement, SpotStatus};
 pub use theme::ThemeMode;
 

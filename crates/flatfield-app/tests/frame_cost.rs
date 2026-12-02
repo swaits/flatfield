@@ -113,6 +113,7 @@ fn frame_cost_per_page_and_no_enumeration_in_update() {
 }
 
 const SCREENS: &[(&str, Screen)] = &[
+    ("home", Screen::Home),
     ("scenario", Screen::Scenario),
     ("connect", Screen::Connect),
     ("level", Screen::Level),
@@ -141,6 +142,7 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
             "{label}: {title} not shown after one frame"
         );
     };
+    one(&mut h, "New measurement", true, "What are you tuning?");
     one(&mut h, "Next: Connect", true, "Speakers and microphone");
     one(&mut h, "Next: Level", true, "Set the volume");
     one(&mut h, "Back", true, "Speakers and microphone");
@@ -158,6 +160,7 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
     );
     one(&mut h, "Back", true, "Spot 1 of 8 — Mic at your left ear");
     one(&mut h, "What you're tuning", false, "What are you tuning?");
+    one(&mut h, "Home", false, "Measure your speakers");
     println!("ACTION_FRAME worst={worst:.3} ms");
     // Every screen is laid out once, unseen, at start-up, so even the first
     // visit is cheap (it was up to 12 ms cold).

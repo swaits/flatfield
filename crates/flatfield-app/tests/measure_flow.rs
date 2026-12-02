@@ -636,6 +636,7 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
             Screen::Scenario,
             "What are you tuning?",
         ),
+        ("Home", Screen::Home, "Measure your speakers"),
     ] {
         click_rail(&mut harness, label);
         assert_eq!(harness.state().screen(), screen, "after clicking {label}");

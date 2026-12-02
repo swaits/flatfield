@@ -30,6 +30,26 @@ pub struct SpotChannel {
     pub label: String,
 }
 
+/// Called with (target label, played output channels, take number, take result).
+pub type OnTake = dyn Fn(&str, &[usize], usize, &MeasureResult) + Send + Sync;
+/// Called with (target label, per-take verdict reports).
+pub type OnVerdicts = dyn Fn(&str, &[TakeReport]) + Send + Sync;
+
+/// Optional hook called inside [`measure_spot`] immediately as each take is recorded
+/// (`on_take`) and each time verdicts for a target's takes are updated (`on_verdicts`).
+/// Used for crash-safe incremental autosave during a spot run.
+#[derive(Clone)]
+pub struct TakeObserver {
+    pub on_take: Arc<OnTake>,
+    pub on_verdicts: Arc<OnVerdicts>,
+}
+
+impl std::fmt::Debug for TakeObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TakeObserver")
+    }
+}
+
 /// Inputs for [`measure_spot`].
 #[derive(Clone, Debug)]
 pub struct SpotRequest {
@@ -47,6 +67,8 @@ pub struct SpotRequest {
     pub start_delay_s: f64,
     /// Short soft beeps when 3, 2 and 1 seconds of the countdown are left.
     pub countdown_beeps: bool,
+    /// Optional observer notified as each take and verdict exists (for autosave).
+    pub observer: Option<TakeObserver>,
     /// Refine (SPEC §4 step 6b): each channel's sweep played through its correction,
     /// one per entry of `channels`. `None` (the default) plays plain sweeps. The
     /// together sweep plays one stimulus on every channel, so it runs only when every
@@ -65,6 +87,7 @@ impl SpotRequest {
             together: true,
             start_delay_s: 0.0,
             countdown_beeps: true,
+            observer: None,
             sweep_filters: None,
         }
     }
@@ -390,11 +413,20 @@ pub fn measure_spot(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .done += 1;
+                if let Some(obs) = &req.observer {
+                    let mut played = Vec::with_capacity(1 + also.len());
+                    played.push(primary);
+                    played.extend_from_slice(also);
+                    (obs.on_take)(label, &played, k, &res);
+                }
                 takes.push(res);
             }
             send(label, takes.len(), planned, Phase::Analyzing, None);
             let irs: Vec<_> = takes.iter().map(|t| t.ir.clone()).collect();
             let combined = repeats::combine(&irs, &cfg);
+            if let Some(obs) = &req.observer {
+                (obs.on_verdicts)(label, &combined.takes);
+            }
             send(
                 label,
                 takes.len(),
