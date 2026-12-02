@@ -10,13 +10,13 @@
 //! when Left and Right need separate level trims), its plain message is shown while
 //! the other selected targets still save.
 
+use crate::Scenario;
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::SolvedReview;
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
     RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
 };
-use crate::Scenario;
 use egui::{
     Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, TextStyle, vec2,
 };
@@ -78,7 +78,9 @@ impl ExportState {
         Self {
             profiles,
             selected_ids,
-            folder_text: default_export_folder(scenario).to_string_lossy().into_owned(),
+            folder_text: default_export_folder(scenario)
+                .to_string_lossy()
+                .into_owned(),
             scenario_in_folder: scenario,
             results: Vec::new(),
             active_instruction_tab: 0,
@@ -91,7 +93,9 @@ impl ExportState {
     pub fn sync_scenario(&mut self, scenario: Scenario) {
         if self.scenario_in_folder != scenario && self.results.is_empty() {
             self.scenario_in_folder = scenario;
-            self.folder_text = default_export_folder(scenario).to_string_lossy().into_owned();
+            self.folder_text = default_export_folder(scenario)
+                .to_string_lossy()
+                .into_owned();
         }
     }
 
@@ -306,13 +310,7 @@ impl ExportState {
         }
     }
 
-    fn draw_saved_results(
-        &mut self,
-        ui: &mut egui::Ui,
-        tokens: &Tokens,
-        pad: i8,
-        gutter: f32,
-    ) {
+    fn draw_saved_results(&mut self, ui: &mut egui::Ui, tokens: &Tokens, pad: i8, gutter: f32) {
         let out_dir = self.folder();
         let mut open_clicked = false;
 
@@ -363,24 +361,16 @@ impl ExportState {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let passed = ok
-                                        .verification
-                                        .as_ref()
-                                        .is_ok_and(|v| v.passed);
+                                    let passed = ok.verification.as_ref().is_ok_and(|v| v.passed);
                                     paint_status_dot(
                                         ui,
                                         8.0,
                                         if passed { tokens.ok } else { tokens.warn },
                                     );
                                     ui.label(
-                                        RichText::new(&res.plain_name)
-                                            .strong()
-                                            .color(tokens.text),
+                                        RichText::new(&res.plain_name).strong().color(tokens.text),
                                     );
-                                    ui.label(
-                                        RichText::new("—")
-                                            .color(tokens.text_muted),
-                                    );
+                                    ui.label(RichText::new("—").color(tokens.text_muted));
                                     let check_text = plain_verification_text(&ok.verification);
                                     ui.label(
                                         RichText::new(check_text)
@@ -390,17 +380,18 @@ impl ExportState {
                                 });
                                 ui.add_space(4.0);
                                 for path in &ok.written_files {
-                                    let file_name = path
-                                        .file_name()
-                                        .map_or_else(
-                                            || path.display().to_string(),
-                                            |n| n.to_string_lossy().into_owned(),
-                                        );
+                                    let file_name = path.file_name().map_or_else(
+                                        || path.display().to_string(),
+                                        |n| n.to_string_lossy().into_owned(),
+                                    );
                                     ui.label(
-                                        RichText::new(format!("• {file_name}  ({})", path.display()))
-                                            .text_style(TextStyle::Small)
-                                            .monospace()
-                                            .color(tokens.text_muted),
+                                        RichText::new(format!(
+                                            "• {file_name}  ({})",
+                                            path.display()
+                                        ))
+                                        .text_style(TextStyle::Small)
+                                        .monospace()
+                                        .color(tokens.text_muted),
                                     );
                                 }
                             });
@@ -440,7 +431,12 @@ impl ExportState {
 
         if open_clicked {
             self.folder_open_note = Some(format!("Folder path: {}", out_dir.display()));
-            open_folder_in_os(&out_dir);
+            // The OS file manager (eframe handles the URL natively; the offscreen
+            // test harness discards it, so tests never pop up a window).
+            ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                "file://{}",
+                out_dir.display()
+            )));
         }
 
         // 4. Instruction sheet card for succeeded exports.
@@ -516,13 +512,18 @@ fn draw_profile_row(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let cb = ui.checkbox(ticked, RichText::new(plain_name).strong().color(tokens.text));
+                let cb = ui.checkbox(
+                    ticked,
+                    RichText::new(plain_name).strong().color(tokens.text),
+                );
                 if cb.changed() {
                     changed = true;
                 }
-                ui.label(
-                    RichText::new(format!("— {description}"))
-                        .color(tokens.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("— {description}")).color(tokens.text_muted),
+                    )
+                    .truncate(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -709,11 +710,6 @@ fn today_ymd() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}")
-}
-
-fn open_folder_in_os(dir: &Path) {
-    // Never pop up a file manager window during automated tests or when the directory does not exist.
-    let _ = dir;
 }
 
 fn card_frame(tokens: &Tokens, pad: i8) -> Frame {

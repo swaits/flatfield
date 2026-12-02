@@ -31,7 +31,6 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, ideal, realize};
-use flatfield_dsp::smoothing;
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -91,6 +90,9 @@ impl ChannelModeChoice {
 }
 
 /// Serde-serializable user decisions on the Review screen (`decisions.json`, SPEC §5.5).
+///
+/// `bass_db` and `treble_tilt_db_per_oct` are the absolute values the optimizer
+/// uses; `target` records which preset they started from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Decisions {
     /// Target curve preset (Laptop default: `Nearfield`).
@@ -286,7 +288,12 @@ impl ReviewState {
                 }
                 self.pending = None;
             } else {
+                // Still solving: nothing else to do this frame. Rebuilding the
+                // channel measurements and solve key here would cost allocations
+                // on every frame for no benefit — the frame the result lands on
+                // re-checks and queues a follow-up solve if the knobs moved.
                 ctx.request_repaint_after(Duration::from_millis(16));
+                return;
             }
         }
 
@@ -368,8 +375,8 @@ impl ReviewState {
             return;
         }
 
-        self.poll(ctx, spots, cal);
-
+        // The background solve is polled once per frame in
+        // `FlatfieldApp::poll_background`, before drawing; not again here.
         let solving = self.is_solving();
 
         // Top summary banner + Updating indicator + Advanced toggle button.
@@ -395,8 +402,7 @@ impl ReviewState {
                     } else {
                         "Advanced"
                     };
-                    let adv_btn =
-                        egui::Button::new(adv_label).min_size(vec2(96.0, MIN_HIT_TARGET));
+                    let adv_btn = egui::Button::new(adv_label).min_size(vec2(96.0, MIN_HIT_TARGET));
                     if ui.add(adv_btn).clicked() {
                         self.advanced_open = !self.advanced_open;
                     }
@@ -450,9 +456,7 @@ impl ReviewState {
                             ui.set_width(ui.available_width());
                             ui.set_min_height(260.0);
                             ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new("Updating…").color(tokens.text_muted),
-                                );
+                                ui.label(RichText::new("Updating…").color(tokens.text_muted));
                             });
                         });
                     }
@@ -497,17 +501,19 @@ impl ReviewState {
             let mut dragging = false;
 
             // 1. Bass (± dB)
-            let bass_lbl = ui.horizontal(|ui| {
-                let lbl = ui.label(RichText::new("Bass").color(tokens.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{:+.1} dB", self.decisions.bass_db))
-                            .monospace()
-                            .color(tokens.text),
-                    );
-                });
-                lbl
-            }).inner;
+            let bass_lbl = ui
+                .horizontal(|ui| {
+                    let lbl = ui.label(RichText::new("Bass").color(tokens.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:+.1} dB", self.decisions.bass_db))
+                                .monospace()
+                                .color(tokens.text),
+                        );
+                    });
+                    lbl
+                })
+                .inner;
             let bass_resp = ui
                 .add(
                     Slider::new(&mut self.decisions.bass_db, -6.0..=6.0)
@@ -526,20 +532,22 @@ impl ReviewState {
             ui.add_space(SPACE_SM);
 
             // 2. Treble tilt (dB per octave)
-            let tilt_lbl = ui.horizontal(|ui| {
-                let lbl = ui.label(RichText::new("Treble tilt").color(tokens.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{:+.1} dB/oct",
-                            self.decisions.treble_tilt_db_per_oct
-                        ))
-                        .monospace()
-                        .color(tokens.text),
-                    );
-                });
-                lbl
-            }).inner;
+            let tilt_lbl = ui
+                .horizontal(|ui| {
+                    let lbl = ui.label(RichText::new("Treble tilt").color(tokens.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{:+.1} dB/oct",
+                                self.decisions.treble_tilt_db_per_oct
+                            ))
+                            .monospace()
+                            .color(tokens.text),
+                        );
+                    });
+                    lbl
+                })
+                .inner;
             let tilt_resp = ui
                 .add(
                     Slider::new(&mut self.decisions.treble_tilt_db_per_oct, -2.0..=1.0)
@@ -558,17 +566,19 @@ impl ReviewState {
             ui.add_space(SPACE_SM);
 
             // 3. Maximum boost (dB, default 6)
-            let boost_lbl = ui.horizontal(|ui| {
-                let lbl = ui.label(RichText::new("Maximum boost").color(tokens.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{:.1} dB", self.decisions.max_boost_db))
-                            .monospace()
-                            .color(tokens.text),
-                    );
-                });
-                lbl
-            }).inner;
+            let boost_lbl = ui
+                .horizontal(|ui| {
+                    let lbl = ui.label(RichText::new("Maximum boost").color(tokens.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.1} dB", self.decisions.max_boost_db))
+                                .monospace()
+                                .color(tokens.text),
+                        );
+                    });
+                    lbl
+                })
+                .inner;
             let boost_resp = ui
                 .add(
                     Slider::new(&mut self.decisions.max_boost_db, 0.0..=12.0)
@@ -587,17 +597,19 @@ impl ReviewState {
             ui.add_space(SPACE_SM);
 
             // 4. Correct up to (Hz)
-            let up_lbl = ui.horizontal(|ui| {
-                let lbl = ui.label(RichText::new("Correct up to").color(tokens.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{:.0} Hz", self.decisions.correct_up_to_hz))
-                            .monospace()
-                            .color(tokens.text),
-                    );
-                });
-                lbl
-            }).inner;
+            let up_lbl = ui
+                .horizontal(|ui| {
+                    let lbl = ui.label(RichText::new("Correct up to").color(tokens.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0} Hz", self.decisions.correct_up_to_hz))
+                                .monospace()
+                                .color(tokens.text),
+                        );
+                    });
+                    lbl
+                })
+                .inner;
             let up_resp = ui
                 .add(
                     Slider::new(&mut self.decisions.correct_up_to_hz, 500.0..=20_000.0)
@@ -642,8 +654,7 @@ impl ReviewState {
 
             if changed {
                 if dragging {
-                    self.debounce_until =
-                        Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
+                    self.debounce_until = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
                 } else {
                     self.debounce_until = None;
                 }
@@ -690,12 +701,9 @@ impl ReviewState {
                 ui.add_space(SPACE_SM);
                 let corr = &solved.primary.correction;
                 ui.label(
-                    RichText::new(format!(
-                        "Preamp: {:+.1} dB",
-                        corr.preamp_db
-                    ))
-                    .monospace()
-                    .color(tokens.text_muted),
+                    RichText::new(format!("Preamp: {:+.1} dB", corr.preamp_db))
+                        .monospace()
+                        .color(tokens.text_muted),
                 );
                 ui.add_space(SPACE_XS);
 
@@ -752,19 +760,16 @@ fn draw_summary_strip(ui: &mut egui::Ui, tokens: &Tokens, solved: &SolvedReview,
             "Headroom",
             &format!("{:+.1} dB", corr.preamp_db),
         );
-        summary_chip(ui, tokens, "Latency", "No added delay");
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(if calibrated {
-                    "Mic calibration applied"
-                } else {
-                    "No mic calibration"
-                })
-                .text_style(TextStyle::Small)
-                .color(tokens.text_muted),
-            );
-        });
+        // Latency ("No added delay") is shown once, in the controls card.
+        ui.label(
+            RichText::new(if calibrated {
+                "Mic calibration applied"
+            } else {
+                "No mic calibration"
+            })
+            .text_style(TextStyle::Small)
+            .color(tokens.text_muted),
+        );
     });
 }
 
@@ -845,15 +850,24 @@ fn legend_swatch(ui: &mut egui::Ui, color: Color32, dashed: bool, label: &str) {
     if dashed {
         let mid_y = sw.center().y;
         p.line_segment(
-            [egui::pos2(sw.left(), mid_y), egui::pos2(sw.left() + 7.0, mid_y)],
+            [
+                egui::pos2(sw.left(), mid_y),
+                egui::pos2(sw.left() + 7.0, mid_y),
+            ],
             Stroke::new(1.8, color),
         );
         p.line_segment(
-            [egui::pos2(sw.right() - 7.0, mid_y), egui::pos2(sw.right(), mid_y)],
+            [
+                egui::pos2(sw.right() - 7.0, mid_y),
+                egui::pos2(sw.right(), mid_y),
+            ],
             Stroke::new(1.8, color),
         );
     } else {
-        p.line_segment([sw.left_center(), sw.right_center()], Stroke::new(2.0, color));
+        p.line_segment(
+            [sw.left_center(), sw.right_center()],
+            Stroke::new(2.0, color),
+        );
     }
     ui.label(
         RichText::new(label)
@@ -862,12 +876,7 @@ fn legend_swatch(ui: &mut egui::Ui, color: Color32, dashed: bool, label: &str) {
     );
 }
 
-fn draw_speaker_plot(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    sp: &SpeakerReviewPlot,
-    height: f32,
-) {
+fn draw_speaker_plot(ui: &mut egui::Ui, tokens: &Tokens, sp: &SpeakerReviewPlot, height: f32) {
     let x_lo = 20.0_f64.log10();
     let x_hi = 20_000.0_f64.log10();
 
@@ -995,7 +1004,10 @@ fn format_filter_line(index: usize, spec: FilterSpec) -> String {
         FilterSpec::HighShelf { f0, q, gain_db } => ("High shelf", (f0, q), gain_db),
         other => ("Filter", other.f0_q(), other.gain_db()),
     };
-    format!("#{index:02}  {kind:<10} {:>6.0} Hz  {:>+5.1} dB  Q {:.2}", f0, gain, q)
+    format!(
+        "#{index:02}  {kind:<10} {:>6.0} Hz  {:>+5.1} dB  Q {:.2}",
+        f0, gain, q
+    )
 }
 
 fn spot_noun(count: usize) -> String {
@@ -1027,18 +1039,18 @@ pub fn build_channel_measurements(
         .filter_map(|label| {
             let mut positions = Vec::new();
             for m in spots.iter().flatten() {
-                if let Some(sc) = m.curves.iter().find(|c| c.label == label) {
-                    if sc.curve.uncalibrated_db.len() == freqs.len() {
-                        let calibrated: Vec<f64> = freqs
-                            .iter()
-                            .zip(&sc.curve.uncalibrated_db)
-                            .map(|(&f, &raw)| match cal {
-                                Some(c) => c.apply_db(f, raw),
-                                None => raw,
-                            })
-                            .collect();
-                        positions.push(calibrated);
-                    }
+                if let Some(sc) = m.curves.iter().find(|c| c.label == label)
+                    && sc.curve.uncalibrated_db.len() == freqs.len()
+                {
+                    let calibrated: Vec<f64> = freqs
+                        .iter()
+                        .zip(&sc.curve.uncalibrated_db)
+                        .map(|(&f, &raw)| match cal {
+                            Some(c) => c.apply_db(f, raw),
+                            None => raw,
+                        })
+                        .collect();
+                    positions.push(calibrated);
                 }
             }
             if positions.is_empty() {
@@ -1065,9 +1077,9 @@ fn make_solve_key(
         .first()
         .and_then(|c| c.positions.first())
         .map_or(0, |p| {
-            p.iter()
-                .step_by(16)
-                .fold(0u64, |acc, &v| acc.wrapping_mul(31).wrapping_add(v.to_bits()))
+            p.iter().step_by(16).fold(0u64, |acc, &v| {
+                acc.wrapping_mul(31).wrapping_add(v.to_bits())
+            })
         });
     SolveKey {
         decisions: decisions.clone(),
@@ -1088,8 +1100,8 @@ pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) ->
     let id = ideal(&freqs, &regions);
 
     let mode = decisions.channel_mode.to_dsp(regions.len());
-    let profiles = flatfield_export::list_profiles()
-        .unwrap_or_else(|_| flatfield_export::builtin_profiles());
+    let profiles =
+        flatfield_export::list_profiles().unwrap_or_else(|_| flatfield_export::builtin_profiles());
 
     // Group distinct constraint sets so identical profiles (e.g. PipeWire / APO / CamillaDSP)
     // only run `realize` once!
@@ -1245,7 +1257,6 @@ fn build_speaker_plot(
     // Above upper_limit_hz, if broad_above_limit is active, the optimizer fit against
     // octave-smoothed data; for display, `avg_db + corr_db` is the true predicted
     // spatially averaged response.
-    let _ = smoothing::variable;
     let pred_db: Vec<f64> = avg_db.iter().zip(&corr_db).map(|(m, c)| m + c).collect();
 
     let mut lo = f64::INFINITY;
@@ -1264,16 +1275,10 @@ fn build_speaker_plot(
             .collect()
     };
 
+    // The faint per-spot lines count toward the y-range too, so none is clipped.
     let spot_curves: Vec<Vec<PlotPoint>> = norm_positions
         .iter()
-        .map(|p| {
-            freqs
-                .iter()
-                .zip(p)
-                .filter(|&(&f, _)| f >= NEARFIELD_F1_HZ)
-                .map(|(&f, &db)| PlotPoint::new(f.log10(), db))
-                .collect()
-        })
+        .map(|p| to_pts(p, &mut lo, &mut hi))
         .collect();
 
     let overall_measured = to_pts(&avg_db, &mut lo, &mut hi);

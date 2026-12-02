@@ -1254,7 +1254,7 @@ impl FlatfieldApp {
             }
             Screen::Level => self.level_setting.is_some(),
             Screen::Measure => self.spots.iter().all(Option::is_some),
-            Screen::Review => self.review.solved().is_some() && self.screen == Screen::Export,
+            Screen::Review => self.review.solved().is_some(),
             Screen::Export => self.export.has_saved(),
         }
     }
@@ -2121,8 +2121,7 @@ impl FlatfieldApp {
     }
 
     fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        self.export
-            .draw(ui, tokens, self.review.solved(), compact);
+        self.export.draw(ui, tokens, self.review.solved(), compact);
     }
 
     /// Draws the banner; returns true when "Try again" was pressed.

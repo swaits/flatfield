@@ -141,6 +141,24 @@ fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
     h.step();
 }
 
+/// Click a control that may be scrolled out of view (the content area scrolls):
+/// scroll it into view, then click through the accessibility action, which egui
+/// turns into the same widget click a pointer press produces.
+fn click_scrolled(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
+    h.get_all_by_label(label)
+        .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no {label}"))
+        .scroll_to_me();
+    h.step();
+    h.step();
+    h.get_all_by_label(label)
+        .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no {label}"))
+        .click_accesskit();
+    h.step();
+    h.step();
+}
+
 fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
@@ -187,11 +205,19 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
     assert_eq!(h.query_all_by_label("Target").count(), 2);
     assert_eq!(h.query_all_by_label("With correction").count(), 2);
 
-    // Changing "Maximum boost" to 3 re-solves and max boost <= 3 dB.
-    let mut dec = h.state().decisions().clone();
-    dec.max_boost_db = 3.0;
-    h.state_mut().set_decisions(dec);
+    // Setting the "Maximum boost" slider to 3 re-solves, and the resulting
+    // correction's largest boost stays at the 3 dB cap.
+    h.get_all_by_label("Maximum boost")
+        .find(|n| n.accesskit_node().role() == egui::Role::Slider)
+        .expect("Maximum boost slider")
+        .set_value_accesskit(3.0);
     h.step();
+    h.step();
+    assert!(
+        (h.state().decisions().max_boost_db - 3.0).abs() < 1e-9,
+        "slider must drive the knob state, got {}",
+        h.state().decisions().max_boost_db
+    );
     step_until(&mut h, |s| {
         !s.is_solving()
             && s.solved_review()
@@ -201,8 +227,37 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
     let solved3 = h.state().solved_review().expect("solved with max_boost 3");
     let max_boost =
         flatfield_app::review::max_filter_boost_db(&solved3.primary.correction, 48_000.0);
-    // Deliberate failing assertion to watch the test fail once:
-    assert!(max_boost <= -99.0, "max boost was {max_boost:.3} dB");
+    // 0.01 dB slack: the optimizer caps the curve at 3.0 dB, then profile
+    // quantization (integer-Hz frequencies) can move the peak by ~0.001 dB.
+    assert!(
+        max_boost <= 3.0 + 0.01,
+        "max boost was {max_boost:.3} dB, cap is 3 dB"
+    );
+    assert!(
+        max_boost > 1.0,
+        "correction should actually boost somewhere"
+    );
+}
+
+/// The Review knob state survives a JSON round-trip (it is what session
+/// saving stores), and the defaults are the laptop ones.
+#[test]
+fn decisions_round_trip_through_json_with_laptop_defaults() {
+    let d = flatfield_app::Decisions::default();
+    assert_eq!(d.target, flatfield_app::TargetPreset::Nearfield);
+    assert_eq!(d.max_boost_db, 6.0);
+    assert_eq!(d.channel_mode, flatfield_app::ChannelModeChoice::Linked);
+
+    let mut changed = d.clone();
+    changed.bass_db = 2.5;
+    changed.treble_tilt_db_per_oct = -1.0;
+    changed.max_boost_db = 3.0;
+    changed.correct_up_to_hz = 8_000.0;
+    changed.channel_mode = flatfield_app::ChannelModeChoice::PerSpeaker;
+    let json = serde_json::to_string(&changed).expect("serialize decisions");
+    let back: flatfield_app::Decisions =
+        serde_json::from_str(&json).expect("deserialize decisions");
+    assert_eq!(back, changed);
 }
 
 #[test]
@@ -371,10 +426,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(st(&h), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-    assert!(
-        h.query_by_label_contains("Within ±")
-            .is_some()
-    );
+    assert!(h.query_by_label_contains("Within ±").is_some());
     assert!(
         h.query_by_label_contains("across your 2 spots (was ±")
             .is_some()
@@ -384,25 +436,25 @@ fn whole_path_every_rail_item_and_primary_button() {
     // Every Review button: Advanced fold-out and channel mode buttons.
     click(&mut h, "Advanced", true);
     assert!(h.query_by_label("Hide Advanced").is_some());
-    click(&mut h, "Per speaker", false);
+    click_scrolled(&mut h, "Per speaker", false);
     assert_eq!(
         h.state().decisions().channel_mode,
         flatfield_app::ChannelModeChoice::PerSpeaker
     );
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    click(&mut h, "Same for both", false);
+    click_scrolled(&mut h, "Same for both", false);
     assert_eq!(
         h.state().decisions().channel_mode,
         flatfield_app::ChannelModeChoice::SameForBoth
     );
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    click(&mut h, "Linked (default)", false);
+    click_scrolled(&mut h, "Linked (default)", false);
     assert_eq!(
         h.state().decisions().channel_mode,
         flatfield_app::ChannelModeChoice::Linked
     );
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    click(&mut h, "Hide Advanced", true);
+    click_scrolled(&mut h, "Hide Advanced", true);
 
     // Primary button on Review is "Next: Export".
     click(&mut h, "Next: Export", true);
@@ -412,25 +464,24 @@ fn whole_path_every_rail_item_and_primary_button() {
         h.query_by_label_contains("built into Linux, works with every app")
             .is_some()
     );
-    assert!(
-        h.query_by_label_contains("of the best possible correction")
-            .is_some()
+    // Every profile row shows how close that app can get.
+    assert_eq!(
+        h.query_all_by_label_contains("of the best possible correction")
+            .count(),
+        h.state().export_state().profiles().len()
     );
 
     // Save files to a temporary directory on Export, then click Open folder and instruction tabs.
-    let tmp = std::env::temp_dir().join(format!(
-        "flatfield-every-btn-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("flatfield-every-btn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     h.state_mut().export_state_mut().set_folder(&tmp);
     click(&mut h, "Equalizer APO", false);
     click(&mut h, "Save files", true);
     assert!(h.state().export_state().has_saved());
     assert!(h.query_by_label("Open folder").is_some());
-    click(&mut h, "Open folder", true);
-    click(&mut h, "Equalizer APO steps", false);
-    click(&mut h, "PipeWire steps", false);
+    click_scrolled(&mut h, "Open folder", true);
+    click_scrolled(&mut h, "Equalizer APO steps", false);
+    click_scrolled(&mut h, "PipeWire steps", false);
     let _ = std::fs::remove_dir_all(&tmp);
 
     // Back from every step.
@@ -488,10 +539,7 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
     click(&mut h, "Equalizer APO", false);
     assert!(h.state().export_state().is_selected("equalizer-apo"));
 
-    let tmp1 = std::env::temp_dir().join(format!(
-        "flatfield-export-test-1-{}",
-        std::process::id()
-    ));
+    let tmp1 = std::env::temp_dir().join(format!("flatfield-export-test-1-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp1);
     h.state_mut().export_state_mut().set_folder(&tmp1);
     h.step();
@@ -517,12 +565,7 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
             .into_iter()
             .find(|p| p.id == res.profile_id)
             .unwrap();
-        let corr = &h
-            .state()
-            .solved_review()
-            .unwrap()
-            .by_profile[&res.profile_id]
-            .correction;
+        let corr = &h.state().solved_review().unwrap().by_profile[&res.profile_id].correction;
         let direct_ver = flatfield_export::verify(corr, &prof, &ok.written_files).unwrap();
         assert!(direct_ver.passed);
     }
@@ -531,9 +574,11 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
         h.query_by_label_contains("Installing your Flatfield correction:")
             .is_some()
     );
-    assert!(
-        h.query_by_label_contains("Checked: saved file matches the correction within")
-            .is_some()
+    // One round-trip check line per saved profile (PipeWire and Equalizer APO).
+    assert_eq!(
+        h.query_all_by_label_contains("Checked: saved file matches the correction within")
+            .count(),
+        2
     );
 
     // Now also tick EasyEffects and ensure Left and Right have different level trims
@@ -551,10 +596,7 @@ fn export_pipewire_and_apo_save_verify_and_easyeffects_refusal_keeps_others() {
     corr_with_trim.channels[1].gain_db = -1.5;
     h.state_mut().export_state_mut().override_correction = Some(corr_with_trim);
 
-    let tmp2 = std::env::temp_dir().join(format!(
-        "flatfield-export-test-2-{}",
-        std::process::id()
-    ));
+    let tmp2 = std::env::temp_dir().join(format!("flatfield-export-test-2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp2);
     h.state_mut().export_state_mut().set_folder(&tmp2);
     h.step();
