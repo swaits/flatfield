@@ -245,13 +245,18 @@ pub struct ReviewState {
     debounce_ms: u64,
 }
 
+/// Fingerprint of everything the solve reads, so Review re-solves only when the
+/// correction would change: the user's decisions, every channel's curves (all
+/// grid points, exact `f64` bits — no sampling), which spots are present, and
+/// the whole calibration table (all rows, not one sampled frequency).
 #[derive(Clone, Debug, PartialEq)]
 struct SolveKey {
     decisions: Decisions,
     spot_count: usize,
     cal_present: bool,
-    cal_first_db: i64,
-    first_spot_hash: u64,
+    /// Hash of every channel's name, spot presence, weights and full curves,
+    /// plus every calibration row.
+    inputs: u64,
 }
 
 impl Default for ReviewState {
@@ -1107,28 +1112,67 @@ pub fn build_channel_measurements(
         .collect()
 }
 
+/// Build the solve fingerprint: every input [`compute_solve`] reads besides the
+/// decisions — per channel, its name, which spots are present, the position
+/// weights, and every grid point of every spot's curve (exact `f64` bits via
+/// [`f64::to_bits`], so identical data always gives the identical key and any
+/// re-measure, at any frequency, changes it) — plus every row of the
+/// calibration table (frequency, dB, phase). The calibration is hashed as
+/// loaded rather than sampled, so a file that differs anywhere re-solves
+/// instead of trusting a fingerprint that may have missed the difference.
+///
+/// Cheap on purpose: `poll` rebuilds this on the UI thread. One FNV-1a word per
+/// value; a two-spot stereo session is ~2k words and builds in microseconds
+/// (measured in the `solve_key_cost` test).
 fn make_solve_key(
     decisions: &Decisions,
     channels: &[ChannelMeasurements],
     cal: Option<&Calibration>,
 ) -> SolveKey {
     let spot_count = channels.first().map_or(0, |c| c.positions.len());
-    let cal_first_db = cal.map_or(0, |c| (c.correction_db(1_000.0) * 1e6) as i64);
-    let first_spot_hash = channels
-        .first()
-        .and_then(|c| c.positions.first())
-        .map_or(0, |p| {
-            p.iter().step_by(16).fold(0u64, |acc, &v| {
-                acc.wrapping_mul(31).wrapping_add(v.to_bits())
-            })
-        });
+    let mut inputs = FNV_OFFSET_BASIS;
+    mix_word(&mut inputs, channels.len() as u64);
+    for ch in channels {
+        mix_word(&mut inputs, ch.positions.len() as u64);
+        mix_word(&mut inputs, ch.weights.len() as u64);
+        for position in &ch.positions {
+            mix_word(&mut inputs, position.len() as u64);
+            for &db in position {
+                mix_word(&mut inputs, db.to_bits());
+            }
+        }
+        for &w in &ch.weights {
+            mix_word(&mut inputs, w.to_bits());
+        }
+        for &b in ch.name.as_bytes() {
+            mix_word(&mut inputs, b as u64);
+        }
+    }
+    if let Some(c) = cal {
+        mix_word(&mut inputs, c.points.len() as u64);
+        for p in &c.points {
+            mix_word(&mut inputs, p.freq_hz.to_bits());
+            mix_word(&mut inputs, p.db.to_bits());
+            mix_word(&mut inputs, p.phase_deg.map_or(0, f64::to_bits));
+        }
+    }
     SolveKey {
         decisions: decisions.clone(),
         spot_count,
         cal_present: cal.is_some(),
-        cal_first_db,
-        first_spot_hash,
+        inputs,
     }
+}
+
+/// FNV-1a 64-bit offset basis and prime: a cheap, exact word mix (one
+/// xor-multiply per value) with good avalanche over the key's few thousand words.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+/// Fold one `u64` word into the running hash.
+#[inline]
+fn mix_word(h: &mut u64, word: u64) {
+    *h = (*h ^ word).wrapping_mul(FNV_PRIME);
 }
 
 /// Run the optimizer for `decisions` and `channels`: the ideal correction, then its
@@ -1402,4 +1446,337 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(pad))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The solve key must fingerprint everything the solve reads. A real
+    //! session re-measures one spot at a time, speakers differ per spot, and a
+    //! loaded mic calibration can differ from another at any frequency: each of
+    //! those must trigger a new solve, while identical inputs must never
+    //! re-solve (`poll` runs this check every frame).
+
+    use super::*;
+    use crate::plot::MeasuredCurve;
+    use crate::spots::SpeakerCurve;
+    use flatfield_cal::CalPoint;
+    use std::hint::black_box;
+
+    /// Full-grid dB curve: flat `base_db` plus a triangular bump of `bump_db`
+    /// spread over `width_oct` octaves around `bump_hz` (in log-frequency, like
+    /// the calibration's interpolation). `bump_db: 0.0` is a flat curve.
+    fn db_curve(base_db: f64, bump_hz: f64, width_oct: f64, bump_db: f64) -> Vec<f64> {
+        grid()
+            .iter()
+            .map(|&f| {
+                let octaves = (f / bump_hz).log2().abs();
+                let t = (1.0 - octaves / width_oct).max(0.0);
+                base_db + bump_db * t
+            })
+            .collect()
+    }
+
+    /// A measured speaker curve on the full grid (`points` is only for plotting
+    /// and the solve never reads it).
+    fn measured(db: Vec<f64>) -> MeasuredCurve {
+        MeasuredCurve {
+            freqs_hz: grid(),
+            uncalibrated_db: db,
+            points: Vec::new(),
+            y_min: -30.0,
+            y_max: 10.0,
+            calibrated: false,
+            f_lo: NEARFIELD_F1_HZ,
+        }
+    }
+
+    /// One measured spot: the Left and Right speaker curves the engine labels.
+    fn stereo_spot(left: Vec<f64>, right: Vec<f64>) -> SpotMeasurement {
+        SpotMeasurement {
+            curves: vec![
+                SpeakerCurve {
+                    label: "Left".to_string(),
+                    curve: measured(left),
+                },
+                SpeakerCurve {
+                    label: "Right".to_string(),
+                    curve: measured(right),
+                },
+            ],
+            targets: Vec::new(),
+        }
+    }
+
+    /// A calibration straight from (freq, dB) rows, without going through parse.
+    fn cal_rows(rows: &[(f64, f64)]) -> Calibration {
+        Calibration {
+            sens_factor_db: None,
+            again_db: None,
+            serial: None,
+            points: rows.iter().map(|&(f, db)| CalPoint::new(f, db)).collect(),
+            raw_text: String::new(),
+        }
+    }
+
+    /// A flat calibration (identity), as a loaded mic file would look.
+    fn flat_cal() -> Calibration {
+        cal_rows(&[(20.0, 0.0), (20_000.0, 0.0)])
+    }
+
+    /// Two-spot stereo session: spot 1 is always flat, spot 2 takes these curves.
+    fn two_spots(spot2_left: Vec<f64>, spot2_right: Vec<f64>) -> Vec<Option<SpotMeasurement>> {
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        vec![
+            Some(stereo_spot(flat(), flat())),
+            Some(stereo_spot(spot2_left, spot2_right)),
+        ]
+    }
+
+    /// The key for one session state.
+    fn key_for(spots: &[Option<SpotMeasurement>], cal: Option<&Calibration>) -> SolveKey {
+        let channels = build_channel_measurements(spots, cal);
+        make_solve_key(&Decisions::default(), &channels, cal)
+    }
+
+    /// (a) Re-measuring spot 2 with different data must change the key.
+    #[test]
+    fn remeasuring_spot_2_changes_the_key() {
+        let cal = Some(flat_cal());
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let remeasured = || db_curve(80.0, 200.0, 0.5, 4.0);
+        let before = two_spots(flat(), flat());
+        let after = two_spots(remeasured(), remeasured());
+        assert_ne!(
+            key_for(&before, cal.as_ref()),
+            key_for(&after, cal.as_ref()),
+            "re-measuring spot 2 must trigger a new solve"
+        );
+    }
+
+    /// (b) Changing only the second speaker must change the key.
+    #[test]
+    fn changing_only_the_second_speaker_changes_the_key() {
+        let cal = Some(flat_cal());
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let bumped = || db_curve(80.0, 2_000.0, 0.5, -3.0);
+        let before = vec![
+            Some(stereo_spot(flat(), flat())),
+            Some(stereo_spot(flat(), flat())),
+        ];
+        let after = vec![
+            Some(stereo_spot(flat(), bumped())),
+            Some(stereo_spot(flat(), bumped())),
+        ];
+        assert_ne!(
+            key_for(&before, cal.as_ref()),
+            key_for(&after, cal.as_ref()),
+            "changing only the Right speaker must trigger a new solve"
+        );
+    }
+
+    /// (c) A calibration differing only at its 100 Hz row must change the key.
+    ///
+    /// The bracketing rows at 99.3/100.4 Hz keep the difference inside
+    /// (99.3, 100.4) Hz, where the analysis grid has no point (the nearest are
+    /// 99.19 and 100.52 Hz), so even the calibrated curves coincide — this is
+    /// the conservative whole-table rule: a loaded file that differs anywhere
+    /// re-solves instead of trusting a sampled fingerprint.
+    #[test]
+    fn calibration_differing_only_at_100_hz_changes_the_key() {
+        let cal_a = Some(cal_rows(&[
+            (20.0, 0.0),
+            (99.3, 0.0),
+            (100.0, 0.0),
+            (100.4, 0.0),
+            (20_000.0, 0.0),
+        ]));
+        let cal_b = Some(cal_rows(&[
+            (20.0, 0.0),
+            (99.3, 0.0),
+            (100.0, 3.0),
+            (100.4, 0.0),
+            (20_000.0, 0.0),
+        ]));
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let spots = two_spots(flat(), flat());
+        assert_ne!(
+            key_for(&spots, cal_a.as_ref()),
+            key_for(&spots, cal_b.as_ref()),
+            "a calibration differing only at 100 Hz must trigger a new solve"
+        );
+    }
+
+    /// The stale-correction case: a calibration whose difference lands strictly
+    /// between the old key's sampled grid points (every 16th of 480; the band
+    /// (103, 125) Hz contains grid points 114..=127 and no multiple of 16)
+    /// changes the curves the solve reads, so it must change the key too.
+    #[test]
+    fn calibration_change_between_sampled_points_changes_key_and_solve_inputs() {
+        let cal_a = Some(cal_rows(&[
+            (20.0, 0.0),
+            (103.0, 0.0),
+            (110.0, 0.0),
+            (125.0, 0.0),
+            (20_000.0, 0.0),
+        ]));
+        let cal_b = Some(cal_rows(&[
+            (20.0, 0.0),
+            (103.0, 0.0),
+            (110.0, 3.0),
+            (125.0, 0.0),
+            (20_000.0, 0.0),
+        ]));
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let spots = two_spots(flat(), flat());
+
+        // The calibrated curves the solve reads really do differ.
+        let ch_a = build_channel_measurements(&spots, cal_a.as_ref());
+        let ch_b = build_channel_measurements(&spots, cal_b.as_ref());
+        assert_ne!(
+            ch_a, ch_b,
+            "the calibration difference must reach the solve inputs"
+        );
+
+        // … and the key must say so.
+        assert_ne!(
+            make_solve_key(&Decisions::default(), &ch_a, cal_a.as_ref()),
+            make_solve_key(&Decisions::default(), &ch_b, cal_b.as_ref()),
+            "a calibration change the old key sampled past must trigger a new solve"
+        );
+    }
+
+    /// Re-measuring spot 1 must also change the key (the old key covered it;
+    /// full coverage must keep covering it).
+    #[test]
+    fn remeasuring_spot_1_changes_the_key() {
+        let cal = Some(flat_cal());
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let remeasured = || db_curve(80.0, 200.0, 0.5, 4.0);
+        let before = two_spots(flat(), flat());
+        let mut after = before.clone();
+        after[0] = Some(stereo_spot(remeasured(), remeasured()));
+        assert_ne!(
+            key_for(&before, cal.as_ref()),
+            key_for(&after, cal.as_ref()),
+            "re-measuring spot 1 must trigger a new solve"
+        );
+    }
+
+    /// Removing a spot must change the key: which spots are present is an input.
+    #[test]
+    fn removing_a_spot_changes_the_key() {
+        let cal = Some(flat_cal());
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let two = two_spots(flat(), flat());
+        let one = vec![two[0].clone(), None];
+        assert_ne!(
+            key_for(&two, cal.as_ref()),
+            key_for(&one, cal.as_ref()),
+            "removing a measured spot must trigger a new solve"
+        );
+    }
+
+    /// (d) Identical inputs must give the identical key: no needless re-solves.
+    #[test]
+    fn identical_inputs_give_the_identical_key() {
+        let cal = Some(flat_cal());
+        let build = || {
+            let bumpy = || db_curve(80.0, 300.0, 0.75, 2.5);
+            (two_spots(bumpy(), bumpy()), cal.clone())
+        };
+        let (spots_a, cal_a) = build();
+        let (spots_b, cal_b) = build();
+        assert_eq!(
+            key_for(&spots_a, cal_a.as_ref()),
+            key_for(&spots_b, cal_b.as_ref()),
+            "identical inputs must not re-solve"
+        );
+        // The common case: poll() rebuilds the key every frame on unchanged data.
+        assert_eq!(
+            key_for(&spots_a, cal_a.as_ref()),
+            key_for(&spots_a.clone(), cal_a.as_ref()),
+            "unchanged data must keep the identical key"
+        );
+    }
+
+    /// End to end: after a solve lands, re-measuring spot 2 must start a new
+    /// background solve and land it, while unchanged inputs must not.
+    #[test]
+    fn remeasured_spot_2_triggers_a_new_background_solve() {
+        let ctx = egui::Context::default();
+        let cal = Some(flat_cal());
+        let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+        let remeasured = || db_curve(80.0, 200.0, 0.5, 4.0);
+        let spots_a = two_spots(flat(), flat());
+        let spots_b = two_spots(remeasured(), remeasured());
+        let mut rs = ReviewState::new();
+
+        rs.poll(&ctx, &spots_a, cal.as_ref());
+        assert_eq!(rs.generation, 1, "the first poll must start a solve");
+        wait_until_solved(&mut rs, &ctx, &spots_a, cal.as_ref());
+        assert_eq!(rs.solved().map(|s| s.generation), Some(1));
+
+        // Unchanged inputs: no new solve.
+        rs.poll(&ctx, &spots_a, cal.as_ref());
+        assert_eq!(rs.generation, 1, "identical inputs must not re-solve");
+
+        // Re-measured spot 2: a new solve must start and land.
+        rs.poll(&ctx, &spots_b, cal.as_ref());
+        assert_eq!(
+            rs.generation, 2,
+            "re-measuring spot 2 must trigger a new solve"
+        );
+        wait_until_solved(&mut rs, &ctx, &spots_b, cal.as_ref());
+        assert_eq!(rs.solved().map(|s| s.generation), Some(2));
+    }
+
+    /// Poll until the in-flight background solve has landed.
+    fn wait_until_solved(
+        rs: &mut ReviewState,
+        ctx: &egui::Context,
+        spots: &[Option<SpotMeasurement>],
+        cal: Option<&Calibration>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        while rs.pending.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "background solve did not finish within 600 s"
+            );
+            rs.poll(ctx, spots, cal);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The key is rebuilt on the UI thread whenever `poll` runs, so its cost
+    /// must stay far below a frame. Measures a two-spot stereo session
+    /// (2 speakers x 2 spots x 480 grid points + a 5-row calibration).
+    #[test]
+    fn solve_key_cost_for_a_two_spot_stereo_session() {
+        let cal = Some(flat_cal());
+        let spots = two_spots(
+            db_curve(80.0, 300.0, 0.75, 2.5),
+            db_curve(80.0, 3_000.0, 0.75, -2.0),
+        );
+        let channels = build_channel_measurements(&spots, cal.as_ref());
+        let decisions = Decisions::default();
+
+        let mut ns: Vec<f64> = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            let t0 = Instant::now();
+            let key = make_solve_key(&decisions, &channels, cal.as_ref());
+            ns.push(t0.elapsed().as_secs_f64() * 1e9);
+            black_box(&key);
+        }
+        ns.sort_by(f64::total_cmp);
+        let median = ns[ns.len() / 2];
+        let p95 = ns[ns.len() * 95 / 100];
+        println!(
+            "SOLVE_KEY_COST two-spot stereo: median {median:.0} ns, p95 {p95:.0} ns per build"
+        );
+        assert!(
+            median < 1_000_000.0,
+            "key build costs {median:.0} ns, budget is 1 ms per frame"
+        );
+    }
 }
