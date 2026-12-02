@@ -1,0 +1,7 @@
+# Flatfield speaker correction for Equalizer APO / Peace
+# Docs: https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/
+# Sample rate: 48000 Hz
+Preamp: -3.50 dB
+Filter 1: ON LSC Fc 100.00 Hz Gain 2.80 dB Q 0.707
+Filter 2: ON PK Fc 420.00 Hz Gain -4.20 dB Q 2.500
+Filter 3: ON HSC Fc 10000.00 Hz Gain -1.50 dB Q 0.707

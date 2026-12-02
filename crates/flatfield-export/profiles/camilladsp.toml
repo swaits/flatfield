@@ -1,0 +1,22 @@
+# CamillaDSP YAML (Biquad Peaking/Lowshelf/Highshelf, Gain, Delay, per-channel pipeline).
+# Docs: https://github.com/HEnquist/camilladsp#configuration
+id = "camilladsp"
+name = "CamillaDSP YAML (Linux / macOS / Raspberry Pi)"
+format = "camilladsp"
+
+# CamillaDSP has no hard filter limit; 32 biquads per channel is a safe default.
+max_filters = 32
+shelves = true
+# CamillaDSP biquads accept arbitrary positive Q floats; 0.1..20.0 avoids degenerate Q.
+q_min = 0.1
+q_max = 20.0
+gain_min_db = -24.0
+gain_max_db = 24.0
+freq_min_hz = 10.0
+freq_max_hz = 22000.0
+freq_decimals = 2
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+per_channel = true
+delay = true

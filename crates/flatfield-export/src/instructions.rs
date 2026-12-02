@@ -1,0 +1,193 @@
+//! Plain-language Markdown installation instruction sheets for every export target (SPEC §8).
+//!
+//! Flatfield is export-only (SPEC §13 decision 3): it writes files and clear instructions,
+//! and never modifies system audio settings itself.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use flatfield_dsp::correction::Correction;
+
+use crate::format::{effective_channels, fmt_delay_ms, fmt_num, quantize_correction};
+use crate::{FormatId, Profile};
+
+fn config_file_names(written_files: &[PathBuf]) -> Vec<String> {
+    written_files
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("md"))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn delay_summary(correction: &Correction, profile: &Profile) -> String {
+    let delayed: Vec<String> = effective_channels(correction)
+        .into_iter()
+        .filter(|ch| ch.delay_ms > 1e-9)
+        .map(|ch| format!("{} ({} ms)", ch.name, fmt_delay_ms(ch.delay_ms)))
+        .collect();
+    if delayed.is_empty() {
+        return String::new();
+    }
+    if profile.constraints.delay {
+        format!(
+            "- **Speaker alignment delay:** {} — already included in the exported file.\n",
+            delayed.join(", ")
+        )
+    } else {
+        format!(
+            "- **Speaker alignment delay (not supported here):** {} — this format cannot delay individual speakers, so those channels will not be time-aligned.\n",
+            delayed.join(", ")
+        )
+    }
+}
+
+/// Build the plain-language Markdown instruction sheet for `profile`.
+pub(crate) fn render(
+    correction: &Correction,
+    profile: &Profile,
+    written_files: &[PathBuf],
+) -> String {
+    let q = quantize_correction(correction, &profile.constraints);
+    let files = config_file_names(written_files);
+    let primary = files.first().map(String::as_str).unwrap_or("exported file");
+    let preamp_str = fmt_num(q.preamp_db, profile.constraints.gain_decimals);
+    let preamp_abs = fmt_num(q.preamp_db.abs(), profile.constraints.gain_decimals);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Installing your Flatfield correction: {}\n",
+        profile.name
+    );
+    out.push_str(
+        "Flatfield only exports files and never changes your computer's audio settings on its own. Follow these steps to turn your correction on.\n\n",
+    );
+
+    out.push_str("## Before you start (important)\n\n");
+    out.push_str(
+        "- **Do not stack this on top of another EQ.** Turn off any other equalizer or sound enhancement first (for example EasyEffects, another PipeWire filter chain, or Windows audio enhancements), or your speakers will be corrected twice and sound wrong.\n",
+    );
+    let _ = writeln!(
+        out,
+        "- **Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp so boosted frequencies never distort or clip. Your maximum volume will be about {preamp_abs} dB quieter than before — that is normal and safe."
+    );
+    out.push_str(
+        "- **Added latency:** **0 ms** (standard minimum-phase EQ, safe for videos, calls, and games).\n",
+    );
+    out.push_str(&delay_summary(&q, profile));
+    out.push('\n');
+
+    out.push_str("## Step-by-step instructions\n\n");
+    match profile.format {
+        FormatId::Pipewire => {
+            out.push_str("1. Create the PipeWire config folder if it does not exist yet:\n");
+            out.push_str("   ```sh\n   mkdir -p ~/.config/pipewire/pipewire.conf.d\n   ```\n");
+            let _ = writeln!(
+                out,
+                "2. Copy `{primary}` into `~/.config/pipewire/pipewire.conf.d/{primary}`."
+            );
+            out.push_str("3. Restart PipeWire so it loads the new virtual speaker:\n");
+            out.push_str("   ```sh\n   systemctl --user restart pipewire pipewire-pulse wireplumber\n   ```\n");
+            out.push_str(
+                "4. Open your sound settings and pick **Flatfield Speaker Correction** as your output device.\n",
+            );
+            out.push_str(
+                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+            );
+        }
+        FormatId::Easyeffects => {
+            out.push_str("1. Make sure the EasyEffects output preset folder exists:\n");
+            out.push_str("   ```sh\n   mkdir -p ~/.local/share/easyeffects/output\n   ```\n");
+            let _ = writeln!(
+                out,
+                "2. Copy `{primary}` into `~/.local/share/easyeffects/output/{primary}`."
+            );
+            out.push_str(
+                "3. Open **EasyEffects**, click **Presets** (top left) -> **Output**, and click **Load** next to `flatfield`.\n",
+            );
+            out.push_str(
+                "4. Make sure EasyEffects' global bypass button is **off** (processing active) and no other equalizer plugin is added after it.\n",
+            );
+            out.push_str(
+                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+            );
+        }
+        FormatId::EqualizerApo => {
+            out.push_str(
+                "1. Install **Equalizer APO** (and optionally **Peace**) on Windows and enable it on your playback device using Equalizer APO's **Configurator**, then reboot if prompted.\n",
+            );
+            let _ = writeln!(
+                out,
+                "2. Copy `{primary}` into `C:\\Program Files\\EqualizerAPO\\config\\{primary}` (replacing the existing file, or add `Include: {primary}` to your main `config.txt`)."
+            );
+            out.push_str(
+                "3. Equalizer APO reloads `config.txt` automatically as soon as you save it.\n",
+            );
+            out.push_str(
+                "4. Turn off any built-in Windows audio enhancements or vendor EQ apps (Dolby, Waves, Realtek EQ) so they do not stack with Equalizer APO.\n",
+            );
+            out.push_str(
+                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+            );
+        }
+        FormatId::Camilladsp => {
+            out.push_str(
+                "1. Create your CamillaDSP folder if needed (for example `~/.config/camilladsp/`).\n",
+            );
+            let _ = writeln!(
+                out,
+                "2. Copy `{primary}` into `~/.config/camilladsp/{primary}`."
+            );
+            out.push_str(
+                "3. Open the file in a text editor and update `devices.capture` and `devices.playback` to match your system's audio interface (keep `samplerate: 48000` unless you re-export at another rate).\n",
+            );
+            let _ = writeln!(
+                out,
+                "4. Start or restart CamillaDSP pointing at `~/.config/camilladsp/{primary}` (for example `systemctl --user restart camilladsp` or `camilladsp ~/.config/camilladsp/{primary}`)."
+            );
+            out.push_str(
+                "5. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+            );
+        }
+        FormatId::GenericPeq => {
+            let file_list = files
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "1. Locate your exported filter file(s): {file_list}.");
+            out.push_str(
+                "2. Open your equalizer or DSP app and import the REW-compatible filter text file for each channel (or `ALL_peq.txt` for a shared global EQ).\n",
+            );
+            let _ = writeln!(
+                out,
+                "3. Check that your app also applied the `Preamp:` line ({preamp_str} dB); if your app ignores `Preamp:` lines, set its input gain/preamp to {preamp_str} dB by hand."
+            );
+            out.push_str(
+                "4. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+            );
+        }
+        FormatId::GraphicEq => {
+            let file_list = files
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "1. Locate your exported GraphicEQ file(s): {file_list}."
+            );
+            out.push_str(
+                "2. Import the file into your app:\n   - **Wavelet (Android):** AutoEq -> Import -> choose the `.txt` file.\n   - **Poweramp Equalizer:** Equalizer -> Import -> choose the `.txt` file.\n   - **Equalizer APO (Windows):** copy the file into `C:\\Program Files\\EqualizerAPO\\config\\` and add an `Include:` line pointing to it.\n",
+            );
+            out.push_str(
+                "3. The clip-safe preamp is already baked into the curve values in the file, so you do not need to add a second preamp on top.\n",
+            );
+            out.push_str(
+                "4. Come back to Flatfield and run **Verify** to confirm the correction is active and matches the prediction.\n",
+            );
+        }
+    }
+
+    out
+}

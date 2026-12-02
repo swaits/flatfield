@@ -1,0 +1,25 @@
+# PipeWire filter-chain sink (.conf) using builtin bq_* biquads, mixer, and delay.
+# Docs: https://docs.pipewire.org/page_module_filter_chain.html
+id = "pipewire"
+name = "PipeWire Filter Chain (Linux)"
+format = "pipewire"
+
+# PipeWire docs do not specify a hard node count limit; 32 biquads per channel is a safe upper bound.
+max_filters = 32
+shelves = true
+# Builtin bq_* controls accept arbitrary positive floats; 0.1..20.0 avoids degenerate Q values.
+q_min = 0.1
+q_max = 20.0
+# Safe gain bounds for speaker/room correction; docs impose no hard limit.
+gain_min_db = -24.0
+gain_max_db = 24.0
+# Strictly below Nyquist at 48 kHz.
+freq_min_hz = 10.0
+freq_max_hz = 22000.0
+# Readable float precision well inside the ±0.05 dB round-trip accuracy bar.
+freq_decimals = 2
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+per_channel = true
+delay = true

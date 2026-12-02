@@ -1,0 +1,24 @@
+# GraphicEQ curve text (AutoEQ / Wavelet / Poweramp / Equalizer APO GraphicEQ: line).
+# Docs: https://github.com/jaakkopasanen/AutoEq#equalizerapo
+# Equalizer APO reference: https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/
+id = "graphic-eq"
+name = "GraphicEQ Curve (Wavelet / Poweramp / Equalizer APO)"
+format = "graphic-eq"
+
+# GraphicEQ samples the full correction curve onto 127 log-spaced points; 32 source filters is a safe upper bound.
+max_filters = 32
+shelves = true
+q_min = 0.1
+q_max = 20.0
+gain_min_db = -24.0
+gain_max_db = 24.0
+freq_min_hz = 20.0
+freq_max_hz = 20000.0
+# AutoEQ GraphicEQ convention: 1 decimal on Hz, 2 decimals on dB for ≤ ±0.005 dB point error.
+freq_decimals = 1
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+per_channel = true
+# GraphicEQ is a magnitude-only curve format and cannot encode delay.
+delay = false

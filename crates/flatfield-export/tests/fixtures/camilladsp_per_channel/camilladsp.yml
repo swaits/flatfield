@@ -1,0 +1,105 @@
+# Flatfield speaker correction for CamillaDSP
+# Docs: https://github.com/HEnquist/camilladsp#configuration
+# Update the capture and playback devices below to match your audio hardware.
+---
+devices:
+  samplerate: 48000
+  chunksize: 1024
+  capture:
+    type: Alsa
+    channels: 2
+    device: "hw:Loopback,1,0"
+    format: S32LE
+  playback:
+    type: Alsa
+    channels: 2
+    device: "hw:0,0"
+    format: S32LE
+
+filters:
+  preamp:
+    type: Gain
+    parameters:
+      gain: -4.25
+      scale: dB
+  ch0_eq_1:
+    type: Biquad
+    parameters:
+      type: Lowshelf
+      freq: 85.00
+      gain: 2.50
+      q: 0.707
+  ch0_eq_2:
+    type: Biquad
+    parameters:
+      type: Peaking
+      freq: 245.50
+      gain: -5.40
+      q: 3.250
+  ch0_eq_3:
+    type: Biquad
+    parameters:
+      type: Peaking
+      freq: 1420.00
+      gain: 3.10
+      q: 1.800
+  ch0_eq_4:
+    type: Biquad
+    parameters:
+      type: Highshelf
+      freq: 8500.00
+      gain: -1.75
+      q: 0.707
+  ch1_eq_1:
+    type: Biquad
+    parameters:
+      type: Lowshelf
+      freq: 90.00
+      gain: 2.20
+      q: 0.750
+  ch1_eq_2:
+    type: Biquad
+    parameters:
+      type: Peaking
+      freq: 310.00
+      gain: -4.80
+      q: 4.100
+  ch1_eq_3:
+    type: Biquad
+    parameters:
+      type: Highshelf
+      freq: 9200.00
+      gain: -2.00
+      q: 0.707
+  ch1_trim:
+    type: Gain
+    parameters:
+      gain: -1.50
+      scale: dB
+  ch1_delay:
+    type: Delay
+    parameters:
+      delay: 0.625
+      unit: ms
+      subsample: true
+
+pipeline:
+  - type: Filter
+    channels: [0, 1]
+    names:
+      - preamp
+  - type: Filter
+    channels: [0]
+    names:
+      - ch0_eq_1
+      - ch0_eq_2
+      - ch0_eq_3
+      - ch0_eq_4
+  - type: Filter
+    channels: [1]
+    names:
+      - ch1_eq_1
+      - ch1_eq_2
+      - ch1_eq_3
+      - ch1_trim
+      - ch1_delay
