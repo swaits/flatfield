@@ -299,6 +299,29 @@ fn prepare_channel(
         .map(|(p, m)| p.iter().map(|d| d - m + anchor).collect())
         .collect();
 
+    // Spot-to-spot level differences are legitimate (a spot 10 cm further away is just
+    // quieter): after the mid-band match, also remove each spot's broadband level offset
+    // from the others over the correction range, so a level difference adds no spread.
+    let band: Vec<usize> = (0..n)
+        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper)
+        .collect();
+    if !band.is_empty() {
+        let mean_at =
+            |x: &[Vec<f64>], i: usize| -> f64 { x.iter().zip(&v).map(|(p, w)| w * p[i]).sum() };
+        let means: Vec<f64> = band.iter().map(|&i| mean_at(&x, i)).collect();
+        let offsets: Vec<f64> = x
+            .iter()
+            .map(|p| {
+                band.iter().zip(&means).map(|(&i, m)| p[i] - m).sum::<f64>() / band.len() as f64
+            })
+            .collect();
+        for (p, o) in x.iter_mut().zip(&offsets) {
+            for d in p.iter_mut() {
+                *d -= o;
+            }
+        }
+    }
+
     // Power average across positions, and its 1/3-octave smoothing for the LF cutoff.
     let avg_power: Vec<f64> = (0..n)
         .map(|i| {
