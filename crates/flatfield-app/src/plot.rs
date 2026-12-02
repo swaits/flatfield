@@ -163,6 +163,10 @@ fn format_db_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
     }
 }
 
+/// Y labels closer than this fraction of the axis span to the top or bottom
+/// edge are not drawn (see [`db_y_spacer`]).
+const EDGE_LABEL_FRACTION: f64 = 0.06;
+
 fn db_y_spacer(input: GridInput) -> Vec<GridMark> {
     let span = (input.bounds.1 - input.bounds.0).abs();
     let major = if span > 55.0 {
@@ -173,15 +177,26 @@ fn db_y_spacer(input: GridInput) -> Vec<GridMark> {
         10.0
     };
     let minor = if span > 55.0 { 10.0 } else { 5.0 };
+    let edge = span * EDGE_LABEL_FRACTION;
     let lo = (input.bounds.0 / minor).floor() as i64;
     let hi = (input.bounds.1 / minor).ceil() as i64;
     let mut marks = Vec::new();
     for k in lo..=hi {
         let val = k as f64 * minor;
         let is_major = (val % major).abs() < 1e-6;
+        // A label on the very top or bottom edge sticks out of the plot by
+        // half its height and runs into the card title above and the x-axis
+        // numbers below: the edge lines get a grid line but no label.
+        let on_edge = (val - input.bounds.0).abs() < edge || (input.bounds.1 - val).abs() < edge;
         marks.push(GridMark {
             value: val,
-            step_size: if is_major { major } else { minor },
+            step_size: if on_edge {
+                1.0
+            } else if is_major {
+                major
+            } else {
+                minor
+            },
         });
     }
     marks
@@ -319,7 +334,28 @@ mod tests {
 
 #[cfg(test)]
 mod bounds_tests {
-    use super::auto_y_bounds;
+    use super::{GridInput, auto_y_bounds, db_y_spacer};
+
+    /// No y label sits on the top or bottom edge of the plot, where it
+    /// would overlap the card title or the x-axis numbers.
+    #[test]
+    fn no_y_label_on_the_plot_edges() {
+        for (lo, hi) in [(-80.0, 0.0), (-50.0, 10.0), (-35.0, 5.0), (-90.0, 10.0)] {
+            let marks = db_y_spacer(GridInput {
+                bounds: (lo, hi),
+                base_step_size: 1.0,
+            });
+            let span = hi - lo;
+            for m in marks.iter().filter(|m| m.step_size >= 10.0) {
+                assert!(
+                    m.value - lo > span * 0.05 && hi - m.value > span * 0.05,
+                    "label {} on the edge of {lo}..{hi}",
+                    m.value
+                );
+            }
+            assert!(marks.iter().any(|m| m.step_size >= 10.0), "{lo}..{hi}");
+        }
+    }
 
     #[test]
     fn y_axis_fits_curve_with_padding_and_min_span() {

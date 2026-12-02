@@ -212,3 +212,48 @@ fn twenty_mixed_rounds_never_busy() {
     println!("20 rounds x 3 operations, errors: {errors:?}");
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// The level loop's output path on the real device with the route watcher
+/// running (a recheck every 2 s): 30 s of DIGITAL SILENCE on both speaker
+/// channels, no sound. Zero output underruns, and capture keeps flowing.
+#[test]
+#[ignore = "needs PipeWire, EasyEffects and the owner's UMIK-2"]
+fn level_loop_thirty_seconds_silent_has_no_underruns() {
+    assert_easyeffects_running();
+    let be = CpalBackend::new();
+    let (mic, spk) = names(&be);
+    // The same length as the real level loop, but silent.
+    let mut req = flatfield_audio::LoopStreamRequest::new(vec![0.0; 1 << 19], 48_000);
+    req.output_channels = vec![0, 1];
+    let underruns = Arc::clone(&req.underruns);
+    let stop = req.stop.clone();
+    let t = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            std::thread::sleep(Duration::from_secs(30));
+            stop.stop();
+        }
+    });
+    let mut captured = 0usize;
+    let mut longest_gap = Duration::ZERO;
+    let mut last = std::time::Instant::now();
+    be.play_loop(&spk, &mic, req, &mut |chunk| {
+        // The first chunk's gap is the stream start-up and route
+        // verification, not the running loop.
+        if captured > 0 {
+            longest_gap = longest_gap.max(last.elapsed());
+        }
+        captured += chunk.len();
+        last = std::time::Instant::now();
+    })
+    .unwrap();
+    t.join().unwrap();
+    let n = underruns.load(std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "30 s silent level loop on both channels: {n} underruns, {captured} samples captured, \
+         longest gap between capture chunks {longest_gap:?}"
+    );
+    assert_eq!(n, 0, "output underruns");
+    assert!(captured > 30 * 48_000 * 9 / 10, "{captured}");
+    assert!(longest_gap < Duration::from_millis(500), "{longest_gap:?}");
+}

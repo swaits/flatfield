@@ -2,9 +2,10 @@
 //!
 //! The app never changes system volume. This loop records the room's noise
 //! first, then plays ONE continuous broadband signal, a seamless loop of
-//! periodic pink noise ([`level_loop`]), at one fixed digital level just under
-//! the hard output ceiling, so the person's own volume control is the only
-//! variable. The microphone is analysed continuously with overlapping FFT
+//! pink noise ([`level_loop`], about 11 s long so no repetition is audible),
+//! at one fixed digital level just under the hard output ceiling, on every
+//! channel that will be measured, so the person's own volume control is the
+//! only variable. The microphone is analysed continuously with overlapping FFT
 //! frames ([`FFT_N`] samples, hop [`HOP`]); the bins are summed into the
 //! octave bands, smoothed with a short exponential average, and every frame
 //! produces a live reading and an [`Instruction`] from [`LevelJudge`]. The
@@ -35,8 +36,8 @@ use std::f64::consts::{PI, SQRT_2};
 pub const LEVEL_DIGITAL_DBFS: f64 = -11.0;
 /// Nominal UMIK sensitivity when no cal file gives one: -18 dBFS RMS at 94 dB SPL.
 pub const NOMINAL_SENSITIVITY_DBFS: f64 = -18.0;
-/// Analysis FFT length, and exactly the period of the test loop (samples), so
-/// the signal has no spectral leakage of its own.
+/// Analysis FFT length (samples); frames are Hann-windowed, so the signal
+/// needs no period of its own.
 pub const FFT_N: usize = 8192;
 /// Samples between analysis frames (50 % overlap: about 12 updates/s at 48 kHz).
 pub const HOP: usize = 4096;
@@ -49,6 +50,9 @@ const SMOOTH: f64 = 0.45;
 /// The loop carries no energy outside this range (Hz): nothing below what a
 /// laptop can reproduce, nothing above what the mic reads.
 const LOOP_BAND_HZ: (f64, f64) = (35.0, 20_000.0);
+/// Length of the test loop (samples): 2^19, about 11 s at 48 kHz. A short
+/// loop is heard as a rhythm (8192 samples pulsed at about 6 Hz).
+pub const LOOP_N: usize = 1 << 19;
 /// Hop for the noise-floor analysis (75 % overlap).
 const NOISE_HOP: usize = FFT_N / 4;
 
@@ -57,6 +61,10 @@ const NOISE_HOP: usize = FFT_N / 4;
 pub struct LevelRequest {
     pub output_device: String,
     pub input_device: String,
+    /// Every output channel the noise plays on, at the same level (all the
+    /// channels that will be measured, so the level is the real listening
+    /// level). Empty plays on `output_channel` alone.
+    pub output_channels: Vec<usize>,
     pub output_channel: usize,
     pub input_channel: usize,
     pub sample_rate: u32,
@@ -84,6 +92,7 @@ impl LevelRequest {
         Self {
             output_device: output_device.into(),
             input_device: input_device.into(),
+            output_channels: Vec::new(),
             output_channel: 0,
             input_channel: 0,
             sample_rate: 48_000,
@@ -131,23 +140,23 @@ pub struct LevelOutcome {
 }
 
 /// First and last FFT bin of the octave band around `fc` (inclusive).
-fn band_bins(fs: f64, fc: f64) -> (usize, usize) {
-    let bin = fs / FFT_N as f64;
+fn band_bins(fs: f64, fc: f64, n: usize) -> (usize, usize) {
+    let bin = fs / n as f64;
     let lo = ((fc / SQRT_2) / bin).ceil().max(1.0) as usize;
-    let hi = ((fc * SQRT_2) / bin).floor().min((FFT_N / 2 - 1) as f64) as usize;
+    let hi = ((fc * SQRT_2) / bin).floor().min((n / 2 - 1) as f64) as usize;
     (lo, hi.max(lo))
 }
 
-/// The test signal: one period ([`FFT_N`] samples) of band-limited pink noise
-/// (power per Hz proportional to 1/f, random but fixed phases), peak-scaled
-/// to `digital_dbfs`. Played back to back it is exactly periodic over the
-/// analysis FFT length, and the wrap from the last sample to the first is as
-/// smooth as any other step, so the loop has no click or gap.
+/// The test signal: [`LOOP_N`] samples of band-limited pink noise (power per
+/// Hz proportional to 1/f, random but fixed phases), peak-scaled to
+/// `digital_dbfs`. It repeats only every ~11 s, which cannot be heard as a
+/// rhythm, and the wrap from the last sample to the first is as smooth as
+/// any other step, so the loop has no click or gap.
 #[must_use]
 pub fn level_loop(fs: f64, digital_dbfs: f64) -> Vec<f64> {
-    let bin = fs / FFT_N as f64;
+    let bin = fs / LOOP_N as f64;
     let k_lo = ((LOOP_BAND_HZ.0 / bin).ceil() as usize).max(1);
-    let k_hi = ((LOOP_BAND_HZ.1 / bin).floor() as usize).min(FFT_N / 2 - 1);
+    let k_hi = ((LOOP_BAND_HZ.1 / bin).floor() as usize).min(LOOP_N / 2 - 1);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
         seed ^= seed << 13;
@@ -155,13 +164,13 @@ pub fn level_loop(fs: f64, digital_dbfs: f64) -> Vec<f64> {
         seed ^= seed << 17;
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
-    let mut spec = vec![Complex64::new(0.0, 0.0); FFT_N / 2 + 1];
+    let mut spec = vec![Complex64::new(0.0, 0.0); LOOP_N / 2 + 1];
     for (k, slot) in spec.iter_mut().enumerate().take(k_hi + 1).skip(k_lo) {
         let mag = 1.0 / (k as f64).sqrt();
         let phase = 2.0 * PI * next();
         *slot = Complex64::from_polar(mag, phase);
     }
-    let mut x = irfft(&spec, FFT_N);
+    let mut x = irfft(&spec, LOOP_N);
     let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let g = if peak > 0.0 {
         dbfs_to_linear(digital_dbfs) / peak
@@ -172,14 +181,15 @@ pub fn level_loop(fs: f64, digital_dbfs: f64) -> Vec<f64> {
     x
 }
 
-/// Mean-square power per band of a periodic loop (exact, unwindowed).
+/// Mean-square power per band of the whole loop (exact, unwindowed).
 fn loop_band_ms(x: &[f64], fs: f64, bands: &[f64]) -> Vec<f64> {
-    let spec = rfft(x, FFT_N);
-    let n2 = (FFT_N * FFT_N) as f64;
+    let n = x.len();
+    let spec = rfft(x, n);
+    let n2 = (n * n) as f64;
     bands
         .iter()
         .map(|&fc| {
-            let (lo, hi) = band_bins(fs, fc);
+            let (lo, hi) = band_bins(fs, fc, n);
             2.0 * spec[lo..=hi].iter().map(|c| c.norm_sqr()).sum::<f64>() / n2
         })
         .collect()
@@ -199,7 +209,7 @@ impl BandAnalyzer {
             .collect();
         let w2 = win.iter().map(|v| v * v).sum();
         Self {
-            bins: bands.iter().map(|&fc| band_bins(fs, fc)).collect(),
+            bins: bands.iter().map(|&fc| band_bins(fs, fc, FFT_N)).collect(),
             win,
             w2,
         }
@@ -363,6 +373,7 @@ pub fn run_level(
     let mut updates = 0usize;
     let mut stream_req = LoopStreamRequest::new(signal, req.sample_rate);
     stream_req.output_channel = req.output_channel;
+    stream_req.output_channels = req.output_channels.clone();
     stream_req.input_channel = req.input_channel;
     stream_req.ceiling_dbfs = req.ceiling_dbfs;
     stream_req.allow_rate_mismatch = req.allow_rate_mismatch;
@@ -455,7 +466,7 @@ mod tests {
     fn loop_is_pink_peak_limited_and_continuous_at_the_wrap() {
         let fs = 48_000.0;
         let x = level_loop(fs, -11.0);
-        assert_eq!(x.len(), FFT_N);
+        assert_eq!(x.len(), LOOP_N);
         let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         assert!((linear_to_dbfs(peak) + 11.0).abs() < 0.01);
         // The step across the wrap (last -> first) is no bigger than the
@@ -464,7 +475,7 @@ mod tests {
             .windows(2)
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f64::max);
-        let seam = (x[0] - x[FFT_N - 1]).abs();
+        let seam = (x[0] - x[LOOP_N - 1]).abs();
         assert!(seam <= interior, "seam {seam} > interior {interior}");
         let ms = loop_band_ms(&x, fs, &band_centers(50.0, 20_000.0));
         // Pink: equal power per octave band (within 1.5 dB; edge bins differ).
@@ -473,6 +484,41 @@ mod tests {
             .iter()
             .fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
         assert!(hi - lo < 3.0, "octave bands spread {lo}..{hi}: {db:?}");
+    }
+
+    /// The old 8192-sample loop repeated every 170 ms and was heard as a
+    /// pulsing. Circular autocorrelation of the loop (it repeats seamlessly):
+    /// nothing at any lag between 100 ms and 2 s, and no repeat shorter than
+    /// 5 s at all.
+    #[test]
+    fn loop_has_no_repetition_under_two_seconds() {
+        let fs = 48_000.0;
+        let x = level_loop(fs, -11.0);
+        assert!(x.len() as f64 / fs >= 5.0);
+        let spec = rfft(&x, x.len());
+        let power: Vec<Complex64> = spec
+            .iter()
+            .map(|c| Complex64::new(c.norm_sqr(), 0.0))
+            .collect();
+        let ac = irfft(&power, x.len());
+        let r0 = ac[0];
+        let from = (0.1 * fs) as usize;
+        let to = (2.0 * fs) as usize;
+        let worst = ac[from..to]
+            .iter()
+            .fold(0.0f64, |m, v| m.max((v / r0).abs()));
+        assert!(worst < 0.15, "autocorrelation {worst} at a lag of 0.1..2 s");
+        // The old loop, for contrast, repeats exactly.
+        let old: Vec<f64> = x[..FFT_N].to_vec();
+        let both: Vec<f64> = old.iter().chain(&old).copied().collect();
+        let n = both.len();
+        let sp = rfft(&both, n);
+        let pw: Vec<Complex64> = sp
+            .iter()
+            .map(|c| Complex64::new(c.norm_sqr(), 0.0))
+            .collect();
+        let a = irfft(&pw, n);
+        assert!(a[FFT_N] / a[0] > 0.4, "the check can see a repeat");
     }
 
     /// The person turns their knob mid-run (the fake's gain changes): the
@@ -536,6 +582,22 @@ mod tests {
         assert!(rate >= 8.0, "{rate} readings/s");
         let worst = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
         assert!(worst <= 0.125, "largest gap {worst} s");
+    }
+
+    /// The noise plays on every requested channel, at the same level.
+    #[test]
+    fn noise_plays_on_every_measured_channel_at_equal_level() {
+        let gain = Arc::new(AtomicU64::new(0.04f64.to_bits()));
+        let be = knob_backend(gain, Arc::new(AtomicUsize::new(0)), 1e-4);
+        let mut req = LevelRequest::new("o", "i");
+        req.output_channels = vec![0, 1];
+        req.max_updates = Some(3);
+        run_level(&be, req, &mut |_| {}).unwrap();
+        let peaks = be.loop_peaks.lock().unwrap().clone();
+        let chans: Vec<usize> = peaks.iter().map(|p| p.0).collect();
+        assert_eq!(chans, vec![0, 1]);
+        assert!(peaks[0].1 > 0.1, "{peaks:?}");
+        assert_eq!(peaks[0].1, peaks[1].1, "levels differ: {peaks:?}");
     }
 
     #[test]
