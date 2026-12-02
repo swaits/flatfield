@@ -262,7 +262,11 @@ fn measure_flow_shows_stop_while_playing_then_plot_and_summary() {
     assert!((m.result.drift_ppm - 25.0).abs() < 2.0);
 
     assert!(harness.query_by_label("Frequency response").is_some());
-    assert!(harness.query_by_label("Arrival").is_some());
+    // Arrival against the same-speaker reference is ~0 (jitter, even
+    // negative): not shown.
+    assert!(harness.query_by_label("Arrival").is_none());
+    assert!(harness.query_by_label("Delay vs reference").is_none());
+    assert!(m.result.arrival_s.abs() < 1e-3, "{}", m.result.arrival_s);
     assert!(harness.query_by_label("Clock drift").is_some());
     assert!(harness.query_by_label("SNR").is_some());
     assert!(harness.query_by_label("Peak").is_some());
@@ -513,6 +517,38 @@ fn render_screenshots_and_bench_frame_time() {
         .render()
         .expect("render measure 1280x800")
         .save(out_dir.join("measure-dark-1280x800.png"))
+        .unwrap();
+}
+
+/// Offscreen screenshots of the Measure results, to check the plot's y
+/// labels against the card title and the x labels (1280x800 and a compact
+/// 1000x620 window).
+#[test]
+#[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots"]
+fn render_plot_labels() {
+    let out_dir = PathBuf::from("/tmp/claude-1000/flatfield-shots");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_render_cursor(false)
+        .wgpu()
+        .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
+    settle(&mut harness);
+    harness.state_mut().set_theme_mode(ThemeMode::Dark);
+    click_measure(&mut harness);
+    step_until(&mut harness, |s| !s.is_measuring());
+    harness.run_steps(3);
+    harness
+        .render()
+        .expect("render 1280x800")
+        .save(out_dir.join("plot-1280x800.png"))
+        .unwrap();
+    harness.set_size(Vec2::new(1000.0, 620.0));
+    harness.run_steps(3);
+    harness
+        .render()
+        .expect("render 1000x620")
+        .save(out_dir.join("plot-1000x620.png"))
         .unwrap();
 }
 

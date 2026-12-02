@@ -271,11 +271,14 @@ struct OutputState {
     safety: SafetyProcessor,
     scratch: Vec<f32>,
     silent: Arc<AtomicBool>,
+    /// Callbacks that found the ring empty while the run was live.
+    underruns: Arc<std::sync::atomic::AtomicU64>,
+    stop: crate::StopHandle,
 }
 
 fn output_cb<T>(
     channels: usize,
-    mask: u64,
+    play: Vec<usize>,
     mut state: OutputState,
 ) -> impl FnMut(&mut [T]) + Send + 'static
 where
@@ -284,10 +287,17 @@ where
     move |data: &mut [T]| {
         let frames = data.len() / channels.max(1);
         let mut done = 0usize;
+        let mut missed = false;
         while done < frames {
             let n = (frames - done).min(state.scratch.len());
             for slot in state.scratch[..n].iter_mut() {
-                *slot = state.consumer.pop().unwrap_or(0.0);
+                *slot = match state.consumer.pop() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        missed = true;
+                        0.0
+                    }
+                };
             }
             // Ceiling, ramp-up and stop fade apply to every sample.
             state.safety.process(&mut state.scratch[..n]);
@@ -296,7 +306,9 @@ where
                 .enumerate()
             {
                 for (ch, s) in frame.iter_mut().enumerate() {
-                    *s = T::from_sample(if ch < 64 && mask & (1u64 << ch) != 0 {
+                    // The same samples, at the same level, on every channel
+                    // that plays.
+                    *s = T::from_sample(if play.contains(&ch) {
                         state.scratch[i]
                     } else {
                         0.0
@@ -304,6 +316,9 @@ where
                 }
             }
             done += n;
+        }
+        if missed && !state.stop.is_stopped() {
+            state.underruns.fetch_add(1, Ordering::Relaxed);
         }
         if state.safety.is_silent_after_stop() {
             state.silent.store(true, Ordering::Relaxed);
@@ -341,13 +356,13 @@ fn build_output<T>(
     dev: &cpal::Device,
     config: &cpal::StreamConfig,
     state: OutputState,
-    mask: u64,
+    play: Vec<usize>,
     errored: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut cb = output_cb::<T>(config.channels as usize, mask, state);
+    let mut cb = output_cb::<T>(config.channels as usize, play, state);
     dev.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], _| cb(data),
@@ -471,11 +486,13 @@ fn open_output(
     graph: Option<&PwGraph>,
     name: &str,
     rate: u32,
-    mask: u64,
+    play: &[usize],
     state: OutputState,
     errored: Arc<AtomicBool>,
 ) -> Result<Opened> {
-    let min_ch = (64 - mask.leading_zeros()).max(1) as u16;
+    let play = play.to_vec();
+    let top = play.iter().copied().max().unwrap_or(0);
+    let min_ch = (top + 1).min(u16::MAX as usize) as u16;
     if let Some(node) = pipewire::node_of(name) {
         let Some(g) = graph else {
             return Err(AudioError::DeviceNotFound(name.to_string()));
@@ -483,7 +500,7 @@ fn open_output(
         let n = pw_node(g, name, node)?;
         let rate = pw_rate(g, n, rate)?;
         let make: MakeCb<'_> =
-            Box::new(move |ch| PwCb::Output(Box::new(output_cb::<f32>(ch as usize, mask, state))));
+            Box::new(move |ch| PwCb::Output(Box::new(output_cb::<f32>(ch as usize, play, state))));
         let (stream, ch) = pw_open(node, false, rate, n.channels.max(min_ch), make, errored)?;
         return Ok(Opened {
             stream,
@@ -496,11 +513,11 @@ fn open_output(
     let (sup, got) = pick_config(&dev, false, rate, min_ch)?;
     let cfg: cpal::StreamConfig = sup.clone().into();
     let stream = match sup.sample_format() {
-        cpal::SampleFormat::F32 => build_output::<f32>(&dev, &cfg, state, mask, errored),
-        cpal::SampleFormat::I16 => build_output::<i16>(&dev, &cfg, state, mask, errored),
-        cpal::SampleFormat::U16 => build_output::<u16>(&dev, &cfg, state, mask, errored),
-        cpal::SampleFormat::I32 => build_output::<i32>(&dev, &cfg, state, mask, errored),
-        cpal::SampleFormat::F64 => build_output::<f64>(&dev, &cfg, state, mask, errored),
+        cpal::SampleFormat::F32 => build_output::<f32>(&dev, &cfg, state, play, errored),
+        cpal::SampleFormat::I16 => build_output::<i16>(&dev, &cfg, state, play, errored),
+        cpal::SampleFormat::U16 => build_output::<u16>(&dev, &cfg, state, play, errored),
+        cpal::SampleFormat::I32 => build_output::<i32>(&dev, &cfg, state, play, errored),
+        cpal::SampleFormat::F64 => build_output::<f64>(&dev, &cfg, state, play, errored),
         f => Err(AudioError::Backend(format!(
             "unsupported output sample format {f:?}"
         ))),
@@ -563,9 +580,12 @@ impl Flags {
         consumer: rtrb::Consumer<f32>,
         ceiling_dbfs: f64,
         stop: crate::StopHandle,
+        underruns: Arc<std::sync::atomic::AtomicU64>,
     ) -> OutputState {
         OutputState {
             consumer,
+            underruns,
+            stop: stop.clone(),
             safety: SafetyProcessor::new(ceiling_dbfs, stop),
             scratch: vec![0.0; SCRATCH],
             silent: self.silent.clone(),
@@ -676,12 +696,7 @@ impl Backend for CpalBackend {
         input_name: &str,
         req: PlayRecordRequest,
     ) -> Result<Capture> {
-        let mask = req
-            .output_mask()
-            .ok_or_else(|| AudioError::ChannelOutOfRange {
-                channel: req.max_output_channel(),
-                channels: 64,
-            })?;
+        let play_on = req.output_channels();
         let graph = self.graph_for(&[output_name, input_name])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let flags = Flags::new();
@@ -700,8 +715,8 @@ impl Backend for CpalBackend {
             graph.as_ref(),
             output_name,
             req.sample_rate,
-            mask,
-            flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone()),
+            &play_on,
+            flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone(), Arc::default()),
             flags.errored.clone(),
         )?;
         let (in_rate, out_rate) = (input.rate, output.rate);
@@ -802,6 +817,7 @@ impl Backend for CpalBackend {
         req: LoopStreamRequest,
         on_chunk: &mut dyn FnMut(&[f64]),
     ) -> Result<()> {
+        let play_on = req.channels();
         let graph = self.graph_for(&[output_name, input_name])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let flags = Flags::new();
@@ -820,8 +836,13 @@ impl Backend for CpalBackend {
             graph.as_ref(),
             output_name,
             req.sample_rate,
-            1u64.checked_shl(req.output_channel as u32).unwrap_or(0),
-            flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone()),
+            &play_on,
+            flags.output_state(
+                out_cons,
+                req.ceiling_dbfs,
+                req.stop.clone(),
+                req.underruns.clone(),
+            ),
             flags.errored.clone(),
         )?;
         check_rates(
@@ -830,9 +851,9 @@ impl Backend for CpalBackend {
             output.rate,
             req.allow_rate_mismatch,
         )?;
-        if req.output_channel >= output.channels as usize {
+        if let Some(&bad) = play_on.iter().find(|&&c| c >= output.channels as usize) {
             return Err(AudioError::ChannelOutOfRange {
-                channel: req.output_channel,
+                channel: bad,
                 channels: output.channels as usize,
             });
         }
@@ -852,6 +873,15 @@ impl Backend for CpalBackend {
         // PipeWire streams play silence until the route is verified; the
         // loop is fed only afterwards.
         self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
+        if pw {
+            // Fill the ring now (the loop starts here), then count
+            // underruns from this point only: the silence before it was
+            // never an underrun.
+            while out_prod.push(loop_f32[at]).is_ok() {
+                at = (at + 1) % loop_f32.len();
+            }
+        }
+        req.underruns.store(0, Ordering::Relaxed);
 
         let mut chunk: Vec<f64> = Vec::with_capacity(8192);
         let watch = self.watch(&expect);
@@ -957,6 +987,35 @@ impl Backend for CpalBackend {
 pub(crate) mod tests {
     use super::*;
     use crate::pipewire::{PwLink, PwNode};
+
+    /// The level noise reaches every channel in the list at the same level,
+    /// and a starved ring is counted as an underrun (only while live).
+    #[test]
+    fn output_plays_equal_on_all_listed_channels_and_counts_underruns() {
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(4096);
+        let stop = crate::StopHandle::new();
+        let flags = Flags::new();
+        let underruns: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let state = flags.output_state(cons, -10.0, stop.clone(), underruns.clone());
+        let mut cb = output_cb::<f32>(3, vec![0, 1], state);
+        for k in 0..2048 {
+            prod.push(0.05 * ((k as f32) * 0.1).sin()).unwrap();
+        }
+        let mut data = vec![0.0f32; 3 * 1024];
+        // Let the ramp-up finish.
+        for _ in 0..2 {
+            cb(&mut data);
+        }
+        for i in 0..1024 {
+            let f = &data[i * 3..i * 3 + 3];
+            assert_eq!(f[0], f[1], "left and right differ");
+            assert_eq!(f[2], 0.0, "unlisted channel must be silent");
+        }
+        assert!((0..1024).any(|i| data[i * 3].abs() > 0.001));
+        assert_eq!(underruns.load(Ordering::Relaxed), 0);
+        cb(&mut data); // ring now empty
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+    }
 
     const DUMP: &str = include_str!("../tests/fixtures/pw-dump-easyeffects.json");
 

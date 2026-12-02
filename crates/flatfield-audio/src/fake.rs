@@ -28,6 +28,9 @@ pub struct FakeBackend {
     /// How much faster than real time [`Backend::play_loop`] runs (0 = as
     /// fast as possible). Keeps GUI tests quick without spinning a core.
     pub loop_speedup: f64,
+    /// Peak sample level (linear) that reached each output channel in the
+    /// last [`Backend::play_loop`], as `(channel, peak)`.
+    pub loop_peaks: std::sync::Mutex<Vec<(usize, f64)>>,
 }
 
 impl FakeBackend {
@@ -57,6 +60,7 @@ impl FakeBackend {
             stop_after_samples: None,
             ambient: Vec::new(),
             loop_speedup: 10.0,
+            loop_peaks: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -197,11 +201,15 @@ impl Backend for FakeBackend {
         let in_rate = self.input_rate.unwrap_or(req.sample_rate);
         let out_rate = self.output_rate.unwrap_or(req.sample_rate);
         check_rates(req.sample_rate, in_rate, out_rate, req.allow_rate_mismatch)?;
-        if req.output_channel >= 2 {
+        let channels = req.channels();
+        if let Some(&bad) = channels.iter().find(|&&c| c >= 2) {
             return Err(crate::AudioError::ChannelOutOfRange {
-                channel: req.output_channel,
+                channel: bad,
                 channels: 2,
             });
+        }
+        if let Ok(mut p) = self.loop_peaks.lock() {
+            *p = channels.iter().map(|&c| (c, 0.0)).collect();
         }
         if req.loop_samples.is_empty() {
             return Ok(());
@@ -223,6 +231,13 @@ impl Backend for FakeBackend {
             pos = (pos + LOOP_BLOCK) % req.loop_samples.len();
             safety.process(&mut chunk);
             let played: Vec<f64> = chunk.iter().map(|&s| f64::from(s)).collect();
+            // The same samples go to every channel that plays.
+            let peak = played.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if let Ok(mut p) = self.loop_peaks.lock() {
+                for (_, v) in p.iter_mut() {
+                    *v = v.max(peak);
+                }
+            }
             let heard = (self.loopback)(&played);
             if carry.len() < heard.len() {
                 carry.resize(heard.len(), 0.0);
