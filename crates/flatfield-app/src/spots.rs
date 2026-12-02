@@ -4,7 +4,10 @@
 use crate::plot::MeasuredCurve;
 use flatfield_audio::spot::{Phase, SpotEvent, SpotResult, TOGETHER_LABEL};
 use flatfield_cal::Calibration;
-use flatfield_dsp::repeats::Verdict;
+use flatfield_dsp::repeats::{self, CombineConfig, Verdict};
+use flatfield_dsp::sweep::{Sweep, SweepParams};
+use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+use flatfield_session::{CaptureKind, SessionCapture};
 
 /// Which ear a spot is around.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +330,98 @@ impl SpotMeasurement {
             })
             .collect();
         Self { curves, targets }
+    }
+
+    /// Rebuild a spot's combined speaker curves from raw saved `.flatfield`
+    /// captures (SPEC §4, §5.5: derived data is a cache, rebuilt on open using
+    /// the exact same analysis path the Measure step uses).
+    #[must_use]
+    pub fn from_captures(
+        spot_index: usize,
+        captures: &[SessionCapture],
+        cal: Option<&Calibration>,
+    ) -> Option<Self> {
+        let mut target_order: Vec<String> = Vec::new();
+        for cap in captures {
+            if cap.entry.spot_index == Some(spot_index)
+                && matches!(
+                    cap.entry.kind,
+                    CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                )
+                && !target_order.contains(&cap.entry.target_label)
+            {
+                target_order.push(cap.entry.target_label.clone());
+            }
+        }
+        if target_order.is_empty() {
+            return None;
+        }
+
+        let timing_cfg = TimingConfig::default();
+        let mut curves = Vec::new();
+        let mut targets = Vec::new();
+
+        for label in target_order {
+            let mut takes: Vec<&SessionCapture> = captures
+                .iter()
+                .filter(|c| {
+                    c.entry.spot_index == Some(spot_index)
+                        && c.entry.target_label == label
+                        && matches!(
+                            c.entry.kind,
+                            CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                        )
+                })
+                .collect();
+            takes.sort_by_key(|c| c.entry.take);
+
+            let mut irs = Vec::new();
+            let mut f_lo = crate::plot::NEARFIELD_F1_HZ;
+            for cap in &takes {
+                let Some(stim) = cap.entry.stimulus else {
+                    continue;
+                };
+                let sweep_params = SweepParams::from(stim.sweep);
+                f_lo = sweep_params.f1;
+                let sweep = Sweep::new(sweep_params);
+                let ref_params = RefParams::from(stim.timing_ref);
+                let reference = ref_params.signal();
+                let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
+                let start = cap.entry.playback_start_sample.min(cap.samples.len());
+                let trimmed: Vec<f64> =
+                    cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
+                if let Ok(analysis) =
+                    timing::analyze(&trimmed, &plan, &sweep, &reference, &timing_cfg)
+                {
+                    irs.push(analysis.ir);
+                }
+            }
+            if irs.is_empty() {
+                continue;
+            }
+            let combined = repeats::combine(&irs, &CombineConfig::default());
+            curves.push(SpeakerCurve {
+                label: label.clone(),
+                curve: MeasuredCurve::from_ir_band(&combined.ir, cal, f_lo),
+            });
+            targets.push(TargetDots {
+                label,
+                dots: combined
+                    .takes
+                    .iter()
+                    .map(|k| match k.verdict {
+                        Verdict::Kept => Dot::Kept,
+                        Verdict::Spoiled { .. } => Dot::Retaken,
+                    })
+                    .collect(),
+            });
+        }
+
+        if curves.is_empty() {
+            None
+        } else {
+            Some(Self { curves, targets })
+        }
     }
 }
 

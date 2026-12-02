@@ -543,8 +543,12 @@ fn deterministic() {
     );
 }
 
-/// Laptop-size speed: ideal + all four modes, run with
+/// Laptop-size speed: ideal + all four modes, run alone with
 /// `cargo test --release -p flatfield-dsp laptop_speed -- --ignored --nocapture`.
+/// Wall clock depends heavily on machine load, so this is not the gate: the gungraun
+/// instruction counts in `docs/performance.md` are. Measured 2026-12-02 on the 8-core
+/// development laptop: 3.3–4.7 s at load average 11–12, 1.8–10.5 s at load average 16–27.
+/// The bound only catches a gross regression.
 #[test]
 #[ignore = "timing; run in release"]
 fn laptop_speed() {
@@ -563,5 +567,154 @@ fn laptop_speed() {
     }
     let total = t.elapsed();
     eprintln!("ideal {t_ideal:?}, ideal + four modes {total:?}");
-    assert!(total.as_secs_f64() < 2.0, "{total:?}");
+    assert!(total.as_secs_f64() < 20.0, "{total:?}");
+}
+
+/// §7.5.1: in Linked-HF the emitted correction is identical for both channels above the
+/// link frequency (trims removed), including the tails of the per-channel filters.
+#[test]
+fn linked_hf_identical_above_link() {
+    let (freqs, regions) = laptop();
+    let id = ideal(&freqs, &regions);
+    let c = typical();
+    let r = realize(
+        &freqs,
+        &regions,
+        &id,
+        &c,
+        ChannelMode::LinkedHf { link_hz: LINK_HZ },
+    );
+    let dense: Vec<f64> = log_grid(20.0, 20_000.0, 192)
+        .into_iter()
+        .filter(|&f| f > LINK_HZ)
+        .collect();
+    let without_trim = |ch: usize| -> Vec<f64> {
+        let g = r.correction.channels[ch].gain_db;
+        r.correction
+            .response_db(ch, c.sample_rate, &dense)
+            .iter()
+            .map(|x| x - g)
+            .collect()
+    };
+    let (l, rr) = (without_trim(0), without_trim(1));
+    let worst = l
+        .iter()
+        .zip(&rr)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    eprintln!("worst |L − R| above {LINK_HZ} Hz: {worst:.4} dB");
+    assert!(worst < 0.05, "L and R differ by {worst} dB above the link");
+}
+
+/// The exact peak of a correction over DC..Nyquist (both ends included), dB, preamp
+/// removed.
+fn true_peak(corr: &Correction, fs: f64) -> f64 {
+    let mut probe = vec![0.0, 0.5 * fs];
+    probe.extend(log_grid(1e-3, 0.4999 * fs, 384));
+    let flat = Correction {
+        preamp_db: 0.0,
+        ..corr.clone()
+    };
+    (0..corr.channels.len())
+        .flat_map(|ch| flat.response_db(ch, fs, &probe))
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// §7.2 clip safety: the preamp covers a shelf's whole gain, below the lowest probed
+/// frequency (low shelf at DC) and near Nyquist (high shelf).
+#[test]
+fn preamp_covers_shelf_asymptotes() {
+    let fs = 48_000.0;
+    for spec in [
+        FilterSpec::LowShelf {
+            f0: 20.0,
+            q: 0.7,
+            gain_db: 6.0,
+        },
+        FilterSpec::HighShelf {
+            f0: 20_000.0,
+            q: 0.7,
+            gain_db: 6.0,
+        },
+    ] {
+        let corr = Correction {
+            mode: ChannelMode::PerChannel,
+            preamp_db: 0.0,
+            shared: vec![],
+            channels: vec![ChannelCorrection {
+                name: "Left".into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![spec],
+            }],
+        };
+        let peak = true_peak(&corr, fs);
+        let p = preamp_db(&corr, fs, 20.0);
+        eprintln!("{spec:?}: true peak {peak:.3} dB, preamp {p:.3} dB");
+        assert!(peak > 5.9, "test lost its point: peak {peak}");
+        assert!(
+            p <= -peak - PREAMP_MARGIN_DB + 1e-9,
+            "preamp {p}, peak {peak}"
+        );
+        assert!(p > -peak - PREAMP_MARGIN_DB - 0.01, "preamp {p} too deep");
+    }
+}
+
+/// §7.2 on what is emitted: in every channel mode the quantized correction (preamp and
+/// trims removed) stays inside the boost cap, each frequency's limits and the cut floor
+/// everywhere, not only on the 48 points/octave grid it is solved on. Between two grid
+/// points the tighter of their limits holds (so "no boost below the LF cutoff" means no
+/// boost at any frequency below it). Checked on a 384 points/octave grid.
+#[test]
+fn emitted_correction_respects_limits_all_modes() {
+    let (freqs, regions) = laptop();
+    let id = ideal(&freqs, &regions);
+    let c = typical();
+    let rules = Rules::nearfield();
+    let dense = log_grid(20.0, 20_000.0, 384);
+    let mut worst = (0.0f64, 0.0f64);
+    let (mut at_hi, mut at_lo) = (String::new(), String::new());
+    for m in [
+        ChannelMode::PerChannel,
+        ChannelMode::Global,
+        ChannelMode::LinkedHf { link_hz: LINK_HZ },
+        ChannelMode::GlobalResidual,
+    ] {
+        let r = realize(&freqs, &regions, &id, &c, m);
+        for (ch, reg) in regions.iter().enumerate() {
+            let off = r.correction.preamp_db + r.correction.channels[ch].gain_db;
+            let resp = r.correction.response_db(ch, c.sample_rate, &dense);
+            for (&f, &x) in dense.iter().zip(&resp) {
+                let x = x - off;
+                // The grid points around `f` (on a grid point, the point alone).
+                let j = freqs.partition_point(|&g| g < f);
+                let near: Vec<usize> = if freqs.get(j) == Some(&f) {
+                    vec![j]
+                } else {
+                    vec![j - 1, j]
+                };
+                let hi = near
+                    .iter()
+                    .map(|&i| reg.max_db[i])
+                    .fold(rules.boost_cap_db, f64::min);
+                let lo = near
+                    .iter()
+                    .map(|&i| reg.min_db[i])
+                    .fold(rules.cut_floor_db, f64::max);
+                if x - hi > worst.0 {
+                    worst.0 = x - hi;
+                    at_hi = format!("{m:?} {} at {f:.1} Hz", reg.name);
+                }
+                if lo - x > worst.1 {
+                    worst.1 = lo - x;
+                    at_lo = format!("{m:?} {} at {f:.1} Hz", reg.name);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "worst excess over the boost limit {:.4} dB ({at_hi}), under the cut limit {:.4} dB ({at_lo})",
+        worst.0, worst.1
+    );
+    assert!(worst.0 <= 0.05 && worst.1 <= 0.05, "{worst:?}");
 }

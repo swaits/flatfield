@@ -1,5 +1,5 @@
 //! The whole visible path on a fake backend that reports this laptop's real
-//! device names: What you're tuning → Connect → Level → Measure (2 spots, one
+//! device names: Home → What you're tuning → Connect → Level → Measure (2 spots, one
 //! sweep spoiled by a noise and measured again) → Review. Clicks every rail
 //! item and every primary button and checks what each one does (project
 //! rule); Back works from every step; Export and Verify are listed, say "Not
@@ -468,13 +468,14 @@ fn whole_path_every_rail_item_and_primary_button() {
     let mut h = app(Laptop::new(0, Some(11))); // spot 2, Left, sweep 2
     let st = |h: &Harness<'_, FlatfieldApp>| h.state().screen();
 
+    // Home: the app opens here, with no Back; "New measurement" starts.
+    assert_eq!(st(&h), Screen::Home);
+    assert!(h.query_by_label("Back").is_none(), "no Back on Home");
+    click(&mut h, "New measurement", true);
+
     // What you're tuning: Laptop picked; the others say what's not built.
     assert_eq!(st(&h), Screen::Scenario);
     assert!(h.query_by_label("What are you tuning?").is_some());
-    assert!(
-        h.query_by_label("Back").is_none(),
-        "no Back on the first step"
-    );
     click(&mut h, "Desktop speakers", false);
     assert_eq!(h.state().scenario(), Scenario::Desktop);
     assert!(
@@ -682,6 +683,7 @@ fn whole_path_every_rail_item_and_primary_button() {
         (Screen::Measure, Screen::Level),
         (Screen::Level, Screen::Connect),
         (Screen::Connect, Screen::Scenario),
+        (Screen::Scenario, Screen::Home),
     ] {
         assert_eq!(st(&h), from);
         click(&mut h, "Back", true);
@@ -696,6 +698,7 @@ fn whole_path_every_rail_item_and_primary_button() {
         ("What you're tuning", Screen::Scenario),
         ("Measure", Screen::Measure),
         ("Connect", Screen::Connect),
+        ("Home", Screen::Home),
     ] {
         click(&mut h, label, false);
         assert_eq!(st(&h), screen, "rail {label}");

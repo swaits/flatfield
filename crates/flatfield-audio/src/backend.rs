@@ -171,6 +171,16 @@ pub struct Capture {
     pub stopped: bool,
 }
 
+impl PartialEq for Capture {
+    fn eq(&self, other: &Self) -> bool {
+        self.samples == other.samples
+            && self.input_sample_rate == other.input_sample_rate
+            && self.output_sample_rate == other.output_sample_rate
+            && self.playback_start == other.playback_start
+            && self.stopped == other.stopped
+    }
+}
+
 impl Capture {
     /// Capture trimmed so stimulus sample 0 sits at index 0 (nominal).
     pub fn trimmed_to_playback(&self) -> &[f64] {

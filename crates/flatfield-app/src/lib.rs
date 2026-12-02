@@ -12,6 +12,7 @@ pub mod theme;
 pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, NOT_BUILT, Scenario, Screen, level_request};
 pub use export_step::{ExportState, SavedProfileResult, SavedProfileSuccess};
 pub use flatfield_cal::CalStore;
+pub use flatfield_session::RecentSessions;
 pub use review::{ChannelModeChoice, Decisions, ReviewState, SolvedReview, TargetPreset};
 pub use spots::{Dot, SpotMeasurement, SpotStatus, max_difference_db};
 pub use theme::ThemeMode;
