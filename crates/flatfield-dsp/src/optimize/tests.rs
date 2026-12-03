@@ -1058,6 +1058,9 @@ mod session_analysis {
             .collect()
     }
 
+    /// Ears, all spots, worst spot, most worse than uncorrected (dB), and per spot.
+    type Scores = (f64, f64, f64, f64, Vec<f64>);
+
     /// Plain RMS at the two ear spots (1 and 5), over all 8, worst spot, and the most
     /// any spot got worse than uncorrected (dB), every speaker; scored on the equally
     /// weighted regions of all 8 spots (the same yardstick as the spot-count study).
@@ -1068,7 +1071,7 @@ mod session_analysis {
         full: &[ChannelRegion],
         curves: &[Vec<f64>],
         level_free: bool,
-    ) -> (f64, f64, f64, f64, Vec<f64>) {
+    ) -> Scores {
         let per_spot = |curves: &[Vec<f64>]| -> Vec<f64> {
             if !level_free {
                 return score(freqs, full, curves).1;
@@ -1167,11 +1170,11 @@ mod session_analysis {
             })
             .collect();
         for level_free in [false, true] {
-            let runs: Vec<(f64, f64, f64, f64, Vec<f64>)> = curves
+            let runs: Vec<Scores> = curves
                 .iter()
                 .map(|c| ear_scores(freqs, full, c, level_free))
                 .collect();
-            let stat = |f: &dyn Fn(&(f64, f64, f64, f64, Vec<f64>)) -> f64| {
+            let stat = |f: &dyn Fn(&Scores) -> f64| {
                 let v: Vec<f64> = runs.iter().map(f).collect();
                 let mean = v.iter().sum::<f64>() / v.len() as f64;
                 let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
