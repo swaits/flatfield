@@ -237,13 +237,11 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
 /// 1280×800; the pointer-drag test needs a window tall enough to show Review's
 /// whole Advanced section, because a pointer drag only reaches a visible widget.
 fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp> {
-    let mut h = Harness::builder()
-        .with_size(size)
-        .build_eframe(move |cc| {
-            let mut a = FlatfieldApp::new(cc, backend, true);
-            a.set_countdown_s(0.2);
-            a
-        });
+    let mut h = Harness::builder().with_size(size).build_eframe(move |cc| {
+        let mut a = FlatfieldApp::new(cc, backend, true);
+        a.set_countdown_s(0.2);
+        a
+    });
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
     h

@@ -51,9 +51,11 @@ use std::future::Future;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MIN_LEVEL_DBFS: f64 = -80.0;
@@ -349,6 +351,134 @@ fn recent_date(iso: &str) -> &str {
     iso.get(..10).unwrap_or(iso)
 }
 
+/// A saved session read and analysed, ready to show.
+struct LoadedSession {
+    path: PathBuf,
+    /// The session's description; the recordings stay on the reading thread.
+    session: Session,
+    recovery_notice: Option<String>,
+    /// Set when the measurement was unfinished and goes on being autosaved.
+    autosave: Option<AutosaveSession>,
+    /// The session's own calibration, when it kept one.
+    calibration: Option<LoadedCalibration>,
+    spots: Vec<Option<SpotMeasurement>>,
+}
+
+/// A session being opened on a background thread: reading and analysing every
+/// recording takes seconds, so it never happens on the UI thread.
+struct Opening {
+    path: PathBuf,
+    job: JoinHandle<(Packed, Result<LoadedSession, String>)>,
+}
+
+/// A finished autosave: the `.flatfield` file written and what it holds.
+type Packed = Option<(PathBuf, Session)>;
+
+/// Zip `auto`'s working directory into its `.flatfield` file.
+fn pack_autosave(auto: AutosaveSession) -> Packed {
+    let session = without_samples(auto.session());
+    auto.finish().ok().map(|path| (path, session))
+}
+
+/// `session`'s manifest, listing its recordings, without their samples (all
+/// the recents list needs).
+fn without_samples(session: &Session) -> Session {
+    let mut manifest = session.manifest.clone();
+    manifest.captures = session.captures.iter().map(|c| c.entry.clone()).collect();
+    let mut slim = Session::new(manifest);
+    slim.captures = session
+        .captures
+        .iter()
+        .map(|c| SessionCapture {
+            entry: c.entry.clone(),
+            samples: Vec::new(),
+        })
+        .collect();
+    slim
+}
+
+/// Free a replaced measurement's curves and impulse responses off the UI
+/// thread: handing tens of megabytes back takes longer than a frame.
+fn discard<T: Send + 'static>(old: T) {
+    std::thread::spawn(move || drop(old));
+}
+
+/// Read the session at `path` (resuming its autosave if unfinished) and rebuild
+/// every spot's curves from the raw recordings. Slow; the app calls it on a
+/// background thread.
+fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<LoadedSession, String> {
+    let (opened, autosave) = if work_dir_for(&path).is_dir() {
+        let (auto, opened) = AutosaveSession::resume(&path).map_err(|e| e.plain_message())?;
+        (opened, Some(auto))
+    } else {
+        let opened = Session::open(&path).map_err(|e| e.plain_message())?;
+        (opened, None)
+    };
+    let calibration = opened.session.calibration.as_ref().and_then(|copy| {
+        let cal = copy.active_calibration().ok().flatten()?;
+        let file_name = copy
+            .zero_deg
+            .as_ref()
+            .or(copy.ninety_deg.as_ref())
+            .map_or_else(|| "cal.txt".to_string(), |f| f.original_name.clone());
+        Some(LoadedCalibration {
+            file_name,
+            cal,
+            stored: None,
+        })
+    });
+    let cal = calibration
+        .as_ref()
+        .map(|c| &c.cal)
+        .or(current_cal.as_ref());
+    let n_spots = opened.session.manifest.spots.len().max(LAPTOP_SPOTS.len());
+    let spots = analyse_spots(n_spots, &opened.session.captures, cal);
+    Ok(LoadedSession {
+        path,
+        session: without_samples(&opened.session),
+        recovery_notice: opened.recovery_notice,
+        autosave,
+        calibration,
+        spots,
+    })
+}
+
+/// Every spot's measurement from its recordings, spots shared out over the
+/// cores (one is left for the screen).
+fn analyse_spots(
+    n_spots: usize,
+    captures: &[SessionCapture],
+    cal: Option<&Calibration>,
+) -> Vec<Option<SpotMeasurement>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().saturating_sub(1))
+        .clamp(1, n_spots.max(1));
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<SpotMeasurement>>> =
+        (0..n_spots).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(i) else { break };
+                    let m = SpotMeasurement::from_captures(i + 1, captures, cal);
+                    if let Ok(mut g) = slot.lock() {
+                        *g = m;
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|s| {
+            s.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+        .collect()
+}
+
 /// Top-level `eframe::App` state.
 pub struct FlatfieldApp {
     backend: Arc<dyn Backend>,
@@ -412,6 +542,10 @@ pub struct FlatfieldApp {
     recent_list: Vec<RecentEntry>,
     /// Active incremental autosave session while measuring.
     autosave: Option<Arc<Mutex<AutosaveSession>>>,
+    /// An autosave being zipped into its `.flatfield` file in the background.
+    packing: Option<JoinHandle<Packed>>,
+    /// A saved session being read in the background.
+    opening: Option<Opening>,
     /// Currently open or active session file path.
     active_session_path: Option<PathBuf>,
     /// True when the active session was opened from disk (marks steps done).
@@ -498,6 +632,8 @@ impl FlatfieldApp {
             },
             recent_list: Vec::new(),
             autosave: None,
+            packing: None,
+            opening: None,
             active_session_path: None,
             opened_from_disk: false,
             recovery_notice: None,
@@ -832,11 +968,11 @@ impl FlatfieldApp {
     /// Switch screens. Ignored while a spot is being measured; stops the
     /// level test sound if it is playing.
     pub fn set_screen(&mut self, screen: Screen) {
-        if self.is_measuring() || screen == self.screen {
+        if self.is_measuring() || self.is_opening() || screen == self.screen {
             return;
         }
         if self.screen == Screen::Review {
-            self.finish_autosave();
+            self.start_packing();
         }
         if self.screen == Screen::Scenario {
             self.scenario_confirmed = true;
@@ -855,13 +991,13 @@ impl FlatfieldApp {
 
     /// Start a clean new measurement session from Home.
     pub fn start_new_measurement(&mut self) {
-        if self.is_measuring() {
+        if self.is_measuring() || self.is_opening() {
             return;
         }
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
-        self.finish_autosave();
+        self.start_packing();
         self.autosave = None;
         self.active_session_path = None;
         self.opened_from_disk = false;
@@ -872,7 +1008,10 @@ impl FlatfieldApp {
         self.level_note = None;
         self.noise_capture = None;
         self.current_spot = 0;
-        self.spots = vec![None; LAPTOP_SPOTS.len()];
+        discard(std::mem::replace(
+            &mut self.spots,
+            vec![None; LAPTOP_SPOTS.len()],
+        ));
         self.spot_status = None;
         self.overall.clear();
         self.review.notify_measurements_changed();
@@ -886,99 +1025,156 @@ impl FlatfieldApp {
     /// Open a `.flatfield` session (or resume an unfinished `.flatfield.work`
     /// autosave directory). Finished sessions jump straight to Review with the
     /// measurement steps marked done and curves rebuilt from the raw captures;
-    /// unfinished sessions resume autosave.
+    /// unfinished sessions resume autosave. Returns once it is open; the app
+    /// itself uses [`Self::begin_open_session`].
     pub fn open_session(&mut self, path: impl AsRef<Path>) {
-        if self.is_measuring() {
+        let Some(path) = self.prepare_open(path.as_ref()) else {
             return;
+        };
+        self.wait_for_packing();
+        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
+        let loaded = read_session(path, cal);
+        self.show_session(loaded);
+    }
+
+    /// As [`Self::open_session`], reading on a background thread so the screen
+    /// keeps drawing; Home says "Opening…" until it is ready.
+    pub fn begin_open_session(&mut self, path: impl AsRef<Path>) {
+        let Some(path) = self.prepare_open(path.as_ref()) else {
+            return;
+        };
+        self.set_screen(Screen::Home);
+        self.start_packing();
+        // The file being opened may be the one still being written.
+        let packing = self.packing.take();
+        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
+        let ctx = self.repaint_ctx.clone();
+        let target = path.clone();
+        let job = std::thread::spawn(move || {
+            let packed = packing.and_then(|h| h.join().ok().flatten());
+            let loaded = read_session(target, cal);
+            ctx.request_repaint();
+            (packed, loaded)
+        });
+        self.opening = Some(Opening { path, job });
+    }
+
+    /// Whether a saved session is still being read.
+    #[must_use]
+    pub fn is_opening(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    /// Whether a measurement is still being written to its `.flatfield` file.
+    #[must_use]
+    pub fn is_saving_session(&self) -> bool {
+        self.packing.is_some()
+    }
+
+    /// Stop sounds and name the session file for `path`, which may be the file
+    /// or its `.flatfield.work` autosave directory. `None` while busy.
+    fn prepare_open(&mut self, path: &Path) -> Option<PathBuf> {
+        if self.is_measuring() || self.is_opening() {
+            return None;
         }
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
-        self.finish_autosave();
-
-        // Accept either the `.flatfield` file or its `.flatfield.work`
-        // autosave directory; work with the file's path either way.
-        let path = path.as_ref().to_path_buf();
-        let path = if path.is_dir()
+        let path = path.to_path_buf();
+        if path.is_dir()
             && path
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().ends_with(".flatfield.work"))
         {
             let s = path.to_string_lossy();
-            PathBuf::from(s.strip_suffix(".work").unwrap_or(&s).to_string())
+            Some(PathBuf::from(
+                s.strip_suffix(".work").unwrap_or(&s).to_string(),
+            ))
         } else {
-            path
-        };
-        let unfinished = work_dir_for(&path).is_dir();
+            Some(path)
+        }
+    }
 
-        let (opened, resumed_auto) = if unfinished {
-            match AutosaveSession::resume(&path) {
-                Ok((auto, opened)) => (opened, Some(Arc::new(Mutex::new(auto)))),
-                Err(err) => {
-                    self.show_error(err.plain_message(), None);
-                    return;
-                }
-            }
-        } else {
-            match Session::open(&path) {
-                Ok(opened) => (opened, None),
-                Err(err) => {
-                    self.show_error(err.plain_message(), None);
-                    return;
-                }
+    /// Show a session that was just read, or say why it could not be.
+    fn show_session(&mut self, loaded: Result<LoadedSession, String>) {
+        let loaded = match loaded {
+            Ok(l) => l,
+            Err(msg) => {
+                self.show_error(msg, None);
+                return;
             }
         };
-
+        let path = loaded.path;
+        let session = loaded.session;
         self.error_message = None;
         self.retry = None;
-        self.recovery_notice = opened.recovery_notice.clone();
+        self.recovery_notice = loaded.recovery_notice;
         self.active_session_path = Some(path.clone());
-        self.autosave = resumed_auto;
+        self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
         self.opened_from_disk = true;
-        self.scenario = Scenario::from_session_kind(opened.session.manifest.scenario);
+        self.scenario = Scenario::from_session_kind(session.manifest.scenario);
         self.scenario_confirmed = true;
-
-        if let Some(cal_copy) = &opened.session.calibration
-            && let Ok(Some(cal)) = cal_copy.active_calibration()
-        {
-            let file_name = cal_copy
-                .zero_deg
-                .as_ref()
-                .or(cal_copy.ninety_deg.as_ref())
-                .map_or_else(|| "cal.txt".to_string(), |f| f.original_name.clone());
-            self.calibration = Some(LoadedCalibration {
-                file_name,
-                cal,
-                stored: None,
-            });
+        if let Some(cal) = loaded.calibration {
+            self.calibration = Some(cal);
         }
-
-        let cal_ref = self.calibration.as_ref().map(|c| &c.cal);
-        let n_spots = opened.session.manifest.spots.len().max(LAPTOP_SPOTS.len());
-        let mut rebuilt_spots = Vec::with_capacity(n_spots);
-        for idx in 1..=n_spots {
-            rebuilt_spots.push(SpotMeasurement::from_captures(
-                idx,
-                &opened.session.captures,
-                cal_ref,
-            ));
-        }
-        self.spots = rebuilt_spots;
+        discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.rebuild_overall();
         self.reset_refine();
         self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
         self.spot_status = None;
 
         if let Some(recents) = &self.recent_sessions {
-            let _ = recents.record(&path, &opened.session);
+            let _ = recents.record(&path, &session);
         }
         self.refresh_recents();
         self.screen = Screen::Review;
     }
 
+    fn poll_session_files(&mut self, ctx: &egui::Context) {
+        if let Some(handle) = &self.packing {
+            if handle.is_finished() {
+                self.wait_for_packing();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        let Some(opening) = &self.opening else {
+            return;
+        };
+        if !opening.job.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        let Some(opening) = self.opening.take() else {
+            return;
+        };
+        match opening.job.join() {
+            Ok((packed, loaded)) => {
+                self.note_packed(packed);
+                self.show_session(loaded);
+            }
+            Err(_) => self.show_error(
+                "Opening that measurement stopped unexpectedly. Please try again.".to_string(),
+                None,
+            ),
+        }
+        ctx.request_repaint();
+    }
+
     /// Package an active autosave `.work` directory into the final `.flatfield`
-    /// zip when leaving Review or closing the app.
+    /// zip, and return once it is written (closing the app).
     pub fn finish_autosave(&mut self) {
+        self.start_packing();
+        self.wait_for_packing();
+    }
+
+    /// Start zipping the active autosave in the background (leaving Review):
+    /// encoding every recording takes seconds.
+    fn start_packing(&mut self) {
+        if self.autosave.is_none() {
+            return;
+        }
+        self.wait_for_packing();
         let Some(arc) = self.autosave.take() else {
             return;
         };
@@ -992,10 +1188,26 @@ impl FlatfieldApp {
                 return;
             }
         };
-        let sess = auto.session().clone();
-        if let Ok(final_path) = auto.finish() {
-            self.record_recent(&final_path, &sess);
-            self.active_session_path = Some(final_path);
+        let ctx = self.repaint_ctx.clone();
+        self.packing = Some(std::thread::spawn(move || {
+            let packed = pack_autosave(auto);
+            ctx.request_repaint();
+            packed
+        }));
+    }
+
+    /// Block until a background zip is written (needed before the file is read
+    /// or measured into again).
+    fn wait_for_packing(&mut self) {
+        if let Some(handle) = self.packing.take() {
+            let packed = handle.join().ok().flatten();
+            self.note_packed(packed);
+        }
+    }
+
+    fn note_packed(&mut self, packed: Packed) {
+        if let Some((path, session)) = packed {
+            self.record_recent(&path, &session);
             self.refresh_recents();
         }
     }
@@ -1094,6 +1306,7 @@ impl FlatfieldApp {
     }
 
     fn ensure_autosave(&mut self) -> Option<Arc<Mutex<AutosaveSession>>> {
+        self.wait_for_packing();
         if let Some(auto) = &self.autosave {
             if let Ok(mut g) = auto.lock() {
                 let _ = g.set_calibration(self.build_calibration_copy());
@@ -2011,6 +2224,7 @@ impl FlatfieldApp {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_session_files(ctx);
         self.poll_devices();
         self.poll_level(ctx);
         self.poll_spot(ctx);
@@ -2053,7 +2267,7 @@ impl FlatfieldApp {
         // A dropped session file opens it; anything else is a calibration file.
         #[cfg(not(target_arch = "wasm32"))]
         if path.extension().is_some_and(|e| e == "flatfield") {
-            self.open_session(path);
+            self.begin_open_session(path);
             return;
         }
         let file_name = path
@@ -2256,7 +2470,8 @@ impl FlatfieldApp {
                     // the very first click lands (no one-frame sense delay).
                     let row_h = 40.0;
                     let row_w = ui.available_width();
-                    let sense = if built && !self.is_measuring() {
+                    let busy = self.is_measuring() || self.is_opening();
+                    let sense = if built && !busy {
                         egui::Sense::click()
                     } else {
                         egui::Sense::hover()
@@ -2275,7 +2490,7 @@ impl FlatfieldApp {
                     }
                     let fill = if active {
                         tokens.accent_tint
-                    } else if resp.hovered() && built && !self.is_measuring() {
+                    } else if resp.hovered() && built && !busy {
                         tokens.border.gamma_multiply(0.25)
                     } else {
                         Color32::TRANSPARENT
@@ -2627,7 +2842,8 @@ impl FlatfieldApp {
             .fill(tokens.accent)
             .corner_radius(CornerRadius::same(RADIUS_CARD))
             .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
-            if ui.add_enabled(!self.is_measuring(), btn).clicked() {
+            let free = !self.is_measuring() && !self.is_opening();
+            if ui.add_enabled(free, btn).clicked() {
                 start_new = true;
             }
         });
@@ -2682,10 +2898,16 @@ impl FlatfieldApp {
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn =
-                            egui::Button::new("Open").min_size(vec2(96.0, PRIMARY_BTN_HEIGHT));
-                        if ui.add_enabled(!self.is_measuring(), btn).clicked() {
+                        let opening = self.opening.as_ref().map(|o| &o.path);
+                        let this_one = opening == Some(&entry.path);
+                        let label = if this_one { "Opening…" } else { "Open" };
+                        let btn = egui::Button::new(label).min_size(vec2(96.0, PRIMARY_BTN_HEIGHT));
+                        let free = !self.is_measuring() && opening.is_none();
+                        if ui.add_enabled(free, btn).clicked() {
                             open = Some(entry.path.clone());
+                        }
+                        if this_one {
+                            ui.add(egui::Spinner::new().color(tokens.accent_text));
                         }
                     });
                 });
@@ -2700,7 +2922,7 @@ impl FlatfieldApp {
             ui.ctx().request_discard("home action");
         }
         if let Some(path) = open {
-            self.open_session(path);
+            self.begin_open_session(path);
             ui.ctx().request_discard("home action");
         }
     }
