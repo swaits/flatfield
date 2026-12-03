@@ -154,7 +154,7 @@ fn known_system(seed: u64, n: usize) -> Vec<FilterSpec> {
 /// (a) an optimum the bank can represent (random gains on the bank's own centres, with
 /// its Q) is recovered by the realization within 0.1 dB RMS at every seed;
 /// (b) the old arbitrary-PEQ optima ([`known_system`], 6 filters) are realized by the
-/// bank every real output allows (32 filters, as EasyEffects, PipeWire, APO, CamillaDSP
+/// bank most real outputs allow (32 filters, as PipeWire, APO, CamillaDSP
 /// and GraphicEQ) within 1.0 dB RMS at every seed; the per-seed error is printed, with
 /// the 6-filter bank's for reference.
 ///
@@ -575,7 +575,7 @@ fn typical() -> Constraints {
 }
 
 /// The reported error is the error of the emitted (quantized) filters, and it gets close to
-/// the ideal. The output allows 32 filters, the budget of EasyEffects, PipeWire, APO,
+/// the ideal. The output allows 32 filters, the budget of PipeWire, APO,
 /// CamillaDSP and GraphicEQ. A fixed bank's gains alone miss this bar at 20 filters
 /// (generic PEQ text: 1.376 dB against 1.198 allowed on this fixture) and at 10 (1.78 dB);
 /// that shortfall is tracked as an open fault, not hidden by a looser threshold here.
