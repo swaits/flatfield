@@ -257,7 +257,7 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
         &mut h,
         "Measure",
         false,
-        "Spot 1 of 8 — Mic at your left ear",
+        "Spot 1 of 3 — Mic at your left ear",
     );
     one(
         &mut h,
@@ -283,7 +283,7 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
         true,
         "Nothing measured yet. Measure a spot first.",
     );
-    one(&mut h, "Back", true, "Spot 1 of 8 — Mic at your left ear");
+    one(&mut h, "Back", true, "Spot 1 of 3 — Mic at your left ear");
     one(&mut h, "What you're tuning", false, "What are you tuning?");
     one(&mut h, "Home", false, "Measure your speakers");
     println!("ACTION_FRAME worst={worst:.3} ms");
@@ -578,11 +578,12 @@ fn harness_listing(
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
-/// An unfinished 8-spot laptop measurement with a mic calibration, still being
-/// autosaved (so opening it resumes it and leaving Review zips it): one spot is
-/// measured through the app, and its recordings are filed under all eight.
+/// An unfinished laptop measurement as an older app saved it — eight spots in
+/// the manifest, one spot's recordings filed under all eight — with a mic
+/// calibration, still being autosaved (so opening it resumes it and leaving
+/// Review zips it).
 fn eight_spot_session(dir: &std::path::Path) -> std::path::PathBuf {
-    use flatfield_session::{AutosaveSession, Session};
+    use flatfield_session::{AutosaveSession, Session, SpotSpec};
     let first = {
         let (mut h, _) = harness();
         h.state_mut()
@@ -605,8 +606,33 @@ fn eight_spot_session(dir: &std::path::Path) -> std::path::PathBuf {
             .to_path_buf();
         Session::open(&path).expect("open autosave").session
     };
+    // The old app stored eight spots: at each ear, and 10 cm forward, back and
+    // out to the side of it, all weighing 1.0.
+    let mut manifest = first.manifest.clone();
+    let old_offsets: [(&str, f32, f32); 4] = [
+        ("", 0.0, 0.0),
+        (", 10 cm forward", 0.0, 10.0),
+        (", 10 cm back", 0.0, -10.0),
+        (", 10 cm out to the side", 10.0, 0.0),
+    ];
+    manifest.spots = ["left", "right"]
+        .iter()
+        .flat_map(|side| {
+            old_offsets
+                .iter()
+                .map(move |(off, out, fwd)| (side, off, out, fwd))
+        })
+        .enumerate()
+        .map(|(i, (side, off, out, fwd))| SpotSpec {
+            index: i + 1,
+            label: format!("mic at your {side} ear{off}"),
+            seat: None,
+            weight: 1.0,
+            offset_cm: Some([*out, *fwd, 0.0]),
+        })
+        .collect();
     let target = dir.join("eight.flatfield");
-    let mut auto = AutosaveSession::create(&target, first.manifest.clone()).expect("create");
+    let mut auto = AutosaveSession::create(&target, manifest).expect("create");
     auto.set_calibration(first.calibration.clone())
         .expect("cal");
     for spot in 1..=8 {

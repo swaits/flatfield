@@ -1,5 +1,6 @@
 //! The Measure screen's drawing: you, seen from above, facing the laptop
-//! screen, with the listening spots around each ear to scale.
+//! screen, with the listening spots at each ear and the middle of your head
+//! to scale.
 //!
 //! Seen from above with the laptop at the top of the picture (in front of you),
 //! the person's left ear is on the left, so the ears are lettered "L" and "R".
@@ -222,16 +223,19 @@ enum Key {
     Todo,
 }
 
-/// Where a spot sits: around its ear, forward toward the screen (up).
+/// Where a spot sits: around its ear, forward toward the screen (up); the
+/// centre-of-head spot is the middle of the head.
 fn spot_pos(head: Pos2, head_r: f32, k: f32, s: &Spot) -> Pos2 {
-    let side = match s.ear {
-        Ear::Left => -1.0,
-        Ear::Right => 1.0,
-    };
-    pos2(
-        head.x + side * (head_r + s.out_cm * PX_PER_CM * k),
-        head.y - s.forward_cm * PX_PER_CM * k,
-    )
+    match s.ear {
+        Ear::Centre => head,
+        Ear::Left | Ear::Right => {
+            let side = if s.ear == Ear::Left { -1.0 } else { 1.0 };
+            pos2(
+                head.x + side * (head_r + s.out_cm * PX_PER_CM * k),
+                head.y - s.forward_cm * PX_PER_CM * k,
+            )
+        }
+    }
 }
 
 fn paint_check(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
@@ -259,13 +263,20 @@ mod tests {
         let head = head_center();
         let r = HEAD_R_CM * PX_PER_CM;
         let left = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[0]);
-        let right = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[4]);
+        let right = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[1]);
+        let centre = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[2]);
         assert!(
             left.x < right.x,
             "left-ear spot x={left_x} must be left of right-ear spot x={right_x}",
             left_x = left.x,
             right_x = right.x
         );
+        assert!(
+            left.x < centre.x && centre.x < right.x,
+            "centre spot x={centre_x} must be between the ears",
+            centre_x = centre.x
+        );
+        assert_eq!(centre, head, "the centre spot is the middle of the head");
         assert!(
             laptop_y() < head.y,
             "laptop y={laptop} must be above head y={head}",

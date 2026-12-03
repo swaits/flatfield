@@ -3233,7 +3233,7 @@ impl FlatfieldApp {
         }
     }
 
-    /// "Spot 2 of 8": the same words in the rail and on the Measure screen.
+    /// "Spot 2 of 3": the same words in the rail and on the Measure screen.
     #[must_use]
     pub fn spot_wording(&self) -> String {
         format!("Spot {} of {}", self.current_spot + 1, self.spots.len())
@@ -3269,9 +3269,9 @@ impl FlatfieldApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Hold the mic where that ear would be, pointing at the screen, at \
-                                 ear height. Forward means toward the screen. Keep still and \
-                                 quiet until the spot is done.",
+                                "Hold the mic at the highlighted spot in the picture, pointing at \
+                                 the screen, at ear height. Keep still and quiet until the spot is \
+                                 done.",
                             )
                             .color(tokens.text_muted),
                         )
@@ -3293,7 +3293,7 @@ impl FlatfieldApp {
                     ui.label(
                         RichText::new(
                             "The picture is you seen from above, facing the screen, so your left \
-                             ear is on the right. Spots are 10 cm apart.",
+                             ear is on the left of the picture.",
                         )
                         .text_style(TextStyle::Small)
                         .color(tokens.text_muted),

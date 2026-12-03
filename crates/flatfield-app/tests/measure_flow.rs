@@ -624,7 +624,7 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
         (
             "Measure",
             Screen::Measure,
-            "Spot 1 of 8 — Mic at your left ear",
+            "Spot 1 of 3 — Mic at your left ear",
         ),
         (
             "Review",
@@ -650,7 +650,7 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
 }
 
 /// The rail and the Measure screen say the same thing at every spot, in the
-/// same words ("Spot 3 of 8").
+/// same words ("Spot 3 of 3").
 #[test]
 fn rail_and_screen_spot_wording_match_at_every_spot() {
     let mut h = Harness::builder()
@@ -659,15 +659,15 @@ fn rail_and_screen_spot_wording_match_at_every_spot() {
     settle(&mut h);
     h.state_mut().set_screen(Screen::Measure);
     h.step();
-    for i in 0..8 {
+    for i in 0..3 {
         click_button(&mut h, &format!("Spot {}", i + 1));
         h.run_steps(2);
-        let words = format!("Spot {} of 8", i + 1);
+        let words = format!("Spot {} of 3", i + 1);
         assert_eq!(h.state().spot_wording(), words);
         // Rail row (exact label) and the screen heading (starts with it).
         assert!(h.query_by_label(&words).is_some(), "rail lacks {words}");
         assert!(
-            h.query_by_label_contains(&format!("{words} — Mic at your"))
+            h.query_by_label_contains(&format!("{words} — Mic"))
                 .is_some(),
             "screen lacks {words}"
         );
