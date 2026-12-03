@@ -131,6 +131,15 @@ fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
     h.step();
 }
 
+/// Wait for a session being read or zipped in the background, then draw it.
+fn settle_files(h: &mut Harness<'_, FlatfieldApp>) {
+    while h.state().is_opening() || h.state().is_saving_session() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.step();
+    }
+    h.step();
+}
+
 fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "flatfield-sessions-{name}-{}-{}",
@@ -278,6 +287,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     assert_eq!(h.state().screen(), Screen::Review);
     click(&mut h, "Home", false);
     assert_eq!(h.state().screen(), Screen::Home);
+    settle_files(&mut h);
     assert!(path.is_file(), "finished .flatfield zip");
     assert!(!work_dir_for(&path).exists(), "work dir removed");
     h.step();
@@ -293,6 +303,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
 
     // One click opens it again, straight to Review, same curves.
     click(&mut h, "Open", true);
+    settle_files(&mut h);
     assert_eq!(h.state().screen(), Screen::Review);
     assert_eq!(h.state().measured_spots(), 2);
     assert_same_curves(&before, &curves_of(&h));
@@ -329,6 +340,7 @@ fn unfinished_session_is_listed_and_resumes() {
         "and how far it got"
     );
     click(&mut h, "Open", true);
+    settle_files(&mut h);
     assert_eq!(h.state().screen(), Screen::Review);
     assert_eq!(h.state().measured_spots(), 1, "resumed with its captures");
     assert!(

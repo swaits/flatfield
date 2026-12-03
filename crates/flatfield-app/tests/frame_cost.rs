@@ -366,3 +366,315 @@ fn refine_frame_cost() {
     let budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
     assert!(worst < budget, "median frame {worst:.3} ms >= {budget} ms");
 }
+
+// ---------------------------------------------------------------------------
+// Per-click cost on a full 8-spot session.
+
+/// One UI frame's cost on this thread, in CPU milliseconds: update, layout and
+/// accesskit (via kittest) plus tessellation, which the real app also does on
+/// the UI thread.
+fn frame_ms(h: &mut Harness<'_, FlatfieldApp>) -> f64 {
+    let c0 = thread_cpu_ms();
+    h.step();
+    let step = thread_cpu_ms() - c0;
+    let shapes = h.output().shapes.clone();
+    let ppp = h.output().pixels_per_point;
+    let c1 = thread_cpu_ms();
+    let prims = h.ctx.tessellate(shapes, ppp);
+    let tess = thread_cpu_ms() - c1;
+    drop(prims);
+    step + tess
+}
+
+fn background_busy(h: &Harness<'_, FlatfieldApp>) -> bool {
+    let a = h.state();
+    a.is_solving()
+        || a.refine().is_busy()
+        || a.export_state().is_preparing()
+        || a.export_state().is_saving()
+        || a.is_opening()
+        || a.is_saving_session()
+}
+
+#[derive(Debug)]
+struct ClickCost {
+    screen: Screen,
+    action: String,
+    /// The frame that handles the click.
+    click: f64,
+    /// Worst and median of every later frame, until background work is done
+    /// and ten frames past it.
+    next_worst: f64,
+    next_median: f64,
+    frames: usize,
+}
+
+/// Click the node labelled `label` (a button when there are several) the way a
+/// pointer does (move, press, release; one frame each), then keep drawing until
+/// the app is idle again, plus ten frames.
+fn click_cost(h: &mut Harness<'_, FlatfieldApp>, label: &str) -> ClickCost {
+    let screen = h.state().screen();
+    let (center, visible) = {
+        let nodes: Vec<_> = h.get_all_by_label(label).collect();
+        let node = nodes
+            .iter()
+            .find(|n| n.accesskit_node().role() == egui::Role::Button)
+            .or_else(|| nodes.first())
+            .unwrap_or_else(|| panic!("{label} on {screen:?}"));
+        let center = node.rect().center();
+        let visible = h.ctx.content_rect().contains(center);
+        if !visible {
+            // Below the fold: click through accesskit (one frame).
+            node.click_accesskit();
+        }
+        (center, visible)
+    };
+    let mut later = Vec::new();
+    let click = if visible {
+        h.event(egui::Event::PointerMoved(center));
+        later.push(frame_ms(h));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        h.event(button(true));
+        later.push(frame_ms(h));
+        h.event(button(false));
+        frame_ms(h)
+    } else {
+        frame_ms(h)
+    };
+    let start = Instant::now();
+    while background_busy(h) {
+        assert!(start.elapsed().as_secs() < 600, "{label}: still busy");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        later.push(frame_ms(h));
+    }
+    for _ in 0..10 {
+        later.push(frame_ms(h));
+    }
+    let frames = later.len() + 1;
+    later.sort_by(f64::total_cmp);
+    ClickCost {
+        screen,
+        action: label.to_string(),
+        click,
+        next_worst: *later.last().unwrap_or(&0.0),
+        next_median: later[later.len() / 2],
+        frames,
+    }
+}
+
+fn idle_cost(h: &mut Harness<'_, FlatfieldApp>, what: &str) -> ClickCost {
+    let screen = h.state().screen();
+    let mut t: Vec<f64> = (0..30).map(|_| frame_ms(h)).collect();
+    t.sort_by(f64::total_cmp);
+    ClickCost {
+        screen,
+        action: format!("(idle) {what}"),
+        click: t[15],
+        next_worst: t[29],
+        next_median: t[15],
+        frames: 30,
+    }
+}
+
+/// Open the newest session from Home, then walk every screen: every rail click
+/// and primary button.
+fn tour(h: &mut Harness<'_, FlatfieldApp>) -> Vec<ClickCost> {
+    let mut rows = Vec::new();
+    h.run_steps(3);
+    rows.push(idle_cost(h, "Home"));
+    rows.push(click_cost(h, "Open"));
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert_eq!(h.state().measured_spots(), 8);
+    assert!(h.state().solved_review().is_some(), "review solved");
+    rows.push(idle_cost(h, "Review"));
+    rows.push(click_cost(h, "Advanced settings ▶"));
+    rows.push(idle_cost(h, "Review, Advanced open"));
+    rows.push(click_cost(h, "Each speaker separately"));
+    rows.push(click_cost(h, "Reset to defaults"));
+    rows.push(click_cost(h, "Advanced settings ▼"));
+    rows.push(click_cost(h, "Next: Refine"));
+    rows.push(idle_cost(h, "Refine"));
+    rows.push(click_cost(h, "Skip"));
+    rows.push(click_cost(h, "Next: Export"));
+    rows.push(idle_cost(h, "Export"));
+    rows.push(click_cost(h, "Save all formats"));
+    rows.push(idle_cost(h, "Export saved"));
+    for _ in 0..7 {
+        rows.push(click_cost(h, "Back"));
+    }
+    assert_eq!(h.state().screen(), Screen::Home);
+    for label in [
+        "Measure",
+        "Review",
+        "Home",
+        "What you're tuning",
+        "Connect",
+        "Level",
+        "Export",
+        "Refine",
+    ] {
+        rows.push(click_cost(h, label));
+        rows.push(idle_cost(h, label));
+    }
+    rows.push(click_cost(h, "Light mode"));
+    rows.push(click_cost(h, "What you're tuning"));
+    rows.push(click_cost(h, "Next: Connect"));
+    rows.push(click_cost(h, "Next: Level"));
+    rows.push(click_cost(h, "Next: Measure"));
+    rows.push(click_cost(h, "Next: Review"));
+    rows.push(click_cost(h, "Home"));
+    rows.push(click_cost(h, "New measurement"));
+    rows
+}
+
+fn print_rows(rows: &[ClickCost]) -> f64 {
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    println!("CLICK_COST load={}", load.trim());
+    println!(
+        "CLICK_COST {:<9} {:<34} {:>9} {:>10} {:>11} {:>7}",
+        "screen", "action", "click", "next worst", "next median", "frames"
+    );
+    let mut worst = 0.0f64;
+    for r in rows {
+        println!(
+            "CLICK_COST {:<9} {:<34} {:>9.2} {:>10.2} {:>11.2} {:>7}",
+            format!("{:?}", r.screen),
+            r.action,
+            r.click,
+            r.next_worst,
+            r.next_median,
+            r.frames
+        );
+        worst = worst.max(r.click).max(r.next_worst);
+    }
+    println!("CLICK_COST worst frame={worst:.2} ms");
+    worst
+}
+
+/// A harness on Home listing the session at `target`, as the app lists a saved
+/// measurement; what it writes goes into `dir`.
+fn harness_listing(
+    target: &std::path::Path,
+    dir: &std::path::Path,
+) -> Harness<'static, FlatfieldApp> {
+    use flatfield_session::{RecentSessions, Session};
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    let opened = Session::open(target).expect("open session");
+    recents.record(target, &opened.session).expect("record");
+    drop(opened);
+    let (mut h, _) = harness();
+    h.state_mut()
+        .set_session_store(Some(dir.to_path_buf()), Some(recents));
+    h.state_mut()
+        .export_state_mut()
+        .set_parent_folder(dir.join("export"));
+    h
+}
+
+const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+
+/// An unfinished 8-spot laptop measurement with a mic calibration, still being
+/// autosaved (so opening it resumes it and leaving Review zips it): one spot is
+/// measured through the app, and its recordings are filed under all eight.
+fn eight_spot_session(dir: &std::path::Path) -> std::path::PathBuf {
+    use flatfield_session::{AutosaveSession, Session};
+    let first = {
+        let (mut h, _) = harness();
+        h.state_mut()
+            .set_session_store(Some(dir.join("first")), None);
+        h.state_mut()
+            .load_cal_bytes("umik2_8107550.txt", CAL.as_bytes());
+        h.state_mut().set_screen(Screen::Measure);
+        h.step();
+        click_button(&mut h, "Measure spot 1");
+        h.step();
+        while h.state().is_measuring() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            h.step();
+        }
+        assert_eq!(h.state().measured_spots(), 1);
+        let path = h
+            .state()
+            .active_session_path()
+            .expect("autosave")
+            .to_path_buf();
+        Session::open(&path).expect("open autosave").session
+    };
+    let target = dir.join("eight.flatfield");
+    let mut auto = AutosaveSession::create(&target, first.manifest.clone()).expect("create");
+    auto.set_calibration(first.calibration.clone())
+        .expect("cal");
+    for spot in 1..=8 {
+        for cap in &first.captures {
+            if cap.entry.spot_index != Some(1) {
+                continue;
+            }
+            let mut entry = cap.entry.clone();
+            entry.spot_index = Some(spot);
+            entry.file = format!("s{spot}-{}", entry.file);
+            auto.record_capture(entry, &cap.samples).expect("record");
+        }
+    }
+    target
+}
+
+/// Every rail click and primary button on a full 8-spot session stays within a
+/// frame: nothing slow (reading, analysing or zipping a session) runs on the UI
+/// thread. Judged on this thread's CPU time, so a busy machine does not decide it.
+#[test]
+fn every_click_stays_responsive_on_an_eight_spot_session() {
+    let dir = scratch_dir("eight");
+    let target = eight_spot_session(&dir);
+    let mut h = harness_listing(&target, &dir);
+    let rows = tour(&mut h);
+    print_rows(&rows);
+    assert!(target.is_file(), "leaving Review zipped the session");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    // 16 ms (one 60 Hz frame) in release; a debug build only has to be sane.
+    let budget = if cfg!(debug_assertions) { 40.0 } else { 16.0 };
+    let slow: Vec<String> = rows
+        .iter()
+        .filter(|r| r.click >= budget || r.next_worst >= budget)
+        .map(|r| {
+            format!(
+                "{:?} \"{}\": click {:.1} ms, worst later frame {:.1} ms",
+                r.screen, r.action, r.click, r.next_worst
+            )
+        })
+        .collect();
+    assert!(
+        slow.is_empty(),
+        "frames over {budget} ms of UI-thread CPU:\n{}",
+        slow.join("\n")
+    );
+}
+
+/// Measurement on a real saved session:
+/// `FLATFIELD_SESSION=copy.flatfield cargo test --release -p flatfield-app \
+///  --test frame_cost -- --ignored --nocapture click_cost_on_a_saved_session`
+#[test]
+#[ignore = "needs FLATFIELD_SESSION"]
+fn click_cost_on_a_saved_session() {
+    let file = std::env::var_os("FLATFIELD_SESSION").expect("FLATFIELD_SESSION");
+    let dir = scratch_dir("real");
+    let target = dir.join("session.flatfield");
+    std::fs::copy(file, &target).expect("copy session");
+    let mut h = harness_listing(&target, &dir);
+    print_rows(&tour(&mut h));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn scratch_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("clicks-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
