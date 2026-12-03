@@ -13,15 +13,16 @@
 //! answer moves continuously with the data (fault #17). [`ideal`] solves a fine bank
 //! (1/6 octave, at [`IDEAL_FS`]): the theoretical best, for display and the
 //! "vs ideal" report. [`realize`] re-solves under each output's own limits: a bank of
-//! exactly the output's filter count, log-spaced over the correction range with Q matched
-//! to the spacing (as a graphic EQ), fitted to the per-spot data, then rounded to the
-//! output's decimals. Rationale and references: `docs/dsp-rationale.md`, "Correction
+//! exactly the output's filter count, spaced over the correction range by the scenario's
+//! fixed density table ([`crate::target::Rules::bank_density`]) with Q matched to the local
+//! spacing (as a graphic EQ), fitted to the per-spot data, then rounded to the output's
+//! decimals. Rationale and references: `docs/dsp-rationale.md`, "Correction
 //! optimizer".
 
 use crate::biquad::{Biquad, FilterSpec};
 use crate::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 use crate::response::log_grid;
-use crate::target::{ChannelRegion, WEIGHT_FLOOR};
+use crate::target::{BankDensity, ChannelRegion, WEIGHT_FLOOR};
 
 /// Sample rate the ideal is evaluated at: high enough that no bilinear cramping shows
 /// below 20 kHz, so the ideal is not limited by any one output's rate.
@@ -30,8 +31,8 @@ pub const IDEAL_FS: f64 = 192_000.0;
 pub const BANK_PER_OCTAVE: f64 = 6.0;
 /// Ideal bank: each filter's bandwidth, octaves (twice the spacing).
 pub const BANK_BW_OCT: f64 = 2.0 / BANK_PER_OCTAVE;
-/// An output's bank: each filter's bandwidth in units of the bank's spacing.
-pub const OUTPUT_BW_SPACINGS: f64 = 1.0;
+/// An output's bank: each filter's bandwidth in units of the bank's local spacing.
+pub const OUTPUT_BW_SPACINGS: f64 = 1.25;
 /// Regularization of every bank solve: on each gain, and on the difference of
 /// neighbouring gains (per dB², against a squared dB error of weight 1 per grid point).
 pub const REG_GAIN: f64 = 1e-3;
@@ -821,24 +822,76 @@ const SHELF_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// One member of an output's bank, as the output stores it.
 type Member = (Kind, f64, f64);
 
+/// Centres and bandwidths (octaves) of `peaks` peaking filters from `lo` to `hi` (both
+/// included; a single one sits at their geometric mean): evenly spaced in density-weighted
+/// octaves (`density` as in [`BankDensity`]), each [`OUTPUT_BW_SPACINGS`] local spacings
+/// wide.
+fn peak_layout(lo: f64, hi: f64, peaks: usize, density: BankDensity) -> Vec<(f64, f64)> {
+    let oct = (hi / lo).log2().max(1e-6);
+    match peaks {
+        0 => return Vec::new(),
+        1 => return vec![((lo * hi).sqrt(), oct.max(1.0))],
+        _ => {}
+    }
+    let rho = |f: f64| {
+        density
+            .iter()
+            .find(|&&(a, b, _)| f >= a && f < b)
+            .map_or(1.0, |b| b.2)
+    };
+    // Segments of constant density, in octaves above `lo`: (start, end, density).
+    let mut cuts: Vec<f64> = density
+        .iter()
+        .flat_map(|&(a, b, _)| [a, b])
+        .filter(|&f| f > lo && f < hi)
+        .map(|f| (f / lo).log2())
+        .chain([0.0, oct])
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let segs: Vec<(f64, f64, f64)> = cuts
+        .windows(2)
+        .map(|w| (w[0], w[1], rho(lo * 2f64.powf(0.5 * (w[0] + w[1])))))
+        .collect();
+    assert!(
+        segs.iter().all(|s| s.2 > 0.0),
+        "bank density must be positive"
+    );
+    let total: f64 = segs.iter().map(|&(a, b, r)| (b - a) * r).sum();
+    let step = total / (peaks - 1) as f64;
+    (0..peaks)
+        .map(|k| {
+            let mut u = step * k as f64;
+            for &(a, b, r) in &segs {
+                let w = (b - a) * r;
+                if u <= w {
+                    return (
+                        lo * 2f64.powf((a + u / r).min(b)),
+                        OUTPUT_BW_SPACINGS * step / r,
+                    );
+                }
+                u -= w;
+            }
+            // The last centre, past the end by rounding only.
+            (hi, OUTPUT_BW_SPACINGS * step / segs[segs.len() - 1].2)
+        })
+        .collect()
+}
+
 /// An output's bank of `n` filters over `lo..=hi`, in frequency order: with `shelves` (and
 /// room for them) a low shelf at `lo` and a high shelf at `hi`, which set the level
-/// outside the band (so a cut inside it need not leak past the band's edges), and peaking
-/// filters log-spaced from `lo` to `hi` (both included; a single one sits at their
-/// geometric mean), each [`OUTPUT_BW_SPACINGS`] spacings wide. Centres and Qs are as the
-/// output stores them.
-fn layout(lo: f64, hi: f64, n: usize, shelves: bool, c: &Constraints) -> Vec<Member> {
+/// outside the band (so a cut inside it need not leak past the band's edges), and the
+/// peaking filters of [`peak_layout`]. Centres and Qs are as the output stores them.
+fn layout(
+    lo: f64,
+    hi: f64,
+    n: usize,
+    shelves: bool,
+    density: BankDensity,
+    c: &Constraints,
+) -> Vec<Member> {
     let edges = shelves && n >= 4;
-    let peaks = if edges { n - 2 } else { n };
-    let oct = (hi / lo).log2().max(1e-6);
-    let (start, step, bw) = match peaks {
-        0 => return Vec::new(),
-        1 => ((lo * hi).sqrt(), 0.0, oct.max(1.0)),
-        _ => {
-            let s = oct / (peaks - 1) as f64;
-            (lo, s, OUTPUT_BW_SPACINGS * s)
-        }
-    };
+    let peaks = peak_layout(lo, hi, if edges { n - 2 } else { n }, density);
     let stored = |kind: Kind, f0: f64, q: f64| -> Member {
         let spec = match kind {
             Kind::Peak => FilterSpec::Peaking {
@@ -860,12 +913,15 @@ fn layout(lo: f64, hi: f64, n: usize, shelves: bool, c: &Constraints) -> Vec<Mem
         let (f0, q) = c.quantize(spec).f0_q();
         (kind, f0, q)
     };
-    let q = q_of_bw(bw);
     let mut out: Vec<Member> = Vec::with_capacity(n);
     if edges {
         out.push(stored(Kind::LowShelf, lo, SHELF_Q));
     }
-    out.extend((0..peaks).map(|k| stored(Kind::Peak, start * 2f64.powf(k as f64 * step), q)));
+    out.extend(
+        peaks
+            .iter()
+            .map(|&(f0, bw)| stored(Kind::Peak, f0, q_of_bw(bw))),
+    );
     if edges {
         out.push(stored(Kind::HighShelf, hi, SHELF_Q));
     }
@@ -909,6 +965,7 @@ fn realize_with(
     );
     let (lo, hi) = bank_range(freqs, channels, c);
     let n = c.max_filters;
+    let density = channels.first().map_or(&[][..], |ch| ch.bank_density);
     // Every filter of the bank, and one chain (neighbours in frequency) per owner.
     let mut fl: Vec<Filt> = Vec::new();
     let mut chains: Vec<Vec<usize>> = Vec::new();
@@ -927,17 +984,21 @@ fn realize_with(
     let open = f64::INFINITY;
     match mode {
         ChannelMode::PerChannel => {
-            let bank = layout(lo, hi, n, c.shelves, c);
+            let bank = layout(lo, hi, n, c.shelves, density, c);
             for ci in 0..nch {
                 add(Owner::Channel(ci), &bank, open);
             }
         }
-        ChannelMode::Global => add(Owner::Shared, &layout(lo, hi, n, c.shelves, c), open),
+        ChannelMode::Global => add(
+            Owner::Shared,
+            &layout(lo, hi, n, c.shelves, density, c),
+            open,
+        ),
         // One bank: its filters from the link up are shared, those below it are each
         // channel's own (tied to be identical across channels above the link), so every
         // channel passes exactly `n` filters.
         ChannelMode::LinkedHf { link_hz } => {
-            let bank = layout(lo, hi, n, c.shelves, c);
+            let bank = layout(lo, hi, n, c.shelves, density, c);
             let (below, above) = bank.split_at(bank.partition_point(|&(_, f0, _)| f0 < link_hz));
             add(Owner::Shared, above, open);
             for ci in 0..nch {
@@ -947,8 +1008,12 @@ fn realize_with(
         // A shared bank, and a coarse bank of small trims per channel.
         ChannelMode::GlobalResidual => {
             let r = if n < 2 { 0 } else { (n / 4).max(1) };
-            add(Owner::Shared, &layout(lo, hi, n - r, c.shelves, c), open);
-            let trims = layout(lo, hi, r, false, c);
+            add(
+                Owner::Shared,
+                &layout(lo, hi, n - r, c.shelves, density, c),
+                open,
+            );
+            let trims = layout(lo, hi, r, false, density, c);
             for ci in 0..nch {
                 add(Owner::Channel(ci), &trims, RESIDUAL_GAIN_DB);
             }

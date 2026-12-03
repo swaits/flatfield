@@ -95,7 +95,26 @@ pub struct Rules {
     pub no_boost: Option<Vec<bool>>,
     /// No null-filling: give narrow dips and position-dependent regions near-zero weight.
     pub null_weighting: bool,
+    /// Where an output's fixed filter bank places its filters: see [`BankDensity`].
+    pub bank_density: BankDensity,
 }
+
+/// Relative filter density of an output's fixed bank by band, `(from_hz, to_hz, density)`:
+/// 1 is the even log spacing; outside every band the density is 1. Set per scenario,
+/// never from the measured data, so the bank (and so the solve) stays the same from one
+/// measurement to the next.
+pub type BankDensity = &'static [(f64, f64, f64)];
+
+/// Nearfield (laptop) bank: half as dense below 80 Hz, where the speaker plays little and
+/// the boost cap is low; 2.5 times as dense over 80–250 Hz, where small enclosures put
+/// their sharpest resonances and the deepest cuts are needed; twice as dense above 5 kHz,
+/// where the correction runs along the boost cap and a denser bank follows the cap more
+/// closely. Chosen on the 8-spot laptop session of 2026-12-02 (docs/dsp-rationale.md).
+pub const NEARFIELD_BANK_DENSITY: BankDensity = &[
+    (0.0, 80.0, 0.5),
+    (80.0, 250.0, 2.5),
+    (5_000.0, f64::INFINITY, 2.0),
+];
 
 impl Rules {
     /// Laptop/desktop defaults: 6 dB boost cap, cuts to −15 dB, broad-only above 10 kHz.
@@ -108,13 +127,15 @@ impl Rules {
             broad_above_limit: true,
             no_boost: None,
             null_weighting: true,
+            bank_density: NEARFIELD_BANK_DENSITY,
         }
     }
 
-    /// Room defaults: as nearfield with a 3 dB boost cap.
+    /// Room defaults: as nearfield with a 3 dB boost cap and an evenly spaced bank.
     pub fn room() -> Self {
         Rules {
             boost_cap_db: 3.0,
+            bank_density: &[],
             ..Rules::nearfield()
         }
     }
@@ -173,6 +194,8 @@ pub struct ChannelRegion {
     pub max_db: Vec<f64>,
     /// Inside the correction range (low limit to upper limit): counts in error reports.
     pub in_range: Vec<bool>,
+    /// The scenario's bank layout ([`Rules::bank_density`]).
+    pub bank_density: BankDensity,
 }
 
 impl ChannelRegion {
@@ -461,6 +484,7 @@ fn prepare_channel(
             .iter()
             .map(|&f| f >= rules.low_limit_hz && f <= upper.min(freqs[n - 1]))
             .collect(),
+        bank_density: rules.bank_density,
     }
 }
 

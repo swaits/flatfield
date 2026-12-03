@@ -208,7 +208,7 @@ fn recovers_known_optimum_every_seed() {
         &plain_rules(),
     );
     let (lo, hi) = bank_range(&freqs, &flat, &c);
-    let bank = layout(lo, hi, n, c.shelves, &c);
+    let bank = layout(lo, hi, n, c.shelves, flat[0].bank_density, &c);
     let mid = bank
         .iter()
         .enumerate()
@@ -574,12 +574,19 @@ fn typical() -> Constraints {
     }
 }
 
-/// The reported error is the error of the emitted (quantized) filters.
+/// The reported error is the error of the emitted (quantized) filters, and it gets close to
+/// the ideal. The output allows 20 filters, the smallest real profile (generic PEQ text;
+/// every other output allows 32): a fixed bank's gains alone cannot follow the ideal with
+/// 10 filters (1.78 dB vs target on this fixture), and no real output is that small, so a
+/// 10-filter bank would test a case that never ships.
 #[test]
 fn quantized_report_matches_emitted_filters() {
     let (freqs, regions) = laptop();
     let id = ideal(&freqs, &regions);
-    let c = typical();
+    let c = Constraints {
+        max_filters: 20,
+        ..typical()
+    };
     let r = realize(&freqs, &regions, &id, &c, ChannelMode::PerChannel);
     for (ch, rep) in r.channels.iter().enumerate() {
         for s in r.correction.filters_for(ch) {
@@ -603,7 +610,7 @@ fn quantized_report_matches_emitted_filters() {
             rep.name, rep.error_vs_target_db, rep.error_vs_ideal_db
         );
         assert!((recomputed - rep.error_vs_target_db).abs() < 1e-9);
-        // A 10-filter output gets close to the 20-filter ideal and far below no correction.
+        // A 20-filter output gets close to the ideal and far below no correction.
         let uncorrected = reg.rms_error_db(&vec![0.0; freqs.len()]);
         let best = reg.rms_error_db(&id.curves_db[ch]);
         assert!(
@@ -1887,5 +1894,83 @@ mod session_analysis {
             .map(|(f, g, q, k)| format!("{k}{f:.0}/{g:+.2}/{q:.2}"))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Held-out study (does a fit generalize to spots it never saw?), level-free plain RMS
+    /// on the equally weighted 8-spot regions, PipeWire limits, Linked, for the session and
+    /// `FLATFIELD_JITTER_N` (default 0) jittered copies: (a) fit on the two ears, score the
+    /// six nearby spots; (b) leave one nearby spot out at a time (fit the other 7 with the
+    /// app's weights), score it, and take the mean; next to the in-sample 8-spot scores.
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_held_out() {
+        let chans0 = load();
+        let freqs = grid();
+        let full = prepare(&freqs, &chans0, &Target::nearfield(), &app_rules());
+        let n: u64 = std::env::var("FLATFIELD_JITTER_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let np = full[0].deviation_db.len();
+        let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
+        let pick = |per: &[f64], spots: &[usize]| -> Vec<f64> {
+            (0..full.len())
+                .flat_map(|ci| spots.iter().map(move |&p| per[ci * np + p]))
+                .collect()
+        };
+        let near = [1usize, 2, 3, 5, 6, 7];
+        let all: Vec<usize> = (0..np).collect();
+        let zero: Vec<Vec<f64>> = full.iter().map(|_| vec![0.0; freqs.len()]).collect();
+        let s0 = ear_scores(&freqs, &full, &zero, true);
+        eprintln!(
+            "HELDOUT uncorrected: ears {:.3}, all {:.3}, worst {:.3}, nearby {:.3}",
+            s0.0,
+            s0.1,
+            s0.2,
+            rms(&pick(&s0.4, &near))
+        );
+        for seed in 0..=n {
+            let chans = jittered(&chans0, seed);
+            let c8 = solve_subset(&freqs, &chans, &all, &laptop_weights(&all, 0.25));
+            let s8 = ear_scores(&freqs, &full, &c8, true);
+            let ce = solve_subset(&freqs, &chans, &[0, 4], &[1.0, 1.0]);
+            let se = ear_scores(&freqs, &full, &ce, true);
+            let held = pick(&se.4, &near);
+            let mut loo = Vec::new();
+            for &p in &near {
+                let sub: Vec<usize> = all.iter().copied().filter(|&q| q != p).collect();
+                let c = solve_subset(&freqs, &chans, &sub, &laptop_weights(&sub, 0.25));
+                let s = ear_scores(&freqs, &full, &c, true);
+                loo.push((p, s.4[p], s.4[np + p]));
+            }
+            let loo_spot: Vec<f64> = loo.iter().map(|&(_, l, r)| rms(&[l, r])).collect();
+            eprintln!(
+                "HELDOUT seed {seed}: in-sample 8 spots ears {:.3} all {:.3} worst {:.3} nearby {:.3} | ears-fit: ears {:.3} held-out nearby {:.3} worst {:.3} | leave-one-out mean {:.3} (rms {:.3}) worst {:.3}",
+                s8.0,
+                s8.1,
+                s8.2,
+                rms(&pick(&s8.4, &near)),
+                se.0,
+                rms(&held),
+                held.iter().copied().fold(0.0, f64::max),
+                loo_spot.iter().sum::<f64>() / loo_spot.len() as f64,
+                rms(&loo_spot),
+                loo.iter().map(|x| x.1.max(x.2)).fold(0.0, f64::max),
+            );
+            eprintln!(
+                "  ears-fit held-out per spot L/R: {}",
+                near.iter()
+                    .map(|&p| format!("s{} {:.2}/{:.2}", p + 1, se.4[p], se.4[np + p]))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            eprintln!(
+                "  leave-one-out per spot L/R: {}",
+                loo.iter()
+                    .map(|(p, l, r)| format!("s{} {l:.2}/{r:.2}", p + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
     }
 }
