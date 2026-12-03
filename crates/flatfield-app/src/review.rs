@@ -1,16 +1,24 @@
 //! Review correction screen (SPEC §4 step 6, §7.1–7.3, §7.5, §7.5.1).
 //!
+//! Simple by default: the before/after graphs, one plain result line, and
+//! nothing else. Every control lives behind one "Advanced settings"
+//! disclosure button, with a "Reset to defaults" at the end of that section —
+//! a person who never opens it can still measure, review and export.
+//!
 //! Shows one graph per speaker with what was measured (each spot as a faint line
 //! plus the overall view), the target curve, and the predicted result with the
-//! correction. Exposes four plain-language controls ("Bass", "Treble tilt",
-//! "Maximum boost", "Correct up to"), shows latency as a fixed fact ("No added
-//! delay"), and provides an "Advanced" fold-out for channel mode and the filter
-//! list per speaker.
+//! correction. The four plain-language controls ("Bass", "Treble tilt",
+//! "Maximum boost", "Correct up to"), latency as a fixed fact ("No added
+//! delay"), the channel-mode choice in plain words with a one-line
+//! explanation each, and the filter list per speaker are all inside the
+//! Advanced section.
 //!
 //! The optimizer runs on a background thread so the UI never blocks (`frame_cost.rs`).
 //! While a solve is in flight, the previous curves remain visible and the top card
 //! shows a spinner with "Working out your correction…". Knob drags are debounced and trigger a solve only after
-//! settling.
+//! settling. The Advanced filter list is held back until the landed solve
+//! matches the chosen channel mode, so the other mode's per-channel values
+//! are never shown as current.
 
 use crate::plot::{
     NEARFIELD_F1_HZ, auto_y_bounds, db_y_spacer, format_db_tick, format_freq_tick, log_x_spacer,
@@ -18,7 +26,7 @@ use crate::plot::{
 use crate::spots::SpotMeasurement;
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM,
-    SPACE_XS, Tokens, heading_style, readout_style,
+    SPACE_XS, Tokens, heading_style,
 };
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Slider, Stroke,
@@ -92,12 +100,34 @@ pub enum ChannelModeChoice {
 impl ChannelModeChoice {
     pub const ALL: [Self; 3] = [Self::Linked, Self::PerSpeaker, Self::SameForBoth];
 
+    /// Plain words a regular person understands (project rule: nothing
+    /// confusing or ambiguous). The default says so in its name.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Linked => "Linked (default)",
-            Self::PerSpeaker => "Per speaker",
-            Self::SameForBoth => "Same for both",
+            Self::Linked => "Bass separate, treble shared (default)",
+            Self::PerSpeaker => "Each speaker separately",
+            Self::SameForBoth => "One correction for both speakers",
+        }
+    }
+
+    /// One line under the choice saying what it means and when it's right.
+    #[must_use]
+    pub const fn explanation(self) -> &'static str {
+        match self {
+            Self::Linked => {
+                "The usual choice: each speaker's bass is corrected on its own, \
+                 and the treble correction is shared so the sound stays centered \
+                 between the speakers."
+            }
+            Self::PerSpeaker => {
+                "Every speaker gets its own full correction, bass and treble. \
+                 Pick this when your speakers sound very different from each other."
+            }
+            Self::SameForBoth => {
+                "Both speakers share the same single correction. Pick this when \
+                 your player or app has only one EQ for everything."
+            }
         }
     }
 
@@ -392,14 +422,15 @@ impl ReviewState {
         self.pending = Some(PendingSolve { generation, slot });
     }
 
-    /// Draw the Review screen content.
+    /// Draw the Review screen content. (`_cal` is not read while drawing; the
+    /// parameter keeps the call site in `app.rs` stable.)
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         tokens: &Tokens,
         spots: &[Option<SpotMeasurement>],
-        cal: Option<&Calibration>,
+        _cal: Option<&Calibration>,
         compact: bool,
     ) {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
@@ -421,115 +452,92 @@ impl ReviewState {
         // The background solve is polled once per frame in
         // `FlatfieldApp::poll_background`, before drawing; not again here.
         let solving = self.is_solving();
+        let gutter = if compact { 12.0 } else { CARD_GUTTER };
 
-        // Top summary card + Advanced toggle button. While a solve runs the card turns
-        // into the working state; its top row keeps the same height either way.
-        let mut summary = card_frame(tokens, pad);
-        if solving {
-            summary = summary
-                .fill(tokens.accent_tint)
-                .stroke(Stroke::new(1.0, tokens.accent));
-        }
-        summary.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let row = vec2(ui.available_width(), WORK_ROW_H);
-            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                let adv_label = if self.advanced_open {
-                    "Hide Advanced"
-                } else {
-                    "Advanced"
-                };
-                let adv_btn = egui::Button::new(adv_label).min_size(vec2(96.0, MIN_HIT_TARGET));
-                if ui.add(adv_btn).clicked() {
-                    self.advanced_open = !self.advanced_open;
+        // The before/after graphs, one card per speaker, full width.
+        if let Some(solved) = &self.solved {
+            let plot_h = if compact { 185.0 } else { 220.0 };
+            for (idx, sp) in solved.speaker_plots.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(gutter);
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if solving {
-                        let detail = if self.solved.is_some() {
-                            "The graphs show the last result until it's ready."
-                        } else {
-                            "This can take a few seconds."
-                        };
-                        working_label(ui, tokens, WORKING_TITLE, detail);
-                    } else {
-                        let headline = match &self.solved {
-                            Some(s) => s.summary_sentence.clone(),
-                            None => format!("Your {}", spot_noun(measured_count)),
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(headline)
-                                    .text_style(heading_style())
-                                    .color(tokens.text),
-                            )
-                            .truncate(),
-                        );
-                    }
+                draw_speaker_graph_card(ui, tokens, sp, pad, plot_h);
+            }
+        } else {
+            card_frame(tokens, pad).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(260.0);
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("The graphs appear here when it's ready.")
+                            .color(tokens.text_muted),
+                    );
                 });
             });
+        }
 
-            if let Some(solved) = &self.solved {
-                ui.add_space(SPACE_XS);
-                draw_summary_strip(ui, tokens, solved, cal.is_some());
-            }
-        });
-
-        ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
-
-        // Main two-column area: left column (2/3 width) has one graph per speaker;
-        // right column (1/3 width) has the four controls + fixed latency fact.
-        let total_w = ui.available_width();
-        let gutter = if compact { 12.0 } else { CARD_GUTTER };
-        let controls_w = (total_w * 0.32).clamp(260.0, 360.0);
-        let plots_w = (total_w - controls_w - gutter).max(320.0);
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gutter;
-
-            // Left column: one graph card per speaker.
-            ui.allocate_ui_with_layout(
-                vec2(plots_w, ui.available_height()),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.set_width(plots_w);
-                    if let Some(solved) = &self.solved {
-                        let plot_h = if compact { 185.0 } else { 220.0 };
-                        for (idx, sp) in solved.speaker_plots.iter().enumerate() {
-                            if idx > 0 {
-                                ui.add_space(gutter);
-                            }
-                            draw_speaker_graph_card(ui, tokens, sp, pad, plot_h);
-                        }
+        // One plain result line. While a solve runs it becomes the working
+        // state; the row keeps its height either way, so nothing below moves.
+        ui.add_space(SPACE_SM);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), WORK_ROW_H),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if solving {
+                    let detail = if self.solved.is_some() {
+                        "The graphs show the last result until it's ready."
                     } else {
-                        card_frame(tokens, pad).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.set_min_height(260.0);
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new("The graphs appear here when it's ready.")
-                                        .color(tokens.text_muted),
-                                );
-                            });
-                        });
-                    }
-                },
-            );
+                        "This can take a few seconds."
+                    };
+                    working_label(ui, tokens, WORKING_TITLE, detail);
+                } else {
+                    let headline = match &self.solved {
+                        Some(s) => s.summary_sentence.clone(),
+                        None => format!("Your {}", spot_noun(measured_count)),
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(headline)
+                                .text_style(heading_style())
+                                .color(tokens.text),
+                        )
+                        .truncate(),
+                    );
+                }
+            },
+        );
 
-            // Right column: four plain-word controls + Latency fact.
-            ui.allocate_ui_with_layout(
-                vec2(controls_w, ui.available_height()),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.set_width(controls_w);
-                    self.draw_controls_card(ui, ctx, tokens, pad);
-                },
-            );
-        });
+        // One text-style disclosure button: everything else lives behind it.
+        ui.add_space(SPACE_XS);
+        let adv_text = if self.advanced_open {
+            "Advanced settings ▼"
+        } else {
+            "Advanced settings ▶"
+        };
+        let adv_btn = egui::Button::new(RichText::new(adv_text).color(tokens.accent_text))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(vec2(0.0, MIN_HIT_TARGET));
+        if ui.add(adv_btn).clicked() {
+            self.advanced_open = !self.advanced_open;
+            ctx.request_repaint();
+        }
 
-        // Advanced fold-out: channel mode and filter list per speaker.
+        // The Advanced section: the controls unchanged, then the channel mode
+        // and filter list, then one way back to the starting point.
         if self.advanced_open {
+            ui.add_space(SPACE_XS);
+            self.draw_controls_card(ui, ctx, tokens, pad);
             ui.add_space(gutter);
             self.draw_advanced_card(ui, ctx, tokens, pad);
+            ui.add_space(SPACE_SM);
+            let at_defaults = self.decisions == Decisions::default();
+            let reset_btn =
+                egui::Button::new("Reset to defaults").min_size(vec2(140.0, MIN_HIT_TARGET));
+            if ui.add_enabled(!at_defaults, reset_btn).clicked() {
+                self.set_decisions(Decisions::default());
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -729,117 +737,91 @@ impl ReviewState {
         tokens: &Tokens,
         pad: i8,
     ) {
+        // The landed solve is only shown as current when it matches the
+        // chosen mode: right after a mode change, showing the other mode's
+        // per-channel values reads as broken (owner report 2026-12-02).
+        let list_current = self
+            .solved
+            .as_ref()
+            .is_some_and(|s| s.decisions.channel_mode == self.decisions.channel_mode);
+
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Advanced")
+                RichText::new("Correction details")
                     .text_style(heading_style())
                     .color(tokens.text),
             );
             ui.add_space(SPACE_SM);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Channel mode:").color(tokens.text));
-                for mode in ChannelModeChoice::ALL {
-                    let selected = self.decisions.channel_mode == mode;
-                    if ui.selectable_label(selected, mode.label()).clicked()
-                        && self.decisions.channel_mode != mode
-                    {
-                        self.decisions.channel_mode = mode;
-                        self.debounce_until = None;
-                        ctx.request_repaint();
-                    }
+            ui.label(
+                RichText::new("How should the correction be shared between your speakers?")
+                    .color(tokens.text),
+            );
+            ui.add_space(SPACE_SM);
+            for mode in ChannelModeChoice::ALL {
+                let selected = self.decisions.channel_mode == mode;
+                if ui.selectable_label(selected, mode.label()).clicked()
+                    && self.decisions.channel_mode != mode
+                {
+                    self.decisions.channel_mode = mode;
+                    self.debounce_until = None;
+                    ctx.request_repaint();
                 }
-            });
-
-            if let Some(solved) = &self.solved {
-                ui.add_space(SPACE_SM);
-                let corr = &solved.primary.correction;
                 ui.label(
-                    RichText::new(format!("Preamp: {:+.1} dB", corr.preamp_db))
-                        .monospace()
-                        .color(tokens.text_muted),
-                );
-                ui.add_space(SPACE_XS);
-
-                ui.columns(corr.channels.len().max(1), |cols| {
-                    for (ci, ch) in corr.channels.iter().enumerate() {
-                        let col = &mut cols[ci];
-                        col.label(
-                            RichText::new(format!(
-                                "{} speaker ({} filters, trim {:+.1} dB)",
-                                ch.name,
-                                corr.filters_for(ci).len(),
-                                ch.gain_db
-                            ))
-                            .strong()
-                            .color(tokens.text),
-                        );
-                        col.add_space(4.0);
-                        for (fi, spec) in corr.filters_for(ci).iter().enumerate() {
-                            col.label(
-                                RichText::new(format_filter_line(fi + 1, *spec))
-                                    .text_style(TextStyle::Small)
-                                    .monospace()
-                                    .color(tokens.text_muted),
-                            );
-                        }
-                    }
-                });
-            }
-        });
-    }
-}
-
-fn draw_summary_strip(ui: &mut egui::Ui, tokens: &Tokens, solved: &SolvedReview, calibrated: bool) {
-    ui.horizontal_wrapped(|ui| {
-        let corr = &solved.primary.correction;
-        let max_filters = (0..corr.channels.len())
-            .map(|c| corr.filters_for(c).len())
-            .max()
-            .unwrap_or(0);
-
-        summary_chip(ui, tokens, "Filters", &format!("{max_filters} per speaker"));
-        summary_chip(
-            ui,
-            tokens,
-            "Volume lowered by",
-            &format!("{:.1} dB (prevents clipping)", -corr.preamp_db),
-        );
-        // Latency ("No added delay") is shown once, in the controls card.
-        ui.label(
-            RichText::new(if calibrated {
-                "Mic calibration applied"
-            } else {
-                "No mic calibration"
-            })
-            .text_style(TextStyle::Small)
-            .color(tokens.text_muted),
-        );
-    });
-}
-
-fn summary_chip(ui: &mut egui::Ui, tokens: &Tokens, label: &str, value: &str) {
-    Frame::new()
-        .fill(tokens.surface_input)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(RADIUS_CHIP))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(label)
+                    RichText::new(mode.explanation())
                         .text_style(TextStyle::Small)
                         .color(tokens.text_muted),
                 );
+                ui.add_space(SPACE_XS);
+            }
+
+            ui.add_space(SPACE_XS);
+            if !list_current {
                 ui.label(
-                    RichText::new(value)
-                        .text_style(readout_style())
-                        .size(13.0)
-                        .color(tokens.text),
+                    RichText::new("Working out the correction for this choice…")
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
                 );
+                return;
+            }
+            let Some(solved) = &self.solved else {
+                return;
+            };
+            let corr = &solved.primary.correction;
+            ui.label(
+                RichText::new(format!("Preamp: {:+.1} dB", corr.preamp_db))
+                    .monospace()
+                    .color(tokens.text_muted),
+            );
+            ui.add_space(SPACE_XS);
+
+            ui.columns(corr.channels.len().max(1), |cols| {
+                for (ci, ch) in corr.channels.iter().enumerate() {
+                    let col = &mut cols[ci];
+                    col.label(
+                        RichText::new(format!(
+                            "{} speaker ({} filters, trim {:+.1} dB)",
+                            ch.name,
+                            corr.filters_for(ci).len(),
+                            ch.gain_db
+                        ))
+                        .strong()
+                        .color(tokens.text),
+                    );
+                    col.add_space(4.0);
+                    for (fi, spec) in corr.filters_for(ci).iter().enumerate() {
+                        col.label(
+                            RichText::new(format_filter_line(fi + 1, *spec))
+                                .text_style(TextStyle::Small)
+                                .monospace()
+                                .color(tokens.text_muted),
+                        );
+                    }
+                }
             });
         });
+    }
 }
 
 fn draw_speaker_graph_card(
