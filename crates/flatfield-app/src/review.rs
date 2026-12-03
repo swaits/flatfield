@@ -351,6 +351,7 @@ impl ReviewState {
         &mut self,
         ctx: &egui::Context,
         spots: &[Option<SpotMeasurement>],
+        spot_weights: &[f64],
         cal: Option<&Calibration>,
     ) {
         if let Some(p) = &self.pending {
@@ -369,7 +370,7 @@ impl ReviewState {
             }
         }
 
-        let channels = build_channel_measurements(spots, cal);
+        let channels = build_channel_measurements(spots, spot_weights, cal);
         if channels.is_empty() {
             self.solved = None;
             self.pending = None;
@@ -1047,9 +1048,10 @@ fn spot_noun(count: usize) -> String {
 }
 
 /// Build `ChannelMeasurements` from the measured spots for each individual speaker channel
-/// (excluding `TOGETHER_LABEL`).
+/// (excluding `TOGETHER_LABEL`), weighting each spot by `spot_weights` (1.0 past its end).
 pub fn build_channel_measurements(
     spots: &[Option<SpotMeasurement>],
+    spot_weights: &[f64],
     cal: Option<&Calibration>,
 ) -> Vec<ChannelMeasurements> {
     let freqs = grid();
@@ -1084,7 +1086,7 @@ pub fn build_channel_measurements(
                         })
                         .collect();
                     positions.push(calibrated);
-                    weights.push(crate::spots::spot_weight(i));
+                    weights.push(spot_weights.get(i).copied().unwrap_or(1.0));
                 }
             }
             if positions.is_empty() {
@@ -1523,7 +1525,7 @@ mod tests {
 
     /// The key for one session state.
     fn key_for(spots: &[Option<SpotMeasurement>], cal: Option<&Calibration>) -> SolveKey {
-        let channels = build_channel_measurements(spots, cal);
+        let channels = build_channel_measurements(spots, &[], cal);
         make_solve_key(&Decisions::default(), &channels, cal)
     }
 
@@ -1619,8 +1621,8 @@ mod tests {
         let spots = two_spots(flat(), flat());
 
         // The calibrated curves the solve reads really do differ.
-        let ch_a = build_channel_measurements(&spots, cal_a.as_ref());
-        let ch_b = build_channel_measurements(&spots, cal_b.as_ref());
+        let ch_a = build_channel_measurements(&spots, &[], cal_a.as_ref());
+        let ch_b = build_channel_measurements(&spots, &[], cal_b.as_ref());
         assert_ne!(
             ch_a, ch_b,
             "the calibration difference must reach the solve inputs"
@@ -1700,17 +1702,17 @@ mod tests {
         let spots_b = two_spots(remeasured(), remeasured());
         let mut rs = ReviewState::new();
 
-        rs.poll(&ctx, &spots_a, cal.as_ref());
+        rs.poll(&ctx, &spots_a, &[], cal.as_ref());
         assert_eq!(rs.generation, 1, "the first poll must start a solve");
         wait_until_solved(&mut rs, &ctx, &spots_a, cal.as_ref());
         assert_eq!(rs.solved().map(|s| s.generation), Some(1));
 
         // Unchanged inputs: no new solve.
-        rs.poll(&ctx, &spots_a, cal.as_ref());
+        rs.poll(&ctx, &spots_a, &[], cal.as_ref());
         assert_eq!(rs.generation, 1, "identical inputs must not re-solve");
 
         // Re-measured spot 2: a new solve must start and land.
-        rs.poll(&ctx, &spots_b, cal.as_ref());
+        rs.poll(&ctx, &spots_b, &[], cal.as_ref());
         assert_eq!(
             rs.generation, 2,
             "re-measuring spot 2 must trigger a new solve"
@@ -1732,7 +1734,7 @@ mod tests {
                 Instant::now() < deadline,
                 "background solve did not finish within 600 s"
             );
-            rs.poll(ctx, spots, cal);
+            rs.poll(ctx, spots, &[], cal);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1747,7 +1749,7 @@ mod tests {
             db_curve(80.0, 300.0, 0.75, 2.5),
             db_curve(80.0, 3_000.0, 0.75, -2.0),
         );
-        let channels = build_channel_measurements(&spots, cal.as_ref());
+        let channels = build_channel_measurements(&spots, &[], cal.as_ref());
         let decisions = Decisions::default();
 
         let mut ns: Vec<f64> = Vec::with_capacity(1_000);

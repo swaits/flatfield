@@ -196,10 +196,14 @@ fn measured(h: &Harness<'_, FlatfieldApp>) -> Vec<Option<SpotMeasurement>> {
 
 /// The spots the solve reads for one speaker: its position count and weights.
 fn solve_input(h: &Harness<'_, FlatfieldApp>, speaker: &str) -> (usize, Vec<f64>) {
-    let ch = flatfield_app::review::build_channel_measurements(&measured(h), None)
-        .into_iter()
-        .find(|c| c.name == speaker)
-        .unwrap_or_else(|| panic!("no {speaker} channel in the solve input"));
+    let ch = flatfield_app::review::build_channel_measurements(
+        &measured(h),
+        h.state().spot_weights(),
+        None,
+    )
+    .into_iter()
+    .find(|c| c.name == speaker)
+    .unwrap_or_else(|| panic!("no {speaker} channel in the solve input"));
     (ch.positions.len(), ch.weights)
 }
 
@@ -228,12 +232,9 @@ fn old_laptop_spots() -> Vec<SpotSpec> {
         .collect()
 }
 
-/// A session as an older app saved it: eight laptop spots in the manifest with
-/// their own labels and weights, and a real analyzable sweep recording at every
-/// one of them (two channels, three takes each), built the way the spot engine
-/// records: stimulus parameters stored, response captured from a simulated
-/// laptop, playback start after the pre-roll.
-fn eight_spot_laptop_session(path: &Path) {
+/// Build and save a synthetic laptop session with the given manifest spots and
+/// real analyzable sweep recordings at every one of them.
+fn session_with_spots(path: &Path, spots: Vec<SpotSpec>) {
     let fs = 48_000.0;
     let sr = 48_000u32;
     let mut sweep_params = SweepParams::laptop(fs);
@@ -250,8 +251,9 @@ fn eight_spot_laptop_session(path: &Path) {
     played[pre_roll..pre_roll + stimulus_vec.len()].copy_from_slice(&stimulus_vec);
     let stim = StimulusParams::standard(sweep_params, ref_params, 1.5, -11.0, -10.0);
 
+    let n_spots = spots.len();
     let mut manifest = Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo());
-    manifest.spots = old_laptop_spots();
+    manifest.spots = spots;
     let mut session = Session::new(manifest);
 
     // A few distinct simulated takes, varied per spot so every spot's curves
@@ -263,7 +265,7 @@ fn eight_spot_laptop_session(path: &Path) {
             sys.run(&played, 0).into_iter().map(|v| v as f32).collect()
         })
         .collect();
-    for spot in 1..=8usize {
+    for spot in 1..=n_spots {
         for (t_idx, (label, chans)) in [("Left", vec![0]), ("Right", vec![1])]
             .into_iter()
             .enumerate()
@@ -276,7 +278,14 @@ fn eight_spot_laptop_session(path: &Path) {
             }
         }
     }
-    session.save(path).expect("save the 8-spot session");
+    session.save(path).expect("save the session");
+}
+
+/// A session as an older app saved it: eight laptop spots in the manifest with
+/// their own labels and weights, and a real analyzable sweep recording at every
+/// one of them (two channels, three takes each).
+fn eight_spot_laptop_session(path: &Path) {
+    session_with_spots(path, old_laptop_spots());
 }
 
 /// A new measurement covers exactly three spots — left ear, right ear, the
@@ -389,7 +398,7 @@ fn old_eight_spot_session_opens_shows_its_spots_and_solves() {
         "the weights it was saved with"
     );
 
-    // Review shows and solves all eight.
+    // Review shows and solves all eight with the legacy 8-spot weights.
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     let solved = h.state().solved_review().expect("solved");
     assert_eq!(solved.spot_count, 8);
@@ -398,7 +407,115 @@ fn old_eight_spot_session_opens_shows_its_spots_and_solves() {
         "summary says eight spots: {}",
         solved.summary_sentence
     );
-    let (n, _) = solve_input(&h, "Left");
+    let want_weights = vec![1.0, 0.25, 0.25, 0.25, 1.0, 0.25, 0.25, 0.25];
+    let (n, weights) = solve_input(&h, "Left");
     assert_eq!(n, 8, "every stored spot is in the solve input");
+    assert_eq!(
+        weights, want_weights,
+        "legacy 8-spot session solves with its own weights (ears 1.0, six nearby 0.25)"
+    );
+    let weight_sum: f64 = want_weights.iter().sum();
+    let want_norm: Vec<f64> = want_weights.iter().map(|w| w / weight_sum).collect();
+    for (got, want) in solved.regions[0].position_weights.iter().zip(&want_norm) {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "solved region position_weights {:?}, want {:?}",
+            solved.regions[0].position_weights,
+            want_norm
+        );
+    }
+
+    // Measure shows the legacy 8-spot wording and diagram (including nearby spots).
+    click(&mut h, "Measure", false);
+    assert_eq!(h.state().screen(), Screen::Measure);
+    assert!(
+        h.query_by_label("Spot 1 of 8 — Mic at your left ear")
+            .is_some(),
+        "spot 1 shows its legacy label"
+    );
+    click(&mut h, "Spot 2", true);
+    h.step();
+    assert!(
+        h.query_by_label("Spot 2 of 8 — Mic at your left ear, 10 cm forward")
+            .is_some(),
+        "spot 2 shows its legacy nearby label"
+    );
+    click(&mut h, "Spot 8", true);
+    h.step();
+    assert!(
+        h.query_by_label("Spot 8 of 8 — Mic at your right ear, 10 cm out to the side")
+            .is_some(),
+        "spot 8 shows its legacy nearby label"
+    );
+
+    // Refine also uses the legacy 8-spot table for its diagram and spot wording.
+    click(&mut h, "Refine", false);
+    assert_eq!(h.state().screen(), Screen::Refine);
+    h.step();
+    click(&mut h, "Spot 2", true);
+    h.step();
+    assert!(
+        h.query_by_label("Spot 2 — Mic at your left ear, 10 cm forward")
+            .is_some(),
+        "Refine spot 2 shows its legacy nearby label"
+    );
+
+    // Starting a new measurement afterwards restores the current 3-spot table.
+    h.state_mut().start_new_measurement();
+    h.step();
+    assert_eq!(h.state().spot_count(), 3);
+    assert_eq!(h.state().spot_weights(), &[1.0, 1.0, 0.5]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A saved session whose manifest spot labels match neither the current 3-spot
+/// table nor the legacy 8-spot table gets weight 1.0 for every spot and shows
+/// its stored labels.
+#[test]
+fn unmatched_session_uses_unit_weights_and_stored_labels() {
+    let dir = test_dir("unmatched");
+    let path = dir.join("2026-12-02 21-00 Custom.flatfield");
+    let custom_spots = vec![
+        SpotSpec {
+            index: 1,
+            label: "mic at the desk left".to_string(),
+            seat: None,
+            weight: 0.7,
+            offset_cm: None,
+        },
+        SpotSpec {
+            index: 2,
+            label: "mic at the desk right".to_string(),
+            seat: None,
+            weight: 0.3,
+            offset_cm: None,
+        },
+    ];
+    session_with_spots(&path, custom_spots);
+
+    let mut h = app(Laptop::new(), &dir);
+    h.state_mut().open_session(&path);
+    settle_files(&mut h);
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert_eq!(h.state().spot_count(), 2);
+    assert_eq!(h.state().spot_weights(), &[1.0, 1.0]);
+
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    let solved = h.state().solved_review().expect("solved");
+    assert_eq!(solved.spot_count, 2);
+    let (n, weights) = solve_input(&h, "Left");
+    assert_eq!(n, 2);
+    assert_eq!(weights, vec![1.0, 1.0]);
+    for &w in &solved.regions[0].position_weights {
+        assert!((w - 0.5).abs() < 1e-12, "equal unit weights, got {w}");
+    }
+
+    click(&mut h, "Measure", false);
+    assert_eq!(h.state().screen(), Screen::Measure);
+    assert!(
+        h.query_by_label("Spot 1 of 2 — Mic at the desk left")
+            .is_some(),
+        "Measure shows the session's stored spot label"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

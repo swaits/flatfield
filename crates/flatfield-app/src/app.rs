@@ -14,8 +14,8 @@ use crate::refine_step::{RefineAction, RefineEnv, RefineState};
 use crate::review::{Decisions, ReviewState, SolvedReview, WORKING_TITLE, working_label};
 use crate::spot_diagram;
 use crate::spots::{
-    Dot, LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, SpotStatus, TargetDots, average_curve,
-    speaker_name,
+    Dot, LAPTOP_SPOTS, SpeakerCurve, Spot, SpotMeasurement, SpotStatus, TargetDots, average_curve,
+    measured_weights, speaker_name, spot_label, spot_table_for, spot_weights,
 };
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT,
@@ -431,7 +431,18 @@ fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<Loade
         .as_ref()
         .map(|c| &c.cal)
         .or(current_cal.as_ref());
-    let n_spots = opened.session.manifest.spots.len().max(LAPTOP_SPOTS.len());
+    let max_cap_spot = opened
+        .session
+        .captures
+        .iter()
+        .filter_map(|c| c.entry.spot_index)
+        .max()
+        .unwrap_or(0);
+    let n_spots = if opened.session.manifest.spots.is_empty() {
+        max_cap_spot.max(LAPTOP_SPOTS.len())
+    } else {
+        opened.session.manifest.spots.len().max(max_cap_spot)
+    };
     let spots = analyse_spots(n_spots, &opened.session.captures, cal);
     Ok(LoadedSession {
         path,
@@ -513,6 +524,13 @@ pub struct FlatfieldApp {
     countdown_s: f64,
     current_spot: usize,
     spots: Vec<Option<SpotMeasurement>>,
+    /// Spot table of the active session (`&LAPTOP_SPOTS` for new sessions,
+    /// `&LEGACY_LAPTOP_SPOTS` for old 8-spot sessions, `&[]` when unmatched).
+    spot_table: &'static [Spot],
+    /// Stored manifest spot labels of an opened session (used when `spot_table` is empty).
+    spot_labels: Vec<String>,
+    /// Per-spot solve weights for `spots`, derived from `spot_table`.
+    spot_weights: Vec<f64>,
     spot_run: Option<SpotRun>,
     spot_status: Option<SpotStatus>,
     /// Glyphs of every screen are rasterized (done on the first frame).
@@ -608,6 +626,9 @@ impl FlatfieldApp {
             countdown_s: DEFAULT_COUNTDOWN_S,
             current_spot: 0,
             spots: vec![None; LAPTOP_SPOTS.len()],
+            spot_table: &LAPTOP_SPOTS,
+            spot_labels: Vec::new(),
+            spot_weights: spot_weights(&LAPTOP_SPOTS, LAPTOP_SPOTS.len()),
             spot_run: None,
             spot_status: None,
             glyphs_warm: false,
@@ -800,6 +821,8 @@ impl FlatfieldApp {
             channels: self.spot_channels(),
             labels: self.spot_labels(),
             spots: &self.spots,
+            spot_table: self.spot_table,
+            spot_labels: &self.spot_labels,
         }
     }
 
@@ -823,7 +846,7 @@ impl FlatfieldApp {
         let labels: Vec<String> = correction.channels.iter().map(|c| c.name.clone()).collect();
         let cal = self.calibration.as_ref().map(|c| &c.cal);
         let mut measured = crate::refine_step::channel_curves(&spots, &labels, cal);
-        let weights = crate::spots::measured_weights(&self.spots);
+        let weights = measured_weights(self.spot_table, &self.spots);
         for m in &mut measured {
             m.weights.clone_from(&weights);
         }
@@ -1012,6 +1035,9 @@ impl FlatfieldApp {
         self.level_note = None;
         self.noise_capture = None;
         self.current_spot = 0;
+        self.spot_table = &LAPTOP_SPOTS;
+        self.spot_labels.clear();
+        self.spot_weights = spot_weights(&LAPTOP_SPOTS, LAPTOP_SPOTS.len());
         discard(std::mem::replace(
             &mut self.spots,
             vec![None; LAPTOP_SPOTS.len()],
@@ -1121,7 +1147,16 @@ impl FlatfieldApp {
         if let Some(cal) = loaded.calibration {
             self.calibration = Some(cal);
         }
+        let labels: Vec<String> = session
+            .manifest
+            .spots
+            .iter()
+            .map(|s| s.label.clone())
+            .collect();
+        self.spot_table = spot_table_for(&labels).unwrap_or(&[]);
+        self.spot_labels = labels;
         discard(std::mem::replace(&mut self.spots, loaded.spots));
+        self.spot_weights = spot_weights(self.spot_table, self.spots.len());
         self.rebuild_overall();
         self.reset_refine();
         self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
@@ -1400,6 +1435,12 @@ impl FlatfieldApp {
     #[must_use]
     pub fn spot_count(&self) -> usize {
         self.spots.len()
+    }
+
+    /// Solve weights of the active session's spots, in order.
+    #[must_use]
+    pub fn spot_weights(&self) -> &[f64] {
+        &self.spot_weights
     }
 
     /// What was measured at spot `i`, if it was.
@@ -2233,7 +2274,7 @@ impl FlatfieldApp {
         self.poll_level(ctx);
         self.poll_spot(ctx);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
-        self.review.poll(ctx, &self.spots, cal);
+        self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
         self.sync_refine_source();
         self.export.poll_save(ctx);
         match self.refine.poll(ctx) {
@@ -3243,7 +3284,6 @@ impl FlatfieldApp {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
         let gutter = if compact { 8.0 } else { CARD_GUTTER };
         let cur = self.current_spot;
-        let spot = LAPTOP_SPOTS[cur.min(LAPTOP_SPOTS.len() - 1)];
         let mut go: Option<usize> = None;
 
         // Where the mic goes.
@@ -3256,7 +3296,7 @@ impl FlatfieldApp {
                 }
                 ui.add_space(SPACE_MD);
                 ui.vertical(|ui| {
-                    let mut words = spot.describe();
+                    let mut words = spot_label(self.spot_table, &self.spot_labels, cur);
                     if let Some(f) = words.get_mut(0..1) {
                         f.make_ascii_uppercase();
                     }
@@ -3335,11 +3375,12 @@ impl FlatfieldApp {
     /// The top-down drawing; returns a clicked spot.
     fn draw_spot_diagram(&self, ui: &mut egui::Ui, tokens: &Tokens, width: f32) -> Option<usize> {
         let done: Vec<bool> = self.spots.iter().map(Option::is_some).collect();
+        let n = self.spots.len().min(self.spot_table.len());
         spot_diagram::draw(
             ui,
             tokens,
             width,
-            &LAPTOP_SPOTS[..self.spots.len().min(LAPTOP_SPOTS.len())],
+            &self.spot_table[..n],
             &spot_diagram::Marks {
                 current: self.current_spot,
                 done: &done,

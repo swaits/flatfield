@@ -6,7 +6,7 @@
 use crate::app::{card_frame, draw_spot_status};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, Series, draw_response_plot_multi};
 use crate::spot_diagram;
-use crate::spots::{LAPTOP_SPOTS, SpotMeasurement, SpotStatus};
+use crate::spots::{Spot, SpotMeasurement, SpotStatus, measured_weights, spot_label};
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
 };
@@ -52,6 +52,10 @@ pub struct RefineEnv<'a> {
     pub labels: Vec<String>,
     /// Measure's spots (index = spot number − 1).
     pub spots: &'a [Option<SpotMeasurement>],
+    /// Active session's spot table (`&[]` when unmatched).
+    pub spot_table: &'a [Spot],
+    /// Stored manifest spot labels (fallback when `spot_table` is empty).
+    pub spot_labels: &'a [String],
 }
 
 /// What the bottom bar's primary button does on Refine.
@@ -375,7 +379,11 @@ impl RefineState {
                 .filter_map(|&i| env.spots[i].as_ref())
                 .collect();
             self.cal = env.cal.cloned();
-            let chans = channel_curves(&spots, &env.labels, env.cal);
+            let mut chans = channel_curves(&spots, &env.labels, env.cal);
+            let weights = measured_weights(env.spot_table, env.spots);
+            for c in &mut chans {
+                c.weights.clone_from(&weights);
+            }
             if chans.is_empty() {
                 return;
             }
@@ -698,7 +706,7 @@ impl RefineState {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let width = if compact { 260.0 } else { 300.0 };
-                let n = env.spots.len().min(LAPTOP_SPOTS.len());
+                let n = env.spots.len().min(env.spot_table.len());
                 let cur = self.pass_spots.get(self.at).copied().unwrap_or(0);
                 let done: Vec<bool> = (0..n)
                     .map(|i| {
@@ -712,7 +720,7 @@ impl RefineState {
                     ui,
                     tokens,
                     width,
-                    &LAPTOP_SPOTS[..n],
+                    &env.spot_table[..n],
                     &spot_diagram::Marks {
                         current: cur,
                         done: &done,
@@ -724,7 +732,7 @@ impl RefineState {
                 }
                 ui.add_space(SPACE_MD);
                 ui.vertical(|ui| {
-                    let mut words = LAPTOP_SPOTS[cur.min(LAPTOP_SPOTS.len() - 1)].describe();
+                    let mut words = spot_label(env.spot_table, env.spot_labels, cur);
                     if let Some(f) = words.get_mut(0..1) {
                         f.make_ascii_uppercase();
                     }
