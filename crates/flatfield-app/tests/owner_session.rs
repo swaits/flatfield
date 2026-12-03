@@ -202,6 +202,34 @@ fn owner_session_reads_the_real_arrival() {
                 println!("  {name:>13}: outside the correction range");
             }
         }
+        // Per grid point detail for gate analysis: FLATFIELD_OWNER_DUMP=<file prefix>.
+        if let Ok(prefix) = std::env::var("FLATFIELD_OWNER_DUMP") {
+            use std::fmt::Write as _;
+            let mut out =
+                String::from("hz\tspots_dev...\tmean_dev\tweight\tmin_db\tmax_db\tcorr\n");
+            for i in 0..freqs.len() {
+                if !reg.in_range[i] {
+                    continue;
+                }
+                let spots: Vec<String> = reg
+                    .deviation_db
+                    .iter()
+                    .map(|d| format!("{:.2}", d[i]))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{:.1}\t{}\t{:.2}\t{:.3}\t{:.2}\t{:.2}\t{:.2}",
+                    freqs[i],
+                    spots.join("\t"),
+                    mean_dev[i],
+                    reg.weight[i],
+                    reg.min_db[i],
+                    reg.max_db[i],
+                    curve[i]
+                );
+            }
+            std::fs::write(format!("{prefix}-{}.tsv", reg.name), out).unwrap();
+        }
         for (b, (d, c)) in dev.iter().zip(&cor).enumerate() {
             if d.abs() > 3.0 && c.abs() < 1.0 {
                 println!(
