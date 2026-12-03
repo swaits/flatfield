@@ -1084,7 +1084,12 @@ pub fn build_channel_measurements(
         .into_iter()
         .filter_map(|label| {
             let mut positions = Vec::new();
-            for m in spots.iter().flatten() {
+            let mut weights = Vec::new();
+            for (i, m) in spots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
+            {
                 if let Some(sc) = m.curves.iter().find(|c| c.label == label)
                     && sc.curve.uncalibrated_db.len() == freqs.len()
                 {
@@ -1097,16 +1102,16 @@ pub fn build_channel_measurements(
                         })
                         .collect();
                     positions.push(calibrated);
+                    weights.push(crate::spots::spot_weight(i));
                 }
             }
             if positions.is_empty() {
                 return None;
             }
-            let n = positions.len();
             Some(ChannelMeasurements {
                 name: label,
                 positions,
-                weights: vec![1.0; n],
+                weights,
             })
         })
         .collect()

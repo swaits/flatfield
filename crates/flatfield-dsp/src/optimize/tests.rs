@@ -1027,6 +1027,217 @@ mod session_analysis {
         }
     }
 
+    /// Solve `chans` (positions `subset` with `weights`) with the app's defaults and
+    /// PipeWire limits; each channel's realized correction curve on `freqs`.
+    fn solve_subset(
+        freqs: &[f64],
+        chans: &[ChannelMeasurements],
+        subset: &[usize],
+        weights: &[f64],
+    ) -> Vec<Vec<f64>> {
+        let sub: Vec<ChannelMeasurements> = chans
+            .iter()
+            .map(|ch| ChannelMeasurements {
+                name: ch.name.clone(),
+                positions: subset.iter().map(|&p| ch.positions[p].clone()).collect(),
+                weights: weights.to_vec(),
+            })
+            .collect();
+        let regs = prepare(freqs, &sub, &Target::nearfield(), &app_rules());
+        let id = ideal(freqs, &regs);
+        let c = pipewire();
+        let r = realize(
+            freqs,
+            &regs,
+            &id,
+            &c,
+            ChannelMode::LinkedHf { link_hz: LINK_HZ },
+        );
+        (0..chans.len())
+            .map(|ci| corr_curve(&r, ci, c.sample_rate, freqs))
+            .collect()
+    }
+
+    /// Plain RMS at the two ear spots (1 and 5), over all 8, worst spot, and the most
+    /// any spot got worse than uncorrected (dB), every speaker; scored on the equally
+    /// weighted regions of all 8 spots (the same yardstick as the spot-count study).
+    /// With `level_free`, each spot's own mean error over the scored range is removed
+    /// first (a broadband level is the volume knob's, not the correction's).
+    fn ear_scores(
+        freqs: &[f64],
+        full: &[ChannelRegion],
+        curves: &[Vec<f64>],
+        level_free: bool,
+    ) -> (f64, f64, f64, f64, Vec<f64>) {
+        let per_spot = |curves: &[Vec<f64>]| -> Vec<f64> {
+            if !level_free {
+                return score(freqs, full, curves).1;
+            }
+            let mut out = Vec::new();
+            for (r, c) in full.iter().zip(curves) {
+                for d in &r.deviation_db {
+                    let e: Vec<f64> = (0..freqs.len())
+                        .filter(|&i| r.in_range[i] && freqs[i] >= r.lf_cutoff_hz)
+                        .map(|i| d[i] + c[i])
+                        .collect();
+                    let m = e.iter().sum::<f64>() / e.len() as f64;
+                    out.push(
+                        (e.iter().map(|x| (x - m).powi(2)).sum::<f64>() / e.len() as f64).sqrt(),
+                    );
+                }
+            }
+            out
+        };
+        let zero: Vec<Vec<f64>> = full.iter().map(|_| vec![0.0; freqs.len()]).collect();
+        let before = per_spot(&zero);
+        let per = per_spot(curves);
+        let all = (per.iter().map(|x| x * x).sum::<f64>() / per.len() as f64).sqrt();
+        let np = full[0].deviation_db.len();
+        let ears: Vec<f64> = per
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % np == 0 || i % np == 4)
+            .map(|(_, x)| *x)
+            .collect();
+        let ears = (ears.iter().map(|x| x * x).sum::<f64>() / ears.len() as f64).sqrt();
+        let worst = per.iter().copied().fold(0.0, f64::max);
+        let worse = per
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a - b)
+            .fold(f64::NEG_INFINITY, f64::max);
+        (ears, all, worst, worse, per)
+    }
+
+    /// Weights of 8 laptop spots: 1 at each ear (spots 1 and 5), `near` at the six
+    /// spots 10 cm away.
+    fn laptop_weights(subset: &[usize], near: f64) -> Vec<f64> {
+        subset
+            .iter()
+            .map(|&p| if p % 4 == 0 { 1.0 } else { near })
+            .collect()
+    }
+
+    /// `chans` with every value moved by up to ±0.02 dB (deterministic per `seed`; 0 =
+    /// unchanged): far below a mic's repeatability, so any score change it causes is the
+    /// optimizer's own sensitivity, not a real difference between solves.
+    fn jittered(chans: &[ChannelMeasurements], seed: u64) -> Vec<ChannelMeasurements> {
+        let mut rng = Rng::new(seed);
+        chans
+            .iter()
+            .map(|ch| ChannelMeasurements {
+                positions: ch
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        p.iter()
+                            .map(|x| {
+                                if seed == 0 {
+                                    *x
+                                } else {
+                                    x + 0.04 * (rng.unit() - 0.5)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                ..ch.clone()
+            })
+            .collect()
+    }
+
+    /// Solve `subset` with nearby-spot weight `near` on the dump and three jittered
+    /// copies; print the mean and range of each score.
+    fn weigh(
+        label: &str,
+        freqs: &[f64],
+        chans: &[ChannelMeasurements],
+        full: &[ChannelRegion],
+        subset: &[usize],
+        near: f64,
+    ) {
+        let curves: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|seed| {
+                solve_subset(
+                    freqs,
+                    &jittered(chans, seed),
+                    subset,
+                    &laptop_weights(subset, near),
+                )
+            })
+            .collect();
+        for level_free in [false, true] {
+            let runs: Vec<(f64, f64, f64, f64, Vec<f64>)> = curves
+                .iter()
+                .map(|c| ear_scores(freqs, full, c, level_free))
+                .collect();
+            let stat = |f: &dyn Fn(&(f64, f64, f64, f64, Vec<f64>)) -> f64| {
+                let v: Vec<f64> = runs.iter().map(f).collect();
+                let mean = v.iter().sum::<f64>() / v.len() as f64;
+                let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                format!("{mean:.2} ({lo:.2}-{hi:.2})")
+            };
+            eprintln!(
+                "{label}{}: ears {}, all {}, worst {}, most worse than uncorrected {}; per spot (unjittered) {:.2?}",
+                if level_free { " level-free" } else { "" },
+                stat(&|r| r.0),
+                stat(&|r| r.1),
+                stat(&|r| r.2),
+                stat(&|r| r.3),
+                runs[0].4
+            );
+        }
+    }
+
+    /// Spot-weight study (docs/findings/2026-12-02-spot-weights.md): the nearby spots'
+    /// weight, then the spot count under a chosen weight (`FLATFIELD_NEAR_WEIGHT`).
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_spot_weights() {
+        let chans = load();
+        let freqs = grid();
+        let full = prepare(&freqs, &chans, &Target::nearfield(), &app_rules());
+        let zero: Vec<Vec<f64>> = full.iter().map(|_| vec![0.0; freqs.len()]).collect();
+        for level_free in [false, true] {
+            let (e, a, w, _, per) = ear_scores(&freqs, &full, &zero, level_free);
+            eprintln!(
+                "uncorrected{}: ears {e:.2}, all {a:.2}, worst {w:.2}; per spot {per:.2?}",
+                if level_free { " level-free" } else { "" }
+            );
+        }
+        let all: Vec<usize> = (0..8).collect();
+        let only = std::env::var("FLATFIELD_STUDY").unwrap_or_default();
+        if only != "count" {
+            for near in [1.0, 0.5, 0.25, 0.1, 0.05, 0.0] {
+                let label = format!(
+                    "near {near:4.2} (ear share {:3.0}%)",
+                    100.0 / (1.0 + 3.0 * near)
+                );
+                weigh(&label, &freqs, &chans, &full, &all, near);
+            }
+        }
+        if only == "weights" {
+            return;
+        }
+        let near: f64 = std::env::var("FLATFIELD_NEAR_WEIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.25);
+        for subset in [
+            vec![0, 4],
+            vec![0, 1, 4, 5],
+            vec![0, 1, 2, 4, 5, 6],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+        ] {
+            let label = format!(
+                "near {near} spots {:?}",
+                subset.iter().map(|p| p + 1).collect::<Vec<_>>()
+            );
+            weigh(&label, &freqs, &chans, &full, &subset, near);
+        }
+    }
+
     /// Loudness: pink noise (equal power per octave) over 100 Hz–10 kHz, through the
     /// whole correction (preamp, filters, trim), compared with no correction; electrically
     /// (flat source) and acoustically (through the speaker's mean measured response).

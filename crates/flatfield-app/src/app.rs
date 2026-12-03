@@ -686,7 +686,11 @@ impl FlatfieldApp {
         let correction = solved.primary.correction.clone();
         let labels: Vec<String> = correction.channels.iter().map(|c| c.name.clone()).collect();
         let cal = self.calibration.as_ref().map(|c| &c.cal);
-        let measured = crate::refine_step::channel_curves(&spots, &labels, cal);
+        let mut measured = crate::refine_step::channel_curves(&spots, &labels, cal);
+        let weights = crate::spots::measured_weights(&self.spots);
+        for m in &mut measured {
+            m.weights.clone_from(&weights);
+        }
         let plain_irs = (measured.len() == labels.len())
             .then(|| crate::refine_step::channel_irs(&spots, &measured))
             .flatten();
@@ -1086,7 +1090,7 @@ impl FlatfieldApp {
                 index: i + 1,
                 label: s.describe(),
                 seat: None,
-                weight: 1.0,
+                weight: s.weight,
                 offset_cm: Some([s.out_cm, s.forward_cm, 0.0]),
             })
             .collect();
