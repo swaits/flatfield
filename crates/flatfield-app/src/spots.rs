@@ -28,6 +28,8 @@ pub struct Spot {
     /// head, y toward the screen.
     pub out_cm: f32,
     pub forward_cm: f32,
+    /// Share of the correction solve (any positive scale; see [`NEAR_WEIGHT`]).
+    pub weight: f64,
 }
 
 impl Spot {
@@ -42,13 +44,37 @@ impl Spot {
     }
 }
 
+/// Solve weight of a spot 10 cm from an ear, against 1 at the ear: the correction is
+/// made for the ears first; the nearby spots only guard against small head movement
+/// (owner 2026-12-02; chosen from his session, docs/findings/2026-12-02-spot-weights.md).
+pub const NEAR_WEIGHT: f64 = 0.25;
+
 const fn spot(ear: Ear, offset: &'static str, out_cm: f32, forward_cm: f32) -> Spot {
+    let at_ear = offset.is_empty();
     Spot {
         ear,
         offset,
         out_cm,
         forward_cm,
+        weight: if at_ear { 1.0 } else { NEAR_WEIGHT },
     }
+}
+
+/// Solve weight of the spot at `index` (0-based) in [`LAPTOP_SPOTS`]; 1 past its end.
+#[must_use]
+pub fn spot_weight(index: usize) -> f64 {
+    LAPTOP_SPOTS.get(index).map_or(1.0, |s| s.weight)
+}
+
+/// Solve weights of the measured spots, in order, missing spots left out.
+#[must_use]
+pub fn measured_weights(spots: &[Option<SpotMeasurement>]) -> Vec<f64> {
+    spots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_some())
+        .map(|(i, _)| spot_weight(i))
+        .collect()
 }
 
 /// Laptop: a small grid around each ear (SPEC §3: 8–12 spots, ±10–15 cm). Four
@@ -537,5 +563,90 @@ mod tests {
             LAPTOP_SPOTS[5].describe(),
             "mic at your right ear, 10 cm forward"
         );
+    }
+
+    /// Owner 2026-12-02: correct for the ears first. Each at-ear spot holds over half
+    /// of its ear's solve weight (all spots weighed 1.0 before: a 25% share), and the
+    /// solve input Review builds carries each measured spot's weight, a missing spot
+    /// left out.
+    #[test]
+    fn ear_spots_dominate_the_solve() {
+        for ear in [Ear::Left, Ear::Right] {
+            let of_ear: Vec<&Spot> = LAPTOP_SPOTS.iter().filter(|s| s.ear == ear).collect();
+            let total: f64 = of_ear.iter().map(|s| s.weight).sum();
+            let at_ear = of_ear
+                .iter()
+                .find(|s| s.offset.is_empty())
+                .expect("a spot at the ear")
+                .weight;
+            // The at-ear spot outweighs its three nearby spots together.
+            assert!(
+                at_ear / total > 0.5,
+                "{ear:?} ear spot holds {:.0}% of its ear's weight",
+                100.0 * at_ear / total
+            );
+        }
+        let freqs = flatfield_dsp::target::grid();
+        let curve = crate::plot::MeasuredCurve {
+            uncalibrated_db: vec![0.0; freqs.len()],
+            freqs_hz: freqs,
+            points: Vec::new(),
+            y_min: -30.0,
+            y_max: 10.0,
+            calibrated: false,
+            f_lo: crate::plot::NEARFIELD_F1_HZ,
+        };
+        let mut spots: Vec<Option<SpotMeasurement>> = (0..LAPTOP_SPOTS.len())
+            .map(|_| {
+                Some(SpotMeasurement {
+                    curves: vec![SpeakerCurve {
+                        label: "Left".into(),
+                        curve: curve.clone(),
+                        ir: None,
+                    }],
+                    targets: Vec::new(),
+                })
+            })
+            .collect();
+        spots[1] = None;
+        let ch = crate::review::build_channel_measurements(&spots, None);
+        let want: Vec<f64> = LAPTOP_SPOTS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(_, s)| s.weight)
+            .collect();
+        assert_eq!(ch[0].weights, want);
+        assert_eq!(measured_weights(&spots), want);
+    }
+
+    /// Writes a saved session's optimizer input (spots in order, calibration applied,
+    /// exactly as Review builds it) for the `optimize::tests::session_analysis` studies:
+    /// `FLATFIELD_SESSION=<copy of a .flatfield> FLATFIELD_SESSION_DUMP=<out>`.
+    #[test]
+    #[ignore = "needs a session (FLATFIELD_SESSION, FLATFIELD_SESSION_DUMP)"]
+    fn dump_session_for_analysis() {
+        use std::fmt::Write as _;
+        let path = std::env::var("FLATFIELD_SESSION").expect("set FLATFIELD_SESSION");
+        let out = std::env::var("FLATFIELD_SESSION_DUMP").expect("set FLATFIELD_SESSION_DUMP");
+        let opened = flatfield_session::Session::open(&path).expect("open session");
+        let cal = opened
+            .session
+            .calibration
+            .as_ref()
+            .and_then(|c| c.active_calibration().ok().flatten());
+        let spots: Vec<Option<SpotMeasurement>> = (1..=LAPTOP_SPOTS.len())
+            .map(|i| SpotMeasurement::from_captures(i, &opened.session.captures, cal.as_ref()))
+            .collect();
+        assert!(spots.iter().all(Option::is_some), "every spot measured");
+        let mut text = String::new();
+        for ch in crate::review::build_channel_measurements(&spots, cal.as_ref()) {
+            writeln!(text, "channel {} {}", ch.name, ch.positions.len()).unwrap();
+            for p in &ch.positions {
+                let cells: Vec<String> = p.iter().map(|x| format!("{x:e}")).collect();
+                writeln!(text, "{}", cells.join(" ")).unwrap();
+            }
+        }
+        std::fs::write(out, text).expect("write dump");
     }
 }

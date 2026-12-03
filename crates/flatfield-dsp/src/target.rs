@@ -121,8 +121,14 @@ impl Rules {
 }
 
 /// Spread across positions (dB, weighted standard deviation) at which a frequency keeps
-/// half its weight; weight falls as `1 / (1 + (σ/σ₀)⁴)`.
+/// half its weight, at least; weight falls as `1 / (1 + (σ/σ₀)⁴)`.
 pub const SPREAD_DB: f64 = 1.5;
+/// `σ₀` is also at least this many times the channel's typical spread (the median `σ`
+/// over the correction range): "high spread" means high for this measurement. Nearfield
+/// spots around both ears differ by 4–6 dB at every frequency; an absolute 1.5 dB scale
+/// gave every frequency of such a session ~1% weight, so nothing got corrected
+/// (docs/findings/2026-12-02-laptop.md).
+pub const SPREAD_REL: f64 = 2.0;
 /// Depth below the one-octave running median at which a dip keeps half its weight.
 pub const DIP_DB: f64 = 2.0;
 
@@ -293,6 +299,29 @@ fn prepare_channel(
         .map(|(p, m)| p.iter().map(|d| d - m + anchor).collect())
         .collect();
 
+    // Spot-to-spot level differences are legitimate (a spot 10 cm further away is just
+    // quieter): after the mid-band match, also remove each spot's broadband level offset
+    // from the others over the correction range, so a level difference adds no spread.
+    let band: Vec<usize> = (0..n)
+        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper)
+        .collect();
+    if !band.is_empty() {
+        let mean_at =
+            |x: &[Vec<f64>], i: usize| -> f64 { x.iter().zip(&v).map(|(p, w)| w * p[i]).sum() };
+        let means: Vec<f64> = band.iter().map(|&i| mean_at(&x, i)).collect();
+        let offsets: Vec<f64> = x
+            .iter()
+            .map(|p| {
+                band.iter().zip(&means).map(|(&i, m)| p[i] - m).sum::<f64>() / band.len() as f64
+            })
+            .collect();
+        for (p, o) in x.iter_mut().zip(&offsets) {
+            for d in p.iter_mut() {
+                *d -= o;
+            }
+        }
+    }
+
     // Power average across positions, and its 1/3-octave smoothing for the LF cutoff.
     let avg_power: Vec<f64> = (0..n)
         .map(|i| {
@@ -310,6 +339,26 @@ fn prepare_channel(
     let lf_cutoff = lf_cutoff_hz(freqs, &third_db, anchor);
 
     // Weights: spread across positions and depth below the one-octave running median.
+    let spread: Vec<f64> = (0..n)
+        .map(|i| {
+            let mean: f64 = x.iter().zip(&v).map(|(p, w)| w * p[i]).sum();
+            x.iter()
+                .zip(&v)
+                .map(|(p, w)| w * (p[i] - mean).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .collect();
+    let in_range: Vec<f64> = (0..n)
+        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper)
+        .map(|i| spread[i])
+        .collect();
+    let typical = if in_range.is_empty() {
+        0.0
+    } else {
+        median(in_range)
+    };
+    let spread_scale = SPREAD_DB.max(SPREAD_REL * typical);
     let weight: Vec<f64> = (0..n)
         .map(|i| {
             let f = freqs[i];
@@ -319,16 +368,10 @@ fn prepare_channel(
             if !rules.null_weighting {
                 return 1.0;
             }
-            let mean: f64 = x.iter().zip(&v).map(|(p, w)| w * p[i]).sum();
-            let var: f64 = x
-                .iter()
-                .zip(&v)
-                .map(|(p, w)| w * (p[i] - mean).powi(2))
-                .sum();
             let lo = freqs.partition_point(|&g| g < f / 2f64.sqrt());
             let hi = freqs.partition_point(|&g| g <= f * 2f64.sqrt());
             let depth = (median(avg_db[lo..hi].to_vec()) - avg_db[i]).max(0.0);
-            let spread_w = 1.0 / (1.0 + (var.sqrt() / SPREAD_DB).powi(4));
+            let spread_w = 1.0 / (1.0 + (spread[i] / spread_scale).powi(4));
             let dip_w = 1.0 / (1.0 + (depth / DIP_DB).powi(4));
             spread_w * dip_w
         })
