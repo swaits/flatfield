@@ -238,6 +238,8 @@ pub struct ChannelMeasurement {
     pub drift_corrected: bool,
     /// Start / end reference arrivals in the original capture, samples.
     pub ref_arrivals: (f64, f64),
+    /// Matched-filter `|c|` at the start reference (see [`RefPeak::peak`]).
+    pub ref_peak: f64,
     /// OS latency plus reference path delay, `a₀ − ref_pos` on the playback clock, s.
     pub latency_s: f64,
     /// Full deconvolution (time zero at `sweep_pos`, OS latency not removed).
@@ -319,6 +321,43 @@ pub fn analyze(
     let start = ref_peak(capture, reference, plan.ref_pos, plan.ref_pos + max_lat)
         .filter(|p| p.prominence_db >= MIN_REF_PROMINENCE_DB)
         .ok_or(TimingError::RefNotFound)?;
+    analyze_from(capture, plan, sweep, reference, cfg, start)
+}
+
+/// As [`analyze`], but with `near = (around, slack, known_peak)` the start reference is
+/// searched only within `slack` samples of `around` (an arrival already known, e.g. from
+/// another sweep of the same stream, which shares its latency) and accepted when its peak
+/// is at least [`MIN_END_REF_RATIO`] of `known_peak`: the same chirp over the same path.
+/// A noise elsewhere in the full latency window then cannot outshine it.
+pub fn analyze_near(
+    capture: &[f64],
+    plan: &StimulusPlan,
+    sweep: &Sweep,
+    reference: &[f64],
+    cfg: &TimingConfig,
+    near: (f64, usize, f64),
+) -> Result<ChannelMeasurement, TimingError> {
+    let (around, slack, known_peak) = near;
+    if capture.len() < plan.len {
+        return Err(TimingError::CaptureTooShort);
+    }
+    let at = around.round().max(0.0) as usize;
+    let start = ref_peak(capture, reference, at.saturating_sub(slack), at + slack + 1)
+        .filter(|p| p.peak >= known_peak * MIN_END_REF_RATIO)
+        .ok_or(TimingError::RefNotFound)?;
+    analyze_from(capture, plan, sweep, reference, cfg, start)
+}
+
+/// The rest of [`analyze`] once the start reference is found.
+fn analyze_from(
+    capture: &[f64],
+    plan: &StimulusPlan,
+    sweep: &Sweep,
+    reference: &[f64],
+    cfg: &TimingConfig,
+    start: RefPeak,
+) -> Result<ChannelMeasurement, TimingError> {
+    let fs = sweep.params.fs;
     let a0 = start.at;
     let spacing = plan.ref_spacing() as f64;
     // The end reference must be inside the capture, or the drift cannot be measured.
@@ -368,6 +407,7 @@ pub fn analyze(
         drift_ppm: ppm,
         drift_corrected: corrected,
         ref_arrivals: (a0, a1),
+        ref_peak: start.peak,
         latency_s: offset / fs,
         full,
         ir,

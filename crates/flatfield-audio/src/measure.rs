@@ -561,18 +561,41 @@ pub fn play_takes(
 /// order. The sweeps are analysed side by side (nothing is playing by then, so
 /// this only shortens the silence before the next speaker). A sweep that cannot
 /// be analysed is an error in its own place and leaves the others intact.
+///
+/// The sweeps share one stream, so one latency: a sweep whose start reference is not
+/// found over the whole latency window (a loud noise in that window can outshine it) is
+/// searched again where the nearest found sweep put its reference, so the noise spoils
+/// only that sweep (and the verdicts re-take it) instead of the measurement.
 pub fn analyze_batch(
     b: &BatchCapture,
     req: &MeasureRequest,
 ) -> Vec<Result<MeasureResult, MeasureError>> {
-    std::thread::scope(|s| {
+    let mut out: Vec<Result<(MeasureResult, f64, f64), MeasureError>> = std::thread::scope(|s| {
         let jobs: Vec<_> = (0..b.sweep_scales.len())
-            .map(|k| s.spawn(move || analyze_sweep(b, req, k)))
+            .map(|k| s.spawn(move || analyze_sweep(b, req, k, None)))
             .collect();
         jobs.into_iter()
             .map(|j| j.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect()
-    })
+    });
+    let found: Vec<(usize, f64, f64)> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(k, r)| r.as_ref().ok().map(|(_, a0, peak)| (k, *a0, *peak)))
+        .collect();
+    let per_spacing_drift = (b.per.ref_spacing() as f64 * req.timing.max_drift_ppm * 1e-6).ceil();
+    for (k, r) in out.iter_mut().enumerate() {
+        if !matches!(r, Err(MeasureError::Timing(TimingError::RefNotFound))) {
+            continue;
+        }
+        if let Some(&(j, a0, peak)) = found.iter().min_by_key(|(j, _, _)| j.abs_diff(k)) {
+            let slack = (per_spacing_drift * j.abs_diff(k) as f64) as usize + 16;
+            if let Ok(near) = analyze_sweep(b, req, k, Some((a0, slack, peak))) {
+                *r = Ok(near);
+            }
+        }
+    }
+    out.into_iter().map(|r| r.map(|(m, _, _)| m)).collect()
 }
 
 /// Sweep `k` of a batch. Its slice starts where its own stimulus nominally
@@ -585,11 +608,16 @@ pub fn analyze_batch(
 /// The stored capture is that slice with the pre-roll's length of audio in
 /// front, so that reopening a session analyses exactly the same samples. Meters
 /// stop at the next sweep's nominal start, so a take's levels are its own.
+///
+/// With `near = (arrival, slack, peak)` the start reference is searched only there
+/// ([`timing::analyze_near`]). Returns the take with its start-reference arrival (in
+/// the slice) and matched-filter peak.
 fn analyze_sweep(
     b: &BatchCapture,
     req: &MeasureRequest,
     k: usize,
-) -> Result<MeasureResult, MeasureError> {
+    near: Option<(f64, usize, f64)>,
+) -> Result<(MeasureResult, f64, f64), MeasureError> {
     let effective_level_dbfs = req.level_dbfs.min(req.ceiling_dbfs);
     let level_clamped = effective_level_dbfs < req.level_dbfs;
     let samples = &b.cap.samples;
@@ -604,13 +632,14 @@ fn analyze_sweep(
         end
     };
     let meters = measure_meters(&samples[own_start..own_end]);
-    let analysis = timing::analyze(
-        &samples[origin..end],
-        &b.per,
-        &b.sweep,
-        &b.reference,
-        &req.timing,
-    )?;
+    let slice = &samples[origin..end];
+    let analysis = match near {
+        None => timing::analyze(slice, &b.per, &b.sweep, &b.reference, &req.timing),
+        Some(near) => {
+            timing::analyze_near(slice, &b.per, &b.sweep, &b.reference, &req.timing, near)
+        }
+    }?;
+    let (a0, peak) = (analysis.ref_arrivals.0, analysis.ref_peak);
     let capture = Capture {
         samples: samples[origin - pre..end].to_vec(),
         input_sample_rate: b.cap.input_sample_rate,
@@ -618,13 +647,17 @@ fn analyze_sweep(
         playback_start: pre,
         stopped: false,
     };
-    Ok(finish_take(
-        analysis,
-        meters,
-        b.sweep_scales[k],
-        effective_level_dbfs,
-        level_clamped,
-        capture,
+    Ok((
+        finish_take(
+            analysis,
+            meters,
+            b.sweep_scales[k],
+            effective_level_dbfs,
+            level_clamped,
+            capture,
+        ),
+        a0,
+        peak,
     ))
 }
 
@@ -757,6 +790,36 @@ mod tests {
                     r.latency_s
                 );
             }
+        }
+    }
+
+    /// A loud noise 2 s into a batch's second sweep falls inside that sweep's reference
+    /// search window and outshines its reference. The sweep is still found (at the
+    /// latency its stream siblings share), so the noise spoils one sweep, not the run.
+    #[test]
+    fn noise_in_a_sweeps_search_window_spoils_only_that_sweep() {
+        let be = FakeBackend::with_closure(|played| {
+            let mut sys = SimSystem::flat(48_000.0);
+            sys.gain = 0.5;
+            sys.latency_s = 0.01;
+            sys.snr_db = Some(60.0);
+            let mut y = sys.run(played, 48_000);
+            let mut rng = flatfield_dsp::sim::Rng::new(99);
+            let at = 2 * 48_000 + played.len() / 3;
+            for v in &mut y[at..at + 9_600] {
+                *v += 0.3 * rng.gaussian();
+            }
+            y
+        });
+        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let batch = play_takes(&be, req.clone(), &[], 3, None).expect("batch");
+        for (k, r) in analyze_batch(&batch, &req).into_iter().enumerate() {
+            let r = r.unwrap_or_else(|e| panic!("sweep {k}: {e}"));
+            assert!(
+                (r.latency_s - 0.01).abs() < 1.0 / 48_000.0,
+                "sweep {k}: latency {}",
+                r.latency_s
+            );
         }
     }
 
