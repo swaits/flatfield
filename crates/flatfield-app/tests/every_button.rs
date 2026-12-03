@@ -230,8 +230,15 @@ fn files_under(dir: &std::path::Path) -> Vec<String> {
 }
 
 fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
+    app_sized(backend, Vec2::new(1280.0, 800.0))
+}
+
+/// The same app in a window of a chosen size. Ordinary tests use the laptop
+/// 1280×800; the pointer-drag test needs a window tall enough to show Review's
+/// whole Advanced section, because a pointer drag only reaches a visible widget.
+fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
+        .with_size(size)
         .build_eframe(move |cc| {
             let mut a = FlatfieldApp::new(cc, backend, true);
             a.set_countdown_s(0.2);
@@ -276,7 +283,10 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
     assert_eq!(h.query_all_by_label("With correction").count(), 2);
 
     // Setting the "Maximum boost" slider to 3 re-solves, and the resulting
-    // correction's largest boost stays at the 3 dB cap.
+    // correction's largest boost stays at the 3 dB cap. The slider lives in the
+    // one "Advanced settings" section, so open that first.
+    click_scrolled(&mut h, "Advanced settings ▶", true);
+    assert!(h.query_by_label("Maximum boost").is_some());
     h.get_all_by_label("Maximum boost")
         .find(|n| n.accesskit_node().role() == egui::Role::Slider)
         .expect("Maximum boost slider")
@@ -313,7 +323,10 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
 /// knob is released, not on every move.
 #[test]
 fn review_knobs_drive_one_resolve_per_settled_drag() {
-    let mut h = app(Laptop::new(0, None));
+    // Tall window: the drag below is a real pointer drag, which only reaches a
+    // widget that is actually on screen, and the knobs sit in the Advanced
+    // section at the bottom of Review.
+    let mut h = app_sized(Laptop::new(0, None), Vec2::new(1280.0, 1400.0));
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     click(&mut h, "Measure", false);
     for _ in 0..2 {
@@ -326,6 +339,8 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
     click(&mut h, "Review", false);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
+    // The four plain-language knobs live in the one "Advanced settings" section.
+    click_scrolled(&mut h, "Advanced settings ▶", true);
     let g0 = h.state().solved_review().unwrap().generation;
     let target_before = h.state().solved_review().unwrap().speaker_plots[0]
         .target_curve
@@ -615,30 +630,32 @@ fn whole_path_every_rail_item_and_primary_button() {
         h.query_by_label_contains("across your 2 spots (was ±")
             .is_some()
     );
-    assert!(h.query_by_label("No added delay").is_some());
 
-    // Every Review button: Advanced fold-out and channel mode buttons.
-    click(&mut h, "Advanced", true);
-    assert!(h.query_by_label("Hide Advanced").is_some());
-    click_scrolled(&mut h, "Per speaker", false);
+    // Every Review button: the one Advanced disclosure, then the channel mode
+    // choices (in plain words) and everything else it holds.
+    click_scrolled(&mut h, "Advanced settings ▶", true);
+    assert!(h.query_by_label("Advanced settings ▼").is_some());
+    assert!(h.query_by_label("No added delay").is_some());
+    click_scrolled(&mut h, "Each speaker separately", false);
     assert_eq!(
         h.state().decisions().channel_mode,
         flatfield_app::ChannelModeChoice::PerSpeaker
     );
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    click_scrolled(&mut h, "Same for both", false);
+    click_scrolled(&mut h, "One correction for both speakers", false);
     assert_eq!(
         h.state().decisions().channel_mode,
         flatfield_app::ChannelModeChoice::SameForBoth
     );
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    click_scrolled(&mut h, "Linked (default)", false);
+    click_scrolled(&mut h, "Bass separate, treble shared (default)", false);
     assert_eq!(
         h.state().decisions().channel_mode,
         flatfield_app::ChannelModeChoice::Linked
     );
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    click_scrolled(&mut h, "Hide Advanced", true);
+    click_scrolled(&mut h, "Advanced settings ▼", true);
+    assert!(h.query_by_label("Advanced settings ▶").is_some());
 
     // Primary button on Review is "Next: Refine"; skipping Refine reaches Export.
     click(&mut h, "Next: Refine", true);
