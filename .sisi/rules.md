@@ -15,3 +15,4 @@
 - Measure three sweeps per channel and position, combine them with a plain per-frequency median, and always re-take a spoiled sweep. [agent 2026-12-01]
 - Spread between measurement spots must never block correction when it comes from a legitimate measurement: a level difference between spots is real. [agent 2026-12-02]
 - Measure all reasonable listening positions for each output (each ear for laptop and desktop, every seat for HT, chosen seats in a car) with several sweeps per spot; optimize the best theoretical result, then re-optimize each output under its own limits starting from that ideal. [agent 2026-12-01]
+- Before handing over an audio build, run the release binary's audio path (or the level-loop test) under the owner's own limits, i.e. systemd-run without LimitRTTIME override, for at least 30 s; LimitRTTIME=infinity is only for agent-shell runs after that check passes [retro 2026-12-03 p17]
