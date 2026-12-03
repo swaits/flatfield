@@ -257,8 +257,9 @@ fn level_pair_must_fit_in_the_bands() {
             .collect()
     };
 
-    // 30 filters plus the pair is exactly the 32 bands EasyEffects has.
-    let corr = stereo((LEFT_TRIM_DB, many(30)), (0.0, many(32)));
+    // 30 filters plus the pair is exactly the 32 bands EasyEffects has; the profile allows 30
+    // on every channel, trimmed or not.
+    let corr = stereo((LEFT_TRIM_DB, many(30)), (0.0, many(30)));
     let (_dir, paths, preset) = save(&corr);
     assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
     assert_preset_plays(&preset, &corr);
