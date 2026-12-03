@@ -89,8 +89,9 @@ fn kill_and_check(test: &str, required: &[&str]) {
     let left: Vec<&Proc> = helpers.iter().filter(|p| running(p)).collect();
     for p in &left {
         // Only processes this test caused to be started, by exact id.
-        // SAFETY: plain signal to one process id, checked just above.
-        unsafe { libc::kill(p.pid as libc::pid_t, libc::SIGKILL) };
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &p.pid.to_string()])
+            .status();
     }
     assert!(started, "the stand-in never started its helpers");
     let seen: Vec<&str> = helpers.iter().map(|p| p.name.as_str()).collect();
