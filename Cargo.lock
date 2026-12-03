@@ -1327,6 +1327,7 @@ dependencies = [
  "alsa",
  "cpal",
  "flatfield-dsp",
+ "libc",
  "num-complex",
  "rtrb",
  "serde_json",

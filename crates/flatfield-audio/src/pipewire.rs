@@ -558,6 +558,37 @@ impl Server {
     }
 }
 
+/// Have the kernel SIGKILL `cmd`'s child when Flatfield dies, however it
+/// dies. Every helper we start goes through this: after a SIGKILL nothing is
+/// dropped, and on 2026-12-03 a heartbeat `pw-cli` left behind that way spun
+/// at 92 % CPU for 2 h 46 min. Linux only.
+///
+/// The kernel acts when the **thread** that spawned the child ends, so spawn
+/// from a thread that lives as long as the child is needed.
+fn die_with_parent(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let parent = std::process::id();
+        // SAFETY: runs in the forked child before exec and only makes
+        // async-signal-safe system calls (prctl, getppid, _exit); it neither
+        // allocates nor locks.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Flatfield may have died before the line above took effect.
+                if libc::getppid() as u32 != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
 /// Run `program args`, killing it at `limit`. Its stdout on success, else
 /// `None` (not found, failed, or timed out).
 #[must_use]
@@ -568,7 +599,7 @@ pub fn run_with_timeout(
 ) -> Option<Vec<u8>> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
+    let mut child = die_with_parent(&mut Command::new(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -743,11 +774,13 @@ const XRUN_FINISH: std::time::Duration = std::time::Duration::from_millis(2500);
 
 impl XrunWatch {
     /// Start `stdbuf -oL pw-top -b` (line-buffered, so each table arrives
-    /// as printed). One that cannot start reports itself ended.
+    /// as printed). One that cannot start reports itself ended. `pw-top` is
+    /// killed if the calling thread ends, so call from a thread that
+    /// outlives the watch.
     #[must_use]
     pub fn spawn() -> Self {
         use std::process::{Command, Stdio};
-        let child = Command::new("stdbuf")
+        let child = die_with_parent(&mut Command::new("stdbuf"))
             .args(["-oL", "pw-top", "-b"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -943,7 +976,8 @@ impl Drop for PwCliKids {
 /// within milliseconds. It stays connected until the next ping ends it (at
 /// most one runs): a `pw-cli info 0` that exits at once was sometimes gone
 /// before the monitor read its properties, under load, and its echo never
-/// came.
+/// came. The client is also killed if the thread that pinged ends, so keep
+/// pinging from the thread that watches the monitor.
 pub fn live_pinger() -> Pinger {
     let mut kids = PwCliKids(Vec::new());
     Box::new(move || {
@@ -954,7 +988,7 @@ pub fn live_pinger() -> Pinger {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let c = Command::new("pw-cli")
+        let c = die_with_parent(&mut Command::new("pw-cli"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -969,10 +1003,12 @@ pub fn live_pinger() -> Pinger {
 impl GraphMonitor {
     /// Start `pw-dump --monitor` watching `pid`'s streams and the `hw`
     /// nodes. A monitor that cannot start reports [`Change::Ended`].
+    /// `pw-dump` is killed if the calling thread ends, so call from a thread
+    /// that outlives the monitor.
     #[must_use]
     pub fn spawn(pid: u32, hw: &[u64]) -> Self {
         use std::process::{Command, Stdio};
-        let child = Command::new("pw-dump")
+        let child = die_with_parent(&mut Command::new("pw-dump"))
             .args(["--monitor", "--no-colors"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
