@@ -53,11 +53,14 @@ impl SweepPreset {
 /// longer is silence the person sits through after every sweep.
 pub const DEFAULT_PLAN_TAIL_S: f64 = 1.25;
 
-/// Capture past the end of a batch's stimulus: the largest sound-card latency
-/// the analysis searches, plus this margin (seconds).
+/// Capture past the end of the stimulus: the largest sound-card latency the
+/// analysis searches (`TimingConfig::max_latency_s`), plus this margin
+/// (seconds). The stimulus ends 50 ms after the end timing reference, so the
+/// reference is recorded whole at any latency the search can find.
 const BATCH_TAIL_MARGIN_S: f64 = 0.1;
 
-/// Samples captured after a batch's stimulus ends (see [`play_takes`]).
+/// Samples captured after the stimulus ends, for a single take and for a batch
+/// (see [`play_takes`]).
 #[must_use]
 pub fn batch_tail_samples(req: &MeasureRequest) -> usize {
     ((req.timing.max_latency_s + BATCH_TAIL_MARGIN_S) * f64::from(req.sample_rate)).round() as usize
@@ -350,6 +353,7 @@ pub fn measure_take(
     play_req.stop = req.stop.clone();
     play_req.also_output_channels = also_output_channels.to_vec();
     play_req.progress = progress;
+    play_req.tail_samples = batch_tail_samples(&req);
 
     let cap = backend.play_record(&req.output_device, &req.input_device, play_req)?;
     if cap.stopped {
@@ -722,6 +726,38 @@ mod tests {
             .map(|&c| (db(c) - expected_db).abs())
             .fold(0.0f64, f64::max);
         assert!(worst_err < 0.1, "worst gain error {worst_err} dB");
+    }
+
+    /// A sound server can add whole buffers of delay: 0.62–0.66 s was measured on a
+    /// laptop. The capture tail must still hold the end timing reference, for a
+    /// single take and for every sweep of a batch.
+    #[test]
+    fn long_latency_is_measured_single_and_batched() {
+        for lat in [0.66, 1.5] {
+            let be = FakeBackend::with_closure(move |played| {
+                let mut sys = SimSystem::flat(48_000.0);
+                sys.gain = 0.5;
+                sys.latency_s = lat;
+                sys.snr_db = Some(60.0);
+                sys.run(played, 3 * 48_000)
+            });
+            let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            let one = measure(&be, req.clone()).expect("single take");
+            assert!(
+                (one.latency_s - lat).abs() < 1.0 / 48_000.0,
+                "single take at {lat} s: latency {}",
+                one.latency_s
+            );
+            let batch = play_takes(&be, req.clone(), &[], 3, None).expect("batch");
+            for (k, r) in analyze_batch(&batch, &req).into_iter().enumerate() {
+                let r = r.unwrap_or_else(|e| panic!("sweep {k} at {lat} s: {e}"));
+                assert!(
+                    (r.latency_s - lat).abs() < 1.0 / 48_000.0,
+                    "sweep {k} at {lat} s: latency {}",
+                    r.latency_s
+                );
+            }
+        }
     }
 
     #[test]
