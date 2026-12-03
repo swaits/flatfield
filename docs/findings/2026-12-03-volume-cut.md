@@ -26,13 +26,13 @@ So the right speaker is getting the left speaker's EQ, and the setup now in use 
 |---|---|---|
 | Today's file: sine bound + 0.5 dB margin | preamp −5.67 | yes for any steady tone |
 | Strict sine bound | −5.17: **+0.5 dB** back | yes for steady tones, no margin |
-| Test noise, 12–13 dB crest | would need about −1.1 to −1.3: +4.4 to +4.6 dB | only for such material |
+| Test noise, 12–13 dB crest | would need about −0.5 to −1.3: +4.4 to +5.1 dB | only for such material |
 | Heavily limited test noise, 9 dB crest | about −2.5: +3.1 dB | can clip louder masters |
 | Very heavily limited, 6 dB crest | about −3.9: +1.7 dB | squares still clip |
 | Full-scale square wave (worst of 90 tried) | needs −6.6: **0.9 dB more cut** than today | |
 | Any possible signal (sum of absolute impulse response) | needs −9.8: 4.1 dB more cut | theoretical |
 
-**Recommendation:** bake in at most **+0.5 dB** (−5.17), and only if the 0.5 dB margin is given up on purpose. The owner's rule says clipping is far worse than lost volume, so the "realistic" +1.7 to +4.6 dB is not safe to bake in. Get the level back with the system volume instead: about **+4.5 dB** matches the left speaker's old loudness with the file as written.
+**Recommendation:** bake in at most **+0.5 dB** (−5.17), and only if the 0.5 dB margin is given up on purpose. The owner's rule says clipping is far worse than lost volume, so the "realistic" +1.7 to +5.1 dB is not safe to bake in. Get the level back with the system volume instead: about **+4.5 dB** matches the left speaker's old loudness with the file as written (about +2.5 dB with what EasyEffects holds now).
 
 ## Method and evidence
 
