@@ -182,6 +182,26 @@ fn owner_session_reads_the_real_arrival() {
                 (lo.min(*c), hi.max(*c))
             });
         println!("correction spread in range: {lo:.2} .. {hi:.2} dB");
+        for (name, a, b) in [
+            ("<200 Hz", 0.0, 200.0),
+            ("200 Hz-2 kHz", 200.0, 2_000.0),
+            ("2-8 kHz", 2_000.0, 8_000.0),
+            (">8 kHz", 8_000.0, f64::MAX),
+        ] {
+            let (lo, hi) = curve
+                .iter()
+                .zip(freqs)
+                .zip(&reg.in_range)
+                .filter(|((_, f), r)| **r && **f >= a && **f < b)
+                .fold((f64::MAX, f64::MIN), |(lo, hi), ((c, _), _)| {
+                    (lo.min(*c), hi.max(*c))
+                });
+            if lo <= hi {
+                println!("  {name:>13}: biggest cut {lo:.2} dB, biggest boost {hi:.2} dB");
+            } else {
+                println!("  {name:>13}: outside the correction range");
+            }
+        }
         for (b, (d, c)) in dev.iter().zip(&cor).enumerate() {
             if d.abs() > 3.0 && c.abs() < 1.0 {
                 println!(

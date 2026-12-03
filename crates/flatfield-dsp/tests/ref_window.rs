@@ -143,8 +143,10 @@ fn report_reference_prominence_of_recordings() {
     for path in paths {
         let all: Vec<f64> = std::fs::read(&path)
             .expect("read recording")
-            .chunks_exact(8)
-            .map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b))
             .collect();
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         if name.starts_with("noise") {
