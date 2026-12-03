@@ -137,6 +137,11 @@ pub const DIP_DB: f64 = 2.0;
 /// falls below `cap × WEIGHT_FLOOR` (0.3 dB at a 6 dB cap).
 pub const WEIGHT_FLOOR: f64 = 0.05;
 
+/// The boost limit rises by at most the whole boost cap over this many octaves (see
+/// [`prepare`]): the ideal's edges stay within what one filter of the realization can
+/// follow, so the fit has one clear answer rather than several near-equal compromises.
+pub const BOOST_RAMP_OCT: f64 = 1.0 / 3.0;
+
 /// One channel as measured: a smoothed dB curve per position on the grid, and weights.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelMeasurements {
@@ -426,6 +431,18 @@ fn prepare_channel(
         if rules.null_weighting {
             max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i].max(WEIGHT_FLOOR));
         }
+    }
+    // A limit a filter can follow: the boost limit may rise no faster than the whole cap
+    // over [`BOOST_RAMP_OCT`] (its largest lower envelope with that slope). It only ever
+    // tightens: the boost ramps in above the LF cutoff and the cap × weight limit's
+    // narrow notches widen into slopes a peaking filter of Q ≤ 6 can follow.
+    let slope = rules.boost_cap_db.max(0.0) / BOOST_RAMP_OCT;
+    let oct: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+    for i in 1..n {
+        max_db[i] = max_db[i].min(max_db[i - 1] + slope * (oct[i] - oct[i - 1]));
+    }
+    for i in (0..n - 1).rev() {
+        max_db[i] = max_db[i].min(max_db[i + 1] + slope * (oct[i + 1] - oct[i]));
     }
     ChannelRegion {
         name: ch.name.clone(),

@@ -8,15 +8,15 @@
 //! (`min_db ≤ C ≤ max_db` per frequency) are enforced by a stiff quadratic penalty; the
 //! filter parameters are bounded by the output's [`Constraints`].
 //!
-//! Algorithm: greedy initialization (a peaking filter at the largest weighted
-//! deviation, repeat) → bounded Levenberg–Marquardt (Levenberg 1944, Marquardt 1963) on
-//! all `(ln f, gain, ln Q)` jointly → multi-start with deterministic seeds, keep the best →
-//! prune filters contributing < 0.25 dB → re-refine. [`ideal`] solves each channel with a
-//! generous filter budget and continuous values; [`realize`] then fits that ideal with the
-//! output's own budget and filter types, re-optimizes against the per-position data under
-//! the output's constraints, quantizes with [`Constraints::quantize`], and finishes with a
-//! coordinate search over neighbouring quantized values. Rationale and references:
-//! `docs/dsp-rationale.md`, "Correction optimizer".
+//! Algorithm (fault #17, round 2, work in progress): Stage A ([`ideal`]) solves a fixed
+//! bank of peaking filters' gains (convex, regularized); in Linked-HF the bank is shared
+//! above the link and per-channel below it, solved jointly (`linked_ideal`). Stage B
+//! ([`realize`]) places one filter per lobe of each part of the ideal (centre and Q from
+//! the lobe's centroid and spread), adds filters on the lobes of what is left, solves the
+//! gains (`solve_gains`), then refines with proximal Levenberg–Marquardt (Levenberg 1944,
+//! Marquardt 1963; Rockafellar 1976), prunes, quantizes with [`Constraints::quantize`] and
+//! finishes with a coordinate search over neighbouring quantized values. Rationale and
+//! references: `docs/dsp-rationale.md`, "Correction optimizer".
 
 use crate::biquad::{Biquad, FilterSpec};
 use crate::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
@@ -57,7 +57,8 @@ const BANK_ITERS: usize = 40;
 const LM_ITERS: usize = 100;
 /// Stage-B proximal weight on ln f0 and ln Q per Levenberg–Marquardt call.
 const PROX: f64 = 10.0;
-/// Proximal steps (stiff Levenberg–Marquardt calls) per refine.
+/// Proximal steps (stiff Levenberg–Marquardt calls, each re-anchored where the last
+/// ended) per refine.
 const OUTER: usize = 4;
 /// Stage-B regularization on each filter's gain, per dB² (see [`REG_GAIN`]).
 const FIT_GAIN_REG: f64 = 0.01;
@@ -126,6 +127,9 @@ struct Filt {
     v: [f64; 3],
     lo: [f64; 3],
     hi: [f64; 3],
+    /// Where the placement put it: Stage B's refinement is held near this centre and Q
+    /// (see [`PROX`]).
+    anchor: [f64; 3],
 }
 
 impl Filt {
@@ -497,15 +501,16 @@ fn dot4(a: &[f64], b: &[f64]) -> f64 {
 fn lm(regions: &[Region], g: &Grid, fl: &mut [Filt], free: &[bool], iters: usize, pen: f64) -> f64 {
     let n = g.len();
     let mut resp: Vec<Vec<f64>> = fl.iter().map(|f| f.mag2(g)).collect();
-    // Proximal term on ln f0 and ln Q, anchored where this call starts: each call is a
-    // locally well-posed step (proximal point method), so the fit cannot slide far along
-    // a flat valley to a different compromise.
+    // Proximal term on ln f0 and ln Q, anchored where the placement put each filter: in
+    // a flat valley of the fit (several near-equal compromises) the anchor decides, so
+    // the answer moves continuously with the data; where the fit is decisive its
+    // curvature outweighs the anchor by orders of magnitude.
     let rho = PROX;
-    let anchor: Vec<Filt> = fl.to_vec();
     let prox = |fl: &[Filt]| -> f64 {
         fl.iter()
-            .zip(&anchor)
-            .map(|(f, a)| rho * ((f.v[0] / a.v[0]).ln().powi(2) + (f.v[2] / a.v[2]).ln().powi(2)))
+            .map(|f| {
+                rho * ((f.v[0] / f.anchor[0]).ln().powi(2) + (f.v[2] / f.anchor[2]).ln().powi(2))
+            })
             .sum()
     };
     let mut cost = total_cost(regions, fl, &resp, pen) + prox(fl);
@@ -596,7 +601,7 @@ fn lm(regions: &[Region], g: &Grid, fl: &mut [Filt], free: &[bool], iters: usize
                 grad[c] += mu * fl[k].v[1];
             } else {
                 a[c * np + c] += rho;
-                grad[c] += rho * (fl[k].v[j] / anchor[k].v[j]).ln();
+                grad[c] += rho * (fl[k].v[j] / fl[k].anchor[j]).ln();
             }
         }
         // Hold parameters pressed against a bound.
@@ -680,6 +685,11 @@ fn prune(regions: &[Region], g: &Grid, fl: &mut Vec<Filt>) -> bool {
                 (a.v[2] * b.v[2]).sqrt(),
             ];
             a.clamp_all();
+            a.anchor = [
+                (a.anchor[0] * b.anchor[0]).sqrt(),
+                a.v[1],
+                (a.anchor[2] * b.anchor[2]).sqrt(),
+            ];
             merged = true;
         } else {
             k += 1;
@@ -696,19 +706,24 @@ fn prune(regions: &[Region], g: &Grid, fl: &mut Vec<Filt>) -> bool {
     merged || fl.len() != before
 }
 
-/// LM on everything → prune → LM again.
+/// Stage B's joint refinement: the gains (convex given the centres and Qs), then
+/// Levenberg–Marquardt on everything held near the placement ([`PROX`]), soft then stiff
+/// limits; prune, and once more if any filter went.
 fn refine(regions: &[Region], g: &Grid, fl: &mut Vec<Filt>) {
-    let soft_then_stiff = |fl: &mut Vec<Filt>| {
+    let run = |fl: &mut Vec<Filt>| {
+        solve_gains(regions, g, fl, &[], FIT_GAIN_REG, 0.0);
         let all = vec![true; fl.len()];
-        let it = LM_ITERS;
-        lm(regions, g, fl, &all, it / 3, SOFT);
+        lm(regions, g, fl, &all, LM_ITERS / 3, SOFT);
         for _ in 0..OUTER {
-            lm(regions, g, fl, &all, it / 2, STIFF);
+            lm(regions, g, fl, &all, LM_ITERS, STIFF);
+            for f in fl.iter_mut() {
+                f.anchor = f.v;
+            }
         }
     };
-    soft_then_stiff(fl);
+    run(fl);
     if prune(regions, g, fl) {
-        soft_then_stiff(fl);
+        run(fl);
     }
 }
 
@@ -750,95 +765,210 @@ impl Plan {
             v,
             lo: self.lo,
             hi: self.hi,
+            anchor: v,
         };
         f.clamp_all();
+        f.anchor = f.v;
         f
     }
 }
 
-/// Greedy initialization on one region (Stage B), in batches: every lobe (a run of grid
-/// points where the wanted change keeps its sign) whose largest weighted point is over
-/// [`GREEDY_STOP_DB`] gets a filter at once: a peaking filter at that point, gain the
-/// wanted change there, Q from the lobe's half-height width; a shelf when the point is the
-/// edge of the band. All filters are then refined together, and the next batch goes to
-/// the lobes of what is left. When the budget cannot hold a whole batch, the lobes with
-/// the largest weighted area go first. The first batch is the lobes of the ideal itself;
-/// no batch depends on an order of placement, and there is no random start.
-fn greedy(reg: &Region, g: &Grid, freqs: &[f64], plan: &Plan, fl: &mut Vec<Filt>) {
-    let n = freqs.len();
-    let regs = std::slice::from_ref(reg);
-    let usable: Vec<usize> = (0..n)
-        .filter(|&i| reg.v[i] > 0.0 && freqs[i] >= plan.lo[0] && freqs[i] <= plan.hi[0])
+/// One lobe of a curve: a run of grid points where it keeps its sign.
+#[derive(Clone, Copy, Debug)]
+struct Lobe {
+    /// `Σ w·c²` over the lobe.
+    area: f64,
+    /// Centroid and spread in log₂ f, each point weighted by `w·c²`.
+    centre: f64,
+    spread: f64,
+    /// The value of largest `|c|`, its index, and the lobe's first and last index.
+    peak: f64,
+    top: usize,
+    first: usize,
+    last: usize,
+}
+
+/// Spread (as [`Lobe::spread`]) of a peaking filter's dB response for each Q of a
+/// geometric table, at a nominal 6 dB.
+fn spread_table() -> &'static [(f64, f64)] {
+    static TABLE: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let freqs = log_grid(1_000.0 / 64.0, 1_000.0 * 64.0, 48);
+        let g = Grid::new(&freqs, IDEAL_FS);
+        let x: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+        (0..=80)
+            .map(|k| {
+                let q = 0.2 * 1.08f64.powi(k);
+                let mut d = vec![0.0; freqs.len()];
+                filt_db(
+                    FilterSpec::Peaking {
+                        f0: 1_000.0,
+                        q,
+                        gain_db: 6.0,
+                    },
+                    &g,
+                    &mut d,
+                );
+                let m: f64 = d.iter().map(|v| v * v).sum();
+                let c: f64 = d.iter().zip(&x).map(|(v, x)| v * v * x).sum::<f64>() / m;
+                let s2: f64 = d
+                    .iter()
+                    .zip(&x)
+                    .map(|(v, x)| v * v * (x - c).powi(2))
+                    .sum::<f64>()
+                    / m;
+                (q, s2.sqrt())
+            })
+            .collect()
+    })
+}
+
+/// The Q whose peaking response has spread `s` (interpolated in the table; the spread
+/// falls as Q rises).
+fn q_of_spread(s: f64) -> f64 {
+    let t = spread_table();
+    if s >= t[0].1 {
+        return t[0].0;
+    }
+    for w in t.windows(2) {
+        let ((q0, s0), (q1, s1)) = (w[0], w[1]);
+        if s <= s0 && s >= s1 {
+            let u = (s0 - s) / (s0 - s1);
+            return q0 * (q1 / q0).powf(u);
+        }
+    }
+    t[t.len() - 1].0
+}
+
+/// The lobes of `curve` over the points with weight in the plan's frequency range whose
+/// largest weighted value reaches [`GREEDY_STOP_DB`], largest area first.
+fn lobes(curve: &[f64], w: &[f64], freqs: &[f64], plan: &Plan) -> Vec<Lobe> {
+    let usable: Vec<usize> = (0..freqs.len())
+        .filter(|&i| w[i] > 0.0 && freqs[i] >= plan.lo[0] && freqs[i] <= plan.hi[0])
         .collect();
-    let (Some(&first), Some(&last)) = (usable.first(), usable.last()) else {
-        return;
-    };
-    while fl.len() < plan.budget {
-        let resp: Vec<Vec<f64>> = fl.iter().map(|f| f.mag2(g)).collect();
-        let c = &curves(1, fl, &resp, n)[0];
-        let mut fix = vec![0.0; n];
-        for &i in &usable {
-            let want = -(reg.b[i] + reg.v[i] * c[i]) / reg.v[i];
-            let up = (reg.hi[i] - c[i]).min(plan.hi[1]).max(0.0);
-            let down = (reg.lo[i] - c[i]).max(plan.lo[1]).min(0.0);
-            fix[i] = want.clamp(down, up);
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < usable.len() {
+        let s = curve[usable[k]].signum();
+        let start = k;
+        while k < usable.len() && s != 0.0 && curve[usable[k]].signum() == s {
+            k += 1;
         }
-        let score: Vec<f64> = (0..n).map(|i| reg.v[i] * fix[i].abs()).collect();
-        // (area, first point, last point, largest point) of every lobe worth a filter.
-        let mut lobes: Vec<(f64, usize, usize, usize)> = Vec::new();
-        let mut k = 0;
-        while k < usable.len() {
-            let s = fix[usable[k]].signum();
-            let start = k;
-            while k < usable.len() && s != 0.0 && fix[usable[k]].signum() == s {
-                k += 1;
-            }
-            if k == start {
-                k += 1;
-                continue;
-            }
-            let pts = &usable[start..k];
-            let area: f64 = pts.iter().map(|&i| score[i]).sum();
-            let top = pts
-                .iter()
-                .copied()
-                .max_by(|&x, &y| score[x].total_cmp(&score[y]).then(y.cmp(&x)))
-                .unwrap_or(pts[0]);
-            if score[top] >= GREEDY_STOP_DB {
-                lobes.push((area, pts[0], pts[pts.len() - 1], top));
-            }
+        if k == start {
+            k += 1;
+            continue;
         }
-        if lobes.is_empty() {
-            break;
-        }
-        lobes.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        lobes.truncate(plan.budget - fl.len());
-        for &(_, l0, r0, i) in &lobes {
-            let (half, s) = (fix[i].abs() / 2.0, fix[i].signum());
-            let (mut l, mut r) = (i, i);
-            while l > l0 && fix[l - 1] * s > half {
-                l -= 1;
-            }
-            while r < r0 && fix[r + 1] * s > half {
-                r += 1;
-            }
-            fl.push(if plan.shelves && (i == first || i == last) {
-                // The error runs off the band's edge: a shelf turning over where it halves.
-                let (kind, f0) = if i == first {
-                    (Kind::LowShelf, freqs[r])
-                } else {
-                    (Kind::HighShelf, freqs[l])
-                };
-                plan.filt(kind, [f0, fix[i], 0.7])
-            } else {
-                let bw = (freqs[r] / freqs[l]).log2().max(1.0 / 48.0);
-                let q = 2f64.powf(bw / 2.0) / (2f64.powf(bw) - 1.0);
-                plan.filt(Kind::Peak, [freqs[i], fix[i], q])
+        let pts = &usable[start..k];
+        let m: Vec<f64> = pts.iter().map(|&i| w[i] * curve[i] * curve[i]).collect();
+        let area: f64 = m.iter().sum();
+        let x: Vec<f64> = pts.iter().map(|&i| freqs[i].log2()).collect();
+        let centre = m.iter().zip(&x).map(|(m, x)| m * x).sum::<f64>() / area;
+        let spread = (m
+            .iter()
+            .zip(&x)
+            .map(|(m, x)| m * (x - centre).powi(2))
+            .sum::<f64>()
+            / area)
+            .sqrt();
+        let top = pts
+            .iter()
+            .copied()
+            .max_by(|&a, &b| curve[a].abs().total_cmp(&curve[b].abs()).then(b.cmp(&a)))
+            .unwrap_or(pts[0]);
+        let big = pts
+            .iter()
+            .map(|&i| w[i] * curve[i].abs())
+            .fold(0.0, f64::max);
+        if big >= GREEDY_STOP_DB {
+            out.push(Lobe {
+                area,
+                centre,
+                spread,
+                peak: curve[top],
+                top,
+                first: pts[0],
+                last: pts[pts.len() - 1],
             });
         }
-        let all = vec![true; fl.len()];
-        lm(regs, g, fl, &all, 20, SOFT);
     }
+    out.sort_by(|a, b| b.area.total_cmp(&a.area).then(a.first.cmp(&b.first)));
+    out
+}
+
+/// One filter per lobe (at most `budget`, largest area first): a peaking filter at the
+/// lobe's centroid, its Q the one whose response has the lobe's spread, gain the lobe's
+/// peak; a shelf where the lobe runs off the band's edge. Centroid and spread are
+/// weighted means, so they move continuously with the curve.
+fn place(curve: &[f64], w: &[f64], freqs: &[f64], plan: &Plan, budget: usize) -> Vec<Filt> {
+    // The band's own edges (not the plan's frequency range: a Linked part ends at the
+    // link, and a lobe meeting the link is not running off the band).
+    let weighted: Vec<usize> = (0..freqs.len()).filter(|&i| w[i] > 0.0).collect();
+    let (Some(&first), Some(&last)) = (weighted.first(), weighted.last()) else {
+        return Vec::new();
+    };
+    let mut ls = lobes(curve, w, freqs, plan);
+    ls.truncate(budget);
+    ls.iter()
+        .map(|lb| {
+            let gain = lb.peak;
+            if plan.shelves && (lb.first == first || lb.last == last) {
+                // The lobe runs off the band's edge: a shelf turning over where it halves.
+                let half = 0.5 * gain.abs();
+                let f0 = if lb.first == first {
+                    let mut r = lb.top;
+                    while r < lb.last && curve[r + 1].abs() > half {
+                        r += 1;
+                    }
+                    (Kind::LowShelf, freqs[r])
+                } else {
+                    let mut l = lb.top;
+                    while l > lb.first && curve[l - 1].abs() > half {
+                        l -= 1;
+                    }
+                    (Kind::HighShelf, freqs[l])
+                };
+                plan.filt(f0.0, [f0.1, gain, 0.7])
+            } else {
+                plan.filt(
+                    Kind::Peak,
+                    [2f64.powf(lb.centre), gain, q_of_spread(lb.spread)],
+                )
+            }
+        })
+        .collect()
+}
+
+/// Lobes of what is still missing, batch by batch, each batch's gains solved with the
+/// others' (Stage B on one curve).
+const BATCHES: usize = 3;
+
+/// Stage B on one curve: place filters on the lobes of `curve` (weights `w`), solve their
+/// gains, then place more on the lobes of what is left, up to the plan's budget. No
+/// limits here: the joint refinement holds them on the channels' combined corrections.
+fn fit_curve(curve: &[f64], w: &[f64], g: &Grid, freqs: &[f64], plan: &Plan) -> Vec<Filt> {
+    let n = freqs.len();
+    let open = (vec![f64::MIN / 4.0; n], vec![f64::MAX / 4.0; n]);
+    let reg = Region::from_curve(curve, w, &open.0, &open.1);
+    let regs = std::slice::from_ref(&reg);
+    let mut fl: Vec<Filt> = Vec::new();
+    for _ in 0..BATCHES {
+        if fl.len() >= plan.budget {
+            break;
+        }
+        let resp: Vec<Vec<f64>> = fl.iter().map(|f| f.mag2(g)).collect();
+        let now = &curves(1, &fl, &resp, n)[0];
+        let left: Vec<f64> = curve.iter().zip(now).map(|(a, b)| a - b).collect();
+        let new = place(&left, w, freqs, plan, plan.budget - fl.len());
+        if new.is_empty() {
+            break;
+        }
+        fl.extend(new);
+        solve_gains(regs, g, &mut fl, &[], FIT_GAIN_REG, 0.0);
+        for f in &mut fl {
+            f.anchor[1] = f.v[1];
+        }
+    }
+    fl
 }
 
 /// The ideal correction of every channel (§7.5 step 1, "Stage A"): a fixed bank of
@@ -863,149 +993,305 @@ fn bank(freqs: &[f64]) -> (Vec<f64>, f64) {
     (centres, q)
 }
 
-/// Stage A for one channel: the bank's gains minimizing the region's error plus
-/// `REG_GAIN·Σg² + REG_DIFF·Σ(g_{k+1} − g_k)²`, the limits held by the penalty (soft, then
-/// stiff). The dB response is linearized around the current gains (Gauss–Newton) with a
-/// backtracking line search; every solve starts from all gains at 0 dB. With the
-/// regularization the problem is strictly convex in the linearized gains, so it has one
-/// answer, and that answer moves continuously with the data.
-fn solve_bank(reg: &Region, g: &Grid, centres: &[f64], q: f64) -> Vec<f64> {
-    let (nb, n) = (centres.len(), g.len());
-    let (rg, rd) = (REG_GAIN, REG_DIFF);
-    let spec = |k: usize, gain_db: f64| FilterSpec::Peaking {
-        f0: centres[k],
-        q,
-        gain_db,
-    };
-    let response = |gains: &[f64]| -> Vec<Vec<f64>> {
-        (0..nb)
-            .map(|k| {
-                let mut out = vec![0.0; n];
-                filt_db(spec(k, gains[k]), g, &mut out);
-                out
-            })
-            .collect()
-    };
-    let sum = |db: &[Vec<f64>]| -> Vec<f64> {
+/// A bank filter of `owner` at `f0`: only its gain is free.
+fn bank_filt(owner: Owner, f0: f64, q: f64) -> Filt {
+    let v = [f0, 0.0, q];
+    Filt {
+        kind: Kind::Peak,
+        owner,
+        v,
+        lo: [f0, -BANK_GAIN_DB, q],
+        hi: [f0, BANK_GAIN_DB, q],
+        anchor: v,
+    }
+}
+
+/// Bank gains are free within this, dB (far outside any limit: never binding).
+const BANK_GAIN_DB: f64 = 60.0;
+
+/// Gauss–Newton on the gains of `fl` alone, centres and Qs held: the regions' error,
+/// limits and ties, plus `rg·Σg²` and `rd·Σ(g_{k+1} − g_k)²` along each of `chains`, the
+/// limits by the penalty (soft, then stiff). The dB response is linearized around the
+/// current gains with a backtracking line search; gains at a bound whose descent points
+/// outward are held (projected steps). Linearized, this is a bounded, regularized least
+/// squares: strictly convex, so it has one answer, and that answer moves continuously
+/// with the data. Stage A solves its bank with it, Stage B the gains of placed filters.
+fn solve_gains(
+    regions: &[Region],
+    g: &Grid,
+    fl: &mut [Filt],
+    chains: &[Vec<usize>],
+    rg: f64,
+    rd: f64,
+) {
+    let (nf, n) = (fl.len(), g.len());
+    if nf == 0 {
+        return;
+    }
+    let applies: Vec<Vec<usize>> = (0..regions.len())
+        .map(|r| (0..nf).filter(|&k| fl[k].applies(r)).collect())
+        .collect();
+    let owns: Vec<Vec<usize>> = (0..regions.len())
+        .map(|r| {
+            (0..nf)
+                .filter(|&k| !regions[r].tied.is_empty() && fl[k].owner == Owner::Channel(r))
+                .collect()
+        })
+        .collect();
+    let sum = |db: &[Vec<f64>], idx: &[usize]| -> Vec<f64> {
         let mut c = vec![0.0; n];
-        for d in db {
-            for (ci, x) in c.iter_mut().zip(d) {
+        for &k in idx {
+            for (ci, x) in c.iter_mut().zip(&db[k]) {
                 *ci += x;
             }
         }
         c
     };
-    let penalty = |gains: &[f64]| -> f64 {
-        let d: f64 = gains.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
-        rg * gains.iter().map(|x| x * x).sum::<f64>() + rd * d
+    let reg_cost = |fl: &[Filt]| -> f64 {
+        let d: f64 = chains
+            .iter()
+            .flat_map(|ch| {
+                ch.windows(2)
+                    .map(|w| (fl[w[1]].v[1] - fl[w[0]].v[1]).powi(2))
+            })
+            .sum();
+        rg * fl.iter().map(|f| f.v[1] * f.v[1]).sum::<f64>() + rd * d
     };
-    let cost = |c: &[f64], gains: &[f64], pen: f64| -> f64 {
-        (0..n).map(|i| reg.cost_at(i, c[i], pen)).sum::<f64>() + penalty(gains)
+    let cost = |fl: &[Filt], db: &[Vec<f64>], pen: f64| -> f64 {
+        let mut t = reg_cost(fl);
+        for (r, reg) in regions.iter().enumerate() {
+            let c = sum(db, &applies[r]);
+            t += (0..n).map(|i| reg.cost_at(i, c[i], pen)).sum::<f64>();
+            if !owns[r].is_empty() {
+                let o = sum(db, &owns[r]);
+                t += pen
+                    * (0..n)
+                        .filter(|&i| reg.tied[i])
+                        .map(|i| o[i] * o[i])
+                        .sum::<f64>();
+            }
+        }
+        t
     };
-    let mut gains = vec![0.0; nb];
-    let (mut jac, mut a) = (vec![0.0; nb * n], vec![0.0; nb * nb]);
-    let mut grad = vec![0.0; nb];
+    let mut jac = vec![0.0; nf * n];
+    let mut a = vec![0.0; nf * nf];
+    let mut grad = vec![0.0; nf];
+    let mut hj = vec![0.0; n];
     for pen in [SOFT, STIFF] {
-        let mut db = response(&gains);
-        let mut c = sum(&db);
-        let mut now = cost(&c, &gains, pen);
+        let mut db: Vec<Vec<f64>> = fl.iter().map(|f| f.db(g)).collect();
+        let mut now = cost(fl, &db, pen);
         for _ in 0..BANK_ITERS {
             const H: f64 = 1e-4;
-            for k in 0..nb {
+            for k in 0..nf {
+                let mut t = fl[k];
+                t.v[1] += H;
                 let col = &mut jac[k * n..(k + 1) * n];
-                filt_db(spec(k, gains[k] + H), g, col);
+                filt_db(t.spec(), g, col);
                 for (o, d) in col.iter_mut().zip(&db[k]) {
                     *o = (*o - d) / H;
                 }
             }
-            let (hv, gv): (Vec<f64>, Vec<f64>) =
-                (0..n).map(|i| reg.normal_at(i, c[i], pen)).unzip();
-            let hj: Vec<f64> = vec![0.0; n];
-            let mut hj = hj;
-            for k in 0..nb {
-                let jk = &jac[k * n..(k + 1) * n];
-                grad[k] = dot4(jk, &gv) + rg * gains[k];
-                for ((o, j), h) in hj.iter_mut().zip(jk).zip(&hv) {
-                    *o = j * h;
+            a.fill(0.0);
+            grad.fill(0.0);
+            let mut add = |idx: &[usize], hv: &[f64], gv: &[f64]| {
+                for (x, &k) in idx.iter().enumerate() {
+                    let jk = &jac[k * n..(k + 1) * n];
+                    grad[k] += dot4(jk, gv);
+                    for ((o, j), h) in hj.iter_mut().zip(jk).zip(hv) {
+                        *o = j * h;
+                    }
+                    for &m in &idx[x..] {
+                        let v = dot4(&hj, &jac[m * n..(m + 1) * n]);
+                        a[k * nf + m] += v;
+                        if m != k {
+                            a[m * nf + k] += v;
+                        }
+                    }
                 }
-                for m in k..nb {
-                    let x = dot4(&hj, &jac[m * n..(m + 1) * n]);
-                    a[k * nb + m] = x;
-                    a[m * nb + k] = x;
+            };
+            for (r, reg) in regions.iter().enumerate() {
+                let c = sum(&db, &applies[r]);
+                let (hv, gv): (Vec<f64>, Vec<f64>) =
+                    (0..n).map(|i| reg.normal_at(i, c[i], pen)).unzip();
+                add(&applies[r], &hv, &gv);
+                if !owns[r].is_empty() {
+                    let o = sum(&db, &owns[r]);
+                    let (hv, gv): (Vec<f64>, Vec<f64>) = (0..n)
+                        .map(|i| {
+                            if reg.tied[i] {
+                                (pen, pen * o[i])
+                            } else {
+                                (0.0, 0.0)
+                            }
+                        })
+                        .unzip();
+                    add(&owns[r], &hv, &gv);
                 }
-                a[k * nb + k] += rg;
             }
-            // The difference penalty: rd·DᵀD, a tridiagonal (1, −1; −1, 2, −1; …).
-            for k in 0..nb {
-                let left = if k > 0 { gains[k] - gains[k - 1] } else { 0.0 };
-                let right = if k + 1 < nb {
-                    gains[k] - gains[k + 1]
-                } else {
-                    0.0
-                };
-                grad[k] += rd * (left + right);
-                a[k * nb + k] += rd * f64::from(u8::from(k > 0) + u8::from(k + 1 < nb));
-                if k + 1 < nb {
-                    a[k * nb + k + 1] -= rd;
-                    a[(k + 1) * nb + k] -= rd;
+            for k in 0..nf {
+                a[k * nf + k] += rg;
+                grad[k] += rg * fl[k].v[1];
+            }
+            for ch in chains {
+                for w in ch.windows(2) {
+                    let (p, q) = (w[0], w[1]);
+                    let d = fl[q].v[1] - fl[p].v[1];
+                    grad[p] -= rd * d;
+                    grad[q] += rd * d;
+                    a[p * nf + p] += rd;
+                    a[q * nf + q] += rd;
+                    a[p * nf + q] -= rd;
+                    a[q * nf + p] -= rd;
+                }
+            }
+            for k in 0..nf {
+                let (lo, hi) = fl[k].at_bound(1);
+                if (lo && grad[k] > 0.0) || (hi && grad[k] < 0.0) {
+                    for x in 0..nf {
+                        a[k * nf + x] = 0.0;
+                        a[x * nf + k] = 0.0;
+                    }
+                    a[k * nf + k] = 1.0;
+                    grad[k] = 0.0;
                 }
             }
             let neg: Vec<f64> = grad.iter().map(|x| -x).collect();
-            let Some(step) = cholesky_solve(&mut a.clone(), &neg, nb) else {
+            let Some(step) = cholesky_solve(&mut a.clone(), &neg, nf) else {
                 break;
             };
             let mut t = 1.0;
             let accepted = loop {
-                let trial: Vec<f64> = gains.iter().zip(&step).map(|(x, d)| x + t * d).collect();
-                let tdb = response(&trial);
-                let tc = sum(&tdb);
-                let tcost = cost(&tc, &trial, pen);
+                let mut trial = fl.to_vec();
+                for (f, d) in trial.iter_mut().zip(&step) {
+                    f.v[1] = (f.v[1] + t * d).clamp(f.lo[1], f.hi[1]);
+                }
+                let tdb: Vec<Vec<f64>> = trial.iter().map(|f| f.db(g)).collect();
+                let tcost = cost(&trial, &tdb, pen);
                 if tcost < now {
-                    break Some((trial, tdb, tc, tcost));
+                    break Some((trial, tdb, tcost));
                 }
                 t *= 0.5;
                 if t < 1e-4 {
                     break None;
                 }
             };
-            let Some((trial, tdb, tc, tcost)) = accepted else {
+            let Some((trial, tdb, tcost)) = accepted else {
                 break;
             };
-            let moved = step.iter().map(|d| (t * d).abs()).fold(0.0, f64::max);
+            let moved = fl
+                .iter()
+                .zip(&trial)
+                .map(|(a, b)| (a.v[1] - b.v[1]).abs())
+                .fold(0.0, f64::max);
             let gained = now - tcost;
-            (gains, db, c, now) = (trial, tdb, tc, tcost);
+            fl.copy_from_slice(&trial);
+            (db, now) = (tdb, tcost);
             if moved < 1e-6 || gained <= 1e-12 * now {
                 break;
             }
         }
     }
-    gains
 }
 
-/// Solve the ideal per channel (Stage A).
+/// Each channel's dB curve from a solved bank.
+fn bank_curves(nch: usize, fl: &[Filt], g: &Grid) -> Vec<Vec<f64>> {
+    let resp: Vec<Vec<f64>> = fl.iter().map(|f| f.mag2(g)).collect();
+    curves(nch, fl, &resp, g.len())
+}
+
+/// Solve the ideal per channel (Stage A): the bank's gains minimizing the channel's error
+/// plus `REG_GAIN·Σg² + REG_DIFF·Σ(g_{k+1} − g_k)²` (see [`solve_gains`]), from all gains
+/// at 0 dB.
 pub fn ideal(freqs: &[f64], channels: &[ChannelRegion]) -> Ideal {
     let g = Grid::new(freqs, IDEAL_FS);
     let (centres, q) = bank(freqs);
     let one = |ch: &ChannelRegion| {
         let reg = Region::from_channel(ch);
-        let gains = solve_bank(&reg, &g, &centres, q);
-        let fl: Vec<FilterSpec> = centres
+        let mut fl: Vec<Filt> = centres
             .iter()
-            .zip(&gains)
-            .map(|(&f0, &gain_db)| FilterSpec::Peaking { f0, q, gain_db })
+            .map(|&f0| bank_filt(Owner::Shared, f0, q))
             .collect();
-        let mut curve = vec![0.0; freqs.len()];
-        let mut db = vec![0.0; freqs.len()];
-        for s in &fl {
-            filt_db(*s, &g, &mut db);
-            for (c, d) in curve.iter_mut().zip(&db) {
-                *c += d;
-            }
-        }
-        (fl, curve)
+        let chain: Vec<usize> = (0..fl.len()).collect();
+        solve_gains(
+            std::slice::from_ref(&reg),
+            &g,
+            &mut fl,
+            &[chain],
+            REG_GAIN,
+            REG_DIFF,
+        );
+        let curve = bank_curves(1, &fl, &g).remove(0);
+        (fl.iter().map(Filt::spec).collect::<Vec<_>>(), curve)
     };
     let (filters, curves_db) = per_thread(channels, one).into_iter().unzip();
     Ideal { filters, curves_db }
+}
+
+/// The Linked-HF ideal (§7.5.1): one bank shared by every channel from `link_hz` up, and
+/// each channel's own bank below it, whose sum is tied to 0 dB above the link, all solved
+/// jointly (see [`solve_gains`]). The ideal then already obeys the mode's rule, and its
+/// shared and own parts are what Stage B realizes with shared and own filters.
+struct LinkedIdeal {
+    ideal: Ideal,
+    /// The shared bank's curve, dB.
+    shared: Vec<f64>,
+    /// Each channel's own bank's curve, dB.
+    own: Vec<Vec<f64>>,
+}
+
+fn linked_ideal(freqs: &[f64], channels: &[ChannelRegion], link_hz: f64) -> LinkedIdeal {
+    let g = Grid::new(freqs, IDEAL_FS);
+    let (centres, q) = bank(freqs);
+    let tied: Vec<bool> = freqs.iter().map(|&f| f > link_hz).collect();
+    let regions: Vec<Region> = channels
+        .iter()
+        .map(|ch| Region {
+            tied: tied.clone(),
+            ..Region::from_channel(ch)
+        })
+        .collect();
+    let mut fl: Vec<Filt> = Vec::new();
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    let mut add = |owner: Owner, above: bool| {
+        let idx: Vec<usize> = centres
+            .iter()
+            .filter(|&&f0| (f0 >= link_hz) == above)
+            .map(|&f0| {
+                fl.push(bank_filt(owner, f0, q));
+                fl.len() - 1
+            })
+            .collect();
+        chains.push(idx);
+    };
+    add(Owner::Shared, true);
+    for ci in 0..channels.len() {
+        add(Owner::Channel(ci), false);
+    }
+    solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF);
+    let curves_db = bank_curves(channels.len(), &fl, &g);
+    let shared: Vec<Filt> = fl
+        .iter()
+        .filter(|f| f.owner == Owner::Shared)
+        .copied()
+        .collect();
+    let shared_db = bank_curves(1, &shared, &g).remove(0);
+    let own = curves_db
+        .iter()
+        .map(|c| c.iter().zip(&shared_db).map(|(a, b)| a - b).collect())
+        .collect();
+    let filters = (0..channels.len())
+        .map(|ci| {
+            fl.iter()
+                .filter(|f| f.applies(ci))
+                .map(Filt::spec)
+                .collect()
+        })
+        .collect();
+    LinkedIdeal {
+        ideal: Ideal { filters, curves_db },
+        shared: shared_db,
+        own,
+    }
 }
 
 /// `f` on every item, each on its own thread, results in order.
@@ -1085,23 +1371,7 @@ pub fn realize(
         shelves: c.shelves,
     };
 
-    // Shared limits and weights: every channel's limits hold, channels weigh equally.
-    let lo_all: Vec<f64> = (0..n)
-        .map(|i| {
-            channels
-                .iter()
-                .map(|ch| ch.min_db[i])
-                .fold(f64::MIN, f64::max)
-        })
-        .collect();
-    let hi_all: Vec<f64> = (0..n)
-        .map(|i| {
-            channels
-                .iter()
-                .map(|ch| ch.max_db[i])
-                .fold(f64::MAX, f64::min)
-        })
-        .collect();
+    // Channels weigh equally in the shared fits.
     // Stage B matches the ideal with the weights it was solved with (weight floor
     // included), not the raw data.
     let wf: Vec<Vec<f64>> = channels
@@ -1111,123 +1381,124 @@ pub fn realize(
     let w_all: Vec<f64> = (0..n)
         .map(|i| wf.iter().map(|w| w[i]).sum::<f64>() / nch as f64)
         .collect();
+    // Linked-HF realizes its own ideal (`linked_ideal`), which already obeys the mode's
+    // rule; the other modes realize the per-channel ideal they are given.
+    let linked = match mode {
+        ChannelMode::LinkedHf { link_hz } => Some(linked_ideal(freqs, channels, link_hz)),
+        _ => None,
+    };
+    let ideal = linked.as_ref().map_or(ideal, |l| &l.ideal);
     let mean_ideal: Vec<f64> = (0..n)
         .map(|i| ideal.curves_db.iter().map(|cv| cv[i]).sum::<f64>() / nch as f64)
         .collect();
 
-    // Stage B: fit the ideal's curve with this output's filters (greedy from the
-    // ideal, then refine). The fit has one region, so it solves with a shared owner; the
-    // filters then go to the plan's owner.
-    let fit = |curve: &[f64], w: &[f64], lo: &[f64], hi: &[f64], plan: &Plan| {
-        let reg = Region::from_curve(curve, w, lo, hi);
+    // Stage B: fit each part of the ideal with this output's filters (one per lobe, then
+    // the lobes of what is left). Each fit has one curve, so it solves with a shared
+    // owner; the filters then go to the plan's owner.
+    let fit = |curve: &[f64], w: &[f64], plan: &Plan| -> Vec<Filt> {
         let single = Plan {
             owner: Owner::Shared,
             ..*plan
         };
-        let mut fl = Vec::new();
-        if plan.budget > 0 {
-            greedy(&reg, &g, freqs, &single, &mut fl);
-            refine(std::slice::from_ref(&reg), &g, &mut fl);
-        }
+        let mut fl = if plan.budget > 0 {
+            fit_curve(curve, w, &g, freqs, &single)
+        } else {
+            Vec::new()
+        };
         for f in &mut fl {
             f.owner = plan.owner;
         }
         fl
     };
-    let band = |w: &[f64], keep: &(dyn Fn(f64) -> bool + Sync)| -> Vec<f64> {
-        w.iter()
-            .zip(freqs)
-            .map(|(&w, &f)| if keep(f) { w } else { 0.0 })
-            .collect()
+    let own_fit = |parts: &[Vec<f64>], plan: Plan| -> Vec<Filt> {
+        let idx: Vec<usize> = (0..nch).collect();
+        per_thread(&idx, |&ci| {
+            let p = Plan {
+                owner: Owner::Channel(ci),
+                ..plan
+            };
+            fit(&parts[ci], &wf[ci], &p)
+        })
+        .concat()
     };
-    let shared_curve = |fl: &[Filt]| -> Vec<f64> {
-        let resp: Vec<Vec<f64>> = fl.iter().map(|f| f.mag2(&g)).collect();
-        curves(1, fl, &resp, n).remove(0)
-    };
-    let per_channel =
-        |shared: &[Filt], plan: Plan, keep: &(dyn Fn(f64) -> bool + Sync)| -> Vec<Filt> {
-            let sc = shared_curve(shared);
-            let idx: Vec<usize> = (0..channels.len()).collect();
-            per_thread(&idx, |&ci| {
-                let ch = &channels[ci];
-                let curve: Vec<f64> = ideal.curves_db[ci]
-                    .iter()
-                    .zip(&sc)
-                    .map(|(a, b)| a - b)
-                    .collect();
-                let p = Plan {
-                    owner: Owner::Channel(ci),
-                    ..plan
-                };
-                let w = band(&wf[ci], keep);
-                // Outside their band, a channel's own filters correct nothing.
-                let zero_out = |lim: &[f64]| -> Vec<f64> {
-                    lim.iter()
-                        .zip(freqs)
-                        .map(|(&l, &f)| if keep(f) { l } else { 0.0 })
-                        .collect()
-                };
-                fit(&curve, &w, &zero_out(&ch.min_db), &zero_out(&ch.max_db), &p)
-            })
-            .concat()
-        };
     let max_f = c.max_filters;
     let mut fl: Vec<Filt> = match mode {
-        ChannelMode::PerChannel => per_channel(&[], base, &|_| true),
-        ChannelMode::Global => fit(&mean_ideal, &w_all, &lo_all, &hi_all, &base),
+        ChannelMode::PerChannel => own_fit(&ideal.curves_db, base),
+        ChannelMode::Global => fit(&mean_ideal, &w_all, &base),
         ChannelMode::LinkedHf { link_hz } => {
-            // The budget splits in proportion to the weighted area of correction on each
-            // side of the link: the shared one above, the larger channel's below.
-            let area = |cv: &[f64], w: &[f64], above: bool| -> f64 {
-                (0..n)
-                    .filter(|&i| (freqs[i] >= link_hz) == above)
-                    .map(|i| w[i] * cv[i].abs())
-                    .sum()
-            };
-            let up = area(&mean_ideal, &w_all, true);
-            let down = (0..nch)
-                .map(|ci| area(&ideal.curves_db[ci], &wf[ci], false))
-                .fold(0.0, f64::max);
-            let shared_n = if max_f < 2 {
-                max_f
-            } else {
-                ((max_f as f64 * up / (up + down).max(1e-12)).round() as usize).clamp(1, max_f - 1)
-            };
+            let l = linked.as_ref().expect("Linked-HF has its ideal");
             let sp = Plan {
-                budget: shared_n,
                 lo: [link_hz.max(base.lo[0]), base.lo[1], base.lo[2]],
                 ..base
             };
-            let mut shared = fit(
-                &mean_ideal,
-                &band(&w_all, &|f| f >= link_hz),
-                &lo_all,
-                &hi_all,
-                &sp,
-            );
             let cp = Plan {
-                budget: max_f - shared_n,
                 hi: [link_hz.min(base.hi[0]), base.hi[1], base.hi[2]],
                 ..base
             };
-            let own = per_channel(&shared, cp, &|f| f < link_hz);
+            // The budget splits by the lobes each part has: each gets one per lobe, and
+            // what is left over is shared equally; short of that, in proportion.
+            let ns = lobes(&l.shared, &w_all, freqs, &sp).len();
+            let no = l
+                .own
+                .iter()
+                .zip(&wf)
+                .map(|(cv, w)| lobes(cv, w, freqs, &cp).len())
+                .max()
+                .unwrap_or(0);
+            let shared_n = if max_f < 2 {
+                max_f
+            } else {
+                let k = if ns + no <= max_f {
+                    ns + (max_f - ns - no) / 2
+                } else {
+                    ((max_f * ns) as f64 / (ns + no) as f64).round() as usize
+                };
+                k.clamp(1, max_f - 1)
+            };
+            let mut shared = fit(
+                &l.shared,
+                &w_all,
+                &Plan {
+                    budget: shared_n,
+                    ..sp
+                },
+            );
+            let own = own_fit(
+                &l.own,
+                Plan {
+                    budget: max_f - shared_n,
+                    ..cp
+                },
+            );
             shared.extend(own);
             shared
         }
         ChannelMode::GlobalResidual => {
             let r = if max_f < 2 { 0 } else { (max_f / 4).max(1) };
-            let sp = Plan {
-                budget: max_f - r,
-                ..base
-            };
-            let mut shared = fit(&mean_ideal, &w_all, &lo_all, &hi_all, &sp);
-            let cp = Plan {
-                budget: r,
-                lo: [base.lo[0], base.lo[1].max(-RESIDUAL_GAIN_DB), base.lo[2]],
-                hi: [base.hi[0], base.hi[1].min(RESIDUAL_GAIN_DB), base.hi[2]],
-                ..base
-            };
-            let own = per_channel(&shared, cp, &|_| true);
+            let mut shared = fit(
+                &mean_ideal,
+                &w_all,
+                &Plan {
+                    budget: max_f - r,
+                    ..base
+                },
+            );
+            let resp: Vec<Vec<f64>> = shared.iter().map(|f| f.mag2(&g)).collect();
+            let sc = curves(1, &shared, &resp, n).remove(0);
+            let parts: Vec<Vec<f64>> = ideal
+                .curves_db
+                .iter()
+                .map(|cv| cv.iter().zip(&sc).map(|(a, b)| a - b).collect())
+                .collect();
+            let own = own_fit(
+                &parts,
+                Plan {
+                    budget: r,
+                    lo: [base.lo[0], base.lo[1].max(-RESIDUAL_GAIN_DB), base.lo[2]],
+                    hi: [base.hi[0], base.hi[1].min(RESIDUAL_GAIN_DB), base.hi[2]],
+                    ..base
+                },
+            );
             shared.extend(own);
             shared
         }
