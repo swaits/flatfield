@@ -95,7 +95,26 @@ pub struct Rules {
     pub no_boost: Option<Vec<bool>>,
     /// No null-filling: give narrow dips and position-dependent regions near-zero weight.
     pub null_weighting: bool,
+    /// Where an output's fixed filter bank places its filters: see [`BankDensity`].
+    pub bank_density: BankDensity,
 }
+
+/// Relative filter density of an output's fixed bank by band, `(from_hz, to_hz, density)`:
+/// 1 is the even log spacing; outside every band the density is 1. Set per scenario,
+/// never from the measured data, so the bank (and so the solve) stays the same from one
+/// measurement to the next.
+pub type BankDensity = &'static [(f64, f64, f64)];
+
+/// Nearfield (laptop) bank: half as dense below 80 Hz, where the speaker plays little and
+/// the boost cap is low; 2.5 times as dense over 80–250 Hz, where small enclosures put
+/// their sharpest resonances and the deepest cuts are needed; twice as dense above 5 kHz,
+/// where the correction runs along the boost cap and a denser bank follows the cap more
+/// closely. Chosen on the 8-spot laptop session of 2026-12-02 (docs/dsp-rationale.md).
+pub const NEARFIELD_BANK_DENSITY: BankDensity = &[
+    (0.0, 80.0, 0.5),
+    (80.0, 250.0, 2.5),
+    (5_000.0, f64::INFINITY, 2.0),
+];
 
 impl Rules {
     /// Laptop/desktop defaults: 6 dB boost cap, cuts to −15 dB, broad-only above 10 kHz.
@@ -108,13 +127,15 @@ impl Rules {
             broad_above_limit: true,
             no_boost: None,
             null_weighting: true,
+            bank_density: NEARFIELD_BANK_DENSITY,
         }
     }
 
-    /// Room defaults: as nearfield with a 3 dB boost cap.
+    /// Room defaults: as nearfield with a 3 dB boost cap and an evenly spaced bank.
     pub fn room() -> Self {
         Rules {
             boost_cap_db: 3.0,
+            bank_density: &[],
             ..Rules::nearfield()
         }
     }
@@ -131,6 +152,16 @@ pub const SPREAD_DB: f64 = 1.5;
 pub const SPREAD_REL: f64 = 2.0;
 /// Depth below the one-octave running median at which a dip keeps half its weight.
 pub const DIP_DB: f64 = 2.0;
+/// Weight floor: no frequency inside the correction range counts for less than this in
+/// the solve (the missing weight holds the correction at 0 dB there,
+/// [`crate::optimize`]), and the boost limit `cap × weight` of "no null-filling" never
+/// falls below `cap × WEIGHT_FLOOR` (0.3 dB at a 6 dB cap).
+pub const WEIGHT_FLOOR: f64 = 0.05;
+
+/// The boost limit rises by at most the whole boost cap over this many octaves (see
+/// [`prepare`]): the ideal's edges stay within what one filter of the realization can
+/// follow, so the fit has one clear answer rather than several near-equal compromises.
+pub const BOOST_RAMP_OCT: f64 = 1.0 / 3.0;
 
 /// One channel as measured: a smoothed dB curve per position on the grid, and weights.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +194,8 @@ pub struct ChannelRegion {
     pub max_db: Vec<f64>,
     /// Inside the correction range (low limit to upper limit): counts in error reports.
     pub in_range: Vec<bool>,
+    /// The scenario's bank layout ([`Rules::bank_density`]).
+    pub bank_density: BankDensity,
 }
 
 impl ChannelRegion {
@@ -419,8 +452,20 @@ fn prepare_channel(
         // No null-filling: weight alone only stops the pull, so a de-weighted frequency
         // may also only be boosted in proportion to its weight.
         if rules.null_weighting {
-            max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i]);
+            max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i].max(WEIGHT_FLOOR));
         }
+    }
+    // A limit a filter can follow: the boost limit may rise no faster than the whole cap
+    // over [`BOOST_RAMP_OCT`] (its largest lower envelope with that slope). It only ever
+    // tightens: the boost ramps in above the LF cutoff and the cap × weight limit's
+    // narrow notches widen into slopes a peaking filter of Q ≤ 6 can follow.
+    let slope = rules.boost_cap_db.max(0.0) / BOOST_RAMP_OCT;
+    let oct: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+    for i in 1..n {
+        max_db[i] = max_db[i].min(max_db[i - 1] + slope * (oct[i] - oct[i - 1]));
+    }
+    for i in (0..n - 1).rev() {
+        max_db[i] = max_db[i].min(max_db[i + 1] + slope * (oct[i + 1] - oct[i]));
     }
     ChannelRegion {
         name: ch.name.clone(),
@@ -439,6 +484,7 @@ fn prepare_channel(
             .iter()
             .map(|&f| f >= rules.low_limit_hz && f <= upper.min(freqs[n - 1]))
             .collect(),
+        bank_density: rules.bank_density,
     }
 }
 
