@@ -1,8 +1,8 @@
 //! The Measure screen's drawing: you, seen from above, facing the laptop
 //! screen, with the listening spots around each ear to scale.
 //!
-//! Seen from above with the screen at the bottom, the person's left ear is on
-//! the right of the picture, so the ears are lettered "L" and "R".
+//! Seen from above with the laptop at the top of the picture (in front of you),
+//! the person's left ear is on the left, so the ears are lettered "L" and "R".
 
 use crate::spots::{Ear, Spot};
 use crate::theme::Tokens;
@@ -10,6 +10,16 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
     vec2,
 };
+
+/// Centre of the head, in design units.
+fn head_center() -> Pos2 {
+    pos2(150.0, 132.0)
+}
+
+/// Y of the laptop screen strip centre, in design units (screen y grows downward).
+fn laptop_y() -> f32 {
+    26.0
+}
 
 /// Drawing size in design units (px at `k` = 1).
 const W: f32 = 300.0;
@@ -47,8 +57,8 @@ pub fn draw(
     let muted = Stroke::new(1.5, tokens.text_muted);
     let small = FontId::proportional(12.0);
 
-    // Laptop at the bottom: keyboard base, then the screen edge farthest from you.
-    let keys = Rect::from_min_max(at(65.0, 138.0), at(235.0, 168.0));
+    // Laptop at the top: the screen edge farthest from you, then the keyboard nearest you.
+    let keys = Rect::from_min_max(at(65.0, 32.0), at(235.0, 60.0));
     p.rect(
         keys,
         CornerRadius::same(4),
@@ -63,21 +73,21 @@ pub fn draw(
         small.clone(),
         tokens.text_muted,
     );
-    let screen = Rect::from_min_max(at(65.0, 170.0), at(235.0, 176.0));
+    let screen = Rect::from_min_max(at(65.0, laptop_y() - 3.0), at(235.0, laptop_y() + 3.0));
     p.rect_filled(screen, CornerRadius::same(3), tokens.text_muted);
     p.text(
-        at(150.0, 180.0),
+        at(150.0, 4.0),
         Align2::CENTER_TOP,
         "Screen",
         small.clone(),
         tokens.text,
     );
 
-    // "Forward" arrow along the left edge, pointing at the screen.
-    let (a0, a1) = (at(14.0, 76.0), at(14.0, 120.0));
+    // "Forward" arrow along the left edge, pointing up at the screen.
+    let (a0, a1) = (at(14.0, 120.0), at(14.0, 76.0));
     p.line_segment([a0, a1], muted);
-    p.line_segment([a1, a1 + vec2(-4.0 * k, -6.0 * k)], muted);
-    p.line_segment([a1, a1 + vec2(4.0 * k, -6.0 * k)], muted);
+    p.line_segment([a1, a1 + vec2(-4.0 * k, 6.0 * k)], muted);
+    p.line_segment([a1, a1 + vec2(4.0 * k, 6.0 * k)], muted);
     p.text(
         at(4.0, 124.0),
         Align2::LEFT_TOP,
@@ -87,18 +97,18 @@ pub fn draw(
     );
 
     // Head: outline, nose toward the screen, an "L"/"R" at each ear.
-    let hc = at(150.0, 68.0);
+    let hc = at(head_center().x, head_center().y);
     let r = HEAD_R_CM * PX_PER_CM * k;
     p.circle(hc, r, tokens.surface_card, Stroke::new(1.5, tokens.text));
     let nose = [
-        hc + vec2(-6.0 * k, r - 1.0),
-        hc + vec2(0.0, r + 9.0 * k),
-        hc + vec2(6.0 * k, r - 1.0),
+        hc + vec2(-6.0 * k, -(r - 1.0)),
+        hc + vec2(0.0, -(r + 9.0 * k)),
+        hc + vec2(6.0 * k, -(r - 1.0)),
     ];
     p.line_segment([nose[0], nose[1]], Stroke::new(1.5, tokens.text));
     p.line_segment([nose[1], nose[2]], Stroke::new(1.5, tokens.text));
-    // Seen from above, facing the screen: the left ear is on the right.
-    for (side, letter) in [(1.0f32, "L"), (-1.0, "R")] {
+    // Seen from above, facing the screen: the left ear is on the left.
+    for (side, letter) in [(-1.0f32, "L"), (1.0, "R")] {
         p.text(
             hc + vec2(side * (r - 22.0 * k), 0.0),
             Align2::CENTER_CENTER,
@@ -212,15 +222,15 @@ enum Key {
     Todo,
 }
 
-/// Where a spot sits: around its ear, forward toward the screen (down).
+/// Where a spot sits: around its ear, forward toward the screen (up).
 fn spot_pos(head: Pos2, head_r: f32, k: f32, s: &Spot) -> Pos2 {
     let side = match s.ear {
-        Ear::Left => 1.0,
-        Ear::Right => -1.0,
+        Ear::Left => -1.0,
+        Ear::Right => 1.0,
     };
     pos2(
         head.x + side * (head_r + s.out_cm * PX_PER_CM * k),
-        head.y + s.forward_cm * PX_PER_CM * k,
+        head.y - s.forward_cm * PX_PER_CM * k,
     )
 }
 
@@ -237,4 +247,30 @@ fn paint_mic(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
     let s = Stroke::new(1.5, color);
     p.line_segment([c + vec2(0.0, 4.0 * k), c + vec2(0.0, 8.0 * k)], s);
     p.line_segment([c + vec2(-3.5 * k, 8.0 * k), c + vec2(3.5 * k, 8.0 * k)], s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spots::LAPTOP_SPOTS;
+
+    #[test]
+    fn left_of_picture_is_listener_left() {
+        let head = head_center();
+        let r = HEAD_R_CM * PX_PER_CM;
+        let left = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[0]);
+        let right = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[4]);
+        assert!(
+            left.x < right.x,
+            "left-ear spot x={left_x} must be left of right-ear spot x={right_x}",
+            left_x = left.x,
+            right_x = right.x
+        );
+        assert!(
+            laptop_y() < head.y,
+            "laptop y={laptop} must be above head y={head}",
+            laptop = laptop_y(),
+            head = head.y
+        );
+    }
 }

@@ -1,14 +1,22 @@
 //! EasyEffects output preset JSON writer and parser.
 //!
 //! Format documentation:
-//! - https://wwmm.github.io/easyeffects/guide_1.html
+//! - https://wwmm.github.io/easyeffects/plugins/equalizer.html
+//! - https://wwmm.github.io/easyeffects/database/plugins_properties.html
 //! - https://lsp-plug.in/?page=manuals&section=para_equalizer_x32_lr
 //!
 //! Uses EasyEffects' `equalizer#0` plugin (LSP Parametric Equalizer x32 in `APO (DR)` mode
 //! with `Bell`, `Lo-shelf`, `Hi-shelf` bands and `input-gain` as the clip-safe preamp),
 //! and includes `delay#0` only when a per-channel delay is non-zero, using the documented
 //! `time-l`/`time-r` keys in ms: https://wwmm.github.io/easyeffects/plugins/delay.html
-//! A non-zero separate left/right level trim cannot be represented here and is refused.
+//!
+//! Separate left/right levels: the documented gains that take dB (`input-gain`,
+//! `output-gain`) act on both channels, and the equalizer page gives no dB law for its
+//! `balance`. The louder channel's level therefore goes into `input-gain`, and the quieter
+//! channel gets the rest as two extra bands: a low shelf and a high shelf with the same
+//! frequency, Q and gain. The equalizer page says `APO (DR)` bands are the textbook
+//! cookbook biquads, and for those the two shelves multiply to exactly that flat gain at
+//! every frequency and sample rate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +29,68 @@ use crate::format::{
     all_channels_identical, effective_channels, quantize_correction, round_to, write_text,
 };
 use crate::{ExportError, Profile};
+
+/// Bands per channel in the EasyEffects equalizer ("from 1 to 32 bands").
+const EQUALIZER_BANDS: usize = 32;
+/// Frequency and Q shared by the two shelves of a level pair; any values give a flat sum.
+const LEVEL_PAIR_HZ: f64 = 1000.0;
+const LEVEL_PAIR_Q: f64 = 0.707;
+
+/// Give one channel a flat level of `level_db` by appending its low + high shelf pair.
+/// Refuses rather than drop a filter or write a clamped level.
+fn push_level_pair(
+    filters: &mut Vec<FilterSpec>,
+    level_db: f64,
+    channel: &str,
+    profile: &Profile,
+) -> Result<(), ExportError> {
+    let constraints = &profile.constraints;
+    let level_db = round_to(level_db, constraints.gain_decimals);
+    if level_db.abs() < 1e-9 {
+        return Ok(());
+    }
+    if !constraints.shelves {
+        return Err(ExportError::ShelvesUnsupported {
+            profile: profile.name.clone(),
+            filter_kind: "low shelf",
+        });
+    }
+    if filters.len() + 2 > EQUALIZER_BANDS {
+        return Err(ExportError::TooManyFilters {
+            profile: profile.name.clone(),
+            channel: channel.into(),
+            count: filters.len(),
+            max: EQUALIZER_BANDS - 2,
+        });
+    }
+    let pair = [
+        FilterSpec::LowShelf {
+            f0: LEVEL_PAIR_HZ,
+            q: LEVEL_PAIR_Q,
+            gain_db: level_db,
+        },
+        FilterSpec::HighShelf {
+            f0: LEVEL_PAIR_HZ,
+            q: LEVEL_PAIR_Q,
+            gain_db: level_db,
+        },
+    ]
+    .map(|shelf| constraints.quantize(shelf));
+    if pair
+        .iter()
+        .any(|shelf| (shelf.gain_db() - level_db).abs() > 1e-9)
+    {
+        return Err(ExportError::UnsupportedCorrection {
+            profile: profile.name.clone(),
+            reason: format!(
+                "EasyEffects can't hold a left/right level difference of {:.2} dB — pick the PipeWire export instead",
+                -level_db
+            ),
+        });
+    }
+    filters.extend(pair);
+    Ok(())
+}
 
 fn band_json(spec: Option<FilterSpec>, constraints: &Constraints) -> Value {
     match spec {
@@ -100,32 +170,32 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     }
 
     let split_channels = !all_channels_identical(&q);
-    let left_filters = if q.channels.is_empty() {
+    let mut left_filters = if q.channels.is_empty() {
         q.shared.clone()
     } else {
         q.filters_for(0)
     };
-    let right_filters = if q.channels.len() >= 2 {
+    let mut right_filters = if q.channels.len() >= 2 {
         q.filters_for(1)
     } else {
         left_filters.clone()
     };
-    let num_bands = left_filters.len().max(right_filters.len()).max(1);
 
     let left_gain = channels.first().map(|c| c.gain_db).unwrap_or(0.0);
     let right_gain = channels.get(1).map(|c| c.gain_db).unwrap_or(left_gain);
     let left_delay = channels.first().map(|c| c.delay_ms).unwrap_or(0.0);
     let right_delay = channels.get(1).map(|c| c.delay_ms).unwrap_or(left_delay);
 
-    // No documented per-channel level mechanism exists here; refuse separate L/R trim.
-    // An identical trim on both channels folds into the global input-gain below.
-    if (left_gain - right_gain).abs() > 1e-9 {
-        return Err(ExportError::UnsupportedCorrection {
-            profile: profile.name.clone(),
-            reason: "EasyEffects can't take a separate left/right level here — pick the PipeWire export instead".into(),
-        });
+    // The level both channels share is global; the quieter channel gets the rest as bands.
+    let common_trim = left_gain.max(right_gain);
+    for (filters, gain, idx, name) in [
+        (&mut left_filters, left_gain, 0, "Left"),
+        (&mut right_filters, right_gain, 1, "Right"),
+    ] {
+        let name = channels.get(idx).map_or(name, |c| c.name.as_str());
+        push_level_pair(filters, gain - common_trim, name, profile)?;
     }
-    let common_trim = left_gain;
+    let num_bands = left_filters.len().max(right_filters.len()).max(1);
 
     let needs_delay_block = left_delay > 1e-9 || right_delay > 1e-9;
 
@@ -281,7 +351,8 @@ pub(crate) fn parse(
         left_filters.clone()
     };
 
-    // Trim is folded into equalizer input-gain (see render), so channel gains are 0.
+    // Levels are read back as they play: input-gain plus, on a quieter channel, its two
+    // shelf bands (see render), so channel gains are 0.
     let (left_gain, right_gain, left_delay, right_delay) =
         if let Some(delay) = output.get("delay#0") {
             let tl = delay.get("time-l").and_then(Value::as_f64).unwrap_or(0.0);
