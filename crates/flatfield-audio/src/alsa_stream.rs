@@ -41,7 +41,7 @@ pub(crate) struct AlsaStream {
 /// interleaved `f32` (PipeWire's own format: no conversion), with at least
 /// `channels` channels. Returns the PCM and its channel count.
 pub(crate) fn open(node: &str, input: bool, rate: u32, channels: u16) -> Result<(PCM, u16)> {
-    crate::pipewire::set_stream_props_once();
+    crate::pipewire::prepare_env_once();
     let err = |e: alsa::Error| AudioError::Backend(e.to_string());
     let dir = if input {
         Direction::Capture

@@ -102,6 +102,7 @@ pub struct CpalBackend {
 
 impl CpalBackend {
     pub fn new() -> Self {
+        pipewire::prepare_env_once();
         Self {
             probe: true,
             ..Self::with_detection(Arc::new(pipewire::LivePipeWire), enumerate_devices)
@@ -662,6 +663,7 @@ fn open_input(
             channels: ch,
         });
     }
+    pipewire::prepare_env_once();
     let host = cpal::default_host();
     let dev = find_retry(&host, name, true)?;
     let (sup, got) = pick_config(&dev, true, rate, 1)?;
@@ -710,6 +712,7 @@ fn open_output(
             channels: ch,
         });
     }
+    pipewire::prepare_env_once();
     let host = cpal::default_host();
     let dev = find_retry(&host, name, false)?;
     let (sup, got) = pick_config(&dev, false, rate, min_ch)?;

@@ -1763,12 +1763,22 @@ pub fn recheck_streams_for(
     Ok(g.streams_of(pid).map(|n| n.id).collect())
 }
 
-/// Set `PIPEWIRE_PROPS` for this process once, before the first PipeWire
-/// stream opens, so every stream carries [`STREAM_PROPS`]. Written once and
-/// never changed (the target node is passed per stream in the PCM name, not
-/// through the environment), so there is no window where another stream
-/// sees a half-set value.
-pub(crate) fn set_stream_props_once() {
+/// Prepare this process's environment for PipeWire once, before its first
+/// PipeWire client starts (device listing or stream).
+///
+/// - `PIPEWIRE_PROPS`: every stream carries [`STREAM_PROPS`]. Written once and
+///   never changed (the target node is passed per stream in the PCM name, not
+///   through the environment), so no stream sees a half-set value.
+/// - `DISABLE_RTKIT=1`: started from a shell without realtime rights
+///   (`RLIMIT_RTPRIO` 0, the usual desktop terminal), PipeWire's client
+///   library asks rtkit to make its data thread realtime and first sets the
+///   process's `RLIMIT_RTTIME` to 0/0; the kernel then SIGKILLs the whole
+///   process at the first scheduler tick that lands on that thread (measured
+///   2026-12-03, see docs/findings/2026-12-03-sigkill.md). Our streams run
+///   with a half-second ring and need no realtime thread. Where the process
+///   does have realtime rights, PipeWire still uses them directly. A value the
+///   person set themselves is kept.
+pub(crate) fn prepare_env_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let merged = match std::env::var("PIPEWIRE_PROPS") {
@@ -1778,10 +1788,15 @@ pub(crate) fn set_stream_props_once() {
             }
             _ => format!("{{ {STREAM_PROPS} }}"),
         };
-        // SAFETY: called once, under the backend's device lock, before any
-        // PipeWire stream of ours exists; no other code in this process
-        // reads PIPEWIRE_PROPS.
-        unsafe { std::env::set_var("PIPEWIRE_PROPS", merged) };
+        // SAFETY: called once, before any PipeWire client of ours exists and
+        // under the backend's device lock; nothing else in this process reads
+        // or writes these variables.
+        unsafe {
+            std::env::set_var("PIPEWIRE_PROPS", merged);
+            if std::env::var_os("DISABLE_RTKIT").is_none() {
+                std::env::set_var("DISABLE_RTKIT", "1");
+            }
+        }
     });
 }
 

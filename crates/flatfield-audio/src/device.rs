@@ -145,6 +145,7 @@ fn collect_supported(
 
 /// Enumerate all input and output devices on the default host.
 pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
+    crate::pipewire::prepare_env_once();
     alsa_quiet::silence();
     let host = cpal::default_host();
     let def_in = host.default_input_device().map(|d| d.name().ok());
@@ -377,6 +378,7 @@ pub fn resolve_device_name(query: &str, input: bool) -> Result<String> {
             _ => Err(ambiguous_error(query, &hits, input)),
         };
     }
+    crate::pipewire::prepare_env_once();
     alsa_quiet::silence();
     let host = cpal::default_host();
     let names = collect_device_names(&host)?;
