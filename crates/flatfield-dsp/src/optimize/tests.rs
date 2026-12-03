@@ -415,8 +415,9 @@ fn jitter(chans: &[ChannelMeasurements], seed: u64, amp: f64) -> Vec<ChannelMeas
 
 /// Fault #17 acceptance test: moving every measured value by up to ±0.02 dB (far below a
 /// mic's repeatability) must move the realized correction by under 0.1 dB everywhere in
-/// the correction band. Ignored while the fault is open; on the current optimizer it fails
-/// with the curve moving by 1.4–4.4 dB (`cargo test --release -p flatfield-dsp
+/// the correction band. Ignored while the fault is open. The multi-start optimizer moved
+/// 1.4–4.4 dB; with the Stage-A bank the ideal moves ≤ 0.2 dB, and the realization
+/// (Stage B) still moves 0.27 dB (`cargo test --release -p flatfield-dsp
 /// solve_is_stable_under_jitter -- --ignored --nocapture`).
 #[test]
 #[ignore = "fails: fault #17 (optimizer unstable under input jitter) is open"]
@@ -1616,6 +1617,131 @@ mod session_analysis {
                 for ch in &r.correction.channels {
                     eprintln!("{}: {}", ch.name, fmt_specs(&ch.filters));
                 }
+            }
+        }
+    }
+
+    /// Opposite-sign peaking pairs within 1/3 octave where both have Q ≥ `q`: the
+    /// cancelling narrow boost/cut pairs of fault #17.
+    pub(super) fn cancelling_pairs(f: &[FilterSpec], q: f64) -> usize {
+        let pk: Vec<(f64, f64, f64)> = f
+            .iter()
+            .filter(|s| matches!(s, FilterSpec::Peaking { .. }))
+            .map(|s| (s.f0_q().0, s.gain_db(), s.f0_q().1))
+            .collect();
+        let mut n = 0;
+        for (i, a) in pk.iter().enumerate() {
+            for b in &pk[i + 1..] {
+                if a.1 * b.1 < 0.0 && (a.0 / b.0).log2().abs() < 1.0 / 3.0 && a.2 >= q && b.2 >= q {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Stability acceptance on the session (fault #17): the dump and `FLATFIELD_JITTER_N`
+    /// (default 8) copies moved by up to ±0.02 dB, solved as the app solves them (Linked,
+    /// PipeWire limits), for 8 spots (ears 1, nearby 0.25) and for the ears alone. Prints,
+    /// per speaker, the largest move of the realized correction against the unjittered
+    /// solve above and below 500 Hz, the level-free ear / all-spot / worst-spot scores
+    /// (scored on all 8 spots, equal weights), the largest Q, high-Q cancelling pairs, and
+    /// the solve time.
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_stability() {
+        let chans = load();
+        let freqs = grid();
+        let full = prepare(&freqs, &chans, &Target::nearfield(), &app_rules());
+        let n: u64 = std::env::var("FLATFIELD_JITTER_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let c = pipewire();
+        let mode = ChannelMode::LinkedHf { link_hz: LINK_HZ };
+        for (label, subset, w) in [
+            (
+                "8 spots",
+                (0..8).collect::<Vec<usize>>(),
+                laptop_weights(&(0..8).collect::<Vec<_>>(), 0.25),
+            ),
+            ("ears only", vec![0, 4], vec![1.0, 1.0]),
+        ] {
+            let mut runs = Vec::new();
+            for seed in 0..=n {
+                let sub: Vec<ChannelMeasurements> = jittered(&chans, seed)
+                    .into_iter()
+                    .map(|ch| ChannelMeasurements {
+                        positions: subset.iter().map(|&p| ch.positions[p].clone()).collect(),
+                        weights: w.clone(),
+                        ..ch
+                    })
+                    .collect();
+                let regs = prepare(&freqs, &sub, &Target::nearfield(), &app_rules());
+                let t = std::time::Instant::now();
+                let id = ideal(&freqs, &regs);
+                let r = realize(&freqs, &regs, &id, &c, mode);
+                let dt = t.elapsed().as_secs_f64();
+                let curves: Vec<Vec<f64>> = (0..full.len())
+                    .map(|ci| corr_curve(&r, ci, c.sample_rate, &freqs))
+                    .collect();
+                let sc = ear_scores(&freqs, &full, &curves, true);
+                runs.push((r, curves, sc, dt));
+            }
+            let c0 = runs[0].1.clone();
+            let (mut lo, mut hi) = (vec![0.0f64; full.len()], vec![0.0f64; full.len()]);
+            for run in &runs {
+                for ci in 0..full.len() {
+                    let m = band_mask(&freqs, &full[ci]);
+                    let below: Vec<bool> = m
+                        .iter()
+                        .zip(&freqs)
+                        .map(|(k, f)| *k && *f < LINK_HZ)
+                        .collect();
+                    let above: Vec<bool> = m
+                        .iter()
+                        .zip(&freqs)
+                        .map(|(k, f)| *k && *f >= LINK_HZ)
+                        .collect();
+                    lo[ci] = lo[ci].max(max_diff(&run.1[ci], &c0[ci], &below));
+                    hi[ci] = hi[ci].max(max_diff(&run.1[ci], &c0[ci], &above));
+                }
+            }
+            let stat = |f: &dyn Fn(&Scores) -> f64| {
+                let v: Vec<f64> = runs.iter().map(|r| f(&r.2)).collect();
+                let a = v.iter().copied().fold(f64::INFINITY, f64::min);
+                let b = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                format!("{:.2} ({a:.2}-{b:.2})", v[0])
+            };
+            let qmax = runs
+                .iter()
+                .flat_map(|r| (0..full.len()).flat_map(|ci| r.0.correction.filters_for(ci)))
+                .map(|s| s.f0_q().1)
+                .fold(0.0, f64::max);
+            let pairs: usize = runs
+                .iter()
+                .map(|r| {
+                    (0..full.len())
+                        .map(|ci| cancelling_pairs(&r.0.correction.filters_for(ci), 5.5))
+                        .sum::<usize>()
+                })
+                .sum();
+            let times: Vec<f64> = runs.iter().map(|r| r.3).collect();
+            eprintln!(
+                "STABILITY {label}: move below 500 Hz L/R {:.3}/{:.3} dB, above {:.3}/{:.3} dB; level-free ears {}, all {}, worst {}; max Q {qmax:.2}, Q>=5.5 cancelling pairs {pairs}; solve {:.2}-{:.2} s",
+                lo[0],
+                lo[1],
+                hi[0],
+                hi[1],
+                stat(&|s| s.0),
+                stat(&|s| s.1),
+                stat(&|s| s.2),
+                times.iter().copied().fold(f64::INFINITY, f64::min),
+                times.iter().copied().fold(0.0, f64::max),
+            );
+            eprintln!("  shared: {}", fmt_specs(&runs[0].0.correction.shared));
+            for ch in &runs[0].0.correction.channels {
+                eprintln!("  {}: {}", ch.name, fmt_specs(&ch.filters));
             }
         }
     }

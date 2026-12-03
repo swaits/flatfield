@@ -131,6 +131,11 @@ pub const SPREAD_DB: f64 = 1.5;
 pub const SPREAD_REL: f64 = 2.0;
 /// Depth below the one-octave running median at which a dip keeps half its weight.
 pub const DIP_DB: f64 = 2.0;
+/// Weight floor: no frequency inside the correction range counts for less than this in
+/// the solve (the missing weight holds the correction at 0 dB there,
+/// [`crate::optimize`]), and the boost limit `cap × weight` of "no null-filling" never
+/// falls below `cap × WEIGHT_FLOOR` (0.3 dB at a 6 dB cap).
+pub const WEIGHT_FLOOR: f64 = 0.05;
 
 /// One channel as measured: a smoothed dB curve per position on the grid, and weights.
 #[derive(Clone, Debug, PartialEq)]
@@ -419,7 +424,7 @@ fn prepare_channel(
         // No null-filling: weight alone only stops the pull, so a de-weighted frequency
         // may also only be boosted in proportion to its weight.
         if rules.null_weighting {
-            max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i]);
+            max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i].max(WEIGHT_FLOOR));
         }
     }
     ChannelRegion {
