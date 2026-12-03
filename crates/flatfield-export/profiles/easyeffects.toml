@@ -5,8 +5,9 @@ id = "easyeffects"
 name = "EasyEffects Output Preset (Linux)"
 format = "easyeffects"
 
-# EasyEffects equalizer supports up to 32 bands per channel.
-max_filters = 32
+# The EasyEffects equalizer has 32 bands per channel. 2 are kept for the low + high
+# shelf pair that carries a channel's level trim (see src/easyeffects.rs).
+max_filters = 30
 shelves = true
 # The LSP manual does not state an accepted Q range; we use a conservative subset.
 q_min = 0.1

@@ -12,6 +12,7 @@ use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
     Result, StreamConfigDesc,
 };
+use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::sim::SimSystem;
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{RefParams, StimulusPlan};
@@ -517,5 +518,118 @@ fn unmatched_session_uses_unit_weights_and_stored_labels() {
             .is_some(),
         "Measure shows the session's stored spot label"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Owner report 2026-12-03: Export showed "Not saved: EasyEffects Output Preset
+/// (Linux) supports at most 30 filters per channel, but channel \"Right\" has
+/// 32". A saved three-spot laptop session, opened and solved as the app does it,
+/// with the Right speaker quieter than the Left, saves under every shipped
+/// profile, also when a fit uses every filter the profile allows.
+#[test]
+fn saved_laptop_session_with_a_level_trim_saves_under_every_shipped_profile() {
+    let dir = test_dir("export-all");
+    let path = dir.join("2026-12-03 16-10 Laptop.flatfield");
+    let spots = [
+        ("mic at your left ear", 1.0),
+        ("mic at your right ear", 1.0),
+        (
+            "mic where the middle of your head is, facing the screen",
+            0.5,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(label, weight))| SpotSpec {
+        index: i + 1,
+        label: label.to_string(),
+        seat: None,
+        weight,
+        offset_cm: None,
+    })
+    .collect();
+    session_with_spots(&path, spots);
+
+    let mut h = app(Laptop::new(), &dir);
+    h.state_mut().open_session(&path);
+    settle_files(&mut h);
+    assert_eq!(h.state().error_message(), None);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    let solved = h.state().solved_review().expect("solved");
+    assert_eq!(solved.primary.correction.channels.len(), 2, "stereo");
+
+    click(&mut h, "Export", false);
+    assert_eq!(h.state().screen(), Screen::Export);
+    step_until(&mut h, |s| {
+        s.solved_review()
+            .is_some_and(|v| s.export_state().is_ready_for(v))
+    });
+    // Right quieter than Left, as in the owner's session.
+    h.state_mut()
+        .export_state_mut()
+        .set_level_difference_db(-6.0);
+    h.state_mut().export_state_mut().set_parent_folder(&dir);
+    h.state_mut().export_state_mut().set_name("All formats");
+    h.step();
+    click(&mut h, "Save all formats", true);
+    step_until(&mut h, |s| !s.export_state().is_saving());
+    h.step();
+
+    let results = h.state().export_state().results();
+    let refused: Vec<String> = results
+        .iter()
+        .filter_map(|r| {
+            let why = r.outcome.as_ref().err()?;
+            Some(format!("{}: {why}", r.profile_id))
+        })
+        .collect();
+    assert!(refused.is_empty(), "not saved: {refused:#?}");
+    for profile in flatfield_export::builtin_profiles() {
+        let saved = results
+            .iter()
+            .find(|r| r.profile_id == profile.id)
+            .unwrap_or_else(|| panic!("{} was not exported", profile.id));
+        let ok = saved.outcome.as_ref().expect("saved");
+        assert!(!ok.written_files.is_empty(), "{}", profile.id);
+        for file in &ok.written_files {
+            assert!(file.is_file(), "missing {}", file.display());
+        }
+        let check = ok.verification.as_ref().expect("checked");
+        assert!(check.passed, "{}: {check:?}", profile.id);
+    }
+
+    // The optimizer may use every filter a profile allows on a speaker (the
+    // owner's Right speaker had them all, after Refine; this synthetic one needs
+    // fewer). So each app's own fit, filled to its limit and with the same level
+    // difference, must save too.
+    for profile in flatfield_export::builtin_profiles() {
+        let mut corr = h
+            .state()
+            .export_state()
+            .realization(&profile.id)
+            .unwrap_or_else(|| panic!("{} was not fitted", profile.id))
+            .correction
+            .clone();
+        let max = profile.constraints.max_filters;
+        let filler = |used: usize| {
+            (used..max).map(|i| FilterSpec::Peaking {
+                f0: 200.0 + 100.0 * i as f64,
+                q: 2.0,
+                gain_db: -0.1,
+            })
+        };
+        if profile.constraints.per_channel {
+            for ci in 0..corr.channels.len() {
+                let used = corr.filters_for(ci).len();
+                corr.channels[ci].filters.extend(filler(used));
+            }
+        } else {
+            let used = corr.shared.len();
+            corr.shared.extend(filler(used));
+        }
+        corr.channels[1].gain_db -= 6.0;
+        flatfield_export::export(&corr, &profile, &dir.join(&profile.id))
+            .unwrap_or_else(|e| panic!("{} with a full filter bank: {e}", profile.id));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
