@@ -558,6 +558,81 @@ impl Server {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn find_setpriv(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let is_exec = |p: &std::path::Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    };
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join("setpriv");
+            if is_exec(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let fallback = std::path::Path::new("/usr/bin/setpriv");
+    is_exec(fallback).then(|| fallback.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn setpriv_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let found = find_setpriv(std::env::var_os("PATH").as_deref());
+        if found.is_none() {
+            eprintln!(
+                "flatfield-audio: `setpriv` not found; helper processes will not set PR_SET_PDEATHSIG"
+            );
+        }
+        found
+    })
+    .as_deref()
+}
+
+/// Build a [`std::process::Command`] for `program` whose child the kernel
+/// SIGKILLs when Flatfield dies, however it dies. Every helper we start goes
+/// through this: after a SIGKILL nothing is dropped, and on 2026-12-03 a
+/// heartbeat `pw-cli` left behind that way spun at 92 % CPU for 2 h 46 min.
+///
+/// On Linux we wrap `program` in util-linux `setpriv --pdeathsig KILL --`
+/// instead of a fork-time hook so `std` keeps using `posix_spawn` rather
+/// than `fork` (avoiding copy-on-write page faults during live audio).
+/// `setpriv` sets `PR_SET_PDEATHSIG` and execs `program` in place, so the
+/// child keeps the same PID and the setting survives exec. If `setpriv` is
+/// missing, `program` is spawned directly (logged once).
+///
+/// The kernel acts when the **thread** that spawned the child ends, so spawn
+/// from a thread that lives as long as the child is needed.
+fn helper_command_with(setpriv: Option<&std::path::Path>, program: &str) -> std::process::Command {
+    if let Some(setpriv) = setpriv {
+        let mut cmd = std::process::Command::new(setpriv);
+        cmd.args(["--pdeathsig", "KILL", "--", program]);
+        cmd
+    } else {
+        std::process::Command::new(program)
+    }
+}
+
+fn helper_command(program: &str) -> std::process::Command {
+    #[cfg(target_os = "linux")]
+    let setpriv = setpriv_path();
+    #[cfg(not(target_os = "linux"))]
+    let setpriv: Option<&std::path::Path> = None;
+    helper_command_with(setpriv, program)
+}
+
+/// Build the command for one idle heartbeat `pw-cli` client.
+fn heartbeat_command() -> std::process::Command {
+    use std::process::Stdio;
+    let mut cmd = helper_command("pw-cli");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
 /// Run `program args`, killing it at `limit`. Its stdout on success, else
 /// `None` (not found, failed, or timed out).
 #[must_use]
@@ -567,8 +642,8 @@ pub fn run_with_timeout(
     limit: std::time::Duration,
 ) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
+    use std::process::Stdio;
+    let mut child = helper_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -743,11 +818,13 @@ const XRUN_FINISH: std::time::Duration = std::time::Duration::from_millis(2500);
 
 impl XrunWatch {
     /// Start `stdbuf -oL pw-top -b` (line-buffered, so each table arrives
-    /// as printed). One that cannot start reports itself ended.
+    /// as printed). One that cannot start reports itself ended. `pw-top` is
+    /// killed if the calling thread ends, so call from a thread that
+    /// outlives the watch.
     #[must_use]
     pub fn spawn() -> Self {
-        use std::process::{Command, Stdio};
-        let child = Command::new("stdbuf")
+        use std::process::Stdio;
+        let child = helper_command("stdbuf")
             .args(["-oL", "pw-top", "-b"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -943,21 +1020,18 @@ impl Drop for PwCliKids {
 /// within milliseconds. It stays connected until the next ping ends it (at
 /// most one runs): a `pw-cli info 0` that exits at once was sometimes gone
 /// before the monitor read its properties, under load, and its echo never
-/// came.
+/// came. The client is also killed if the thread that pinged ends, so keep
+/// pinging from the thread that watches the monitor.
 pub fn live_pinger() -> Pinger {
     let mut kids = PwCliKids(Vec::new());
     Box::new(move || {
-        use std::process::{Command, Stdio};
         // The previous heartbeat client has done its job: end it, by
         // handle (closing its input alone did not always end it).
         for mut c in kids.0.drain(..) {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let c = Command::new("pw-cli")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let c = heartbeat_command()
             .spawn()
             .map_err(|e| format!("heartbeat pw-cli did not start: {e}"))?;
         let id = c.id();
@@ -969,10 +1043,12 @@ pub fn live_pinger() -> Pinger {
 impl GraphMonitor {
     /// Start `pw-dump --monitor` watching `pid`'s streams and the `hw`
     /// nodes. A monitor that cannot start reports [`Change::Ended`].
+    /// `pw-dump` is killed if the calling thread ends, so call from a thread
+    /// that outlives the monitor.
     #[must_use]
     pub fn spawn(pid: u32, hw: &[u64]) -> Self {
-        use std::process::{Command, Stdio};
-        let child = Command::new("pw-dump")
+        use std::process::Stdio;
+        let child = helper_command("pw-dump")
             .args(["--monitor", "--no-colors"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2553,5 +2629,56 @@ mod tests {
         let m = x.finish().expect("a rise in the last second is seen");
         assert!(m.contains("7 -> 8"), "{m}");
         drop(t.join().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn heartbeat_command_wraps_with_setpriv_when_present() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let cmd = heartbeat_command();
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        if let Some(setpriv) = setpriv_path() {
+            assert_eq!(cmd.get_program(), setpriv.as_os_str());
+            assert_eq!(
+                Path::new(cmd.get_program()).file_name(),
+                Some(OsStr::new("setpriv"))
+            );
+            assert_eq!(
+                args,
+                [
+                    OsStr::new("--pdeathsig"),
+                    OsStr::new("KILL"),
+                    OsStr::new("--"),
+                    OsStr::new("pw-cli"),
+                ]
+            );
+        } else {
+            assert_eq!(cmd.get_program(), OsStr::new("pw-cli"));
+            assert!(args.is_empty(), "{args:?}");
+        }
+
+        // Chaining helper args places them after `-- <program>`.
+        let mut monitor = helper_command_with(Some(Path::new("/usr/bin/setpriv")), "pw-dump");
+        monitor.args(["--monitor", "--no-colors"]);
+        assert_eq!(monitor.get_program(), OsStr::new("/usr/bin/setpriv"));
+        let m_args: Vec<&OsStr> = monitor.get_args().collect();
+        assert_eq!(
+            m_args,
+            [
+                OsStr::new("--pdeathsig"),
+                OsStr::new("KILL"),
+                OsStr::new("--"),
+                OsStr::new("pw-dump"),
+                OsStr::new("--monitor"),
+                OsStr::new("--no-colors"),
+            ]
+        );
+
+        // Missing setpriv falls back to spawning the helper directly.
+        let direct = helper_command_with(None, "pw-cli");
+        assert_eq!(direct.get_program(), OsStr::new("pw-cli"));
+        assert_eq!(direct.get_args().count(), 0);
     }
 }
