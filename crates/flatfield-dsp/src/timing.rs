@@ -34,10 +34,13 @@
 //! the capture is resampled onto the playback clock before deconvolution.
 //!
 //! **Detection.** The arrival is the maximum of the cross-correlation of the capture with
-//! the reference chirp (matched filter). The integer peak of `|c|` is refined by
-//! maximizing the band-limited (windowed-sinc) interpolation of `±c` around it. The
-//! estimator is shift-invariant, so its bias on a given path is the same at every
-//! fractional position and cancels in every difference above.
+//! the reference chirp (matched filter), searched over [`MAX_LATENCY_S`] of OS latency.
+//! The maximum of a window always exists, so it is accepted as the reference only when it
+//! stands [`MIN_REF_PROMINENCE_DB`] above the window's median; otherwise the capture is
+//! refused ([`TimingError::RefNotFound`]), never analysed from a noise peak. The integer
+//! peak of `|c|` is refined by maximizing the band-limited (windowed-sinc) interpolation
+//! of `±c` around it. The estimator is shift-invariant, so its bias on a given path is the
+//! same at every fractional position and cancels in every difference above.
 
 use crate::deconv::{self, FullIr, Ir};
 use crate::fft;
@@ -176,11 +179,29 @@ pub struct TimingConfig {
     pub method: deconv::Method,
 }
 
+/// Largest OS latency the start-reference search covers, seconds. Sound servers add
+/// whole buffers of delay (0.62–0.66 s measured on a laptop through PipeWire); the
+/// capture tail ([`TimingConfig::max_latency_s`] plus a margin, in `flatfield-audio`)
+/// follows from this, so the end reference is recorded at any latency searched.
+pub const MAX_LATENCY_S: f64 = 2.0;
+
+/// The start reference counts as found only if its matched-filter peak stands this far
+/// above the median of the searched window, dB. Measured on a real laptop session
+/// (33 sweeps, UMIK-2, 70 dB SPL): the reference stood 55.7–67.0 dB above the median;
+/// the strongest peak of the noise before it arrived, and of a noise-only recording,
+/// stood 14.9–19.8 dB above theirs (17 dB is what Gaussian noise gives over a 2 s
+/// window). 36 dB leaves 16 dB above the noise and 20 dB below the reference.
+pub const MIN_REF_PROMINENCE_DB: f64 = 36.0;
+
+/// The end reference's peak must be at least this fraction of the start reference's:
+/// it is the same chirp over the same path (0.94–1.04 in that session).
+pub const MIN_END_REF_RATIO: f64 = 0.5;
+
 impl Default for TimingConfig {
     fn default() -> Self {
         TimingConfig {
             drift_threshold_ppm: 10.0,
-            max_latency_s: 0.5,
+            max_latency_s: MAX_LATENCY_S,
             max_drift_ppm: 500.0,
             ir_pre: 12_000,
             ir_len: 1 << 16,
@@ -191,9 +212,9 @@ impl Default for TimingConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimingError {
-    /// The capture is too short for the plan plus the searched latency.
+    /// The capture ends before the plan does, or before the end reference arrived.
     CaptureTooShort,
-    /// No usable matched-filter peak (silence or clipping).
+    /// No matched-filter peak that is clearly the reference (silence, noise only).
     RefNotFound,
 }
 
@@ -225,10 +246,22 @@ pub struct ChannelMeasurement {
     pub ir: Ir,
 }
 
-/// Arrival (fractional sample index into `x`) of `reference` within `[lo, hi)` (start
-/// indices searched), by matched filter with sinc-interpolated peak refinement
-/// ([`resample::refine_peak`]).
-pub fn find_ref(x: &[f64], reference: &[f64], lo: usize, hi: usize) -> Option<f64> {
+/// The strongest matched-filter peak in a searched window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RefPeak {
+    /// Arrival, fractional sample index into the searched signal.
+    pub at: f64,
+    /// `|c|` at the peak (integer lag).
+    pub peak: f64,
+    /// Peak over the median `|c|` of the searched window, dB (infinite in a noise-free
+    /// window).
+    pub prominence_db: f64,
+}
+
+/// Matched-filter peak of `reference` within `[lo, hi)` (start indices searched), with
+/// sinc-interpolated refinement ([`resample::refine_peak`]). `None` when the window is
+/// empty or holds nothing but zeros.
+pub fn ref_peak(x: &[f64], reference: &[f64], lo: usize, hi: usize) -> Option<RefPeak> {
     let l = reference.len();
     let hi = hi.min(x.len().saturating_sub(l));
     if hi <= lo || l == 0 {
@@ -245,7 +278,21 @@ pub fn find_ref(x: &[f64], reference: &[f64], lo: usize, hi: usize) -> Option<f6
     if !(peak > 0.0 && peak.is_finite()) {
         return None;
     }
-    Some(lo as f64 + resample::refine_peak(c, im))
+    let mut mags: Vec<f64> = c.iter().map(|v| v.abs()).collect();
+    let mid = mags.len() / 2;
+    let (_, median, _) = mags.select_nth_unstable_by(mid, f64::total_cmp);
+    Some(RefPeak {
+        at: lo as f64 + resample::refine_peak(c, im),
+        peak,
+        prominence_db: 20.0 * (peak / *median).log10(),
+    })
+}
+
+/// Arrival (fractional sample index into `x`) of the strongest matched-filter peak of
+/// `reference` within `[lo, hi)`: [`ref_peak`] without the evidence. It does not judge
+/// whether that peak is the reference; [`analyze`] does.
+pub fn find_ref(x: &[f64], reference: &[f64], lo: usize, hi: usize) -> Option<f64> {
+    ref_peak(x, reference, lo, hi).map(|p| p.at)
 }
 
 /// Drift in ppm from two reference arrivals `a0`, `a1` (capture samples) that were played
@@ -265,22 +312,31 @@ pub fn analyze(
     cfg: &TimingConfig,
 ) -> Result<ChannelMeasurement, TimingError> {
     let fs = sweep.params.fs;
-    let max_lat = (cfg.max_latency_s * fs).ceil() as usize;
-    if capture.len() < plan.len + max_lat / 2 {
+    if capture.len() < plan.len {
         return Err(TimingError::CaptureTooShort);
     }
-    let a0 = find_ref(capture, reference, plan.ref_pos, plan.ref_pos + max_lat)
+    let max_lat = (cfg.max_latency_s * fs).ceil() as usize;
+    let start = ref_peak(capture, reference, plan.ref_pos, plan.ref_pos + max_lat)
+        .filter(|p| p.prominence_db >= MIN_REF_PROMINENCE_DB)
         .ok_or(TimingError::RefNotFound)?;
+    let a0 = start.at;
     let spacing = plan.ref_spacing() as f64;
+    // The end reference must be inside the capture, or the drift cannot be measured.
+    if a0 + spacing + reference.len() as f64 > capture.len() as f64 {
+        return Err(TimingError::CaptureTooShort);
+    }
     let slack = (spacing * cfg.max_drift_ppm * 1e-6).ceil() as usize + 16;
     let expect1 = (a0 + spacing).round() as usize;
-    let a1 = find_ref(
+    // Same chirp over the same path: anything much weaker is not the reference.
+    let a1 = ref_peak(
         capture,
         reference,
         expect1.saturating_sub(slack),
         expect1 + slack,
     )
-    .ok_or(TimingError::RefNotFound)?;
+    .filter(|p| p.peak >= start.peak * MIN_END_REF_RATIO)
+    .ok_or(TimingError::RefNotFound)?
+    .at;
     let ppm = drift_ppm(a0, a1, plan.ref_spacing());
 
     let corrected = ppm.abs() > cfg.drift_threshold_ppm;
