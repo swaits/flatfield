@@ -339,8 +339,20 @@ fn distortion_mask_blocks_boost() {
 /// channel differences below 500 Hz, and a dip that moves with position.
 fn laptop() -> (Vec<f64>, Vec<ChannelRegion>) {
     let freqs = grid();
+    let regions = prepare(
+        &freqs,
+        &laptop_chans(),
+        &Target::nearfield(),
+        &Rules::nearfield(),
+    );
+    (freqs, regions)
+}
+
+/// The measurements behind [`laptop`].
+fn laptop_chans() -> Vec<ChannelMeasurements> {
+    let freqs = grid();
     let mut rng = Rng::new(7);
-    let chans: Vec<ChannelMeasurements> = (0..2)
+    (0..2)
         .map(|ch| {
             let common = [
                 FilterSpec::Highpass { f0: 180.0, q: 0.8 },
@@ -378,9 +390,74 @@ fn laptop() -> (Vec<f64>, Vec<ChannelRegion>) {
                 weights: vec![1.0; 8],
             }
         })
-        .collect();
-    let regions = prepare(&freqs, &chans, &Target::nearfield(), &Rules::nearfield());
-    (freqs, regions)
+        .collect()
+}
+
+/// `chans` with every value moved by up to ±`amp` dB (deterministic per `seed`).
+fn jitter(chans: &[ChannelMeasurements], seed: u64, amp: f64) -> Vec<ChannelMeasurements> {
+    let mut rng = Rng::new(seed);
+    chans
+        .iter()
+        .map(|ch| ChannelMeasurements {
+            positions: ch
+                .positions
+                .iter()
+                .map(|p| {
+                    p.iter()
+                        .map(|x| x + 2.0 * amp * (rng.unit() - 0.5))
+                        .collect()
+                })
+                .collect(),
+            ..ch.clone()
+        })
+        .collect()
+}
+
+/// Fault #17 acceptance test: moving every measured value by up to ±0.02 dB (far below a
+/// mic's repeatability) must move the realized correction by under 0.1 dB everywhere in
+/// the correction band. Ignored while the fault is open; on the current optimizer it fails
+/// with the curve moving by 1.4–4.4 dB (`cargo test --release -p flatfield-dsp
+/// solve_is_stable_under_jitter -- --ignored --nocapture`).
+#[test]
+#[ignore = "fails: fault #17 (optimizer unstable under input jitter) is open"]
+fn solve_is_stable_under_jitter() {
+    let freqs = grid();
+    let base = laptop_chans();
+    let c = typical();
+    let mode = ChannelMode::LinkedHf { link_hz: LINK_HZ };
+    let solve = |chans: &[ChannelMeasurements]| {
+        let regs = prepare(&freqs, chans, &Target::nearfield(), &Rules::nearfield());
+        let id = ideal(&freqs, &regs);
+        let r = realize(&freqs, &regs, &id, &c, mode);
+        let cv: Vec<Vec<f64>> = (0..2)
+            .map(|ci| session_analysis::corr_curve(&r, ci, c.sample_rate, &freqs))
+            .collect();
+        (regs, id, cv)
+    };
+    let (regs0, id0, c0) = solve(&base);
+    let mut worst = 0.0f64;
+    for seed in 1..=8 {
+        let (_, id, cv) = solve(&jitter(&base, seed, 0.02));
+        let d: Vec<String> = (0..2)
+            .map(|ci| {
+                let m = session_analysis::band_mask(&freqs, &regs0[ci]);
+                format!(
+                    "ideal {:.3} real {:.3}",
+                    session_analysis::max_diff(&id.curves_db[ci], &id0.curves_db[ci], &m),
+                    session_analysis::max_diff(&cv[ci], &c0[ci], &m)
+                )
+            })
+            .collect();
+        eprintln!("seed {seed}: {}", d.join(" | "));
+        for ci in 0..2 {
+            let m = session_analysis::band_mask(&freqs, &regs0[ci]);
+            worst = worst.max(session_analysis::max_diff(&cv[ci], &c0[ci], &m));
+        }
+    }
+    assert!(
+        worst < 0.1,
+        "±0.02 dB of input jitter moved the realized correction by {worst:.2} dB"
+    );
 }
 
 fn typical() -> Constraints {
@@ -1336,5 +1413,231 @@ mod session_analysis {
             ChannelMode::LinkedHf { link_hz: LINK_HZ },
         );
         report_loudness("fixed", &freqs, &full, &r.correction, c.sample_rate);
+    }
+
+    /// Largest |a − b| over the points `band` marks.
+    pub(super) fn max_diff(a: &[f64], b: &[f64], band: &[bool]) -> f64 {
+        a.iter()
+            .zip(b)
+            .zip(band)
+            .filter(|(_, k)| **k)
+            .map(|((x, y), _)| (x - y).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// Correction band of a region: in range and at or above its LF cutoff.
+    pub(super) fn band_mask(freqs: &[f64], r: &ChannelRegion) -> Vec<bool> {
+        (0..freqs.len())
+            .map(|i| r.in_range[i] && freqs[i] >= r.lf_cutoff_hz)
+            .collect()
+    }
+
+    /// Stability study (fault #17): the session and `FLATFIELD_JITTER_N` (default 8)
+    /// copies moved by up to ±0.02 dB, solved as the app solves them (8 spots, nearby
+    /// weight 0.25, Linked). Prints, per speaker, the largest change of the ideal and of the
+    /// realized correction curve against the unjittered solve over the correction band,
+    /// the ear score's range, and the filter sets.
+    #[test]
+    #[ignore = "needs a session dump (FLATFIELD_SESSION_DUMP)"]
+    fn session_jitter_spread() {
+        let chans = load();
+        let freqs = grid();
+        let full = prepare(&freqs, &chans, &Target::nearfield(), &app_rules());
+        let all: Vec<usize> = (0..8).collect();
+        let w = laptop_weights(&all, 0.25);
+        let n: u64 = std::env::var("FLATFIELD_JITTER_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let c = pipewire();
+        let mode = match std::env::var("FLATFIELD_JITTER_MODE").as_deref() {
+            Ok("per") => ChannelMode::PerChannel,
+            Ok("global") => ChannelMode::Global,
+            _ => ChannelMode::LinkedHf { link_hz: LINK_HZ },
+        };
+        let mut runs = Vec::new();
+        for seed in 0..=n {
+            let sub: Vec<ChannelMeasurements> = jittered(&chans, seed)
+                .into_iter()
+                .map(|ch| ChannelMeasurements {
+                    weights: w.clone(),
+                    ..ch
+                })
+                .collect();
+            let regs = prepare(&freqs, &sub, &Target::nearfield(), &app_rules());
+            let t = std::time::Instant::now();
+            let id = ideal(&freqs, &regs);
+            let r = realize(&freqs, &regs, &id, &c, mode);
+            let dt = t.elapsed();
+            let curves: Vec<Vec<f64>> = (0..full.len())
+                .map(|ci| corr_curve(&r, ci, c.sample_rate, &freqs))
+                .collect();
+            let sc = ear_scores(&freqs, &full, &curves, true);
+            let resid: Vec<f64> = regs
+                .iter()
+                .zip(curves.iter().chain(&id.curves_db))
+                .chain(regs.iter().zip(&id.curves_db))
+                .map(|(rg, cv)| {
+                    let reg = Region::from_channel(rg);
+                    let t: Vec<f64> = (0..freqs.len())
+                        .map(|i| {
+                            if reg.v[i] > 0.0 {
+                                -reg.b[i] / reg.v[i]
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    max_diff(cv, &t, &band_mask(&freqs, rg))
+                })
+                .collect();
+            if seed == 0 {
+                eprintln!(
+                    "largest gap to the per-frequency optimum −Σv·d/Σv (seed 0), realized L R, ideal L R: {resid:.3?}"
+                );
+            }
+            let obj: Vec<f64> = r.channels.iter().map(|x| x.error_vs_target_db).collect();
+            runs.push((id, r, curves, sc, obj, dt));
+        }
+        let (id0, _, c0, ..) = &runs[0];
+        eprintln!(
+            "seed | ideal max dB L R | realized max dB L R | ears all worst | objective L R | filters shared/L/R | time"
+        );
+        let mut worst_real = vec![0.0f64; full.len()];
+        let mut worst_ideal = vec![0.0f64; full.len()];
+        for (seed, (id, r, curves, sc, obj, dt)) in runs.iter().enumerate() {
+            let di: Vec<f64> = (0..full.len())
+                .map(|ci| {
+                    max_diff(
+                        &id.curves_db[ci],
+                        &id0.curves_db[ci],
+                        &band_mask(&freqs, &full[ci]),
+                    )
+                })
+                .collect();
+            let dr: Vec<f64> = (0..full.len())
+                .map(|ci| max_diff(&curves[ci], &c0[ci], &band_mask(&freqs, &full[ci])))
+                .collect();
+            for ci in 0..full.len() {
+                worst_real[ci] = worst_real[ci].max(dr[ci]);
+                worst_ideal[ci] = worst_ideal[ci].max(di[ci]);
+            }
+            eprintln!(
+                "{seed:4} | {:.3} {:.3} | {:.3} {:.3} | {:.3} {:.3} {:.3} | {:.4} {:.4} | {}/{}/{} | {:.1?}",
+                di[0],
+                di[1],
+                dr[0],
+                dr[1],
+                sc.0,
+                sc.1,
+                sc.2,
+                obj[0],
+                obj[1],
+                r.correction.shared.len(),
+                r.correction.channels[0].filters.len(),
+                r.correction.channels[1].filters.len(),
+                dt
+            );
+        }
+        let stat = |f: &dyn Fn(&Scores) -> f64| {
+            let v: Vec<f64> = runs.iter().map(|r| f(&r.3)).collect();
+            let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            format!(
+                "{:.3} ({lo:.3}-{hi:.3})",
+                v.iter().sum::<f64>() / v.len() as f64
+            )
+        };
+        eprintln!(
+            "SUMMARY ideal max {:.3?} realized max {:.3?}; ears {}, all {}, worst {}",
+            worst_ideal,
+            worst_real,
+            stat(&|s| s.0),
+            stat(&|s| s.1),
+            stat(&|s| s.2)
+        );
+        if std::env::var("FLATFIELD_JITTER_WHERE").is_ok() {
+            // Per band: max |Δ| of the realized curve over all seeds, and mean weight.
+            for ci in 0..full.len() {
+                let m = band_mask(&freqs, &full[ci]);
+                let mut line = format!("{} where:", full[ci].name);
+                let mut i = 0;
+                while i < freqs.len() {
+                    let j = (i + 16).min(freqs.len());
+                    let idx: Vec<usize> = (i..j).filter(|&k| m[k]).collect();
+                    if !idx.is_empty() {
+                        let d = runs
+                            .iter()
+                            .flat_map(|r| idx.iter().map(|&k| (r.2[ci][k] - c0[ci][k]).abs()))
+                            .fold(0.0, f64::max);
+                        let w =
+                            idx.iter().map(|&k| full[ci].weight[k]).sum::<f64>() / idx.len() as f64;
+                        line += &format!(" {:.0}:{d:.2}/w{w:.2}", freqs[idx[0]]);
+                    }
+                    i = j;
+                }
+                eprintln!("{line}");
+            }
+        }
+        if let Ok(path) = std::env::var("FLATFIELD_JITTER_CURVES") {
+            // f, then per channel: weight, C* (weighted mean of −d), lo, hi, each run's curve.
+            use std::fmt::Write as _;
+            let mut t = String::new();
+            for (i, f) in freqs.iter().enumerate() {
+                write!(t, "{f:.2}").unwrap();
+                for (ci, r) in full.iter().enumerate() {
+                    let reg = Region::from_channel(r);
+                    let cs = if reg.v[i] > 0.0 {
+                        -reg.b[i] / reg.v[i]
+                    } else {
+                        0.0
+                    };
+                    write!(
+                        t,
+                        " {:.4} {:.4} {:.2} {:.2}",
+                        r.weight[i], cs, r.min_db[i], r.max_db[i]
+                    )
+                    .unwrap();
+                    for run in &runs {
+                        write!(t, " {:.4}", run.2[ci][i]).unwrap();
+                    }
+                }
+                writeln!(t).unwrap();
+            }
+            std::fs::write(path, t).unwrap();
+        }
+        if std::env::var("FLATFIELD_JITTER_FILTERS").is_ok() {
+            for (seed, (id, r, ..)) in runs.iter().enumerate() {
+                eprintln!("--- seed {seed}");
+                for (ci, f) in id.filters.iter().enumerate() {
+                    eprintln!("ideal {ci}: {}", fmt_specs(f));
+                }
+                eprintln!("shared: {}", fmt_specs(&r.correction.shared));
+                for ch in &r.correction.channels {
+                    eprintln!("{}: {}", ch.name, fmt_specs(&ch.filters));
+                }
+            }
+        }
+    }
+
+    pub(super) fn fmt_specs(f: &[FilterSpec]) -> String {
+        let mut v: Vec<(f64, f64, f64, char)> = f
+            .iter()
+            .map(|s| {
+                let (f0, q) = s.f0_q();
+                let k = match s {
+                    FilterSpec::Peaking { .. } => 'P',
+                    FilterSpec::LowShelf { .. } => 'L',
+                    FilterSpec::HighShelf { .. } => 'H',
+                    _ => '?',
+                };
+                (f0, s.gain_db(), q, k)
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.iter()
+            .map(|(f, g, q, k)| format!("{k}{f:.0}/{g:+.2}/{q:.2}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
