@@ -55,6 +55,10 @@ impl Spot {
 /// only guards against narrow one-point peaks (owner 2026-12-02).
 pub const CENTRE_WEIGHT: f64 = 0.5;
 
+/// Solve weight of a spot 10 cm from an ear in [`LEGACY_LAPTOP_SPOTS`] against
+/// 1 at the ear: kept so saved 8-spot sessions solve with their own weights.
+pub const NEAR_WEIGHT: f64 = 0.25;
+
 const fn spot(ear: Ear, weight: f64) -> Spot {
     Spot {
         ear,
@@ -65,21 +69,15 @@ const fn spot(ear: Ear, weight: f64) -> Spot {
     }
 }
 
-/// Solve weight of the spot at `index` (0-based) in [`LAPTOP_SPOTS`]; 1 past its end.
-#[must_use]
-pub fn spot_weight(index: usize) -> f64 {
-    LAPTOP_SPOTS.get(index).map_or(1.0, |s| s.weight)
-}
-
-/// Solve weights of the measured spots, in order, missing spots left out.
-#[must_use]
-pub fn measured_weights(spots: &[Option<SpotMeasurement>]) -> Vec<f64> {
-    spots
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_some())
-        .map(|(i, _)| spot_weight(i))
-        .collect()
+const fn legacy_spot(ear: Ear, offset: &'static str, out_cm: f32, forward_cm: f32) -> Spot {
+    let at_ear = offset.is_empty();
+    Spot {
+        ear,
+        offset,
+        out_cm,
+        forward_cm,
+        weight: if at_ear { 1.0 } else { NEAR_WEIGHT },
+    }
 }
 
 /// Laptop: three spots — at your left ear, at your right ear, and where the
@@ -91,6 +89,69 @@ pub const LAPTOP_SPOTS: [Spot; 3] = [
     spot(Ear::Right, 1.0),
     spot(Ear::Centre, CENTRE_WEIGHT),
 ];
+
+/// Legacy laptop table (8 spots, four around each ear): kept so saved 8-spot
+/// sessions solve with their own weights, spot words and diagram.
+pub const LEGACY_LAPTOP_SPOTS: [Spot; 8] = [
+    legacy_spot(Ear::Left, "", 0.0, 0.0),
+    legacy_spot(Ear::Left, ", 10 cm forward", 0.0, 10.0),
+    legacy_spot(Ear::Left, ", 10 cm back", 0.0, -10.0),
+    legacy_spot(Ear::Left, ", 10 cm out to the side", 10.0, 0.0),
+    legacy_spot(Ear::Right, "", 0.0, 0.0),
+    legacy_spot(Ear::Right, ", 10 cm forward", 0.0, 10.0),
+    legacy_spot(Ear::Right, ", 10 cm back", 0.0, -10.0),
+    legacy_spot(Ear::Right, ", 10 cm out to the side", 10.0, 0.0),
+];
+
+/// Match a saved session's manifest spot labels against the current 3-spot
+/// table and the legacy 8-spot table. Returns `None` when neither matches.
+#[must_use]
+pub fn spot_table_for(labels: &[String]) -> Option<&'static [Spot]> {
+    [&LAPTOP_SPOTS[..], &LEGACY_LAPTOP_SPOTS[..]]
+        .into_iter()
+        .find(|table| {
+            table.len() == labels.len() && table.iter().zip(labels).all(|(s, l)| s.describe() == *l)
+        })
+}
+
+/// Solve weight of the spot at `index` (0-based) in `table`; 1.0 past its end
+/// (or when `table` is empty).
+#[must_use]
+pub fn spot_weight(table: &[Spot], index: usize) -> f64 {
+    table.get(index).map_or(1.0, |s| s.weight)
+}
+
+/// Solve weights for `count` spot slots using `table` (1.0 past its end).
+#[must_use]
+pub fn spot_weights(table: &[Spot], count: usize) -> Vec<f64> {
+    (0..count).map(|i| spot_weight(table, i)).collect()
+}
+
+/// Solve weights of the measured spots, in order, missing spots left out.
+#[must_use]
+pub fn measured_weights(table: &[Spot], spots: &[Option<SpotMeasurement>]) -> Vec<f64> {
+    spots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_some())
+        .map(|(i, _)| spot_weight(table, i))
+        .collect()
+}
+
+/// Plain description of spot `index` (0-based): from `table` when it has an
+/// entry, else the session's stored manifest label, else `"spot N"`.
+#[must_use]
+pub fn spot_label(table: &[Spot], stored: &[String], index: usize) -> String {
+    if let Some(s) = table.get(index) {
+        return s.describe();
+    }
+    if let Some(l) = stored.get(index)
+        && !l.is_empty()
+    {
+        return l.clone();
+    }
+    format!("spot {}", index + 1)
+}
 
 /// One sweep's dot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,7 +670,8 @@ mod tests {
             })
             .collect();
         spots[1] = None;
-        let ch = crate::review::build_channel_measurements(&spots, None);
+        let table_weights = spot_weights(&LAPTOP_SPOTS, spots.len());
+        let ch = crate::review::build_channel_measurements(&spots, &table_weights, None);
         let want: Vec<f64> = LAPTOP_SPOTS
             .iter()
             .enumerate()
@@ -617,7 +679,27 @@ mod tests {
             .map(|(_, s)| s.weight)
             .collect();
         assert_eq!(ch[0].weights, want);
-        assert_eq!(measured_weights(&spots), want);
+        assert_eq!(measured_weights(&LAPTOP_SPOTS, &spots), want);
+    }
+
+    #[test]
+    fn spot_table_lookup_matches_current_legacy_or_neither() {
+        let current: Vec<String> = LAPTOP_SPOTS.iter().map(Spot::describe).collect();
+        assert_eq!(spot_table_for(&current), Some(&LAPTOP_SPOTS[..]));
+        assert_eq!(spot_weights(&LAPTOP_SPOTS, 3), vec![1.0, 1.0, 0.5]);
+
+        let legacy: Vec<String> = LEGACY_LAPTOP_SPOTS.iter().map(Spot::describe).collect();
+        assert_eq!(spot_table_for(&legacy), Some(&LEGACY_LAPTOP_SPOTS[..]));
+        assert_eq!(
+            spot_weights(&LEGACY_LAPTOP_SPOTS, 8),
+            vec![1.0, 0.25, 0.25, 0.25, 1.0, 0.25, 0.25, 0.25]
+        );
+
+        let custom = vec!["driver seat".to_string(), "passenger seat".to_string()];
+        assert_eq!(spot_table_for(&custom), None);
+        assert_eq!(spot_weights(&[], custom.len()), vec![1.0, 1.0]);
+        assert_eq!(spot_label(&[], &custom, 0), "driver seat");
+        assert_eq!(spot_label(&[], &custom, 1), "passenger seat");
     }
 
     /// Writes a saved session's optimizer input (spots in order, calibration applied,
@@ -635,12 +717,22 @@ mod tests {
             .calibration
             .as_ref()
             .and_then(|c| c.active_calibration().ok().flatten());
-        let spots: Vec<Option<SpotMeasurement>> = (1..=LAPTOP_SPOTS.len())
+        let labels: Vec<String> = opened
+            .session
+            .manifest
+            .spots
+            .iter()
+            .map(|s| s.label.clone())
+            .collect();
+        let table = spot_table_for(&labels).unwrap_or(&[]);
+        let n_spots = opened.session.manifest.spots.len().max(LAPTOP_SPOTS.len());
+        let spots: Vec<Option<SpotMeasurement>> = (1..=n_spots)
             .map(|i| SpotMeasurement::from_captures(i, &opened.session.captures, cal.as_ref()))
             .collect();
         assert!(spots.iter().all(Option::is_some), "every spot measured");
+        let weights = spot_weights(table, spots.len());
         let mut text = String::new();
-        for ch in crate::review::build_channel_measurements(&spots, cal.as_ref()) {
+        for ch in crate::review::build_channel_measurements(&spots, &weights, cal.as_ref()) {
             writeln!(text, "channel {} {}", ch.name, ch.positions.len()).unwrap();
             for p in &ch.positions {
                 let cells: Vec<String> = p.iter().map(|x| format!("{x:e}")).collect();
