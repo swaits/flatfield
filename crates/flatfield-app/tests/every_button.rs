@@ -19,8 +19,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
 /// This laptop's devices (after collapsing aliases), with fake audio behind
-/// them. The first `fail_first` mic opens fail as "not found"; sweep number
-/// `bark_on` (1-based, counted over the whole run) gets a loud noise.
+/// them. The first `fail_first` mic opens fail as "not found"; play call
+/// number `bark_on` (1-based, counted over the whole run; one call is one
+/// speaker's stream of 3 sweeps, or a single re-take) gets a loud noise in its
+/// second sweep.
 struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
@@ -63,7 +65,9 @@ impl Laptop {
                 let mut y = sys.run(played, 48_000);
                 if bark_on == Some(k) {
                     let mut rng = Rng::new(99);
-                    for v in &mut y[2 * 48_000..2 * 48_000 + 9_600] {
+                    // A third into the 3-sweep stream, then 2 s: in sweep 2.
+                    let at = 2 * 48_000 + played.len() / 3;
+                    for v in &mut y[at..at + 9_600] {
                         *v += 0.3 * rng.gaussian();
                     }
                 }
@@ -478,7 +482,7 @@ fn connect_page_reads_in_plain_words() {
 
 #[test]
 fn whole_path_every_rail_item_and_primary_button() {
-    let mut h = app(Laptop::new(0, Some(11))); // spot 2, Left, sweep 2
+    let mut h = app(Laptop::new(0, Some(4))); // stream 4: spot 2, Left (sweep 2 spoiled)
     let st = |h: &Harness<'_, FlatfieldApp>| h.state().screen();
 
     // Home: the app opens here, with no Back; "New measurement" starts.

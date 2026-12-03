@@ -24,8 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
 /// This laptop's devices with fake audio behind them, as in
-/// `every_button.rs`; sweep number `bark_on` (1-based over the whole
-/// measurement) gets a loud noise, so it is spoiled and measured again.
+/// `every_button.rs`; play call number `bark_on` (1-based over the whole
+/// measurement; one call is one speaker's stream of 3 sweeps, or a single
+/// re-take) gets a loud noise in its second sweep, so that sweep is spoiled
+/// and measured again.
 struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
@@ -67,7 +69,9 @@ impl Laptop {
                 let mut y = sys.run(played, 48_000);
                 if bark_on == Some(k) {
                     let mut rng = Rng::new(99);
-                    for v in &mut y[2 * 48_000..2 * 48_000 + 9_600] {
+                    // A third into the 3-sweep stream, then 2 s: in sweep 2.
+                    let at = 2 * 48_000 + played.len() / 3;
+                    for v in &mut y[at..at + 9_600] {
                         *v += 0.3 * rng.gaussian();
                     }
                 }
@@ -220,8 +224,9 @@ fn assert_same_curves(before: &[Vec<(String, Vec<f64>)>], after: &[Vec<(String, 
 #[test]
 fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     let dir = test_dir("roundtrip");
-    // Spot 1 plays 9 sweeps; sweep 11 is spot 2, Left, take 2 (spoiled).
-    let mut h = app(Laptop::new(Some(11)), &dir);
+    // Spot 1 plays 3 streams (9 sweeps); stream 4 is spot 2, Left, and its
+    // take 2 is spoiled.
+    let mut h = app(Laptop::new(Some(4)), &dir);
     to_measure(&mut h);
     measure_current_spot(&mut h);
     click(&mut h, "Next spot", true);
