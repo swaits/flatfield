@@ -558,7 +558,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     // Measure spot 1.
     h.step();
     assert!(
-        h.query_by_label("Spot 1 of 8 — Mic at your left ear")
+        h.query_by_label("Spot 1 of 3 — Mic at your left ear")
             .is_some()
     );
     assert!(h.query_by_label("Measure this spot again").is_none());
@@ -578,7 +578,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Next spot", true);
     assert_eq!(h.state().current_spot(), 1);
     assert!(
-        h.query_by_label("Spot 2 of 8 — Mic at your left ear, 10 cm forward")
+        h.query_by_label("Spot 2 of 3 — Mic at your right ear")
             .is_some()
     );
     click(&mut h, "Measure spot 2", true);
@@ -1069,7 +1069,7 @@ fn device_error_says_what_to_do_and_try_again_works() {
 }
 
 /// Two offscreen wgpu screenshots (never an on-screen window): Review mid-solve and
-/// Export after saving, with 8 laptop spots. Writes to `$FLATFIELD_SHOTS` (default the system temp dir).
+/// Export after saving, with 3 laptop spots. Writes to `$FLATFIELD_SHOTS` (default the system temp dir).
 /// Run with `-- --ignored`.
 #[test]
 #[ignore = "writes screenshots; run by hand"]
@@ -1099,7 +1099,7 @@ fn render_review_and_export_screenshots() {
     h.state_mut().set_theme_mode(flatfield_app::ThemeMode::Dark);
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     click(&mut h, "Measure", false);
-    for _ in 0..8 {
+    for _ in 0..3 {
         let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
         click(&mut h, &lbl, true);
         step_until(&mut h, |s| !s.is_measuring());
@@ -1275,10 +1275,7 @@ fn refine_step_every_button() {
     h.step();
     assert!(h.query_by_label("Spot 1 checked").is_some());
     click(&mut h, "Next spot", true);
-    assert!(
-        h.query_by_label("Spot 2 — Mic at your left ear, 10 cm forward")
-            .is_some()
-    );
+    assert!(h.query_by_label("Spot 2 — Mic at your right ear").is_some());
     click(&mut h, "Measure spot 2", true);
     step_until(&mut h, |s| s.refine().last_pass().is_some());
     h.step();

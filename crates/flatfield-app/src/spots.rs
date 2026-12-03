@@ -11,52 +11,57 @@ use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
 use flatfield_session::{CaptureKind, SessionCapture};
 use std::sync::Arc;
 
-/// Which ear a spot is around.
+/// Which ear a spot is around, or the middle of the head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ear {
     Left,
     Right,
+    /// The centre-of-head spot (a spot, not an ear).
+    Centre,
 }
 
 /// One listening spot: where the mic goes, in words and for the drawing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
     pub ear: Ear,
-    /// Plain words after "mic at your left ear", e.g. ", 10 cm forward".
+    /// Plain words after "mic at your left ear" (empty for the current spots).
     pub offset: &'static str,
     /// Offset from the ear for the top-down drawing, cm: x outward from the
     /// head, y toward the screen.
     pub out_cm: f32,
     pub forward_cm: f32,
-    /// Share of the correction solve (any positive scale; see [`NEAR_WEIGHT`]).
+    /// Share of the correction solve (any positive scale; ears 1.0, centre
+    /// [`CENTRE_WEIGHT`]).
     pub weight: f64,
 }
 
 impl Spot {
-    /// "mic at your left ear, 10 cm forward".
+    /// "mic at your left ear", "mic where the middle of your head is, facing
+    /// the screen".
     #[must_use]
     pub fn describe(&self) -> String {
-        let ear = match self.ear {
-            Ear::Left => "left",
-            Ear::Right => "right",
-        };
-        format!("mic at your {ear} ear{}", self.offset)
+        match self.ear {
+            Ear::Centre => "mic where the middle of your head is, facing the screen".to_string(),
+            ear @ (Ear::Left | Ear::Right) => {
+                let side = if ear == Ear::Left { "left" } else { "right" };
+                format!("mic at your {side} ear{}", self.offset)
+            }
+        }
     }
 }
 
-/// Solve weight of a spot 10 cm from an ear, against 1 at the ear: the correction is
-/// made for the ears first; the nearby spots only guard against small head movement
-/// (owner 2026-12-02; chosen from his session, docs/findings/2026-12-02-spot-weights.md).
-pub const NEAR_WEIGHT: f64 = 0.25;
+/// Solve weight of the centre-of-head spot against 1 at each ear: the ears are
+/// the standard listener positions and dominate the solve; the centre spot
+/// only guards against narrow one-point peaks (owner 2026-12-02).
+pub const CENTRE_WEIGHT: f64 = 0.5;
 
-const fn spot(ear: Ear, offset: &'static str, out_cm: f32, forward_cm: f32) -> Spot {
-    let at_ear = offset.is_empty();
+const fn spot(ear: Ear, weight: f64) -> Spot {
     Spot {
         ear,
-        offset,
-        out_cm,
-        forward_cm,
-        weight: if at_ear { 1.0 } else { NEAR_WEIGHT },
+        offset: "",
+        out_cm: 0.0,
+        forward_cm: 0.0,
+        weight,
     }
 }
 
@@ -77,17 +82,14 @@ pub fn measured_weights(spots: &[Option<SpotMeasurement>]) -> Vec<f64> {
         .collect()
 }
 
-/// Laptop: a small grid around each ear (SPEC §3: 8–12 spots, ±10–15 cm). Four
-/// per ear: at the ear, 10 cm toward the screen, 10 cm back, 10 cm out to the side.
-pub const LAPTOP_SPOTS: [Spot; 8] = [
-    spot(Ear::Left, "", 0.0, 0.0),
-    spot(Ear::Left, ", 10 cm forward", 0.0, 10.0),
-    spot(Ear::Left, ", 10 cm back", 0.0, -10.0),
-    spot(Ear::Left, ", 10 cm out to the side", 10.0, 0.0),
-    spot(Ear::Right, "", 0.0, 0.0),
-    spot(Ear::Right, ", 10 cm forward", 0.0, 10.0),
-    spot(Ear::Right, ", 10 cm back", 0.0, -10.0),
-    spot(Ear::Right, ", 10 cm out to the side", 10.0, 0.0),
+/// Laptop: three spots — at your left ear, at your right ear, and where the
+/// middle of your head is (owner 2026-12-02: "Yes add a center of head spot to
+/// make it three please"). The ears are the standard listener positions and
+/// weigh most; the centre spot guards against narrow one-point peaks.
+pub const LAPTOP_SPOTS: [Spot; 3] = [
+    spot(Ear::Left, 1.0),
+    spot(Ear::Right, 1.0),
+    spot(Ear::Centre, CENTRE_WEIGHT),
 ];
 
 /// One sweep's dot.
@@ -559,33 +561,31 @@ mod tests {
     #[test]
     fn spot_words() {
         assert_eq!(LAPTOP_SPOTS[0].describe(), "mic at your left ear");
+        assert_eq!(LAPTOP_SPOTS[1].describe(), "mic at your right ear");
         assert_eq!(
-            LAPTOP_SPOTS[5].describe(),
-            "mic at your right ear, 10 cm forward"
+            LAPTOP_SPOTS[2].describe(),
+            "mic where the middle of your head is, facing the screen"
         );
     }
 
-    /// Owner 2026-12-02: correct for the ears first. Each at-ear spot holds over half
-    /// of its ear's solve weight (all spots weighed 1.0 before: a 25% share), and the
-    /// solve input Review builds carries each measured spot's weight, a missing spot
-    /// left out.
+    /// Owner 2026-12-02: correct for the ears first. Each ear spot outweighs
+    /// the centre spot (the ears are the standard listener positions; the
+    /// centre only guards against narrow one-point peaks), and the solve
+    /// input Review builds carries each measured spot's weight, with a missing
+    /// spot left out.
     #[test]
     fn ear_spots_dominate_the_solve() {
-        for ear in [Ear::Left, Ear::Right] {
-            let of_ear: Vec<&Spot> = LAPTOP_SPOTS.iter().filter(|s| s.ear == ear).collect();
-            let total: f64 = of_ear.iter().map(|s| s.weight).sum();
-            let at_ear = of_ear
-                .iter()
-                .find(|s| s.offset.is_empty())
-                .expect("a spot at the ear")
-                .weight;
-            // The at-ear spot outweighs its three nearby spots together.
-            assert!(
-                at_ear / total > 0.5,
-                "{ear:?} ear spot holds {:.0}% of its ear's weight",
-                100.0 * at_ear / total
-            );
-        }
+        let (left, right, centre) = (
+            LAPTOP_SPOTS[0].weight,
+            LAPTOP_SPOTS[1].weight,
+            LAPTOP_SPOTS[2].weight,
+        );
+        assert!(left > centre, "left ear outweighs the centre spot");
+        assert!(right > centre, "right ear outweighs the centre spot");
+        assert!(
+            left + right > centre * 2.0,
+            "the ears together dominate the solve"
+        );
         let freqs = flatfield_dsp::target::grid();
         let curve = crate::plot::MeasuredCurve {
             uncalibrated_db: vec![0.0; freqs.len()],

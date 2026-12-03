@@ -272,7 +272,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     assert!(opened.session.calibration.is_some(), "calibration copy");
     let m = &opened.session.manifest;
     assert_eq!(m.scenario, ScenarioKind::Laptop);
-    assert_eq!(m.spots.len(), 8, "spots in the manifest");
+    assert_eq!(m.spots.len(), 3, "spots in the manifest");
     assert!(
         m.devices
             .output
