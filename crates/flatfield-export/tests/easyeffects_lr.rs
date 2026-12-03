@@ -235,6 +235,20 @@ fn equal_levels_need_no_extra_bands() {
     assert_eq!(preset["output"]["equalizer#0"]["input-gain"], -1.5);
 }
 
+/// The optimizer may use every filter the profile allows on both speakers, so the
+/// profile must leave the two bands a level difference needs (owner report 2026-12-03).
+#[test]
+fn a_full_bank_with_a_level_difference_fits_the_profile() {
+    let max = easyeffects().constraints.max_filters;
+    let full: Vec<FilterSpec> = (0..max)
+        .map(|i| pk(100.0 + 100.0 * i as f64, -1.0, 2.0))
+        .collect();
+    let corr = stereo((0.0, full.clone()), (LEFT_TRIM_DB, full));
+    let (_dir, paths, preset) = save(&corr);
+    assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
+    assert_preset_plays(&preset, &corr);
+}
+
 #[test]
 fn level_pair_must_fit_in_the_bands() {
     let many = |n: usize| -> Vec<FilterSpec> {
