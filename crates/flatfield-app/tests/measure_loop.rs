@@ -49,11 +49,24 @@ impl Spy {
     /// settles, so the spot takes every round), and `hook` changes chosen captures.
     fn with(noise: f64, shaky: bool, hook: Option<Box<Hook>>) -> Arc<Self> {
         let n = AtomicUsize::new(0);
+        let room: Mutex<Option<f64>> = Mutex::new(None);
         Arc::new(Self {
             inner: FakeBackend::with_closure(move |played| {
-                let sys = SimSystem::laptop(48_000.0);
+                // A room's noise does not follow what is played: the sim's own noise
+                // (60 dB under each capture) becomes a steady floor, 60 dB under the
+                // first capture (a plain sweep).
+                let mut sys = SimSystem::laptop(48_000.0);
+                sys.snr_db = None;
                 let mut y = sys.run(played, 48_000);
                 let k = n.fetch_add(1, Ordering::SeqCst) as u64;
+                let sigma = *room.lock().unwrap().get_or_insert_with(|| {
+                    let m = played.len().min(y.len());
+                    (y[..m].iter().map(|v| v * v).sum::<f64>() / m as f64).sqrt() * 1e-3
+                });
+                let mut floor = Rng::new(1_000 + k);
+                for v in &mut y {
+                    *v += sigma * floor.gaussian();
+                }
                 if shaky {
                     let g = 10f64.powf(3.0 * Rng::new(7 + k).gaussian().clamp(-1.0, 1.0) / 20.0);
                     for v in &mut y {
