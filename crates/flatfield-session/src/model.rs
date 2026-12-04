@@ -17,7 +17,11 @@ use flatfield_dsp::timing::{GAP_S, LEAD_S, POST_S, RefParams};
 use serde::{Deserialize, Serialize};
 
 /// Current `.flatfield` manifest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+///
+/// 2: a capture may carry `played_through` (a sweep played through a correction, which
+/// must be divided out before use); a build that reads only version 1 would ignore it
+/// and give wrong curves, so it refuses version 2. Version 1 files still open.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Crate version recorded into newly created session manifests.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

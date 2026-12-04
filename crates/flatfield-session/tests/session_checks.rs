@@ -497,16 +497,20 @@ fn newer_schema_version_is_refused_with_plain_message_and_older_v1_opens() {
         matches!(
             err,
             SessionError::UnsupportedSchemaVersion {
-                found: 2,
-                supported: 1,
+                found,
+                supported: CURRENT_SCHEMA_VERSION,
                 ..
-            }
+            } if found == CURRENT_SCHEMA_VERSION + 1
         ),
         "unexpected error variant: {err:?}"
     );
     assert_eq!(
         msg,
-        "This session was saved by a newer version of Flatfield (format v2; this copy supports up to v1). Update Flatfield to open it."
+        format!(
+            "This session was saved by a newer version of Flatfield (format v{}; this copy \
+             supports up to v{CURRENT_SCHEMA_VERSION}). Update Flatfield to open it.",
+            CURRENT_SCHEMA_VERSION + 1
+        )
     );
 
     // Schema version 0 is also rejected cleanly.

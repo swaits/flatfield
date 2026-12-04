@@ -7,6 +7,7 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
+use flatfield_app::theme::BOTTOM_BAR_HEIGHT;
 use flatfield_app::{Dot, FlatfieldApp, NOT_BUILT, Scenario, Screen};
 use flatfield_audio::{
     AudioError, Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest,
@@ -1151,4 +1152,202 @@ fn render_review_and_export_screenshots() {
         .save(out.join("export-saved.png"))
         .unwrap();
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("flatfield-shot"));
+}
+
+/// N12: the Measure screen's charts fit the window without scrolling at every width
+/// (side by side when wide, stacked when narrow and tall enough), and a phone-width
+/// window still gets readable charts.
+#[test]
+fn measure_charts_fit_the_window_at_every_width() {
+    for (w, hgt) in [
+        (1920.0, 1080.0),
+        (1280.0, 720.0),
+        (1099.0, 720.0),
+        (900.0, 800.0),
+        (700.0, 1000.0),
+        (420.0, 860.0),
+    ] {
+        let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
+        h.state_mut().set_screen(Screen::Measure);
+        h.step();
+        h.step();
+        let r = h.state().measure_charts_rect().expect("charts drawn");
+        eprintln!("{w}x{hgt}: charts {r:?}");
+        assert!(
+            r.bottom() <= hgt,
+            "{w}x{hgt}: charts end at {:.0}, below the window",
+            r.bottom()
+        );
+        assert!(
+            r.height() >= 90.0,
+            "{w}x{hgt}: charts {:.0} px tall",
+            r.height()
+        );
+        assert!(r.right() <= w, "{w}x{hgt}: charts wider than the window");
+    }
+}
+
+/// A measured spot on the Measure screen (chart key and all three bottom bar
+/// buttons showing) fits the window's width at every size, both with "Next spot" and
+/// with "Next: Review": the page is never wider than the window, every key entry sits
+/// above the charts, no bottom bar button is cut off or covers another, and the key's
+/// slot keeps its height as lines appear.
+#[test]
+fn measured_spot_page_is_never_wider_than_the_window() {
+    const SIZES: [(f32, f32); 5] = [
+        (420.0, 860.0),
+        (600.0, 900.0),
+        (1099.0, 720.0),
+        (1280.0, 720.0),
+        (1920.0, 1080.0),
+    ];
+    fn resize(h: &mut Harness<'_, FlatfieldApp>, w: f32, hgt: f32) {
+        h.set_size(Vec2::new(w, hgt));
+        h.step();
+        h.step();
+        h.step();
+    }
+    let mut h = app_sized(Laptop::new(0, None), Vec2::new(1280.0, 720.0));
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().set_screen(Screen::Measure);
+    let tops_empty = SIZES.map(|(w, hgt)| {
+        resize(&mut h, w, hgt);
+        h.state().measure_charts_rect().expect("charts").top()
+    });
+    let mut failures = Vec::new();
+    for (spots, primary) in [(1, "Next spot"), (3, "Next: Review")] {
+        while h.state().measured_spots() < spots {
+            if h.state().measured_spots() > 0 {
+                click(&mut h, "Next spot", true);
+            }
+            let measure = format!("Measure spot {}", h.state().current_spot() + 1);
+            click(&mut h, &measure, true);
+            if h.state().measured_spots() == 0 {
+                // While it plays: "Stop sound" is on screen at phone width, covers
+                // no words, and does not widen the page.
+                resize(&mut h, 420.0, 860.0);
+                assert!(h.state().is_playing(), "nothing playing mid-spot");
+                let page = h.state().page_content_rect().expect("page drawn");
+                let stop = h.get_by_label("Stop sound").rect();
+                let words = h
+                    .get_by_label_contains("Flatfield plays a sweep from")
+                    .rect();
+                eprintln!("playing: page {page:?} stop {stop:?} words {words:?}");
+                if page.right() > 420.5 {
+                    failures.push(format!("playing: page ends at {:.0}", page.right()));
+                }
+                if stop.left() < 64.0 || stop.right() > 420.5 {
+                    failures.push(format!("playing: Stop sound cut off at {stop:?}"));
+                }
+                if stop.intersects(words) {
+                    failures.push(format!("playing: Stop sound {stop:?} covers {words:?}"));
+                }
+                resize(&mut h, 1280.0, 720.0);
+            }
+            step_until(&mut h, |s| !s.is_measuring());
+            h.step();
+        }
+        for ((w, hgt), top_empty) in SIZES.into_iter().zip(tops_empty) {
+            resize(&mut h, w, hgt);
+            let page = h.state().page_content_rect().expect("page drawn");
+            let charts = h.state().measure_charts_rect().expect("charts drawn");
+            eprintln!("{w}x{hgt}: page {page:?} charts {charts:?}");
+            if page.right() > w + 0.5 {
+                failures.push(format!("{w}: page ends at {:.0}", page.right()));
+            }
+            if charts.right() > w + 0.5 {
+                failures.push(format!("{w}: charts end at {:.0}", charts.right()));
+            }
+            // No vertical scroll: the page, and the charts in it, end above the
+            // bottom bar.
+            let bar_top = hgt - BOTTOM_BAR_HEIGHT;
+            if charts.bottom() > bar_top + 0.5 || charts.height() < 90.0 {
+                failures.push(format!("{w} spot {spots}: charts {charts:?}"));
+            }
+            if page.bottom() > bar_top + 0.5 {
+                failures.push(format!(
+                    "{w} spot {spots}: page scrolls, ends at {:.0} below {bar_top:.0}",
+                    page.bottom()
+                ));
+            }
+            if spots == 1 && (charts.top() - top_empty).abs() > 0.5 {
+                failures.push(format!(
+                    "{w}: charts moved from {top_empty:.0} to {:.0} as lines appeared",
+                    charts.top()
+                ));
+            }
+            let mut keys = 0;
+            for name in [
+                "Latest sweep",
+                "Estimate so far",
+                "Target",
+                "Predicted with correction",
+                "Measured with correction",
+                "Band steady",
+            ] {
+                for n in h.query_all_by_label(name) {
+                    keys += 1;
+                    let r = n.rect();
+                    if r.right() > w + 0.5 || r.bottom() > charts.top() + 0.5 {
+                        failures.push(format!("{w}: key entry {name} at {r:?}"));
+                    }
+                }
+            }
+            assert!(keys >= 4, "{w}: only {keys} key entries");
+            let rail = if w < 1100.0 { 64.0 } else { 272.0 };
+            let bar: Vec<(&str, egui::Rect)> = ["Back", "Measure this spot again", primary]
+                .into_iter()
+                .map(|l| {
+                    let r = h
+                        .get_all_by_label(l)
+                        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+                        .unwrap_or_else(|| panic!("{w}: no {l}"))
+                        .rect();
+                    (l, r)
+                })
+                .collect();
+            eprintln!("{w}x{hgt}: bar {bar:?}");
+            for (l, r) in &bar {
+                if r.left() < rail || r.right() > w + 0.5 || r.bottom() > hgt + 0.5 {
+                    failures.push(format!("{w}: button {l} cut off at {r:?}"));
+                }
+                if r.height() > 44.5 {
+                    failures.push(format!("{w}: button {l} grew to {r:?}"));
+                }
+            }
+            for pair in bar.windows(2) {
+                if pair[0].1.right() > pair[1].1.left() + 0.5 {
+                    failures.push(format!("{w}: {} covers {}", pair[0].0, pair[1].0));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// At phone width every spot's Measure page fits above the bottom bar: no vertical
+/// scroll, charts at their full minimum height. Spot 3 has the longest words.
+#[test]
+fn measure_page_never_scrolls_at_phone_width() {
+    let (w, hgt) = (420.0, 860.0);
+    let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
+    h.state_mut().set_screen(Screen::Measure);
+    let bar_top = hgt - BOTTOM_BAR_HEIGHT;
+    let mut failures = Vec::new();
+    for i in 0..h.state().spot_count() {
+        h.state_mut().select_spot(i);
+        h.step();
+        h.step();
+        h.step();
+        let page = h.state().page_content_rect().expect("page drawn");
+        let charts = h.state().measure_charts_rect().expect("charts drawn");
+        eprintln!("spot {}: page {page:?} charts {charts:?}", i + 1);
+        if charts.bottom() > bar_top + 0.5 || charts.height() < 90.0 {
+            failures.push(format!("spot {}: charts {charts:?}", i + 1));
+        }
+        if page.bottom() > bar_top + 0.5 || page.right() > w + 0.5 {
+            failures.push(format!("spot {}: page {page:?}", i + 1));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

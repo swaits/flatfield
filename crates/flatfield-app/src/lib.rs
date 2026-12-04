@@ -19,16 +19,27 @@ pub use spots::{Dot, SpotMeasurement, SpotStatus, max_difference_db};
 pub use theme::ThemeMode;
 
 use flatfield_audio::{Backend, FakeBackend};
-use flatfield_dsp::sim::SimSystem;
+use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 
 /// Construct a [`FakeBackend`] modelling a realistic laptop speaker + room + mic
 /// chain for hardware-free testing and `--fake-audio` runs (`flatfield_dsp::sim`).
+///
+/// The room's noise is steady, at a fixed level about 60 dB under the plain sweep: it
+/// does not follow the level a sweep plays at (the sim's own noise would), as in a
+/// real room, where a sweep played through a quieter correction meets the same noise.
 #[must_use]
 pub fn synthetic_laptop_backend() -> Arc<dyn Backend> {
-    Arc::new(FakeBackend::with_closure(|played| {
+    let n = std::sync::atomic::AtomicU64::new(0);
+    Arc::new(FakeBackend::with_closure(move |played| {
         let mut sys = SimSystem::laptop(48_000.0);
         sys.drift_ppm = 25.0;
-        sys.run(played, 48_000)
+        sys.snr_db = None;
+        let mut y = sys.run(played, 48_000);
+        let mut rng = Rng::new(1 + n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        for v in &mut y {
+            *v += 3e-5 * rng.gaussian();
+        }
+        y
     }))
 }

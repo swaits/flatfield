@@ -146,6 +146,8 @@ impl Session {
     /// Synchronize derived manifest summary lists (`captures`, `calibration`) from `self`.
     fn synced_manifest(&self) -> Manifest {
         let mut m = self.manifest.clone();
+        // Whatever this build writes is in its own schema.
+        m.schema_version = m.schema_version.max(CURRENT_SCHEMA_VERSION);
         m.captures = self.captures.iter().map(|c| c.entry.clone()).collect();
         m.calibration = self.calibration.as_ref().map(CalibrationCopy::to_manifest);
         m
@@ -939,6 +941,72 @@ impl AutosaveSession {
             &to_pretty_json_bytes(&manifest)?,
         )?;
         Ok(flac_path)
+    }
+
+    /// Replace every sweep capture of spot `spot_index` (channel and together sweeps)
+    /// with `captures`, as a whole: a finished measurement of a spot is the only thing
+    /// that counts for it, so takes from an earlier run never mix with a new one. The
+    /// new files are written first, then `manifest.json` (one atomic write), then the
+    /// earlier run's files no longer listed are removed.
+    pub fn replace_spot_captures(
+        &mut self,
+        spot_index: usize,
+        captures: Vec<(CaptureEntry, Vec<f32>)>,
+    ) -> Result<(), SessionError> {
+        let is_spot_sweep = |e: &CaptureEntry| {
+            e.spot_index == Some(spot_index)
+                && matches!(
+                    e.kind,
+                    CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                )
+        };
+        let captures_dir = self.work_dir.join("captures");
+        let mut new = Vec::with_capacity(captures.len());
+        for (mut entry, samples) in captures {
+            if entry.file.is_empty() {
+                entry.file = capture_filename(
+                    entry.kind,
+                    entry.spot_index,
+                    &entry.target_label,
+                    entry.take,
+                );
+            }
+            validate_flat_filename(&entry.file, "capture")?;
+            write_flac_file_sync(
+                &captures_dir.join(&entry.file),
+                entry.input_sample_rate_hz,
+                &samples,
+            )?;
+            let quantized: Vec<f32> = samples
+                .iter()
+                .map(|&s| crate::flac_io::i24_to_f32(crate::flac_io::f32_to_i24(s)))
+                .collect();
+            new.push(SessionCapture::new(entry, quantized));
+        }
+        sync_dir(&captures_dir);
+        let old: Vec<String> = self
+            .session
+            .captures
+            .iter()
+            .filter(|c| is_spot_sweep(&c.entry))
+            .map(|c| c.entry.file.clone())
+            .collect();
+        let new_files: BTreeSet<String> = new.iter().map(|c| c.entry.file.clone()).collect();
+        self.session
+            .captures
+            .retain(|c| !is_spot_sweep(&c.entry) && !new_files.contains(&c.entry.file));
+        self.session.captures.extend(new);
+        self.session.manifest.updated_at = now_utc_iso8601();
+        let manifest = self.session.synced_manifest();
+        write_bytes_atomic(
+            &self.work_dir.join("manifest.json"),
+            &to_pretty_json_bytes(&manifest)?,
+        )?;
+        for file in old.iter().filter(|f| !new_files.contains(*f)) {
+            let _ = fs::remove_file(captures_dir.join(file));
+        }
+        sync_dir(&captures_dir);
+        Ok(())
     }
 
     /// Package the working directory into the final `.flatfield` zip, `fsync` it, and remove `.work/`.

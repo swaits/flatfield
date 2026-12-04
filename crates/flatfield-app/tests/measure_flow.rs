@@ -403,8 +403,7 @@ fn measure_status_follows_engine_events() {
                 if let Some(f) = s.freq_hz {
                     freqs.push(f);
                 }
-                let sweep = (!s.target.is_empty()).then_some((s.target.as_str(), s.freq_hz));
-                flatfield_app::measure_loop::status_line(&view, sweep, "Spot 1 of 3")
+                flatfield_app::measure_loop::status_line(&view, Some(&s), "Spot 1 of 3")
             }
         };
         if lines.last() != Some(&line) {
@@ -483,8 +482,8 @@ fn harness_step(h: &mut Harness<'_, FlatfieldApp>) {
     h.step();
 }
 
-/// Stop ends the spot within 100 ms, during the countdown and mid-sweep;
-/// Esc does too.
+/// Stop ends the spot within 100 ms, during the countdown, mid-sweep and while the
+/// correction is being solved; Esc does too.
 #[test]
 fn stop_halts_within_100_ms() {
     // During the countdown.
@@ -523,8 +522,25 @@ fn stop_halts_within_100_ms() {
     let t0 = Instant::now();
     step_until(&mut h, |s| !s.is_measuring());
     let esc_ms = t0.elapsed().as_secs_f64() * 1e3;
-    println!("STOP_MS countdown={countdown_ms:.1} sweep={sweep_ms:.1} esc={esc_ms:.1}");
-    for ms in [countdown_ms, sweep_ms, esc_ms] {
+
+    // While the correction is being solved (after round 1).
+    let mut h = paced_app(false, 0.0);
+    click_button(&mut h, "Measure spot 1");
+    step_until(&mut h, |s| {
+        s.loop_view_of(0)
+            .is_some_and(|v| matches!(v.work, flatfield_app::measure_loop::Work::Solving { .. }))
+    });
+    h.get_by_label("Stop sound").click();
+    let t0 = Instant::now();
+    step_until(&mut h, |s| !s.is_measuring());
+    let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+    h.step();
+    assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+    assert!(h.state().spot_measurement(0).is_none());
+    println!(
+        "STOP_MS countdown={countdown_ms:.1} sweep={sweep_ms:.1} esc={esc_ms:.1} solve={solve_ms:.1}"
+    );
+    for ms in [countdown_ms, sweep_ms, esc_ms, solve_ms] {
         assert!(ms < 100.0, "stop took {ms:.1} ms");
     }
 }
@@ -565,19 +581,24 @@ fn error_states_render_in_plain_words() {
     assert!(harness.query_by_label("Try again").is_some());
 }
 
-/// Three offscreen wgpu screenshots (never an on-screen window): Measure mid-spot, in
-/// round 2 with the correction applied, at 1280x720 and 1920x1080, and in Light mode
-/// at 1280x720.
+/// Offscreen wgpu screenshots (never an on-screen window): Measure mid-spot, in round
+/// 2 with the correction applied, and once the spot is done, at 1280x720, 1920x1080,
+/// phone width (420x860), and in Light mode at 1280x720. `FLATFIELD_SHOTS` picks the
+/// folder.
 /// Run with `--release -- --ignored --nocapture`.
 #[test]
 #[ignore = "writes screenshots to /tmp/claude-1000/measure-loop"]
 fn render_flow_screenshots() {
-    let out_dir = PathBuf::from("/tmp/claude-1000/measure-loop");
+    let out_dir = std::env::var_os("FLATFIELD_SHOTS").map_or_else(
+        || PathBuf::from("/tmp/claude-1000/measure-loop"),
+        PathBuf::from,
+    );
     std::fs::create_dir_all(&out_dir).unwrap();
     for (w, hgt, mode, tag) in [
         (1280.0, 720.0, ThemeMode::Dark, ""),
         (1920.0, 1080.0, ThemeMode::Dark, ""),
         (1280.0, 720.0, ThemeMode::Light, "light-"),
+        (420.0, 860.0, ThemeMode::Dark, "phone-"),
     ] {
         let cal_bytes =
             b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
@@ -610,8 +631,13 @@ fn render_flow_screenshots() {
             .expect("render measure")
             .save(out_dir.join(format!("measure-{tag}{w}x{hgt}.png")))
             .unwrap();
-        click_button(&mut h, "Stop sound");
+        // A finished spot: its notes (wrapped, never cut short) and final charts.
         step_until(&mut h, |s| !s.is_measuring());
+        h.run_steps(2);
+        h.render()
+            .expect("render measured spot")
+            .save(out_dir.join(format!("measure-done-{tag}{w}x{hgt}.png")))
+            .unwrap();
     }
 }
 
@@ -746,11 +772,17 @@ fn sweep_progress_time_left_and_mic_level_show_and_update() {
                 fracs.push(f);
             }
         }
-        if let Some(db) = peak
-            && h.query_by_label(&format!("{db:.0} dBFS")).is_some()
+        // The meter's plain word ("quiet", "good", "too loud"), never "dBFS".
+        if peak.is_some()
+            && h.query_by_label(flatfield_app::measure_loop::mic_words(peak))
+                .is_some()
         {
             mic_seen = true;
         }
+        assert!(
+            h.query_by_label_contains("dBFS").is_none(),
+            "no dBFS on screen"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     h.step();
@@ -770,7 +802,7 @@ fn sweep_progress_time_left_and_mic_level_show_and_update() {
         "{shown:?}"
     );
     assert!(fracs.len() >= 10, "bar moves: {fracs:?}");
-    assert!(mic_seen, "mic level shown in dBFS");
+    assert!(mic_seen, "mic level shown in plain words");
     assert!(
         h.query_by_label_contains("No sweep playing").is_some(),
         "idle again"

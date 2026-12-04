@@ -10,6 +10,7 @@
 //! phase shift) and combined per frequency bin by the median (see [`combine_bins`]).
 //! See `docs/dsp-rationale.md`, "Repeated sweeps and the per-frequency median".
 
+use crate::biquad::{Cascade, FilterSpec};
 use crate::deconv::Ir;
 use crate::fft;
 use crate::onset;
@@ -58,7 +59,8 @@ pub enum Verdict {
 /// One take's scores and verdict.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TakeReport {
-    /// Mean noise power in the silent regions relative to the IR's peak power, dB.
+    /// Mean noise power in the silent regions relative to the IR's peak power, dB, at
+    /// the level the take played ([`combine_played`]).
     pub noise_db: f64,
     /// Onset relative to the IR's time zero, samples.
     pub arrival: f64,
@@ -143,12 +145,44 @@ fn smoothed_db(spec: &[Complex64], fs: f64, n: usize, band: (f64, f64)) -> Vec<f
         .collect()
 }
 
+/// The level a sweep played at relative to the plain sweep, dB: `gain_db` plus the mean
+/// gain of `filters` over `band` (on a 1/12-octave grid). A take played this much
+/// quieter and then divided back to the plain level has its room noise raised by the
+/// same amount; [`combine_played`] takes it back off before comparing noise scores.
+#[must_use]
+pub fn played_level_db(filters: &[FilterSpec], gain_db: f64, fs: f64, band: (f64, f64)) -> f64 {
+    if filters.is_empty() {
+        return gain_db;
+    }
+    let c = Cascade::from_specs(filters, fs);
+    let grid = crate::response::log_grid(band.0, band.1.min(fs / 2.0 * 0.99), 12);
+    let mean = grid
+        .iter()
+        .map(|&f| 20.0 * c.response(f).norm().max(1e-12).log10())
+        .sum::<f64>()
+        / grid.len().max(1) as f64;
+    gain_db + mean
+}
+
 /// Combine repeated takes of the same channel at the same spot.
 ///
 /// # Panics
 ///
 /// Panics if `takes` is empty or the takes differ in length or sample rate.
 pub fn combine(takes: &[Ir], cfg: &CombineConfig) -> Combined {
+    combine_played(takes, &[], cfg)
+}
+
+/// As [`combine`], for takes that played at different levels: `played_db[i]` is the
+/// level take `i` played at relative to the plain sweep ([`played_level_db`]; missing
+/// entries are 0). Each take has had its correction divided out, which raised its room
+/// noise by `-played_db[i]`, so its noise score is compared at the level it played:
+/// a quiet room stays quiet whatever correction a sweep played through.
+///
+/// # Panics
+///
+/// As [`combine`].
+pub fn combine_played(takes: &[Ir], played_db: &[f64], cfg: &CombineConfig) -> Combined {
     assert!(!takes.is_empty(), "no takes to combine");
     let n = takes[0].samples.len();
     let fs = takes[0].fs;
@@ -164,7 +198,8 @@ pub fn combine(takes: &[Ir], cfg: &CombineConfig) -> Combined {
     let noise: Vec<f64> = takes
         .iter()
         .zip(&onsets)
-        .map(|(t, &o)| noise_db(t, o, cfg))
+        .enumerate()
+        .map(|(i, (t, &o))| noise_db(t, o, cfg) + played_db.get(i).copied().unwrap_or(0.0))
         .collect();
 
     // Spoiled: noise above the lower median of the others by more than SPOILED_DB.

@@ -224,6 +224,8 @@ pub enum MeasureError {
     Timing(TimingError),
     /// Measurement was halted by the user via [`StopHandle`].
     Stopped,
+    /// The correction could not be calculated from the sweeps (the solve failed).
+    SolveFailed,
     /// Single-channel playback backend currently requires `ref_channel == output_channel`.
     UnsupportedRefChannel {
         ref_channel: usize,
@@ -237,6 +239,7 @@ impl MeasureError {
     pub fn plain_message(&self) -> String {
         match self {
             Self::Stopped => "Measurement stopped.".to_string(),
+            Self::SolveFailed => "The correction could not be calculated.".to_string(),
             Self::UnsupportedRefChannel {
                 ref_channel,
                 output_channel,
@@ -289,6 +292,7 @@ impl std::fmt::Display for MeasureError {
             Self::Audio(e) => write!(f, "{e}"),
             Self::Timing(e) => write!(f, "{e}"),
             Self::Stopped => write!(f, "measurement stopped by user"),
+            Self::SolveFailed => write!(f, "the correction could not be calculated"),
             Self::UnsupportedRefChannel {
                 ref_channel,
                 output_channel,

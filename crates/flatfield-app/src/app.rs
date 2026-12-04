@@ -24,8 +24,8 @@ use crate::theme::{
     apply_theme_to_ui, heading_style, install_fonts, readout_xl_style,
 };
 use egui::{
-    Align, Color32, ComboBox, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
-    Stroke, TextStyle, Vec2, pos2, vec2,
+    Align, Color32, ComboBox, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextStyle, Vec2, pos2, vec2,
 };
 use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
@@ -57,6 +57,9 @@ use std::time::Duration;
 const MIN_LEVEL_DBFS: f64 = -80.0;
 /// Countdown before the first sound at each spot (SPEC §4 step 5).
 pub const DEFAULT_COUNTDOWN_S: f64 = 3.0;
+
+/// Below this height per chart, the Measure charts sit side by side instead of stacked.
+const STACKED_CHART_MIN_H: f32 = 140.0;
 
 #[derive(Clone, Debug)]
 struct LoadedCalibration {
@@ -532,6 +535,10 @@ pub struct FlatfieldApp {
     review: ReviewState,
     /// Each spot's measuring loop: charts, rounds, steadiness (SPEC §4 step 5).
     loop_views: Vec<Arc<Mutex<LoopView>>>,
+    /// Where the Measure screen's charts were drawn last frame.
+    charts_rect: Option<Rect>,
+    /// What the scrolled page covered last frame, margins included.
+    page_rect: Option<Rect>,
     export: ExportState,
     /// Directory where new autosaved `.flatfield` sessions are created.
     sessions_dir: Option<PathBuf>,
@@ -617,6 +624,8 @@ impl FlatfieldApp {
             overall: Vec::new(),
             review: ReviewState::new(),
             loop_views: Vec::new(),
+            charts_rect: None,
+            page_rect: None,
             export: ExportState::new(Scenario::Laptop),
             sessions_dir: if is_fake_audio {
                 None
@@ -950,7 +959,18 @@ impl FlatfieldApp {
         discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
         self.rebuild_overall();
-        self.loop_views.clear();
+        // Each measured spot's charts show its stored curves.
+        self.loop_views = self
+            .spots
+            .iter()
+            .map(|m| {
+                Arc::new(Mutex::new(
+                    m.as_ref()
+                        .map(crate::measure_loop::view_of_measured)
+                        .unwrap_or_default(),
+                ))
+            })
+            .collect();
         self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
         self.spot_status = None;
 
@@ -1717,10 +1737,16 @@ impl FlatfieldApp {
         base.preset = SweepPreset::Laptop;
         base.stop = stop.clone();
         let mut record = None;
+        // This run's captures, kept apart until it finishes: only a finished run
+        // replaces the spot's captures in the session, as a whole.
+        let mut commit = None;
         if let Some(autosave) = self.ensure_autosave() {
             let spot_idx = self.current_spot + 1;
+            let staged: Arc<Mutex<Vec<SessionCapture>>> = Arc::new(Mutex::new(Vec::new()));
+            commit = Some((Arc::clone(&autosave), spot_idx, Arc::clone(&staged)));
             let auto_take = Arc::clone(&autosave);
-            let auto_verdicts = Arc::clone(&autosave);
+            let staged_take = Arc::clone(&staged);
+            let staged_verdicts = Arc::clone(&staged);
             let base_req = base.clone();
             let on_take: Arc<RecordTake> = Arc::new(
                 move |label: &str,
@@ -1762,9 +1788,11 @@ impl FlatfieldApp {
                         peak_dbfs: Some(res.peak_dbfs),
                         clipping: res.clipping,
                     });
-                    let q = SessionCapture::from_f64_samples(entry.clone(), &res.capture.samples);
+                    let q = SessionCapture::from_f64_samples(entry, &res.capture.samples);
+                    if let Ok(mut s) = staged_take.lock() {
+                        s.push(q);
+                    }
                     if let Ok(mut g) = auto_take.lock() {
-                        let _ = g.record_capture(entry, &q.samples);
                         // The manifest's device rates come from the device list;
                         // replace them with the rates this take ran at (SPEC §5.5).
                         let (in_rate, out_rate) = (res.input_sample_rate, res.output_sample_rate);
@@ -1792,24 +1820,19 @@ impl FlatfieldApp {
             );
             let on_verdicts: Arc<RecordVerdicts> =
                 Arc::new(move |label: &str, reports: &[TakeReport]| {
-                    let Ok(mut g) = auto_verdicts.lock() else {
+                    let Ok(mut g) = staged_verdicts.lock() else {
                         return;
                     };
                     // One take per round; a later round can change an earlier
                     // verdict, so sync the flag both ways (the last report wins).
                     for (i, rep) in reports.iter().enumerate() {
                         let take_num = i + 1;
-                        let cap = g
-                            .session()
-                            .captures
-                            .iter()
-                            .find(|c| {
-                                c.entry.spot_index == Some(spot_idx)
-                                    && c.entry.target_label == label
-                                    && c.entry.take == take_num
-                            })
-                            .cloned();
-                        let Some(cap) = cap else { continue };
+                        let Some(cap) = g
+                            .iter_mut()
+                            .find(|c| c.entry.target_label == label && c.entry.take == take_num)
+                        else {
+                            continue;
+                        };
                         let (spoiled, reason) = match rep.verdict {
                             Verdict::Spoiled { excess_db } => (
                                 true,
@@ -1817,12 +1840,8 @@ impl FlatfieldApp {
                             ),
                             Verdict::Kept => (false, None),
                         };
-                        if cap.entry.spoiled != spoiled {
-                            let mut entry = cap.entry;
-                            entry.spoiled = spoiled;
-                            entry.spoiled_reason = reason;
-                            let _ = g.record_capture(entry, &cap.samples);
-                        }
+                        cap.entry.spoiled = spoiled;
+                        cap.entry.spoiled_reason = reason;
                     }
                 });
             record = Some((on_take, on_verdicts));
@@ -1852,6 +1871,15 @@ impl FlatfieldApp {
         let view_tx = Arc::clone(&view);
         std::thread::spawn(move || {
             let res = crate::measure_loop::run_spot(&*backend, &req, &view_tx, &tx, &ctx_clone);
+            if res.is_ok()
+                && let Some((auto, spot_idx, staged)) = commit
+            {
+                let caps = staged.lock().map(|mut s| std::mem::take(&mut *s));
+                if let (Ok(caps), Ok(mut g)) = (caps, auto.lock()) {
+                    let caps = caps.into_iter().map(|c| (c.entry, c.samples)).collect();
+                    let _ = g.replace_spot_captures(spot_idx, caps);
+                }
+            }
             if let Ok(mut g) = outcome_tx.lock() {
                 *g = Some(res);
             }
@@ -1873,6 +1901,19 @@ impl FlatfieldApp {
                 .push(Arc::new(Mutex::new(LoopView::default())));
         }
         Arc::clone(&self.loop_views[i])
+    }
+
+    /// Where the Measure screen's charts were drawn last frame (tests).
+    #[must_use]
+    pub fn measure_charts_rect(&self) -> Option<Rect> {
+        self.charts_rect
+    }
+
+    /// What the page under the header covered last frame, margins included: wider
+    /// than the window when something on it does not fit (tests).
+    #[must_use]
+    pub fn page_content_rect(&self) -> Option<Rect> {
+        self.page_rect
     }
 
     /// The loop view of spot `i`, if it was measured in this run of the app.
@@ -1926,6 +1967,7 @@ impl FlatfieldApp {
                 }
             }
             Err(MeasureError::Stopped) => {
+                self.show_kept(spot);
                 self.error_message = Some("Measurement stopped.".to_string());
                 if let Some(s) = &mut self.spot_status {
                     s.headline = "Stopped".to_string();
@@ -1933,11 +1975,29 @@ impl FlatfieldApp {
                 }
             }
             Err(err) => {
+                self.show_kept(spot);
                 let msg = self.plain_error(&err);
                 self.show_error(msg, Some(Retry::Measure));
                 self.spot_status = None;
             }
         }
+    }
+
+    /// After a run that did not finish, spot `i`'s charts show what is kept: its
+    /// earlier measurement, or nothing.
+    fn show_kept(&mut self, i: usize) {
+        let kept = self.spots[i]
+            .as_ref()
+            .map(crate::measure_loop::view_of_measured)
+            .unwrap_or_default();
+        if let Ok(mut v) = self.loop_view(i).lock() {
+            *v = kept;
+        }
+    }
+
+    /// Show spot `i` on the Measure screen (as clicking its dot does).
+    pub fn select_spot(&mut self, i: usize) {
+        self.go_spot(i);
     }
 
     /// Show spot `i` on the Measure screen.
@@ -2494,57 +2554,94 @@ impl FlatfieldApp {
                     .to_string(),
             ),
         };
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).heading().color(tokens.text));
-                ui.label(
-                    RichText::new(subtitle)
-                        .text_style(if compact {
-                            TextStyle::Small
+        // On a narrow window "Stop sound" sits on the title's line, outside the
+        // layout, so it neither covers the words below nor changes the page's size.
+        let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        let playing = self.is_playing();
+        let right = ui.available_rect_before_wrap().right();
+        let title_rect = ui
+            .horizontal(|ui| {
+                let title_rect = ui
+                    .vertical(|ui| {
+                        let heading =
+                            egui::Label::new(RichText::new(title).heading().color(tokens.text));
+                        let title = if playing && narrow {
+                            // A long title is cut short rather than covered.
+                            ui.scope(|ui| {
+                                ui.set_max_width(
+                                    ui.available_width() - STOP_SOUND_SIZE.x - SPACE_SM,
+                                );
+                                ui.add(heading.truncate())
+                            })
+                            .inner
                         } else {
-                            TextStyle::Body
-                        })
-                        .color(tokens.text_muted),
-                );
-            });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.is_playing() {
-                    let resp = ui.allocate_response(vec2(140.0, 38.0), egui::Sense::click());
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop sound")
+                            ui.add(heading)
+                        };
+                        ui.label(
+                            RichText::new(subtitle)
+                                .text_style(if compact {
+                                    TextStyle::Small
+                                } else {
+                                    TextStyle::Body
+                                })
+                                .color(tokens.text_muted),
+                        );
+                        title.rect
+                    })
+                    .inner;
+                if playing && !narrow {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.draw_stop_sound(ui, tokens);
                     });
-                    let fill = if resp.hovered() {
-                        tokens.danger.gamma_multiply(0.14)
-                    } else {
-                        tokens.surface_card
-                    };
-                    let painter = ui.painter();
-                    painter.rect(
-                        resp.rect,
-                        CornerRadius::same(RADIUS_CARD),
-                        fill,
-                        Stroke::new(1.5, tokens.danger),
-                        egui::StrokeKind::Inside,
-                    );
-                    let glyph_rect = egui::Rect::from_center_size(
-                        resp.rect.left_center() + vec2(22.0, 0.0),
-                        Vec2::splat(16.0),
-                    );
-                    paint_stop_glyph(painter, glyph_rect, tokens.danger);
-                    painter.text(
-                        resp.rect.left_center() + vec2(38.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        "Stop sound",
-                        egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into())),
-                        tokens.danger,
-                    );
-                    if resp.clicked() {
-                        self.trigger_stop();
-                    }
                 }
-            });
-        });
+                title_rect
+            })
+            .inner;
+        if playing && narrow {
+            let at = Rect::from_min_size(
+                egui::pos2(
+                    right - STOP_SOUND_SIZE.x,
+                    title_rect.center().y - STOP_SOUND_SIZE.y / 2.0,
+                ),
+                STOP_SOUND_SIZE,
+            );
+            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at));
+            self.draw_stop_sound(&mut slot, tokens);
+        }
+    }
+
+    /// The header's "Stop sound" button, shown while a sound plays.
+    fn draw_stop_sound(&self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let resp = ui.allocate_response(STOP_SOUND_SIZE, egui::Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop sound"));
+        let fill = if resp.hovered() {
+            tokens.danger.gamma_multiply(0.14)
+        } else {
+            tokens.surface_card
+        };
+        let painter = ui.painter();
+        painter.rect(
+            resp.rect,
+            CornerRadius::same(RADIUS_CARD),
+            fill,
+            Stroke::new(1.5, tokens.danger),
+            egui::StrokeKind::Inside,
+        );
+        let glyph_rect = egui::Rect::from_center_size(
+            resp.rect.left_center() + vec2(22.0, 0.0),
+            Vec2::splat(16.0),
+        );
+        paint_stop_glyph(painter, glyph_rect, tokens.danger);
+        painter.text(
+            resp.rect.left_center() + vec2(38.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "Stop sound",
+            egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into())),
+            tokens.danger,
+        );
+        if resp.clicked() {
+            self.trigger_stop();
+        }
     }
 
     /// Bottom bar: Back on the left, status in the middle, the one primary
@@ -2564,6 +2661,15 @@ impl FlatfieldApp {
             Screen::Export => "Verify isn't built yet.".to_string(),
             _ => device_status(),
         };
+        // On a narrow window the Measure screen's three buttons only fit with less
+        // padding, and "Measure this spot again" on two lines. The bar's height stays.
+        let tight =
+            self.screen == Screen::Measure && ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        let (back_w, primary_w) = if tight {
+            (64.0, 0.0)
+        } else {
+            (120.0, PRIMARY_BTN_MIN_WIDTH)
+        };
         egui::Panel::bottom("bottom_bar")
             .exact_size(BOTTOM_BAR_HEIGHT)
             .resizable(false)
@@ -2580,9 +2686,14 @@ impl FlatfieldApp {
                     Stroke::new(1.0, tokens.border),
                 );
                 ui.horizontal_centered(|ui| {
+                    if tight {
+                        ui.spacing_mut().item_spacing.x = SPACE_XS;
+                        // Two lines of text fit inside the 44 px button.
+                        ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
+                    }
                     if let Some(prev) = self.screen.prev() {
                         let back =
-                            egui::Button::new("Back").min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                            egui::Button::new("Back").min_size(vec2(back_w, PRIMARY_BTN_HEIGHT));
                         if ui.add_enabled(!self.is_measuring(), back).clicked() {
                             action = Some(Action::Go(prev));
                         }
@@ -2594,7 +2705,7 @@ impl FlatfieldApp {
                             )
                             .fill(tokens.accent)
                             .corner_radius(CornerRadius::same(RADIUS_CARD))
-                            .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
+                            .min_size(vec2(primary_w, PRIMARY_BTN_HEIGHT));
                             if ui.add_enabled(enabled, btn).clicked() {
                                 action = Some(a);
                             }
@@ -2603,12 +2714,22 @@ impl FlatfieldApp {
                             && !self.is_measuring()
                             && self.spots[self.current_spot].is_some()
                         {
-                            ui.add_space(SPACE_XS);
                             let again = egui::Button::new("Measure this spot again")
                                 .min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
-                            if ui.add(again).clicked() {
+                            let again = if tight {
+                                let w = ui.available_width().min(200.0);
+                                ui.add_sized(vec2(w, PRIMARY_BTN_HEIGHT), again.wrap())
+                            } else {
+                                ui.add_space(SPACE_XS);
+                                ui.add(again)
+                            };
+                            if again.clicked() {
                                 action = Some(Action::MeasureSpot);
                             }
+                        }
+                        // The device names only where there is room for them.
+                        if tight && ui.available_width() < 64.0 {
+                            return;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add_space(SPACE_MD);
@@ -3068,51 +3189,35 @@ impl FlatfieldApp {
         let cur = self.current_spot;
         let mut go: Option<usize> = None;
 
-        // Where the mic goes.
+        // Where the mic goes: the picture beside the words, or above them when narrow
+        // (so the charts below keep room on a phone-width window).
+        let narrow = window.x < 700.0;
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let width = if window.y < 900.0 { 170.0 } else { 240.0 };
-                if let Some(i) = self.draw_spot_diagram(ui, tokens, width) {
-                    go = Some(i);
-                }
-                ui.add_space(SPACE_MD);
-                ui.vertical(|ui| {
-                    let mut words = spot_label(self.spot_table, &self.spot_labels, cur);
-                    if let Some(f) = words.get_mut(0..1) {
-                        f.make_ascii_uppercase();
+            let width = if narrow {
+                130.0
+            } else if window.y < 900.0 {
+                170.0
+            } else {
+                240.0
+            };
+            if narrow {
+                ui.vertical_centered(|ui| {
+                    if let Some(i) = self.draw_spot_diagram(ui, tokens, width) {
+                        go = Some(i);
                     }
-                    ui.label(
-                        RichText::new(format!("{} — {words}", self.spot_wording()))
-                            .text_style(heading_style())
-                            .color(tokens.text),
-                    );
-                    ui.add_space(SPACE_XS);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Hold the mic at the highlighted spot, pointing at the screen, at \
-                                 ear height, and keep still and quiet. Flatfield plays Left, Right \
-                                 and Both in rounds, builds the correction as it goes, and stops \
-                                 when every band is steady (2 to 6 rounds).",
-                            )
-                            .color(tokens.text_muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(SPACE_XS);
-                    let done = if self.spots[cur].is_some() {
-                        "This spot is measured. Press Next spot, or measure it again."
-                    } else {
-                        "The picture is you seen from above. Click a dot to pick another spot."
-                    };
-                    ui.label(
-                        RichText::new(done)
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text_muted),
-                    );
                 });
-            });
+                ui.add_space(SPACE_XS);
+                self.spot_card_words(ui, tokens, cur);
+            } else {
+                ui.horizontal(|ui| {
+                    if let Some(i) = self.draw_spot_diagram(ui, tokens, width) {
+                        go = Some(i);
+                    }
+                    ui.add_space(SPACE_MD);
+                    ui.vertical(|ui| self.spot_card_words(ui, tokens, cur));
+                });
+            }
         });
         if let Some(i) = go {
             self.go_spot(i);
@@ -3127,9 +3232,12 @@ impl FlatfieldApp {
             .unwrap_or_default();
         let measuring = self.is_measuring();
         let status = self.spot_status.as_ref();
+        // The note wraps (never cut short) in a fixed number of lines: more when narrow.
+        let note_lines: usize = if window.x < 700.0 { 3 } else { 2 };
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_height(78.0);
+            let small_h = ui.text_style_height(&TextStyle::Small);
+            ui.set_height(62.0 + note_lines as f32 * small_h);
             let (frac, progress_text, peak) =
                 crate::measure_loop::sweep_progress_row(status, measuring);
             ui.horizontal(|ui| {
@@ -3139,10 +3247,6 @@ impl FlatfieldApp {
                 } else {
                     ui.add_space(18.0);
                 }
-                let sweep = status.and_then(|s| {
-                    (s.countdown_s.is_none() && !s.target.is_empty())
-                        .then(|| (s.target.clone(), s.freq_hz))
-                });
                 let line = match status.and_then(|s| s.countdown_s) {
                     Some(left) if measuring => {
                         format!(
@@ -3150,11 +3254,9 @@ impl FlatfieldApp {
                             left.ceil().max(1.0)
                         )
                     }
-                    _ if measuring => crate::measure_loop::status_line(
-                        &view,
-                        sweep.as_ref().map(|(t, f)| (t.as_str(), *f)),
-                        &self.spot_wording(),
-                    ),
+                    _ if measuring => {
+                        crate::measure_loop::status_line(&view, status, &self.spot_wording())
+                    }
                     _ if self.spots[cur].is_some() => format!("Spot {} measured", cur + 1),
                     _ => format!("Ready to measure spot {}", cur + 1),
                 };
@@ -3196,7 +3298,11 @@ impl FlatfieldApp {
                 facts.push(steady);
             }
             if view.filters > 0 {
-                facts.push(format!("correction: {} filters", view.filters));
+                facts.push(format!(
+                    "correction: {} adjustment{}",
+                    view.filters,
+                    if view.filters == 1 { "" } else { "s" }
+                ));
             }
             ui.add(
                 egui::Label::new(
@@ -3207,65 +3313,41 @@ impl FlatfieldApp {
                 .truncate(),
             );
             let note = view.notes.last().cloned().unwrap_or_default();
-            let note_label = ui.add(
-                egui::Label::new(
-                    RichText::new(&note)
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                )
-                .truncate(),
+            let w = ui.available_width();
+            let mut job = egui::text::LayoutJob::simple(
+                note.clone(),
+                TextStyle::Small.resolve(ui.style()),
+                tokens.text_muted,
+                w,
             );
+            job.wrap.max_rows = note_lines;
+            let galley = ui.painter().layout_job(job);
+            let (rect, note_resp) =
+                ui.allocate_exact_size(vec2(w, note_lines as f32 * small_h), Sense::hover());
+            ui.painter().galley(rect.min, galley, tokens.text_muted);
+            note_resp
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, note.clone()));
             if view.notes.len() > 1 {
-                note_label.on_hover_text(view.notes.join("\n"));
+                note_resp.on_hover_text(view.notes.join("\n"));
             }
         });
         ui.add_space(gutter);
 
         // One chart per speaker, filling what is left of the window.
-        // Only lines some chart draws now; the row keeps its height when empty.
-        let lg = crate::measure_loop::legend_shown(tokens, &view);
-        ui.horizontal(|ui| {
-            ui.set_min_height(ui.text_style_height(&TextStyle::Small));
-            for (name, color, width, dashed) in lg {
-                let (sw, _) = ui.allocate_exact_size(vec2(18.0, 10.0), egui::Sense::hover());
-                let a = sw.left_center();
-                let b = sw.right_center();
-                if dashed {
-                    ui.painter().extend(egui::Shape::dashed_line(
-                        &[a, b],
-                        Stroke::new(width, color),
-                        4.0,
-                        3.0,
-                    ));
-                } else {
-                    ui.painter().line_segment([a, b], Stroke::new(width, color));
-                }
-                ui.label(
-                    RichText::new(name)
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text),
-                );
-                ui.add_space(SPACE_SM);
-            }
-            if !view.bands.is_empty() {
-                let (sw, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().rect_filled(sw, 2.0, tokens.accent);
-                ui.label(
-                    RichText::new("Band steady")
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text),
-                );
-            }
-        });
-        ui.add_space(SPACE_XS);
+        if !crate::measure_loop::draw_key(ui, tokens, &view) {
+            ui.add_space(SPACE_XS);
+        }
         let labels = self.spot_labels();
-        let wide = window.x >= RAIL_COLLAPSE_BREAKPOINT;
-        let left = (ui.clip_rect().bottom() - ui.cursor().top() - 24.0).max(0.0);
-        let h = if wide {
-            left.max(120.0)
-        } else {
-            left.max(150.0 * labels.len() as f32)
-        };
+        // The charts take what is left of the window and never scroll: stacked only
+        // when narrow and each chart still gets a readable height, else side by side.
+        let left = (ui.clip_rect().bottom() - ui.cursor().top() - 24.0).max(90.0);
+        let h = left;
+        let wide = window.x >= RAIL_COLLAPSE_BREAKPOINT
+            || left < STACKED_CHART_MIN_H * labels.len().max(1) as f32;
+        self.charts_rect = Some(Rect::from_min_size(
+            ui.cursor().min,
+            vec2(ui.available_width(), h),
+        ));
         crate::measure_loop::draw_charts(
             ui,
             tokens,
@@ -3273,6 +3355,50 @@ impl FlatfieldApp {
             &labels,
             vec2(ui.available_width(), h),
             wide,
+        );
+    }
+
+    /// The spot card's words: which spot, how to hold the mic, what happens.
+    fn spot_card_words(&self, ui: &mut egui::Ui, tokens: &Tokens, cur: usize) {
+        let mut words = spot_label(self.spot_table, &self.spot_labels, cur);
+        if let Some(f) = words.get_mut(0..1) {
+            f.make_ascii_uppercase();
+        }
+        ui.label(
+            RichText::new(format!("{} — {words}", self.spot_wording()))
+                .text_style(heading_style())
+                .color(tokens.text),
+        );
+        ui.add_space(SPACE_XS);
+        // Smaller on a narrow window, so every spot's page fits without scrolling.
+        let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Hold the mic at the highlighted spot, pointing at the screen, at \
+                     ear height, and keep still and quiet. Flatfield plays each speaker \
+                     and all speakers together in rounds, builds the correction as it goes, and stops \
+                     when every band is steady (2 to 6 rounds).",
+                )
+                .text_style(if narrow {
+                    TextStyle::Small
+                } else {
+                    TextStyle::Body
+                })
+                .color(tokens.text_muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(SPACE_XS);
+        let done = if self.spots[cur].is_some() {
+            "This spot is measured. Press Next spot, or measure it again."
+        } else {
+            "The picture is you seen from above. Click a dot to pick another spot."
+        };
+        ui.label(
+            RichText::new(done)
+                .text_style(TextStyle::Small)
+                .color(tokens.text_muted),
         );
     }
 
@@ -3619,7 +3745,7 @@ impl eframe::App for FlatfieldApp {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        Frame::new()
+                        let page = Frame::new()
                             .inner_margin(Margin {
                                 right: M,
                                 bottom: M,
@@ -3661,6 +3787,7 @@ impl eframe::App for FlatfieldApp {
                                     self.warm_other_screens(ui, &ctx, &tokens, compact);
                                 }
                             });
+                        self.page_rect = Some(page.response.rect);
                     });
             });
     }
@@ -3671,6 +3798,9 @@ impl eframe::App for FlatfieldApp {
         self.finish_autosave();
     }
 }
+
+/// Size of the header's "Stop sound" button.
+const STOP_SOUND_SIZE: Vec2 = Vec2::new(140.0, 38.0);
 
 /// A row of small label widgets in a fixed-height slot above a picker.
 fn small_label_row(

@@ -188,6 +188,8 @@ pub struct SpotStatus {
     pub note: Option<String>,
     /// The target playing now ("Left", "All together"; empty before the first sweep).
     pub target: String,
+    /// The sweep just played is being analysed (nothing plays).
+    pub analyzing: bool,
     /// Events applied so far (tests).
     pub events: usize,
 }
@@ -224,6 +226,7 @@ impl SpotStatus {
                 .collect(),
             note: None,
             target: String::new(),
+            analyzing: false,
             events: 0,
         }
     }
@@ -242,6 +245,7 @@ impl SpotStatus {
         if !e.target.is_empty() {
             self.target.clone_from(&e.target);
         }
+        self.analyzing = matches!(e.phase, Phase::Analyzing);
         self.overall = e.overall;
         self.spot_left_s = e.total_remaining_s;
         if e.input_peak_dbfs.is_some() {
@@ -468,6 +472,7 @@ impl SpotMeasurement {
             takes.sort_by_key(|c| c.entry.take);
 
             let mut irs = Vec::new();
+            let mut levels = Vec::new();
             let mut f_lo = crate::plot::NEARFIELD_F1_HZ;
             for cap in &takes {
                 let Some(stim) = cap.entry.stimulus else {
@@ -487,20 +492,29 @@ impl SpotMeasurement {
                 {
                     // A sweep played through a correction: divide out exactly what
                     // was played, leaving the speaker's own response.
-                    irs.push(match &cap.entry.played_through {
+                    let cfg = CombineConfig::default();
+                    let (ir, level) = match &cap.entry.played_through {
                         Some(p) => {
                             let f: Vec<FilterSpec> =
                                 p.filters.iter().map(|&x| FilterSpec::from(x)).collect();
-                            remove(&analysis.ir, &f, p.gain_db)
+                            let level = repeats::played_level_db(
+                                &f,
+                                p.gain_db,
+                                analysis.ir.fs,
+                                cfg.band_hz,
+                            );
+                            (remove(&analysis.ir, &f, p.gain_db), level)
                         }
-                        None => analysis.ir,
-                    });
+                        None => (analysis.ir, 0.0),
+                    };
+                    irs.push(ir);
+                    levels.push(level);
                 }
             }
             if irs.is_empty() {
                 continue;
             }
-            let combined = repeats::combine(&irs, &CombineConfig::default());
+            let combined = repeats::combine_played(&irs, &levels, &CombineConfig::default());
             curves.push(SpeakerCurve {
                 label: label.clone(),
                 curve: MeasuredCurve::from_ir_band(&combined.ir, cal, f_lo),

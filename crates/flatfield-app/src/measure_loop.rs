@@ -16,26 +16,27 @@ use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
 };
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, speaker_name};
-use crate::theme::Tokens;
+use crate::theme::{SPACE_SM, Tokens};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
-use flatfield_audio::measure::{analyze_batch, play_takes};
+use flatfield_audio::measure::{analyze_batch, batch_tail_samples, play_takes};
 use flatfield_audio::spot::{
-    MAX_DROPOUT_RETAKES, Phase, SpotChannel, SpotEvent, SpotRequest, TOGETHER_LABEL, TakeObserver,
-    is_dropout, measure_spot,
+    FIRST_TAIL_LATENCY_S, MAX_DROPOUT_RETAKES, Phase, SpotChannel, SpotEvent, SpotRequest,
+    TOGETHER_LABEL, is_dropout, measure_spot,
 };
 use flatfield_audio::{
-    AudioError, Backend, CaptureProgress, MeasureError, MeasureRequest, MeasureResult, SweepFilter,
+    AudioError, Backend, CaptureProgress, MeasureError, MeasureRequest, MeasureResult,
+    PlayRecordRequest, SweepFilter,
 };
 use flatfield_cal::Calibration;
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::refine::{remove, through};
-use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine};
+use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine_played, played_level_db};
 use flatfield_dsp::stopping::{self, Next, STEADY_DB};
 use flatfield_dsp::sweep::Sweep;
-use flatfield_dsp::timing::{RefParams, StimulusPlan};
+use flatfield_dsp::timing::{RefParams, StimulusPlan, TimingError};
 use flatfield_session::{PlayedCorrection, PlayedFilter};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 /// Measured through the correction and predicted differ by more than this in a band:
@@ -207,10 +208,31 @@ fn bands_in_range(solved: &crate::review::SolvedReview) -> Vec<f64> {
         .collect()
 }
 
-/// Per round and speaker: one raw sample and the through-correction capture.
+/// Per round and speaker: one raw sample, the level it played at (for the noise
+/// comparison) and, from round 2, the capture through the correction it played.
 struct Take {
     raw: Ir,
-    through: Option<Ir>,
+    level_db: f64,
+    through: Option<(Ir, SweepFilter)>,
+}
+
+/// One sweep recorded, kept until its round is complete: (label, outputs, result,
+/// correction played).
+type Pending = (String, Vec<usize>, MeasureResult, Option<PlayedCorrection>);
+
+/// Times one sweep is taken again when a noise hides its timing chirp (or its end),
+/// before the spot ends.
+pub const MAX_TIMING_RETAKES: usize = 2;
+
+/// Plain words when a noise hid a sweep's timing chirp and it is taken again.
+const TIMING_RETAKE: &str = "A noise covered a timing chirp, so that sweep is measured again.";
+
+/// A timing error a noise can cause: that sweep is spoiled, not the spot.
+fn is_timing(e: &MeasureError) -> bool {
+    matches!(
+        e,
+        MeasureError::Timing(TimingError::RefNotFound | TimingError::CaptureTooShort)
+    )
 }
 
 struct Shared<'a> {
@@ -227,11 +249,74 @@ impl Shared<'_> {
     }
 }
 
-/// Play the Both sweep once through `filter` (one stimulus on every output).
+/// Seconds one single-sweep stream takes (pre-roll, stimulus, capture tail), for the
+/// time-left estimate.
+fn sweep_seconds(base: &MeasureRequest) -> f64 {
+    let fs = f64::from(base.sample_rate);
+    let p = base.preset.params(fs, 1.0);
+    let plan = StimulusPlan::new(
+        1,
+        0,
+        0,
+        &Sweep::new(p),
+        &RefParams::default_at(fs),
+        base.tail_s,
+    );
+    let mut r = base.clone();
+    r.tail_latency_s = Some(FIRST_TAIL_LATENCY_S);
+    let pre = PlayRecordRequest::new(Vec::new(), base.sample_rate).pre_roll_samples;
+    (pre + plan.len + batch_tail_samples(&r)) as f64 / fs
+}
+
+/// Play one speaker's sweep once (through `filter`), passing the engine's events on
+/// with `extra_s` added to the time left (the round's sweeps still to come).
+#[allow(clippy::too_many_arguments)]
+fn play_channel(
+    backend: &dyn Backend,
+    req: &LoopRequest,
+    ch: &SpotChannel,
+    filter: Option<&SweepFilter>,
+    delay_s: f64,
+    beeps: bool,
+    extra_s: f64,
+    events: &Sender<SpotEvent>,
+) -> Result<MeasureResult, MeasureError> {
+    let mut sr = SpotRequest::new(req.base.clone(), vec![ch.clone()]);
+    sr.repeats = 1;
+    sr.max_retakes = 0;
+    sr.together = false;
+    sr.start_delay_s = delay_s;
+    sr.countdown_beeps = beeps;
+    sr.sweep_filters = filter.map(|f| vec![f.clone()]);
+    let (tx, rx) = mpsc::channel::<SpotEvent>();
+    let out = events.clone();
+    let res = std::thread::scope(|sc| {
+        sc.spawn(move || {
+            for mut e in rx {
+                e.total_remaining_s += extra_s;
+                if let Phase::Plan { total_s, .. } = &mut e.phase {
+                    *total_s += extra_s;
+                }
+                let _ = out.send(e);
+            }
+        });
+        let r = measure_spot(backend, &sr, &tx);
+        drop(tx);
+        r
+    })?;
+    res.channels
+        .into_iter()
+        .next()
+        .and_then(|t| t.takes.into_iter().next())
+        .ok_or(MeasureError::Stopped)
+}
+
+/// Play the sweep on every speaker at once (one stimulus on every output) through
+/// `filter` (`None`: the plain sweep).
 fn play_together(
     backend: &dyn Backend,
     req: &LoopRequest,
-    filter: &SweepFilter,
+    filter: Option<&SweepFilter>,
     round: usize,
     events: &Sender<SpotEvent>,
 ) -> Result<MeasureResult, MeasureError> {
@@ -239,11 +324,23 @@ fn play_together(
     let primary = req.channels[0].index;
     r.output_channel = primary;
     r.ref_channel = primary;
-    r.sweep_filter = Some(filter.clone());
+    r.sweep_filter = filter.cloned();
     let also: Vec<usize> = req.channels[1..].iter().map(|c| c.index).collect();
     let fs = f64::from(r.sample_rate);
     let p = r.preset.params(fs, 1.0);
+    let tail = batch_tail_samples(&r);
     let mut dropouts = 0;
+    let send = |phase: Phase, peak: Option<f64>, left_s: f64| {
+        let _ = events.send(SpotEvent {
+            target: TOGETHER_LABEL.into(),
+            repeat: round,
+            of: round,
+            phase,
+            input_peak_dbfs: peak,
+            overall: 0.0,
+            total_remaining_s: left_s,
+        });
+    };
     loop {
         let tx = events.clone();
         let rp = RefParams::default_at(fs);
@@ -267,11 +364,12 @@ fn play_together(
                 phase,
                 input_peak_dbfs: Some(20.0 * peak.max(1e-12).log10()),
                 overall: 0.0,
-                total_remaining_s: 0.0,
+                total_remaining_s: (plan.len.saturating_sub(pos) + tail) as f64 / fs,
             });
         }));
         match play_takes(backend, r.clone(), &also, 1, Some(progress)) {
             Ok(batch) => {
+                send(Phase::Analyzing, None, 0.0);
                 return analyze_batch(&batch, &r)
                     .into_iter()
                     .next()
@@ -287,12 +385,87 @@ fn play_together(
     }
 }
 
+/// Run `take` again while it fails on a timing error (a noise over the timing chirp),
+/// up to [`MAX_TIMING_RETAKES`] times; `take` gets the attempt number (0 first).
+fn with_timing_retakes(
+    req: &LoopRequest,
+    sh: &Shared<'_>,
+    mut take: impl FnMut(usize) -> Result<MeasureResult, MeasureError>,
+) -> Result<MeasureResult, MeasureError> {
+    let mut attempt = 0;
+    loop {
+        match take(attempt) {
+            Err(e)
+                if is_timing(&e) && attempt < MAX_TIMING_RETAKES && !req.base.stop.is_stopped() =>
+            {
+                attempt += 1;
+                sh.update(|v| v.notes.push(TIMING_RETAKE.to_string()));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Solve on a thread of its own, waiting with Stop checked every 10 ms: Stop is
+/// answered at once, and the solver, which checks the same flag inside its
+/// iterations, ends within milliseconds.
+fn solve_stoppable(
+    req: &LoopRequest,
+    channels: Vec<flatfield_dsp::target::ChannelMeasurements>,
+) -> Result<crate::review::SolvedReview, MeasureError> {
+    let (tx, rx) = mpsc::channel();
+    let decisions = req.decisions.clone();
+    let stop = req.base.stop.clone();
+    std::thread::Builder::new()
+        .name("loop-solve".into())
+        .spawn(move || {
+            lower_thread_priority();
+            let solved = compute_solve_until(&decisions, &channels, &|| stop.is_stopped());
+            let _ = tx.send(solved);
+        })
+        .map_err(|_| MeasureError::SolveFailed)?;
+    loop {
+        if req.base.stop.is_stopped() {
+            return Err(MeasureError::Stopped);
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+            Ok(s) => return s.ok_or(MeasureError::Stopped),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // The solve panicked: its sender went without a result.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(MeasureError::SolveFailed),
+        }
+    }
+}
+
+/// Every chart showing what `m` holds: a spot measured earlier, or in a saved session.
+#[must_use]
+pub fn view_of_measured(m: &SpotMeasurement) -> LoopView {
+    LoopView {
+        rounds: m.targets.iter().map(|t| t.dots.len()).max().unwrap_or(0),
+        charts: m
+            .curves
+            .iter()
+            .map(|c| Chart {
+                label: c.label.clone(),
+                steady: Some(c.curve.clone()),
+                ..Chart::default()
+            })
+            .collect(),
+        dots: m.targets.clone(),
+        ..LoopView::default()
+    }
+}
+
 /// Measure one spot until it is steady. Runs on a worker thread; `view` is what the
-/// screen draws, `events` the live sweep status.
+/// screen draws, `events` the live sweep status. Takes reach `req.record` a round at a
+/// time, once every sweep of that round is in.
 ///
 /// # Errors
 ///
-/// A measuring error, or [`MeasureError::Stopped`] when Stop was pressed.
+/// A measuring error, [`MeasureError::Stopped`] when Stop was pressed, or
+/// [`MeasureError::SolveFailed`]. A sweep whose timing chirp a noise keeps hiding ends
+/// the spot with the rounds already complete (an error only in round 1).
+#[allow(clippy::too_many_lines)]
 pub fn run_spot(
     backend: &dyn Backend,
     req: &LoopRequest,
@@ -302,14 +475,19 @@ pub fn run_spot(
 ) -> Result<SpotMeasurement, MeasureError> {
     let sh = Shared { view, ctx };
     let cal = req.cal.as_ref();
+    let stopped = || req.base.stop.is_stopped();
     let mut labels: Vec<String> = req.channels.iter().map(|c| c.label.clone()).collect();
-    if req.channels.len() > 1 {
+    let both = req.channels.len() > 1;
+    if both {
         labels.push(TOGETHER_LABEL.to_string());
     }
+    let sweep_s = sweep_seconds(&req.base);
     let mut takes: Vec<Vec<Take>> = labels.iter().map(|_| Vec::new()).collect();
     let mut correction: Option<Correction> = None;
     let mut bands: Vec<f64> = Vec::new();
-    let mut solved: Option<crate::review::SolvedReview> = None;
+    // Each chart's target at this spot, as the last solve set it.
+    let mut targets: Vec<Vec<[f64; 2]>> = labels.iter().map(|_| Vec::new()).collect();
+    let mut last: Option<SpotMeasurement> = None;
     sh.update(|v| {
         *v = LoopView {
             charts: labels
@@ -326,66 +504,79 @@ pub fn run_spot(
     let mut round = 0;
     loop {
         round += 1;
+        if stopped() {
+            return Err(MeasureError::Stopped);
+        }
         sh.update(|v| v.work = Work::Sweeping);
         let filters = correction.as_ref().map(|c| sweep_filters(c, &req.channels));
-        let mut sr = SpotRequest::new(req.base.clone(), req.channels.clone());
-        sr.repeats = 1;
-        sr.max_retakes = 0;
-        sr.start_delay_s = if round == 1 { req.countdown_s } else { 0.0 };
-        sr.countdown_beeps = round == 1;
-        sr.together = round == 1;
-        sr.sweep_filters.clone_from(&filters);
+        let together = correction.as_ref().map(together_filter);
+
+        // Every sweep of the round: each speaker, then all together.
+        let mut pending: Vec<Pending> = Vec::new();
+        let mut new: Vec<Take> = Vec::new();
+        let n_targets = labels.len();
+        let mut swept = || -> Result<(), MeasureError> {
+            for (i, ch) in req.channels.iter().enumerate() {
+                let f = filters.as_ref().map(|f| &f[i]);
+                let extra = (n_targets - i - 1) as f64 * sweep_s;
+                let m = with_timing_retakes(req, &sh, |attempt| {
+                    let first = round == 1 && i == 0 && attempt == 0;
+                    let delay = if first { req.countdown_s } else { 0.0 };
+                    play_channel(backend, req, ch, f, delay, first, extra, events)
+                })?;
+                pending.push((
+                    ch.label.clone(),
+                    vec![ch.index],
+                    m.clone(),
+                    f.map(|f| played(&req.base, f)),
+                ));
+                new.push(take_of(&req.base, &m, f));
+                if stopped() {
+                    return Err(MeasureError::Stopped);
+                }
+            }
+            if both {
+                let m = with_timing_retakes(req, &sh, |_| {
+                    play_together(backend, req, together.as_ref(), round, events)
+                })?;
+                pending.push((
+                    TOGETHER_LABEL.to_string(),
+                    req.channels.iter().map(|c| c.index).collect(),
+                    m.clone(),
+                    together.as_ref().map(|f| played(&req.base, f)),
+                ));
+                new.push(take_of(&req.base, &m, together.as_ref()));
+            }
+            Ok(())
+        };
+        match swept() {
+            Ok(()) => {}
+            // A noise kept hiding a timing chirp: the rounds already complete stand.
+            Err(e) if is_timing(&e) => {
+                let Some(m) = last.take() else { return Err(e) };
+                let done = round - 1;
+                sh.update(|v| {
+                    v.work = Work::Idle;
+                    v.notes.push(format!(
+                        "Stopped after {done} round{}: a noise kept covering the timing chirp \
+                         of round {round}, so the spot is measured from the rounds before it.",
+                        if done == 1 { "" } else { "s" }
+                    ));
+                });
+                return Ok(m);
+            }
+            Err(e) => return Err(e),
+        }
+        for (slot, t) in new.into_iter().enumerate() {
+            takes[slot].push(t);
+        }
         if let Some((rec, _)) = &req.record {
-            let rec = Arc::clone(rec);
-            let base = req.base.clone();
-            let chans = req.channels.clone();
-            let fl = filters.clone();
-            sr.observer = Some(TakeObserver {
-                on_take: Arc::new(
-                    move |label: &str, out: &[usize], _k: usize, res: &MeasureResult| {
-                        let f = chans
-                            .iter()
-                            .position(|c| c.label == label)
-                            .and_then(|i| fl.as_ref().map(|f| played(&base, &f[i])));
-                        rec(label, out, round, res, f);
-                    },
-                ),
-                on_verdicts: Arc::new(|_: &str, _: &[TakeReport]| {}),
-            });
-        }
-        let res = measure_spot(backend, &sr, events)?;
-        for (i, t) in res.channels.iter().chain(res.together.as_ref()).enumerate() {
-            let Some(m) = t.takes.first() else { continue };
-            let slot = labels.iter().position(|l| *l == t.label).unwrap_or(i);
-            let take = match filters.as_ref().and_then(|f| f.get(slot)) {
-                Some(f) => Take {
-                    raw: remove(&m.ir, &f.filters, f.gain_db),
-                    through: Some(m.ir.clone()),
-                },
-                None => Take {
-                    raw: m.ir.clone(),
-                    through: None,
-                },
-            };
-            takes[slot].push(take);
-        }
-        if round > 1
-            && req.channels.len() > 1
-            && let Some(c) = &correction
-        {
-            if req.base.stop.is_stopped() {
-                return Err(MeasureError::Stopped);
+            for (label, out, m, p) in &pending {
+                rec(label, out, round, m, p.clone());
             }
-            let f = together_filter(c);
-            let m = play_together(backend, req, &f, round, events)?;
-            if let Some((rec, _)) = &req.record {
-                let out: Vec<usize> = req.channels.iter().map(|c| c.index).collect();
-                rec(TOGETHER_LABEL, &out, round, &m, Some(played(&req.base, &f)));
-            }
-            takes[labels.len() - 1].push(Take {
-                raw: remove(&m.ir, &f.filters, f.gain_db),
-                through: Some(m.ir),
-            });
+        }
+        if stopped() {
+            return Err(MeasureError::Stopped);
         }
 
         // Combine every round, judge each round, check the bands.
@@ -398,25 +589,25 @@ pub fn run_spot(
         let mut dots = Vec::new();
         let mut band_rounds: Vec<Vec<Vec<f64>>> = Vec::new();
         let mut charts = Vec::new();
+        let mut spoiled_notes = Vec::new();
         let mut notes = Vec::new();
         for (li, label) in labels.iter().enumerate() {
+            if stopped() {
+                return Err(MeasureError::Stopped);
+            }
             let t = &takes[li];
             if t.is_empty() {
                 continue;
             }
             let irs: Vec<Ir> = t.iter().map(|k| k.raw.clone()).collect();
-            let comb = combine(&irs, &cfg);
+            let levels: Vec<f64> = t.iter().map(|k| k.level_db).collect();
+            let comb = combine_played(&irs, &levels, &cfg);
             if let Some((_, rv)) = &req.record {
                 rv(label, &comb.takes);
             }
             for (r, k) in comb.takes.iter().enumerate() {
                 if matches!(k.verdict, Verdict::Spoiled { .. }) {
-                    notes.push(format!(
-                        "{} speaker, round {}: a noise spoiled the sweep, so it is left out and \
-                         another round is measured.",
-                        speaker_name(label),
-                        r + 1
-                    ));
+                    spoiled_notes.push((speaker_name(label), r + 1));
                 }
             }
             dots.push(TargetDots {
@@ -450,15 +641,17 @@ pub fn run_spot(
                     .then(|| irs.last().map(|ir| MeasuredCurve::from_ir(ir, cal)))
                     .flatten(),
                 steady: Some(steady.clone()),
+                target: targets[li].clone(),
                 ..Chart::default()
             };
-            let last = t.last().expect("a round");
-            if let (Some(th), Some(c)) = (&last.through, &correction) {
-                let f = if *label == TOGETHER_LABEL {
-                    together_filter(c)
-                } else {
-                    sweep_filters(c, &req.channels)[li].clone()
-                };
+            // The latest round a noise did not spoil, through the correction it played.
+            let latest_good = t
+                .iter()
+                .zip(&comb.takes)
+                .rev()
+                .find(|(k, r)| r.verdict == Verdict::Kept && k.through.is_some())
+                .and_then(|(k, _)| k.through.as_ref());
+            if let Some((th, f)) = latest_good {
                 // Shapes, not levels: the correction's overall level (preamp and trim)
                 // is left out of both lines, as Review's plot does, so they compare
                 // with the target.
@@ -474,9 +667,8 @@ pub fn run_spot(
                     .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
                 {
                     notes.push(format!(
-                        "{} speaker, around {}: {:.1} dB {} than predicted with the correction \
-                         on. It does not behave linearly there (it may compress, distort or \
-                         rattle), so Flatfield measures it as it really plays.",
+                        "{}, around {}: {:.1} dB {} than predicted with the correction on. It \
+                         may strain or rattle there, so Flatfield uses how it really plays.",
                         speaker_name(label),
                         hz_words(hz),
                         d.abs(),
@@ -523,12 +715,21 @@ pub fn run_spot(
                 n => n,
             }
         };
-        // Target at this spot, from the last solve.
-        let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
-        if let Some(s) = &solved {
-            set_targets(&mut charts, s, prior, cal);
+        let more = decision == Next::Continue;
+        for (name, r) in spoiled_notes {
+            notes.insert(
+                0,
+                format!(
+                    "{name}, round {r}: a noise spoiled the sweep, so it is left out{}.",
+                    if more {
+                        " and another round is measured"
+                    } else {
+                        ""
+                    }
+                ),
+            );
         }
-        if decision != Next::Continue {
+        if !more {
             let unsteady: Vec<String> = bands
                 .iter()
                 .zip(&steady)
@@ -555,11 +756,11 @@ pub fn run_spot(
             v.dots = dots;
             v.notes = notes;
         });
-        if decision != Next::Continue {
+        if !more {
             sh.update(|v| v.work = Work::Idle);
             return Ok(measurement);
         }
-        if req.base.stop.is_stopped() {
+        if stopped() {
             return Err(MeasureError::Stopped);
         }
 
@@ -568,8 +769,9 @@ pub fn run_spot(
             measurement.curves.iter().map(|c| c.ir.clone()).collect();
         let mut spots = req.spots.clone();
         if let Some(s) = spots.get_mut(req.spot) {
-            *s = Some(measurement);
+            *s = Some(measurement.clone());
         }
+        last = Some(measurement);
         let channels = build_channel_measurements(&spots, &req.weights, cal);
         let n_spots = spots.iter().flatten().count();
         sh.update(|v| {
@@ -578,17 +780,7 @@ pub fn run_spot(
                 spots: n_spots,
             };
         });
-        // Stop ends the solve inside its iterations (within milliseconds), not after it.
-        let s = std::thread::scope(|sc| {
-            sc.spawn(|| {
-                lower_thread_priority();
-                compute_solve_until(&req.decisions, &channels, &|| req.base.stop.is_stopped())
-            })
-            .join()
-        })
-        .ok()
-        .flatten()
-        .ok_or(MeasureError::Stopped)?;
+        let s = solve_stoppable(req, channels)?;
         let corr = s.primary.correction.clone();
         bands = bands_in_range(&s);
         let filters =
@@ -597,7 +789,11 @@ pub fn run_spot(
         // each estimate played through the correction the next round plays. The last
         // capture through the old correction no longer pairs with that line, so it goes
         // until the next round brings one through the new correction.
+        let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
         set_targets(&mut charts, &s, prior, cal);
+        for (slot, chart) in targets.iter_mut().zip(&charts) {
+            slot.clone_from(&chart.target);
+        }
         let sweep = sweep_filters(&corr, &req.channels);
         for (chart, ir) in charts.iter_mut().zip(&estimates) {
             let Some(ir) = ir else { continue };
@@ -620,7 +816,27 @@ pub fn run_spot(
             }
         });
         correction = Some(corr);
-        solved = Some(s);
+    }
+}
+
+/// One round's take of a sweep played through `f` (`None`: plain).
+fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>) -> Take {
+    match f {
+        Some(f) => Take {
+            raw: remove(&m.ir, &f.filters, f.gain_db),
+            level_db: played_level_db(
+                &f.filters,
+                played(base, f).gain_db,
+                m.ir.fs,
+                CombineConfig::default().band_hz,
+            ),
+            through: Some((m.ir.clone(), f.clone())),
+        },
+        None => Take {
+            raw: m.ir.clone(),
+            level_db: 0.0,
+            through: None,
+        },
     }
 }
 
@@ -669,22 +885,34 @@ pub fn hz_words(f: f64) -> String {
     }
 }
 
-/// The live status line: what is happening now, in real terms.
+/// The live status line: what is happening now, in real terms. `status` is the live
+/// sweep status (`None` before the first event).
 #[must_use]
-pub fn status_line(view: &LoopView, sweep: Option<(&str, Option<f64>)>, spot: &str) -> String {
+pub fn status_line(
+    view: &LoopView,
+    status: Option<&crate::spots::SpotStatus>,
+    spot: &str,
+) -> String {
     let round = view.rounds + 1;
+    let sweep = status.filter(|s| s.countdown_s.is_none() && !s.target.is_empty());
     match &view.work {
         Work::Idle => String::new(),
         Work::Sweeping => match sweep {
-            Some((target, Some(hz))) => format!(
-                "{spot} · round {round} · {} · sweep {}",
-                speaker_name(target),
-                hz_words(hz)
+            Some(s) if s.analyzing => format!(
+                "{spot} · round {round} · {} · analysing the sweep",
+                speaker_name(&s.target)
             ),
-            Some((target, None)) => format!(
-                "{spot} · round {round} · {} · timing chirp",
-                speaker_name(target)
-            ),
+            Some(s) => match s.freq_hz {
+                Some(hz) => format!(
+                    "{spot} · round {round} · {} · sweep {}",
+                    speaker_name(&s.target),
+                    hz_words(hz)
+                ),
+                None => format!(
+                    "{spot} · round {round} · {} · timing chirp",
+                    speaker_name(&s.target)
+                ),
+            },
             None => format!("{spot} · round {round} · starting"),
         },
         Work::Combining { rounds } => format!(
@@ -748,13 +976,21 @@ pub fn seconds_words(s: f64) -> String {
     }
 }
 
-/// A small mic level meter: "Mic", a bar from −60 to 0 dBFS, and the number.
-/// Warns in colour above −6 dBFS (near clipping).
+/// How loud the mic hears the sound, in plain words: "quiet", "good", "too loud".
+#[must_use]
+pub fn mic_words(peak_dbfs: Option<f64>) -> &'static str {
+    match peak_dbfs {
+        None => "—",
+        Some(db) if db > -6.0 => "too loud",
+        Some(db) if db < -50.0 => "quiet",
+        Some(_) => "good",
+    }
+}
+
+/// A small mic level meter: "Mic", a bar (silence to the loudest the mic takes) and
+/// a plain word. Warns in colour near the top (close to distorting).
 pub fn mic_meter(ui: &mut egui::Ui, tokens: &Tokens, peak_dbfs: Option<f64>, width: f32) {
-    let words = peak_dbfs.map_or_else(
-        || "—".to_string(),
-        |db| format!("{:.0} dBFS", db.max(-99.0)),
-    );
+    let words = mic_words(peak_dbfs).to_string();
     ui.allocate_ui_with_layout(
         vec2(width, 20.0),
         egui::Layout::right_to_left(egui::Align::Center),
@@ -838,6 +1074,93 @@ pub fn legend_shown(tokens: &Tokens, view: &LoopView) -> Vec<(&'static str, Colo
         .collect()
 }
 
+/// The chart key: the lines some chart draws now, and the readiness cells. One row
+/// where the whole key fits; on a narrower window it wraps by whole entries into a
+/// slot of three lines. The slot's height depends on the width alone, so nothing
+/// below moves as lines appear. Returns whether it is the wrapped kind.
+pub fn draw_key(ui: &mut egui::Ui, tokens: &Tokens, view: &LoopView) -> bool {
+    const STEADY: &str = "Band steady";
+    const LINE_SW: f32 = 18.0;
+    const CELL_SW: f32 = 10.0;
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let inner = ui.spacing().item_spacing.x;
+    let gap = inner + SPACE_SM;
+    let width = ui.available_width();
+    let entry_w = |ui: &egui::Ui, swatch: f32, name: &str| {
+        let text = ui
+            .painter()
+            .layout_no_wrap(name.to_string(), font.clone(), tokens.text);
+        swatch + inner + text.size().x
+    };
+    let all = legend(tokens);
+    let full = all.iter().map(|e| entry_w(ui, LINE_SW, e.0)).sum::<f32>()
+        + entry_w(ui, CELL_SW, STEADY)
+        + gap * all.len() as f32;
+    let small_h = ui.text_style_height(&egui::TextStyle::Small);
+    let wrapped = full > width;
+    let (line_h, height) = if wrapped {
+        (small_h, KEY_WRAPPED_LINES * small_h)
+    } else {
+        let h = ui.spacing().interact_size.y;
+        (h, h)
+    };
+    let (slot, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+
+    let mut entries: Vec<(&str, f32, Option<KeyLine>)> = legend_shown(tokens, view)
+        .into_iter()
+        .map(|(name, color, w, dashed)| (name, LINE_SW, Some((w, color, dashed))))
+        .collect();
+    if !view.bands.is_empty() {
+        entries.push((STEADY, CELL_SW, None));
+    }
+    let mut at = slot.min;
+    for (name, swatch, line) in entries {
+        let w = entry_w(ui, swatch, name);
+        if at.x > slot.left() && at.x + w > slot.right() {
+            at = Pos2::new(slot.left(), at.y + line_h);
+        }
+        let mut entry = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(at, vec2(w, line_h)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let (sw, _) = entry.allocate_exact_size(vec2(swatch, 10.0), Sense::hover());
+        match line {
+            Some((width, color, true)) => entry.painter().extend(egui::Shape::dashed_line(
+                &[sw.left_center(), sw.right_center()],
+                Stroke::new(width, color),
+                4.0,
+                3.0,
+            )),
+            Some((width, color, false)) => {
+                entry.painter().line_segment(
+                    [sw.left_center(), sw.right_center()],
+                    Stroke::new(width, color),
+                );
+            }
+            None => {
+                entry.painter().rect_filled(sw, 2.0, tokens.accent);
+            }
+        }
+        entry.add(
+            egui::Label::new(
+                RichText::new(name)
+                    .text_style(egui::TextStyle::Small)
+                    .color(tokens.text),
+            )
+            .extend(),
+        );
+        at.x += w + gap;
+    }
+    wrapped
+}
+
+/// A key entry's line sample: (width, colour, dashed).
+type KeyLine = (f32, Color32, bool);
+
+/// Lines reserved for the chart key where it does not fit on one.
+const KEY_WRAPPED_LINES: f32 = 3.0;
+
 /// One speaker's chart in `rect`: curves above, a readiness strip (one cell per band,
 /// filled when steady) along the bottom. Painted directly: no layout, no allocation
 /// beyond the polylines.
@@ -854,11 +1177,16 @@ pub fn draw_chart(ui: &egui::Ui, tokens: &Tokens, rect: Rect, chart: &Chart, vie
     let strip_h = 10.0;
     let axis_h = 14.0;
     let left_w = 30.0;
-    p.text(
-        rect.left_top() + vec2(10.0, 4.0),
-        egui::Align2::LEFT_TOP,
+    // A name too long for a narrow chart ends in "…", never sliced at the edge.
+    let mut title = egui::text::LayoutJob::simple_singleline(
         speaker_name(&chart.label),
         egui::FontId::proportional(13.0),
+        tokens.text,
+    );
+    title.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 14.0);
+    p.galley(
+        rect.left_top() + vec2(10.0, 4.0),
+        p.layout_job(title),
         tokens.text,
     );
     let plot = Rect::from_min_max(

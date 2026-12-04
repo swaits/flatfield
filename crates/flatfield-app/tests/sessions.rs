@@ -19,7 +19,7 @@ use flatfield_session::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
@@ -55,6 +55,12 @@ fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
 
 impl Laptop {
     fn new(bark_on: Option<usize>) -> Arc<Self> {
+        Self::with(bark_on, None)
+    }
+
+    /// As [`Laptop::new`]; while `shaky` is set, every stream's level is off by up to
+    /// ±3 dB, so no band settles and the spot takes every round.
+    fn with(bark_on: Option<usize>, shaky: Option<Arc<AtomicBool>>) -> Arc<Self> {
         let mut level = FakeBackend::delay_gain(240, 0.092);
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
@@ -66,7 +72,21 @@ impl Laptop {
                 let k = n.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut sys = SimSystem::laptop(48_000.0);
                 sys.seed = k as u64;
+                // A room's noise does not follow the sweep's level (the sim's own
+                // noise does): steady noise at a fixed level instead.
+                sys.snr_db = None;
                 let mut y = sys.run(played, 48_000);
+                let mut room = Rng::new(1_000 + k as u64);
+                for v in &mut y {
+                    *v += ROOM_NOISE * room.gaussian();
+                }
+                if shaky.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    let g =
+                        10f64.powf(3.0 * Rng::new(7 + k as u64).gaussian().clamp(-1.0, 1.0) / 20.0);
+                    for v in &mut y {
+                        *v *= g;
+                    }
+                }
                 if bark_on == Some(k) {
                     let mut rng = Rng::new(99);
                     // Halfway through the stream: inside its one sweep.
@@ -110,6 +130,10 @@ impl Backend for Laptop {
 }
 
 const FRAME_CAP: usize = 2_000_000;
+
+/// Room noise in every capture (rms, full scale 1): about 60 dB under the laptop's
+/// plain sweep, as the sim's own noise was.
+const ROOM_NOISE: f64 = 3e-5;
 
 fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
     for _ in 0..FRAME_CAP {
@@ -447,5 +471,214 @@ fn render_home_screenshot() {
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
     h.render().expect("render home").save(&out).unwrap();
     println!("saved {}", out.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Spot 1's sweep captures in the session at `path`: `(file, take, played through a
+/// correction)`, in file order.
+fn spot1_captures(path: &Path) -> Vec<(String, usize, bool)> {
+    let opened = Session::open(path).expect("session opens");
+    let mut v: Vec<(String, usize, bool)> = opened
+        .session
+        .captures
+        .iter()
+        .filter(|c| c.entry.spot_index == Some(1) && c.entry.kind != CaptureKind::NoiseFloor)
+        .map(|c| {
+            (
+                c.entry.file.clone(),
+                c.entry.take,
+                c.entry.played_through.is_some(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Home, wait for the zip, open the first recent again (straight to Review).
+fn reopen(h: &mut Harness<'_, FlatfieldApp>) {
+    click(h, "Home", false);
+    assert_eq!(h.state().screen(), Screen::Home);
+    settle_files(h);
+    click(h, "Open", true);
+    settle_files(h);
+}
+
+/// Stop during the spot's second round (or later).
+fn stop_in_round_two(h: &mut Harness<'_, FlatfieldApp>, spot: usize) {
+    step_until(h, |s| {
+        s.loop_view_of(spot).is_some_and(|v| v.rounds >= 1)
+            && s.spot_status().is_some_and(|st| st.freq_hz.is_some())
+    });
+    h.get_by_label("Stop sound").click();
+    step_until(h, |s| !s.is_measuring());
+    h.step();
+    assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+}
+
+/// B4: a spot measured again replaces its captures as a whole. Spot 1 takes every
+/// round while the room is unsettled, then once again in a steady room stops at 2;
+/// the session holds only the 2 new rounds, and reopening gives the new curves (B6:
+/// the Measure screen's charts show them too).
+#[test]
+fn shorter_remeasure_replaces_every_earlier_take() {
+    let dir = test_dir("remeasure");
+    let shaky = Arc::new(AtomicBool::new(true));
+    let mut h = app(Laptop::with(None, Some(Arc::clone(&shaky))), &dir);
+    to_measure(&mut h);
+    measure_current_spot(&mut h);
+    let first = h.state().loop_view_of(0).expect("view").rounds;
+    assert!(first >= 4, "an unsettled room takes more rounds: {first}");
+    shaky.store(false, Ordering::SeqCst);
+    click(&mut h, "Measure this spot again", true);
+    step_until(&mut h, |s| !s.is_measuring());
+    h.step();
+    assert_eq!(h.state().error_message(), None);
+    assert_eq!(h.state().loop_view_of(0).expect("view").rounds, 2);
+    let before = curves_of(&h);
+    let path = h.state().active_session_path().expect("path").to_path_buf();
+    let caps = spot1_captures(&path);
+    assert_eq!(caps.len(), 6, "2 rounds of Left, Right, Both: {caps:?}");
+    assert!(caps.iter().all(|c| c.1 <= 2), "{caps:?}");
+
+    reopen(&mut h);
+    assert_eq!(h.state().measured_spots(), 1);
+    assert_same_curves(&before, &curves_of(&h));
+    h.state_mut().set_screen(Screen::Measure);
+    h.state_mut().select_spot(0);
+    h.step();
+    let v = h
+        .state()
+        .loop_view_of(0)
+        .expect("a view for the reopened spot");
+    assert_eq!(v.charts.len(), 3, "Left, Right, Both");
+    assert!(
+        v.charts.iter().all(|c| c.steady.is_some()),
+        "every chart shows its stored curve"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B4: Stop during a re-measure leaves the earlier run as it was, in the app and in
+/// the file.
+#[test]
+fn stopped_remeasure_keeps_the_earlier_run() {
+    let dir = test_dir("remeasure-stop");
+    let mut h = app(Laptop::new(None), &dir);
+    to_measure(&mut h);
+    measure_current_spot(&mut h);
+    let before = curves_of(&h);
+    let path = h.state().active_session_path().expect("path").to_path_buf();
+    let caps = spot1_captures(&path);
+    assert_eq!(caps.len(), 6);
+    let samples = |p: &Path| {
+        Session::open(p)
+            .unwrap()
+            .session
+            .captures
+            .iter()
+            .filter(|c| c.entry.spot_index == Some(1))
+            .map(|c| c.samples.iter().map(|v| f64::from(*v)).sum::<f64>())
+            .collect::<Vec<f64>>()
+    };
+    let sums = samples(&path);
+    click(&mut h, "Measure this spot again", true);
+    stop_in_round_two(&mut h, 0);
+    assert_same_curves(&before, &curves_of(&h));
+    assert_eq!(
+        spot1_captures(&path),
+        caps,
+        "the file still holds the first run"
+    );
+    assert_eq!(samples(&path), sums, "with the first run's sound");
+    reopen(&mut h);
+    assert_same_curves(&before, &curves_of(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B4: a first measurement of a spot that is stopped leaves it unmeasured, also after
+/// reopening.
+#[test]
+fn stopped_first_measurement_stays_unmeasured_after_reopen() {
+    let dir = test_dir("first-stop");
+    let mut h = app(Laptop::new(None), &dir);
+    to_measure(&mut h);
+    click(&mut h, "Measure spot 1", true);
+    stop_in_round_two(&mut h, 0);
+    assert_eq!(h.state().measured_spots(), 0);
+    let path = h.state().active_session_path().expect("path").to_path_buf();
+    assert!(
+        spot1_captures(&path).is_empty(),
+        "no takes from the stopped run"
+    );
+    reopen(&mut h);
+    assert_eq!(
+        h.state().measured_spots(),
+        0,
+        "still unmeasured after reopening"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B4 and N11: an older session (3 plain takes per speaker at each spot, schema 1)
+/// measured again at spot 1 keeps only the new rounds there, and is saved as schema 2.
+#[test]
+fn remeasure_of_an_old_three_take_session_drops_the_old_takes() {
+    assert_eq!(
+        CURRENT_SCHEMA_VERSION, 2,
+        "played corrections need schema 2"
+    );
+    let dir = test_dir("old-remeasure");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = dir.join("old.flatfield");
+    std::fs::copy(fixture.join("old_session_2spot.flatfield"), &path).unwrap();
+    assert_eq!(
+        Session::open(&path)
+            .unwrap()
+            .session
+            .manifest
+            .schema_version,
+        1
+    );
+    let old = spot1_captures(&path);
+    assert!(
+        old.iter().any(|c| c.1 == 3),
+        "the old session has take 3: {old:?}"
+    );
+    let mut h = app(Laptop::new(None), &dir);
+    h.state_mut().open_session(&path);
+    h.step();
+    h.state_mut().set_screen(Screen::Measure);
+    h.state_mut().select_spot(0);
+    h.step();
+    h.step();
+    click(&mut h, "Measure this spot again", true);
+    step_until(&mut h, |s| !s.is_measuring());
+    h.step();
+    assert_eq!(h.state().error_message(), None);
+    let rounds = h.state().loop_view_of(0).expect("view").rounds;
+    h.state_mut().finish_autosave();
+    let caps = spot1_captures(&path);
+    assert_eq!(
+        caps.len(),
+        3 * rounds,
+        "{rounds} rounds of Left, Right, Both: {caps:?}"
+    );
+    assert!(caps.iter().all(|c| c.1 <= rounds), "{caps:?}");
+    // The old takes were plain; every new take after round 1 played through the
+    // correction, so none of the old ones is left.
+    assert!(
+        caps.iter().all(|c| c.2 == (c.1 > 1)),
+        "only the new run's takes: {caps:?}"
+    );
+    assert_eq!(
+        Session::open(&path)
+            .unwrap()
+            .session
+            .manifest
+            .schema_version,
+        2,
+        "saved in this build's schema"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
