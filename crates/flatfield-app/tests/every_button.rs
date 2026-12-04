@@ -1357,6 +1357,117 @@ fn measure_page_never_scrolls_at_phone_width() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// At phone width the three small charts say, before the first sweep, that there is
+/// nothing yet: one short line inside each chart, never wrapped word by word and never
+/// over the title, grid numbers or axis labels (fault 39).
+#[test]
+fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
+    let (w, hgt) = (420.0, 860.0);
+    let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    h.step();
+    h.step();
+    let charts = h.state().measure_charts_rect().expect("charts drawn");
+    let words: Vec<(String, usize, egui::Rect, egui::Rect)> = painted(&h)
+        .into_iter()
+        .filter_map(|(clip, s)| match s {
+            egui::Shape::Text(t) => {
+                let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                charts
+                    .expand(1.0)
+                    .contains(ink.center())
+                    .then(|| (t.galley.text().to_string(), t.galley.rows.len(), ink, clip))
+            }
+            _ => None,
+        })
+        .collect();
+    let notes: Vec<_> = words
+        .iter()
+        .filter(|(t, ..)| {
+            ["Waiting for the first sweep", "No sweep yet", "No data"].contains(&t.as_str())
+        })
+        .collect();
+    assert_eq!(notes.len(), 3, "one note per chart: {words:?}");
+    for (text, rows, ink, clip) in &notes {
+        assert_eq!(*rows, 1, "{text:?} wraps onto {rows} lines");
+        assert!(
+            clip.expand(0.5).contains_rect(*ink),
+            "{text:?} {ink:?} sliced by {clip:?}"
+        );
+        for (other, _, o, _) in &words {
+            if o != ink {
+                assert!(
+                    !o.intersects(*ink),
+                    "{text:?} {ink:?} runs into {other:?} {o:?}"
+                );
+            }
+        }
+        // Inside the plot: right of the dB numbers' column.
+        assert!(
+            ink.left() >= clip.left() + 29.5,
+            "{text:?} {ink:?} over the dB axis of {clip:?}"
+        );
+        assert!(
+            ink.right() <= clip.right() - 9.5,
+            "{text:?} {ink:?} past the plot of {clip:?}"
+        );
+    }
+}
+
+/// The Export screen says what Save writes: every app's files, a README and the web page
+/// to open for the steps; once saved it points at that page again (fault 42).
+#[test]
+fn export_screen_says_to_open_index_html() {
+    let mut h = app_on_export();
+    assert!(
+        h.query_by_label(
+            "Flatfield saves a version for every sound app it supports, plus a README and an \
+             index.html page. Open index.html in your web browser for step-by-step instructions."
+        )
+        .is_some(),
+        "the Export screen does not mention the README and index.html"
+    );
+    assert!(h.query_by_label(OPEN_PAGE).is_none(), "nothing saved yet");
+    let tmp = save_into(&mut h, "index-hint-test", "Hint");
+    click(&mut h, "Save all formats", true);
+    wait_saved(&mut h);
+    assert!(tmp.join("Hint/index.html").is_file());
+    assert!(
+        h.query_by_label(OPEN_PAGE).is_some(),
+        "the saved card does not point at index.html"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+const OPEN_PAGE: &str = "Open index.html there in your web browser for step-by-step instructions.";
+
+/// Leaving Export while it is still fitting stops that work (nothing keeps burning the
+/// processor behind another screen); coming back fits again and finishes.
+#[test]
+fn leaving_export_stops_its_fitting() {
+    let mut h = app_on_export();
+    // A changed correction: Export has to fit again.
+    click(&mut h, "Review", false);
+    let mut d = h.state().decisions().clone();
+    d.correct_up_to_hz *= 0.8;
+    h.state_mut().set_decisions(d);
+    h.step();
+    step_until(&mut h, |s| {
+        !s.is_solving() && s.review_state().all_curves_ready()
+    });
+    h.step();
+    click(&mut h, "Export", false);
+    assert!(h.state().export_state().is_preparing(), "Export is fitting");
+    click(&mut h, "Review", false);
+    assert!(
+        !h.state().export_state().is_preparing(),
+        "Export is still fitting after the person left"
+    );
+    click(&mut h, "Export", false);
+    wait_export_ready(&mut h);
+}
+
 /// Every shape painted last frame with its clip rect, nested shapes flattened.
 fn painted<'a, S>(h: &'a Harness<'_, S>) -> Vec<(egui::Rect, &'a egui::Shape)> {
     fn walk<'a>(

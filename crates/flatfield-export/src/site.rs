@@ -17,13 +17,18 @@ use flatfield_dsp::correction::Correction;
 use crate::format::safe_channel_stem;
 use crate::instructions::{NOTES_HEADING, STEPS_HEADING, raise_volume_note};
 pub use crate::instructions::{Sheet, Step};
-use crate::{FormatId, Profile};
+use crate::{FormatId, ONE_EQ_SUFFIX, Profile, WHICH_KIND};
 
 /// File name of the front page and of every app's page.
 const PAGE: &str = "index.html";
 
-/// A file whose name ends in this, before the extension, holds one EQ for both speakers.
-const COMBINED_MARK: &str = " (one EQ for both speakers)";
+/// Whether the file named `name` holds one EQ for both speakers: its name ends in
+/// [`ONE_EQ_SUFFIX`] before the extension.
+fn is_combined(name: &str) -> bool {
+    name.rsplit_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .ends_with(ONE_EQ_SUFFIX)
+}
 const SEPARATE_LABEL: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED_LABEL: &str =
     "One EQ for both speakers (for apps that only have one EQ; loses the left/right level match)";
@@ -242,6 +247,9 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
     );
 
     body.push_str("<h2>Which file to pick</h2>\n");
+    if files.iter().any(|f| is_combined(&f.to_string_lossy())) {
+        let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
+    }
     let groups = group_files(&site.sounds, &saved.files, files);
     for (i, sound) in site.sounds.iter().enumerate() {
         let recommended = i == 0;
@@ -332,20 +340,22 @@ fn group_files<'a>(
             .map_or((name.as_ref(), String::new()), |(s, e)| {
                 (s, format!(".{e}"))
             });
-        let (stem, combined) = match stem.strip_suffix(COMBINED_MARK) {
+        let (stem, combined) = match stem.strip_suffix(ONE_EQ_SUFFIX) {
             Some(plain) => (plain, true),
             None => (stem, false),
         };
         let plain_name = format!("{stem}{ext}");
-        // The file saved for a sound (or its one-EQ twin), else a name that holds the
-        // sound's name.
-        let sound = sounds
-            .iter()
-            .position(|s| {
+        // The file saved for a sound; else (a file of the same name without the one-EQ
+        // mark); else a name that holds the sound's name.
+        let saved_for = |wanted: &str| {
+            sounds.iter().position(|s| {
                 written
                     .iter()
-                    .any(|(n, f)| *n == s.name && f.contains(&plain_name))
+                    .any(|(n, f)| *n == s.name && f.iter().any(|f| *f == wanted))
             })
+        };
+        let sound = saved_for(&name)
+            .or_else(|| saved_for(&plain_name))
             .or_else(|| sound_named_in(sounds, stem));
         let listed = Listed { file, combined };
         match sound {

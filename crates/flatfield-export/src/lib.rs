@@ -192,6 +192,10 @@ pub fn export_named(
 /// `Flatfield – Laptop.json` → `Flatfield – Laptop (one EQ for both speakers).json`.
 pub const ONE_EQ_SUFFIX: &str = " (one EQ for both speakers)";
 
+/// When to pick which, said once wherever both kinds of file are offered (each such
+/// app's web page and README section).
+pub const WHICH_KIND: &str = "Which kind to pick: a separate EQ per speaker is best if your app supports it; the file marked \"(one EQ for both speakers)\" is for apps with only one EQ, and it cannot keep the left/right level match, so it is a compromise when your speakers differ.";
+
 /// Whether `correction` is a single EQ applied identically to every channel (same filters,
 /// level and delay), so a format writes it as one EQ.
 pub fn is_one_eq(correction: &Correction) -> bool {

@@ -13,18 +13,20 @@
 //! --test owner_session -- --ignored --nocapture`.
 //!
 //! `owner_session_export` saves it through the Export screen's "Save all formats" and
-//! reads every file back. With `FLATFIELD_OWNER_EXPORT=<a folder that does not exist>`
+//! reads every file back, the one-EQ files too. With `FLATFIELD_OWNER_EXPORT=<a folder that does not exist>`
 //! the files are kept there; without it they go to a temporary folder and are removed.
 
 use egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use flatfield_app::review::curves_for;
+use flatfield_app::review::{curves_for, one_eq};
 use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
 use flatfield_dsp::target::{
     BOOST_RAMP_OCT, ChannelRegion, DIP_AGREE_DB, MID_BAND_HZ, WEIGHT_FLOOR,
 };
-use flatfield_export::{FormatId, export_named, log_grid_48ppo, read_back_response_db};
+use flatfield_export::{
+    FormatId, export_named, export_one_eq, is_one_eq, log_grid_48ppo, read_back_response_db,
+};
 use flatfield_session::model::ScenarioKind;
 use std::path::{Path, PathBuf};
 
@@ -580,6 +582,62 @@ fn owner_session_export() {
                 assert!(saved.written_files.contains(f), "missing {}", f.display());
             }
             read += mine.len();
+            // Beside them, where the speakers differ, one EQ for both: named as this
+            // app names its one-EQ file for the curve.
+            let one = one_eq(&want);
+            let probe = dir
+                .join("one-eq-names")
+                .join(&profile.id)
+                .join(curve.file_stem());
+            let one_files: Vec<PathBuf> = export_one_eq(&one, profile, &probe, Some(curve.name()))
+                .or_else(|_| {
+                    // As above: only the names matter here.
+                    let mut empty = one.clone();
+                    empty.shared.clear();
+                    export_one_eq(&empty, profile, &probe, Some(curve.name()))
+                })
+                .expect("one-EQ file names")
+                .iter()
+                .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                .filter(|f| saved.written_files.contains(f))
+                .collect();
+            if names.len() > 1 && !is_one_eq(&want) {
+                assert!(
+                    !one_files.is_empty(),
+                    "{} / {}: no one-EQ file",
+                    profile.id,
+                    curve.name()
+                );
+            }
+            for f in &one_files {
+                read += 1;
+                let got = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
+                    .expect("read back one EQ");
+                let peak = got.iter().flatten().copied().fold(f64::MIN, f64::max);
+                let apart = got
+                    .iter()
+                    .flat_map(|g| g.iter().zip(&got[0]).map(|(a, b)| (a - b).abs()))
+                    .fold(0.0, f64::max);
+                println!(
+                    "READ BACK {} / {} one EQ: peak {peak:.3} dB, speakers {apart:.3} dB apart",
+                    profile.id,
+                    curve.name()
+                );
+                if peak > 0.0 {
+                    failures.push(format!(
+                        "{} / {} one EQ: +{peak:.3} dB, over full scale",
+                        profile.id,
+                        curve.name()
+                    ));
+                }
+                if apart > 1e-9 {
+                    failures.push(format!(
+                        "{} / {} one EQ: speakers differ by {apart:.3} dB",
+                        profile.id,
+                        curve.name()
+                    ));
+                }
+            }
             let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
             let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
             for (ci, g) in got.iter().enumerate() {
