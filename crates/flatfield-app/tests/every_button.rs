@@ -7,7 +7,7 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
-use flatfield_app::theme::BOTTOM_BAR_HEIGHT;
+use flatfield_app::theme::{self, BOTTOM_BAR_HEIGHT};
 use flatfield_app::{Dot, FlatfieldApp, NOT_BUILT, Scenario, Screen};
 use flatfield_audio::{
     AudioError, Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest,
@@ -1350,4 +1350,255 @@ fn measure_page_never_scrolls_at_phone_width() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every shape painted last frame with its clip rect, nested shapes flattened.
+fn painted<'a, S>(h: &'a Harness<'_, S>) -> Vec<(egui::Rect, &'a egui::Shape)> {
+    fn walk<'a>(
+        clip: egui::Rect,
+        s: &'a egui::Shape,
+        out: &mut Vec<(egui::Rect, &'a egui::Shape)>,
+    ) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(clip, s, out)),
+            s => out.push((clip, s)),
+        }
+    }
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        walk(c.clip_rect, &c.shape, &mut out);
+    }
+    out
+}
+
+/// Words on screen that a person cannot read whole: cut short with "…", or sliced
+/// at the side by the area they are painted in.
+fn cut_words<S>(h: &Harness<'_, S>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (clip, s) in painted(h) {
+        let egui::Shape::Text(t) = s else { continue };
+        let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+        if !ink.is_positive() || !clip.intersects(ink) {
+            continue;
+        }
+        if t.galley.elided {
+            out.push(format!("cut short: {:?}", t.galley.text()));
+        }
+        if ink.left() < clip.left() - 1.0 || ink.right() > clip.right() + 1.0 {
+            out.push(format!("sliced: {:?} {ink:?} in {clip:?}", t.galley.text()));
+        }
+    }
+    out
+}
+
+/// Labels and markers of the spot drawing that run into each other: every pair of
+/// words, every word and spot marker (a spot's own number sits inside it), every
+/// pair of markers, and every word against the head and laptop outlines (wholly in
+/// or wholly out).
+fn diagram_clashes(h: &Harness<'_, FlatfieldApp>) -> Vec<String> {
+    let shapes = painted(h);
+    let block = shapes
+        .iter()
+        .find_map(|(clip, s)| match s {
+            egui::Shape::Text(t) if t.galley.text() == "forward" => Some(*clip),
+            _ => None,
+        })
+        .expect("spot drawing on screen");
+    let mut words: Vec<(String, egui::Rect)> = Vec::new();
+    let mut circles: Vec<(egui::Pos2, f32)> = Vec::new();
+    let mut boxes: Vec<egui::Rect> = Vec::new();
+    let mut out = Vec::new();
+    for (clip, s) in shapes {
+        if clip != block {
+            continue;
+        }
+        match s {
+            egui::Shape::Text(t) => {
+                let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                if !block.expand(0.5).contains_rect(ink) {
+                    out.push(format!("{:?} {ink:?} leaves the drawing", t.galley.text()));
+                }
+                words.push((t.galley.text().to_string(), ink));
+            }
+            egui::Shape::Circle(c) => circles.push((c.center, c.radius)),
+            egui::Shape::Rect(r) => boxes.push(r.rect),
+            _ => {}
+        }
+    }
+    for want in ["Screen", "forward", "L", "R"] {
+        if !words.iter().any(|w| w.0 == want) {
+            out.push(format!("no {want:?} label"));
+        }
+    }
+    circles.sort_by(|a, b| b.1.total_cmp(&a.1));
+    assert!(circles.len() >= 4, "head and 3 spots: {circles:?}");
+    let (head, markers) = (circles[0], &circles[1..]);
+    let nearest = |r: egui::Rect, c: egui::Pos2| r.clamp(c).distance(c);
+    let farthest = |r: egui::Rect, c: egui::Pos2| {
+        [
+            r.left_top(),
+            r.right_top(),
+            r.left_bottom(),
+            r.right_bottom(),
+        ]
+        .iter()
+        .map(|p| p.distance(c))
+        .fold(0.0, f32::max)
+    };
+    for (i, (w, r)) in words.iter().enumerate() {
+        for (v, q) in &words[i + 1..] {
+            if r.intersects(*q) {
+                out.push(format!("{w:?} {r:?} overlaps {v:?} {q:?}"));
+            }
+        }
+        let number = w.chars().all(|c| c.is_ascii_digit());
+        for &(c, radius) in markers {
+            let own = number && c.distance(r.center()) < 2.0;
+            if own && farthest(*r, c) > radius + 1.0 {
+                out.push(format!("{w:?} {r:?} spills out of its marker"));
+            }
+            if !own && nearest(*r, c) < radius {
+                out.push(format!("{w:?} {r:?} overlaps the marker at {c:?}"));
+            }
+        }
+        if !number && nearest(*r, head.0) < head.1 && farthest(*r, head.0) > head.1 {
+            out.push(format!("{w:?} {r:?} runs into the head {head:?}"));
+        }
+        for b in &boxes {
+            if b.intersects(*r) && !b.expand(0.5).contains_rect(*r) {
+                out.push(format!("{w:?} {r:?} crosses the outline {b:?}"));
+            }
+        }
+    }
+    for (i, a) in markers.iter().enumerate() {
+        for b in &markers[i + 1..] {
+            if a.0.distance(b.0) < a.1 + b.1 {
+                out.push(format!("markers {a:?} and {b:?} overlap"));
+            }
+        }
+    }
+    out
+}
+
+/// Measure reads whole at every width from phone up, while a spot is measured and
+/// after: no status, progress or chart words cut off, nothing in the spot drawing
+/// on top of anything else, and nothing below moving as the words change.
+#[test]
+fn measure_words_are_whole_and_the_spot_drawing_never_overlaps() {
+    let mut failures = std::collections::BTreeSet::new();
+    for (w, hgt) in [(420.0, 860.0), (600.0, 900.0), (1280.0, 720.0)] {
+        let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
+        h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+        h.state_mut().set_screen(Screen::Measure);
+        h.run_steps(3);
+        let top = h.state().measure_charts_rect().expect("charts").top();
+        let bar_top = hgt - BOTTOM_BAR_HEIGHT;
+        let mut check = |h: &Harness<'_, FlatfieldApp>, when: &str| {
+            for f in cut_words(h).into_iter().chain(diagram_clashes(h)) {
+                failures.insert(format!("{w} {when}: {f}"));
+            }
+            let charts = h.state().measure_charts_rect().expect("charts");
+            if (charts.top() - top).abs() > 0.5 {
+                failures.insert(format!(
+                    "{w} {when}: charts moved from {top:.0} to {:.0}",
+                    charts.top()
+                ));
+            }
+            let page = h.state().page_content_rect().expect("page drawn");
+            if page.bottom() > bar_top + 0.5 || charts.height() < 90.0 {
+                failures.insert(format!("{w} {when}: page {page:?} charts {charts:?}"));
+            }
+        };
+        check(&h, "ready");
+        click(&mut h, "Measure spot 1", true);
+        assert!(h.state().is_measuring());
+        let mut frames = 0;
+        while h.state().is_measuring() {
+            h.step();
+            check(&h, "measuring");
+            frames += 1;
+            assert!(frames < FRAME_CAP, "spot never finished");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().measured_spots(), 1);
+        check(&h, "measured");
+        eprintln!(
+            "{w}x{hgt}: {frames} frames while measuring, charts {:?}",
+            h.state().measure_charts_rect()
+        );
+        // Spot 3 (middle of the head): the longest heading and the middle marker lit.
+        h.state_mut().select_spot(2);
+        h.run_steps(3);
+        for f in cut_words(&h).into_iter().chain(diagram_clashes(&h)) {
+            failures.insert(format!("{w} spot 3: {f}"));
+        }
+    }
+    let shown: Vec<&String> = failures.iter().take(60).collect();
+    assert!(failures.is_empty(), "{} faults: {shown:#?}", failures.len());
+}
+
+/// The app's fonts and sizes for a bare `Ui` (the fonts take effect on the next
+/// frame, so they are set once).
+fn app_look(ui: &mut egui::Ui, fonts_set: &mut bool) {
+    if !std::mem::replace(fonts_set, true) {
+        theme::install_fonts(ui.ctx());
+    }
+    theme::apply_theme_to_ui(ui, flatfield_app::ThemeMode::Dark);
+}
+
+/// The longest status, progress and note wordings read whole in the room a
+/// 420 px window gives them, though a short measurement never produces them.
+#[test]
+fn longest_measure_wordings_read_whole_on_a_phone() {
+    use flatfield_app::measure_loop as m;
+    const CARD: f32 = 282.0;
+    let mut fonts = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(420.0, 400.0))
+        .build_ui(move |ui| {
+            app_look(ui, &mut fonts);
+            let view = m::LoopView {
+                rounds: 5,
+                bands: vec![1_000.0; 22],
+                steady: vec![true; 22],
+                filters: 99,
+                ..m::LoopView::default()
+            };
+            let sweep =
+                "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in this round";
+            let headline = m::LONGEST_HEADLINE.to_string();
+            let short = headline.replacen("Spot 8 of 8 · ", "", 1);
+            for (wordings, style, width) in [
+                (vec![headline, short], egui::TextStyle::Body, CARD - 26.0),
+                (
+                    m::progress_wordings(&view, sweep),
+                    egui::TextStyle::Small,
+                    CARD,
+                ),
+            ] {
+                let (slot, _) =
+                    ui.allocate_exact_size(Vec2::new(width, 40.0), egui::Sense::hover());
+                m::status_text(ui, slot, &wordings, &style, egui::Color32::WHITE, 2);
+            }
+            for note in [
+                m::mismatch_note("All speakers together", 12_000.0, -12.5),
+                m::gave_up_note(6, &[125.0, 2_500.0, 12_500.0]),
+                m::gave_up_note(6, &[100.0, 125.0, 160.0, 200.0, 12_500.0]),
+            ] {
+                let mut job = egui::text::LayoutJob::simple(
+                    note,
+                    egui::TextStyle::Small.resolve(ui.style()),
+                    egui::Color32::WHITE,
+                    CARD,
+                );
+                job.wrap.max_rows = 3;
+                let galley = ui.painter().layout_job(job);
+                let (slot, _) = ui.allocate_exact_size(Vec2::new(CARD, 48.0), egui::Sense::hover());
+                ui.painter().galley(slot.min, galley, egui::Color32::WHITE);
+            }
+        });
+    h.run_steps(3);
+    let cut = cut_words(&h);
+    assert!(cut.is_empty(), "{cut:#?}");
 }

@@ -666,14 +666,7 @@ pub fn run_spot(
                     .filter(|(_, d)| d.abs() > MISMATCH_DB)
                     .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
                 {
-                    notes.push(format!(
-                        "{}, around {}: {:.1} dB {} than predicted with the correction on. It \
-                         may strain or rattle there, so Flatfield uses how it really plays.",
-                        speaker_name(label),
-                        hz_words(hz),
-                        d.abs(),
-                        if d < 0.0 { "quieter" } else { "louder" }
-                    ));
+                    notes.push(mismatch_note(&speaker_name(label), hz, d));
                 }
                 chart.predicted = Some(pred);
                 chart.through = Some(meas);
@@ -730,19 +723,14 @@ pub fn run_spot(
             );
         }
         if !more {
-            let unsteady: Vec<String> = bands
+            let unsteady: Vec<f64> = bands
                 .iter()
                 .zip(&steady)
                 .filter(|(_, s)| !**s)
-                .map(|(&b, _)| hz_words(b))
+                .map(|(&b, _)| b)
                 .collect();
             notes.push(match decision {
-                Next::GaveUp if !unsteady.is_empty() => format!(
-                    "Stopped after {round} rounds: {} still varied by more than {STEADY_DB} dB \
-                     between rounds (noise in the room, or the mic moved). The median keeps \
-                     the estimate sound; those bands are just less certain.",
-                    unsteady.join(", ")
-                ),
+                Next::GaveUp if !unsteady.is_empty() => gave_up_note(round, &unsteady),
                 _ => format!(
                     "Steady after {round} rounds: every band agrees to within {STEADY_DB} dB."
                 ),
@@ -924,6 +912,143 @@ pub fn status_line(
             if *speakers == 1 { "" } else { "s" },
             if *spots == 1 { "" } else { "s" }
         ),
+    }
+}
+
+/// A speaker played `d` dB off what was predicted around `hz`. Short enough to
+/// read whole in the note's lines on a phone-width window.
+#[must_use]
+pub fn mismatch_note(speaker: &str, hz: f64, d: f64) -> String {
+    format!(
+        "{speaker}, around {}: {:.1} dB {} than predicted. It may strain or rattle \
+         there, so Flatfield uses how it really plays.",
+        hz_words(hz),
+        d.abs(),
+        if d < 0.0 { "quieter" } else { "louder" }
+    )
+}
+
+/// The rounds ran out with the bands at `unsteady` (Hz, rising) still moving:
+/// named when few, counted with their range when many.
+#[must_use]
+pub fn gave_up_note(rounds: usize, unsteady: &[f64]) -> String {
+    let which = match unsteady {
+        [first, .., last] if unsteady.len() > 3 => format!(
+            "{} bands from {} to {}",
+            unsteady.len(),
+            hz_words(*first),
+            hz_words(*last)
+        ),
+        few => few
+            .iter()
+            .map(|&f| hz_words(f))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    format!(
+        "Stopped after {rounds} rounds: {which} still varied over {STEADY_DB} dB (noise, \
+         or the mic moved), so less certain there."
+    )
+}
+
+/// The longest headline [`status_line`] makes.
+pub const LONGEST_HEADLINE: &str =
+    "Spot 8 of 8 · round 6 · All speakers together · analysing the sweep";
+
+/// The longest progress line [`progress_wordings`] starts from.
+pub const LONGEST_PROGRESS: &str = "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in \
+     this round · 5 rounds done · 22 of 22 bands steady · correction: 99 adjustments";
+
+/// The progress line, fullest wording first: the sweep playing now, the rounds
+/// done, the bands steady, the size of the correction. Shorter wordings drop the
+/// correction's size, then say the times in fewer words.
+#[must_use]
+pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
+    let mut facts = Vec::new();
+    if view.rounds > 0 {
+        facts.push(format!(
+            "{} round{} done",
+            view.rounds,
+            if view.rounds == 1 { "" } else { "s" }
+        ));
+    }
+    let steady = view.steady_line();
+    if !steady.is_empty() {
+        facts.push(steady);
+    }
+    let short = sweep
+        .replace(" left in this sweep", " left")
+        .replace(" left in this round", " left in round");
+    let join = |first: &str, rest: &[String]| {
+        std::iter::once(first)
+            .chain(rest.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let mut full = facts.clone();
+    if view.filters > 0 {
+        full.push(format!(
+            "correction: {} adjustment{}",
+            view.filters,
+            if view.filters == 1 { "" } else { "s" }
+        ));
+    }
+    vec![
+        join(sweep, &full),
+        join(sweep, &facts),
+        join(&short, &facts),
+    ]
+}
+
+/// Lines to hold for a status text `width` wide: one where even its `longest`
+/// wording fits on one, else two. It depends on the width alone, so nothing below
+/// moves as the words change.
+#[must_use]
+pub fn status_rows(ui: &egui::Ui, style: &egui::TextStyle, longest: &str, width: f32) -> usize {
+    let text = ui.painter().layout_no_wrap(
+        longest.to_string(),
+        style.resolve(ui.style()),
+        Color32::WHITE,
+    );
+    if text.size().x <= width { 1 } else { 2 }
+}
+
+/// Paint in `slot` the first of `wordings` (fullest first) that reads whole in
+/// `rows` wrapped lines; the fullest wording shows on hover.
+pub fn status_text(
+    ui: &mut egui::Ui,
+    slot: Rect,
+    wordings: &[String],
+    style: &egui::TextStyle,
+    color: Color32,
+    rows: usize,
+) {
+    let font = style.resolve(ui.style());
+    let lay = |text: &String| {
+        let mut job =
+            egui::text::LayoutJob::simple(text.clone(), font.clone(), color, slot.width());
+        job.wrap.max_rows = rows;
+        ui.painter().layout_job(job)
+    };
+    let mut shown = (String::new(), lay(&String::new()));
+    for w in wordings {
+        shown = (w.clone(), lay(w));
+        if !shown.1.elided {
+            break;
+        }
+    }
+    let (text, galley) = shown;
+    let spare = (slot.height() - rows as f32 * ui.text_style_height(style)).max(0.0);
+    ui.painter()
+        .galley(slot.min + vec2(0.0, spare / 2.0), galley, color);
+    let resp = ui.interact(
+        slot,
+        ui.scope_id().with(("status_text", style)),
+        Sense::hover(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+    if let Some(full) = wordings.first().filter(|f| **f != text) {
+        resp.on_hover_text(full);
     }
 }
 
@@ -1164,7 +1289,14 @@ const KEY_WRAPPED_LINES: f32 = 3.0;
 /// One speaker's chart in `rect`: curves above, a readiness strip (one cell per band,
 /// filled when steady) along the bottom. Painted directly: no layout, no allocation
 /// beyond the polylines.
-pub fn draw_chart(ui: &egui::Ui, tokens: &Tokens, rect: Rect, chart: &Chart, view: &LoopView) {
+pub fn draw_chart(
+    ui: &egui::Ui,
+    tokens: &Tokens,
+    rect: Rect,
+    title: &str,
+    chart: &Chart,
+    view: &LoopView,
+) {
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 6.0, tokens.surface_card);
     p.rect_stroke(
@@ -1177,16 +1309,16 @@ pub fn draw_chart(ui: &egui::Ui, tokens: &Tokens, rect: Rect, chart: &Chart, vie
     let strip_h = 10.0;
     let axis_h = 14.0;
     let left_w = 30.0;
-    // A name too long for a narrow chart ends in "…", never sliced at the edge.
-    let mut title = egui::text::LayoutJob::simple_singleline(
-        speaker_name(&chart.label),
-        egui::FontId::proportional(13.0),
+    // A name too long even in its short form ends in "…", never sliced at the edge.
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_string(),
+        egui::FontId::proportional(CHART_TITLE_SIZE),
         tokens.text,
     );
-    title.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 14.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - CHART_TITLE_INSET);
     p.galley(
         rect.left_top() + vec2(10.0, 4.0),
-        p.layout_job(title),
+        p.layout_job(job),
         tokens.text,
     );
     let plot = Rect::from_min_max(
@@ -1288,13 +1420,16 @@ pub fn draw_chart(ui: &egui::Ui, tokens: &Tokens, rect: Rect, chart: &Chart, vie
         ));
     }
     if chart.steady.is_none() {
-        p.text(
-            plot.center(),
-            egui::Align2::CENTER_CENTER,
-            "Waiting for the first sweep",
+        let mut job = egui::text::LayoutJob::simple(
+            "Waiting for the first sweep".to_string(),
             egui::FontId::proportional(12.0),
             tokens.text_muted,
+            plot.width(),
         );
+        job.halign = egui::Align::Center;
+        let words = p.layout_job(job);
+        let at = plot.center() - vec2(0.0, words.size().y / 2.0);
+        p.galley(at, words, tokens.text_muted);
     }
     // Readiness strip: one cell per 1/3-octave band at its place on the axis.
     let strip_top = rect.bottom() - strip_h - 6.0;
@@ -1312,6 +1447,20 @@ pub fn draw_chart(ui: &egui::Ui, tokens: &Tokens, rect: Rect, chart: &Chart, vie
     }
 }
 
+/// A chart title's text size, and the room the card keeps either side of it.
+const CHART_TITLE_SIZE: f32 = 13.0;
+const CHART_TITLE_INSET: f32 = 14.0;
+
+/// A speaker's name in few words, for a narrow chart: "Left", "All together".
+#[must_use]
+pub fn short_speaker_name(label: &str) -> String {
+    if label == TOGETHER_LABEL {
+        "All together".to_string()
+    } else {
+        label.to_string()
+    }
+}
+
 /// Every speaker's chart, side by side when wide (≥ 1100 px), stacked when narrow,
 /// filling exactly `size` so nothing below moves as data arrives.
 pub fn draw_charts(
@@ -1326,21 +1475,39 @@ pub fn draw_charts(
     let n = labels.len().max(1);
     let wide = wide || n == 1;
     let gap = 8.0;
+    let slot = if wide {
+        vec2((size.x - gap * (n - 1) as f32) / n as f32, size.y)
+    } else {
+        vec2(size.x, (size.y - gap * (n - 1) as f32) / n as f32)
+    };
+    // Every chart uses the short names as soon as one full name does not fit.
+    let short = labels.iter().any(|l| {
+        let name = ui.painter().layout_no_wrap(
+            speaker_name(l),
+            egui::FontId::proportional(CHART_TITLE_SIZE),
+            tokens.text,
+        );
+        name.size().x > slot.x - CHART_TITLE_INSET
+    });
     let empty = Chart::default();
     for (i, label) in labels.iter().enumerate() {
-        let r = if wide {
-            let w = (size.x - gap * (n - 1) as f32) / n as f32;
-            Rect::from_min_size(rect.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, size.y))
+        let step = if wide {
+            vec2(i as f32 * (slot.x + gap), 0.0)
         } else {
-            let h = (size.y - gap * (n - 1) as f32) / n as f32;
-            Rect::from_min_size(rect.min + vec2(0.0, i as f32 * (h + gap)), vec2(size.x, h))
+            vec2(0.0, i as f32 * (slot.y + gap))
         };
+        let r = Rect::from_min_size(rect.min + step, slot);
         let chart = view.charts.iter().find(|c| &c.label == label);
         let fallback = Chart {
             label: label.clone(),
             ..empty.clone()
         };
-        draw_chart(ui, tokens, r, chart.unwrap_or(&fallback), view);
+        let title = if short {
+            short_speaker_name(label)
+        } else {
+            speaker_name(label)
+        };
+        draw_chart(ui, tokens, r, &title, chart.unwrap_or(&fallback), view);
     }
 }
 

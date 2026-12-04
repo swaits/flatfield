@@ -12,27 +12,14 @@ use egui::{
     vec2,
 };
 
-/// Centre of the head, in design units.
-fn head_center() -> Pos2 {
-    pos2(150.0, 132.0)
-}
-
-/// Y of the laptop screen strip centre, in design units (screen y grows downward).
-fn laptop_y() -> f32 {
-    26.0
-}
-
-/// Drawing size in design units (px at `k` = 1).
+/// Drawing width in design units (px at `k` = 1).
 const W: f32 = 300.0;
-const H: f32 = 196.0;
-/// Pixels per centimetre.
+/// Head radius and spot offsets, pixels per centimetre at `k` = 1.
 const PX_PER_CM: f32 = 5.2;
 const HEAD_R_CM: f32 = 8.4;
-/// Size of the drawing for a width.
-#[must_use]
-pub fn block_size(width: f32) -> Vec2 {
-    vec2(width, H * width / W)
-}
+/// Smallest radius of a spot marker, so its number, tick or mic stays readable.
+const MIN_NOW_R: f32 = 9.0;
+const MIN_DOT_R: f32 = 7.0;
 
 /// What the picture shows about each spot.
 pub struct Marks<'a> {
@@ -42,7 +29,10 @@ pub struct Marks<'a> {
     pub clickable: bool,
 }
 
-/// Draw the block; returns a clicked spot.
+/// Draw the block at the scale of a `width` px wide drawing; returns a clicked
+/// spot. Words keep their size at every scale, so each has its own place beside
+/// the drawing and none lands on another; where the scale is small the block is
+/// wider than `width` to make that room.
 pub fn draw(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -50,16 +40,52 @@ pub fn draw(
     spots: &[Spot],
     marks: &Marks,
 ) -> Option<usize> {
-    let (block, _) = ui.allocate_exact_size(block_size(width), Sense::hover());
     let k = width / W;
-    let origin = block.min;
-    let at = |x: f32, y: f32| origin + vec2(x * k, y * k);
-    let p = ui.painter_at(block);
     let muted = Stroke::new(1.5, tokens.text_muted);
     let small = FontId::proportional(12.0);
+    let size_of = |ui: &Ui, text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_string(), small.clone(), tokens.text)
+            .size()
+    };
+    let (screen_word, keys_word, forward_word) = (
+        size_of(ui, "Screen"),
+        size_of(ui, "Keyboard"),
+        size_of(ui, "forward"),
+    );
+    let text_h = screen_word.y;
 
-    // Laptop at the top: the screen edge farthest from you, then the keyboard nearest you.
-    let keys = Rect::from_min_max(at(65.0, 32.0), at(235.0, 60.0));
+    let now_r = (14.0 * k).max(MIN_NOW_R);
+    let dot_r = (9.0 * k).max(MIN_DOT_R);
+    // Big enough that the middle spot and an ear spot never touch.
+    let r = (HEAD_R_CM * PX_PER_CM * k).max(now_r + dot_r + 3.0);
+    let per_cm = r / HEAD_R_CM;
+    let reach = |f: fn(&Spot) -> f32| spots.iter().map(f).fold(0.0f32, f32::max) * per_cm;
+    let forward_reach = reach(|s| s.forward_cm);
+    let back_reach = reach(|s| -s.forward_cm);
+    let out_reach = reach(|s| s.out_cm);
+
+    // Top to bottom: the screen edge farthest from you with its name beside it,
+    // the keyboard nearest you, then your head.
+    let screen_h = (6.0 * k).max(4.0);
+    let screen_y = text_h / 2.0;
+    let keys_top = screen_y + screen_h / 2.0 + 2.0;
+    let keys_h = (28.0 * k).max(keys_word.y + 2.0);
+    let keys_w = (170.0 * k).max(keys_word.x + 8.0);
+    let nose = (9.0 * k).max(4.0);
+    let head_y = keys_top + keys_h + 3.0 + (r + nose).max(forward_reach + now_r);
+    let side = screen_word.x.max(forward_word.x) + 8.0;
+    let block_w = width.max(keys_w + 2.0 * side);
+    let block_h = head_y + r.max(back_reach + now_r).max(text_h / 2.0) + 2.0;
+    let (block, _) = ui.allocate_exact_size(vec2(block_w, block_h), Sense::hover());
+    let p = ui.painter_at(block);
+    let origin = block.min;
+    let mid = block.center().x;
+
+    let keys = Rect::from_min_size(
+        pos2(mid - keys_w / 2.0, origin.y + keys_top),
+        vec2(keys_w, keys_h),
+    );
     p.rect(
         keys,
         CornerRadius::same(4),
@@ -74,44 +100,45 @@ pub fn draw(
         small.clone(),
         tokens.text_muted,
     );
-    let screen = Rect::from_min_max(at(65.0, laptop_y() - 3.0), at(235.0, laptop_y() + 3.0));
+    let screen = Rect::from_center_size(pos2(mid, origin.y + screen_y), vec2(keys_w, screen_h));
     p.rect_filled(screen, CornerRadius::same(3), tokens.text_muted);
     p.text(
-        at(150.0, 4.0),
-        Align2::CENTER_TOP,
+        pos2(screen.right() + 6.0, screen.center().y),
+        Align2::LEFT_CENTER,
         "Screen",
         small.clone(),
         tokens.text,
     );
 
-    // "Forward" arrow along the left edge, pointing up at the screen.
-    let (a0, a1) = (at(14.0, 120.0), at(14.0, 76.0));
+    // "Forward" arrow in the top left corner, pointing up at the screen.
+    let x = origin.x + forward_word.x / 2.0;
+    let a1 = pos2(x, origin.y + 2.0);
+    let a0 = a1 + vec2(0.0, (30.0 * k).max(14.0));
     p.line_segment([a0, a1], muted);
-    p.line_segment([a1, a1 + vec2(-4.0 * k, 6.0 * k)], muted);
-    p.line_segment([a1, a1 + vec2(4.0 * k, 6.0 * k)], muted);
+    p.line_segment([a1, a1 + vec2(-3.0, 5.0)], muted);
+    p.line_segment([a1, a1 + vec2(3.0, 5.0)], muted);
     p.text(
-        at(4.0, 124.0),
-        Align2::LEFT_TOP,
+        a0 + vec2(0.0, 2.0),
+        Align2::CENTER_TOP,
         "forward",
         small.clone(),
         tokens.text_muted,
     );
 
-    // Head: outline, nose toward the screen, an "L"/"R" at each ear.
-    let hc = at(head_center().x, head_center().y);
-    let r = HEAD_R_CM * PX_PER_CM * k;
+    // Head: outline, nose toward the screen, an "L"/"R" beyond each ear's spots.
+    let hc = pos2(mid, origin.y + head_y);
     p.circle(hc, r, tokens.surface_card, Stroke::new(1.5, tokens.text));
-    let nose = [
-        hc + vec2(-6.0 * k, -(r - 1.0)),
-        hc + vec2(0.0, -(r + 9.0 * k)),
-        hc + vec2(6.0 * k, -(r - 1.0)),
+    let tip = [
+        hc + vec2(-nose * 0.7, -(r - 1.0)),
+        hc + vec2(0.0, -(r + nose)),
+        hc + vec2(nose * 0.7, -(r - 1.0)),
     ];
-    p.line_segment([nose[0], nose[1]], Stroke::new(1.5, tokens.text));
-    p.line_segment([nose[1], nose[2]], Stroke::new(1.5, tokens.text));
+    p.line_segment([tip[0], tip[1]], Stroke::new(1.5, tokens.text));
+    p.line_segment([tip[1], tip[2]], Stroke::new(1.5, tokens.text));
     // Seen from above, facing the screen: the left ear is on the left.
     for (side, letter) in [(-1.0f32, "L"), (1.0, "R")] {
         p.text(
-            hc + vec2(side * (r - 22.0 * k), 0.0),
+            hc + vec2(side * (r + out_reach + now_r + 9.0), 0.0),
             Align2::CENTER_CENTER,
             letter,
             FontId::proportional(13.0),
@@ -122,10 +149,10 @@ pub fn draw(
     // The spots, at their real places around each ear.
     let mut clicked = None;
     for (i, s) in spots.iter().enumerate() {
-        let c = spot_pos(hc, r, k, s);
+        let c = spot_pos(hc, r, s);
         let current = i == marks.current;
         let done = marks.done.get(i).copied().unwrap_or(false);
-        let radius = if current { 14.0 * k } else { 9.0 * k };
+        let radius = if current { now_r } else { dot_r };
         let resp = ui.interact(
             Rect::from_center_size(c, Vec2::splat(2.0 * radius + 4.0)),
             ui.scope_id().with(("spot_dot", i)),
@@ -143,7 +170,7 @@ pub fn draw(
         resp.on_hover_text(format!("Spot {}: {}", i + 1, s.describe()));
         if current {
             p.circle(c, radius, tokens.accent, Stroke::new(2.0, tokens.accent_on));
-            paint_mic(&p, c, k, tokens.accent_on);
+            paint_mic(&p, c, radius / 14.0, tokens.accent_on);
         } else {
             let (fill, edge) = if done {
                 (tokens.surface_input, tokens.ok)
@@ -157,7 +184,7 @@ pub fn draw(
             };
             p.circle(c, radius, fill, Stroke::new(1.5, edge));
             if done {
-                paint_check(&p, c, k, tokens.ok);
+                paint_check(&p, c, radius / 9.0, tokens.ok);
             } else {
                 p.text(
                     c,
@@ -225,14 +252,15 @@ enum Key {
 
 /// Where a spot sits: around its ear, forward toward the screen (up); the
 /// centre-of-head spot is the middle of the head.
-fn spot_pos(head: Pos2, head_r: f32, k: f32, s: &Spot) -> Pos2 {
+fn spot_pos(head: Pos2, head_r: f32, s: &Spot) -> Pos2 {
+    let per_cm = head_r / HEAD_R_CM;
     match s.ear {
         Ear::Centre => head,
         Ear::Left | Ear::Right => {
             let side = if s.ear == Ear::Left { -1.0 } else { 1.0 };
             pos2(
-                head.x + side * (head_r + s.out_cm * PX_PER_CM * k),
-                head.y - s.forward_cm * PX_PER_CM * k,
+                head.x + side * (head_r + s.out_cm * per_cm),
+                head.y - s.forward_cm * per_cm,
             )
         }
     }
@@ -256,15 +284,76 @@ fn paint_mic(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spots::LAPTOP_SPOTS;
+    use crate::spots::{LAPTOP_SPOTS, LEGACY_LAPTOP_SPOTS};
+    use egui::Shape;
+
+    /// The old 8-spot drawing (reopened sessions) keeps its labels and markers
+    /// apart too, at all three drawing sizes and with any spot lit.
+    #[test]
+    fn saved_eight_spot_drawing_never_overlaps() {
+        for width in [130.0, 170.0, 240.0] {
+            for current in 0..LEGACY_LAPTOP_SPOTS.len() {
+                // The app's fonts, which take effect on the frame after they are set.
+                let mut fonts = false;
+                let mut h = egui_kittest::Harness::builder()
+                    .with_size(vec2(600.0, 400.0))
+                    .build_ui(move |ui| {
+                        if !std::mem::replace(&mut fonts, true) {
+                            crate::theme::install_fonts(ui.ctx());
+                            return;
+                        }
+                        let marks = Marks {
+                            current,
+                            done: &[false; 8],
+                            clickable: true,
+                        };
+                        draw(ui, &Tokens::dark(), width, &LEGACY_LAPTOP_SPOTS, &marks);
+                    });
+                h.run_steps(2);
+                let mut words = Vec::new();
+                let mut circles = Vec::new();
+                for s in &h.output().shapes {
+                    match &s.shape {
+                        Shape::Text(t) => words.push((
+                            t.galley.text().to_string(),
+                            t.galley.mesh_bounds.translate(t.pos.to_vec2()),
+                        )),
+                        Shape::Circle(c) => circles.push((c.center, c.radius)),
+                        _ => {}
+                    }
+                }
+                circles.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let markers = &circles[1..];
+                assert_eq!(markers.len(), 8);
+                let at = format!("width {width}, spot {}", current + 1);
+                for (i, (w, r)) in words.iter().enumerate() {
+                    for (v, q) in &words[i + 1..] {
+                        assert!(!r.intersects(*q), "{at}: {w:?} overlaps {v:?}");
+                    }
+                    for &(c, radius) in markers {
+                        let own = c.distance(r.center()) < 2.0;
+                        assert!(
+                            own || r.clamp(c).distance(c) >= radius,
+                            "{at}: {w:?} {r:?} overlaps the marker at {c:?}"
+                        );
+                    }
+                }
+                for (i, a) in markers.iter().enumerate() {
+                    for b in &markers[i + 1..] {
+                        assert!(a.0.distance(b.0) >= a.1 + b.1, "{at}: {a:?} on {b:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn left_of_picture_is_listener_left() {
-        let head = head_center();
+        let head = pos2(150.0, 132.0);
         let r = HEAD_R_CM * PX_PER_CM;
-        let left = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[0]);
-        let right = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[1]);
-        let centre = spot_pos(head, r, 1.0, &LAPTOP_SPOTS[2]);
+        let left = spot_pos(head, r, &LAPTOP_SPOTS[0]);
+        let right = spot_pos(head, r, &LAPTOP_SPOTS[1]);
+        let centre = spot_pos(head, r, &LAPTOP_SPOTS[2]);
         assert!(
             left.x < right.x,
             "left-ear spot x={left_x} must be left of right-ear spot x={right_x}",
@@ -277,11 +366,5 @@ mod tests {
             centre_x = centre.x
         );
         assert_eq!(centre, head, "the centre spot is the middle of the head");
-        assert!(
-            laptop_y() < head.y,
-            "laptop y={laptop} must be above head y={head}",
-            laptop = laptop_y(),
-            head = head.y
-        );
     }
 }

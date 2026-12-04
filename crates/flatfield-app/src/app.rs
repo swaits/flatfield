@@ -2727,9 +2727,15 @@ impl FlatfieldApp {
                                 action = Some(Action::MeasureSpot);
                             }
                         }
-                        // The device names only where there is room for them.
-                        if tight && ui.available_width() < 64.0 {
-                            return;
+                        // The device names on a narrow window only if they fit whole.
+                        if tight {
+                            let font = TextStyle::Small.resolve(ui.style());
+                            let names =
+                                ui.painter()
+                                    .layout_no_wrap(status.clone(), font, tokens.text);
+                            if names.size().x + SPACE_MD + SPACE_SM > ui.available_width() {
+                                return;
+                            }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add_space(SPACE_MD);
@@ -3224,7 +3230,8 @@ impl FlatfieldApp {
         }
         ui.add_space(gutter);
 
-        // Live status: one line of real work, one of progress, one note. Fixed height.
+        // Live status: the real work, the progress, one note. Each has its own slot
+        // whose height depends on the width alone, so nothing below moves.
         let view = self
             .loop_views
             .get(cur)
@@ -3233,84 +3240,112 @@ impl FlatfieldApp {
         let measuring = self.is_measuring();
         let status = self.spot_status.as_ref();
         // The note wraps (never cut short) in a fixed number of lines: more when narrow.
-        let note_lines: usize = if window.x < 700.0 { 3 } else { 2 };
+        let note_lines: usize = if narrow { 3 } else { 2 };
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = if narrow { SPACE_XS } else { 6.0 };
             let small_h = ui.text_style_height(&TextStyle::Small);
-            ui.set_height(62.0 + note_lines as f32 * small_h);
+            let w = ui.available_width();
             let (frac, progress_text, peak) =
                 crate::measure_loop::sweep_progress_row(status, measuring);
-            ui.horizontal(|ui| {
-                let busy = measuring && !matches!(view.work, Work::Idle);
-                if busy {
-                    ui.add(egui::Spinner::new().size(14.0).color(tokens.accent));
-                } else {
-                    ui.add_space(18.0);
+            let line = match status.and_then(|s| s.countdown_s) {
+                Some(left) if measuring => {
+                    format!(
+                        "Starting in {}… step away from the mic.",
+                        left.ceil().max(1.0)
+                    )
                 }
-                let line = match status.and_then(|s| s.countdown_s) {
-                    Some(left) if measuring => {
-                        format!(
-                            "Starting in {}… step away from the mic.",
-                            left.ceil().max(1.0)
-                        )
-                    }
-                    _ if measuring => {
-                        crate::measure_loop::status_line(&view, status, &self.spot_wording())
-                    }
-                    _ if self.spots[cur].is_some() => format!("Spot {} measured", cur + 1),
-                    _ => format!("Ready to measure spot {}", cur + 1),
-                };
-                // The mic meter sits at the right edge of the headline row; the words
-                // take what is left and are cut short, never pushed under it.
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 20.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        crate::measure_loop::mic_meter(ui, tokens, peak, 170.0);
-                        ui.add_space(SPACE_SM);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(line).strong().color(tokens.text))
-                                    .truncate(),
-                            );
-                        });
-                    },
+                _ if measuring => {
+                    crate::measure_loop::status_line(&view, status, &self.spot_wording())
+                }
+                _ if self.spots[cur].is_some() => format!("Spot {} measured", cur + 1),
+                _ => format!("Ready to measure spot {}", cur + 1),
+            };
+            let mut lines = vec![line.clone()];
+            if let Some(rest) = line.strip_prefix(&format!("{} · ", self.spot_wording())) {
+                lines.push(rest.to_string());
+            }
+            // The mic meter sits at the right of the headline; on a narrow window it
+            // moves beside the progress bar, so the words get the whole width.
+            let lead = 18.0 + SPACE_SM;
+            let meter_w = if narrow { 140.0 } else { 170.0 };
+            let words_w = w - lead - if narrow { 0.0 } else { meter_w + SPACE_SM };
+            let rows = crate::measure_loop::status_rows(
+                ui,
+                &TextStyle::Body,
+                crate::measure_loop::LONGEST_HEADLINE,
+                words_w,
+            );
+            let body_h = ui.text_style_height(&TextStyle::Body);
+            let (head, _) =
+                ui.allocate_exact_size(vec2(w, (rows as f32 * body_h).max(20.0)), Sense::hover());
+            let busy = measuring && !matches!(view.work, Work::Idle);
+            if busy {
+                let spin = Rect::from_min_size(head.min + vec2(0.0, 3.0), Vec2::splat(14.0));
+                ui.new_child(egui::UiBuilder::new().max_rect(spin))
+                    .add(egui::Spinner::new().size(14.0).color(tokens.accent));
+            }
+            crate::measure_loop::status_text(
+                ui,
+                Rect::from_min_size(head.min + vec2(lead, 0.0), vec2(words_w, head.height())),
+                &lines,
+                &TextStyle::Body,
+                tokens.text,
+                rows,
+            );
+            if !narrow {
+                let at = Rect::from_min_size(
+                    egui::pos2(head.right() - meter_w, head.center().y - 10.0),
+                    vec2(meter_w, 20.0),
                 );
-            });
-            // Sweep progress: a thin bar the full width of the card.
-            ui.add(
+                crate::measure_loop::mic_meter(
+                    &mut ui.new_child(egui::UiBuilder::new().max_rect(at)),
+                    tokens,
+                    peak,
+                    meter_w,
+                );
+            }
+            // Sweep progress: a thin bar.
+            let bar_h = if narrow { 20.0 } else { 8.0 };
+            let (row, _) = ui.allocate_exact_size(vec2(w, bar_h), Sense::hover());
+            let bar_w = if narrow { w - meter_w - SPACE_SM } else { w };
+            let bar = Rect::from_center_size(
+                egui::pos2(row.left() + bar_w / 2.0, row.center().y),
+                vec2(bar_w, 6.0),
+            );
+            ui.new_child(egui::UiBuilder::new().max_rect(bar)).add(
                 egui::ProgressBar::new(frac as f32)
-                    .desired_width(ui.available_width())
+                    .desired_width(bar_w)
                     .desired_height(6.0)
                     .fill(tokens.accent),
             );
+            if narrow {
+                let at = Rect::from_min_size(
+                    egui::pos2(row.right() - meter_w, row.top()),
+                    vec2(meter_w, 20.0),
+                );
+                crate::measure_loop::mic_meter(
+                    &mut ui.new_child(egui::UiBuilder::new().max_rect(at)),
+                    tokens,
+                    peak,
+                    meter_w,
+                );
+            }
             // How far the sweep is and how long is left, then how close the spot is.
-            let mut facts = vec![progress_text];
-            if view.rounds > 0 {
-                facts.push(format!(
-                    "{} round{} done",
-                    view.rounds,
-                    if view.rounds == 1 { "" } else { "s" }
-                ));
-            }
-            let steady = view.steady_line();
-            if !steady.is_empty() {
-                facts.push(steady);
-            }
-            if view.filters > 0 {
-                facts.push(format!(
-                    "correction: {} adjustment{}",
-                    view.filters,
-                    if view.filters == 1 { "" } else { "s" }
-                ));
-            }
-            ui.add(
-                egui::Label::new(
-                    RichText::new(facts.join(" · "))
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                )
-                .truncate(),
+            let rows = crate::measure_loop::status_rows(
+                ui,
+                &TextStyle::Small,
+                crate::measure_loop::LONGEST_PROGRESS,
+                w,
+            );
+            let (slot, _) = ui.allocate_exact_size(vec2(w, rows as f32 * small_h), Sense::hover());
+            crate::measure_loop::status_text(
+                ui,
+                slot,
+                &crate::measure_loop::progress_wordings(&view, &progress_text),
+                &TextStyle::Small,
+                tokens.text_muted,
+                rows,
             );
             let note = view.notes.last().cloned().unwrap_or_default();
             let w = ui.available_width();
@@ -3370,30 +3405,39 @@ impl FlatfieldApp {
                 .color(tokens.text),
         );
         ui.add_space(SPACE_XS);
-        // Smaller on a narrow window, so every spot's page fits without scrolling.
+        // Fewer, smaller words on a narrow window, so every spot's page fits
+        // without scrolling.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        let how = if narrow {
+            "Hold the mic at the highlighted spot, pointing at the screen, at ear height; \
+             keep still and quiet. Flatfield sweeps in rounds and stops when every band is \
+             steady (2 to 6 rounds)."
+        } else {
+            "Hold the mic at the highlighted spot, pointing at the screen, at ear height, \
+             and keep still and quiet. Flatfield plays each speaker and all speakers \
+             together in rounds, builds the correction as it goes, and stops when every \
+             band is steady (2 to 6 rounds)."
+        };
         ui.add(
             egui::Label::new(
-                RichText::new(
-                    "Hold the mic at the highlighted spot, pointing at the screen, at \
-                     ear height, and keep still and quiet. Flatfield plays each speaker \
-                     and all speakers together in rounds, builds the correction as it goes, and stops \
-                     when every band is steady (2 to 6 rounds).",
-                )
-                .text_style(if narrow {
-                    TextStyle::Small
-                } else {
-                    TextStyle::Body
-                })
-                .color(tokens.text_muted),
+                RichText::new(how)
+                    .text_style(if narrow {
+                        TextStyle::Small
+                    } else {
+                        TextStyle::Body
+                    })
+                    .color(tokens.text_muted),
             )
             .wrap(),
         );
         ui.add_space(SPACE_XS);
-        let done = if self.spots[cur].is_some() {
-            "This spot is measured. Press Next spot, or measure it again."
-        } else {
-            "The picture is you seen from above. Click a dot to pick another spot."
+        let done = match (self.spots[cur].is_some(), narrow) {
+            (true, false) => "This spot is measured. Press Next spot, or measure it again.",
+            (true, true) => "Measured. Go on, or measure it again.",
+            (false, false) => {
+                "The picture is you seen from above. Click a dot to pick another spot."
+            }
+            (false, true) => "You, from above. Click a dot to switch.",
         };
         ui.label(
             RichText::new(done)
