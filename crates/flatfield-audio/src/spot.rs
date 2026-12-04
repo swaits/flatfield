@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use flatfield_dsp::repeats::{self, CombineConfig, Combined, TakeReport, Verdict};
 use flatfield_dsp::sweep::SweepParams;
-use flatfield_dsp::timing::{RefParams, StimulusPlan};
+use flatfield_dsp::timing::{RefParams, StimulusPlan, TimingError};
 
 use crate::backend::CaptureProgress;
 use crate::measure::{
@@ -209,6 +209,17 @@ impl Clock {
     }
 }
 
+/// Latency the capture tail covers on a spot's first stream, before any sweep has
+/// measured it, seconds: well above the 0.62–0.66 s measured through PipeWire on a
+/// laptop. A longer latency loses only that stream's last sweep, which is taken again
+/// with a tail fitted to what the other sweeps measured (or the whole search window).
+pub const FIRST_TAIL_LATENCY_S: f64 = 0.9;
+
+/// Once a sweep has measured the latency, later streams' tails cover it plus this
+/// (seconds; the capture tail adds its own 0.1 s): streams of one device pair moved
+/// by 0.04 s on that laptop.
+pub const TAIL_LATENCY_MARGIN_S: f64 = 0.15;
+
 /// Length of a countdown beep.
 const BEEP_S: f64 = 0.12;
 /// Beeps are this far below the sweep level.
@@ -266,8 +277,13 @@ pub fn measure_spot(
     // sweep's clock share is its own audio span plus its slice of the stream's
     // lead-in and capture tail.
     let stream_len = plan.len + (repeats - 1) * plan.ref_spacing();
-    let take_s = (defaults.pre_roll_samples + stream_len + batch_tail_samples(&req.base)) as f64
-        / (repeats as f64 * fs);
+    let first_tail = {
+        let mut r = req.base.clone();
+        r.tail_latency_s = Some(FIRST_TAIL_LATENCY_S);
+        batch_tail_samples(&r)
+    };
+    let take_s =
+        (defaults.pre_roll_samples + stream_len + first_tail) as f64 / (repeats as f64 * fs);
     let targets = req.channels.len() + usize::from(req.has_together());
     let clock = Arc::new(std::sync::Mutex::new(Clock {
         take_s,
@@ -345,6 +361,11 @@ pub fn measure_spot(
         std::thread::sleep(Duration::from_secs_f64(left.min(0.02)));
     }
 
+    // Largest latency any sweep of this spot measured, and whether the next stream
+    // must cover the whole search window (a guessed tail just missed an end reference).
+    let known_latency = std::cell::Cell::new(None::<f64>);
+    let whole_window = std::cell::Cell::new(false);
+
     let run_target = |label: &str,
                       primary: usize,
                       also: &[usize],
@@ -413,6 +434,13 @@ pub fn measure_spot(
                 r.output_channel = primary;
                 r.ref_channel = primary;
                 r.sweep_filter.clone_from(&filter);
+                r.tail_latency_s = if whole_window.replace(false) {
+                    None
+                } else {
+                    Some(known_latency.get().map_or(FIRST_TAIL_LATENCY_S, |l| {
+                        l + TAIL_LATENCY_MARGIN_S
+                    }))
+                };
                 let batch = match play_takes(backend, r.clone(), also, n, Some(progress)) {
                     // A dropout spoils the sweep, never the spot: take
                     // it again (capped, so a machine that is always too
@@ -446,7 +474,25 @@ pub fn measure_spot(
                 send(label, first_k + n - 1, planned, Phase::Analyzing, None);
                 for (i, res) in analyze_batch(&batch, &r).into_iter().enumerate() {
                     // In order, so the sweeps before a failed one are saved.
-                    let res = res?;
+                    let res = match res {
+                        // The latency outgrew a fitted tail: the last end reference
+                        // was not recorded. Take this sweep and the rest again over
+                        // the whole search window.
+                        Err(MeasureError::Timing(TimingError::CaptureTooShort))
+                            if r.tail_latency_s.is_some() =>
+                        {
+                            whole_window.set(true);
+                            clock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .planned += n - i;
+                            break;
+                        }
+                        res => res?,
+                    };
+                    known_latency.set(Some(
+                        known_latency.get().map_or(res.latency_s, |l| l.max(res.latency_s)),
+                    ));
                     if let Some(obs) = &req.observer {
                         let mut played = Vec::with_capacity(1 + also.len());
                         played.push(primary);

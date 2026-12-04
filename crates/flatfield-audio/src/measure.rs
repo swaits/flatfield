@@ -60,10 +60,14 @@ pub const DEFAULT_PLAN_TAIL_S: f64 = 1.25;
 const BATCH_TAIL_MARGIN_S: f64 = 0.1;
 
 /// Samples captured after the stimulus ends, for a single take and for a batch
-/// (see [`play_takes`]).
+/// (see [`play_takes`]): the latency the tail must cover
+/// ([`MeasureRequest::tail_latency_s`], or the whole search window) plus a margin.
 #[must_use]
 pub fn batch_tail_samples(req: &MeasureRequest) -> usize {
-    ((req.timing.max_latency_s + BATCH_TAIL_MARGIN_S) * f64::from(req.sample_rate)).round() as usize
+    let lat = req
+        .tail_latency_s
+        .map_or(req.timing.max_latency_s, |l| l.min(req.timing.max_latency_s));
+    ((lat + BATCH_TAIL_MARGIN_S) * f64::from(req.sample_rate)).round() as usize
 }
 
 /// Default playback level (dBFS) for measurements.
@@ -98,6 +102,13 @@ pub struct MeasureRequest {
     /// Play the sweep through this correction (Refine, SPEC §4 step 6b). `None` (the
     /// default) plays the plain sweep, exactly as Measure always has.
     pub sweep_filter: Option<SweepFilter>,
+    /// Sound-card latency the capture tail must cover, seconds (see
+    /// [`batch_tail_samples`]). `None` (the default) covers the whole search window
+    /// (`timing.max_latency_s`, 2 s); a spot sets it from the latency its earlier
+    /// sweeps measured, so the person does not sit through 2 s of silence per stream.
+    /// A latency beyond it loses only the stream's last end reference
+    /// ([`TimingError::CaptureTooShort`]), never a wrong result.
+    pub tail_latency_s: Option<f64>,
 }
 
 /// A correction the sweep is played through (SPEC §4 step 6b): the exact filters and
@@ -168,6 +179,7 @@ impl MeasureRequest {
             timing: TimingConfig::default(),
             stop: StopHandle::new(),
             sweep_filter: None,
+            tail_latency_s: None,
         }
     }
 }

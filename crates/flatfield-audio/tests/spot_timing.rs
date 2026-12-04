@@ -35,7 +35,9 @@ const SWEEP: usize = 1 << 18;
 const FS: f64 = 48_000.0;
 /// Idle (audio time not playing a sweep) allowed per spot, seconds. Measured
 /// ~16.5 s; with a 1.5 s decay tail and a 1 s capture tail ~19.9 s; with one
-/// play-and-record per sweep ~28.1 s.
+/// play-and-record per sweep ~28.1 s; with every capture tail covering the whole
+/// 2 s latency search ~21.0 s; with the first tail covering 0.9 s and later ones
+/// the measured latency ~16.2 s.
 const IDLE_BUDGET_S: f64 = 17.0;
 
 /// One play-and-record call as seen from outside.
@@ -498,4 +500,69 @@ fn the_shorter_decay_tail_measures_a_live_room_the_same() {
         .fold(0.0f64, f64::max);
     println!("live room, 1.5 s vs {DEFAULT_PLAN_TAIL_S} s tail: worst {worst:.4} dB");
     assert!(worst < 0.05, "worst {worst:.4} dB");
+}
+
+/// The first stream's capture tail covers 0.9 s of latency (the spot does not know
+/// the sound card's yet); later streams cover what the sweeps measured. A sound card
+/// 1.5 s late loses only the first stream's last end reference: that sweep is taken
+/// again over the whole search window, and every take measures the true latency.
+#[test]
+fn a_latency_beyond_the_first_tail_still_measures_every_sweep() {
+    let delay = 72_000; // 1.5 s
+    let mut inner = late_backend(delay);
+    inner.progress_pace = std::time::Duration::ZERO;
+    let be = Timeline {
+        inner,
+        calls: std::sync::Mutex::new(Vec::new()),
+    };
+    let (tx, _rx) = mpsc::channel();
+    let res = measure_spot(&be, &spot_request(), &tx).expect("spot succeeds");
+    for t in targets(&res) {
+        assert_eq!(t.takes.len(), 3, "{}", t.label);
+        for (k, take) in t.takes.iter().enumerate() {
+            assert!(
+                (take.latency_s - delay as f64 / FS).abs() < 1e-3,
+                "{} take {}: latency {}",
+                t.label,
+                k + 1,
+                take.latency_s
+            );
+        }
+    }
+    let calls = be.calls.lock().unwrap().clone();
+    let tails: Vec<f64> = calls.iter().map(|c| c.tail as f64 / FS).collect();
+    println!("tails per call: {tails:?}");
+    // Left: the stream, then its last sweep again; Right and together: one stream each.
+    assert_eq!(calls.len(), 4, "tails {tails:?}");
+    assert!((tails[0] - 1.0).abs() < 1e-9, "first tail {}", tails[0]);
+    assert!(tails[1] > 2.0, "re-take covers the whole window: {}", tails[1]);
+    for t in &tails[2..] {
+        assert!((t - 1.75).abs() < 0.01, "fitted tail {t}");
+    }
+}
+
+/// On a sound card a little late (0.65 s, as measured through PipeWire on a laptop)
+/// every stream fits its tail: no sweep is taken twice, and streams after the first
+/// cover only the measured latency.
+#[test]
+fn a_laptop_latency_needs_no_retake_and_later_tails_shrink() {
+    let delay = 31_200; // 0.65 s
+    let be = Timeline {
+        inner: late_backend(delay),
+        calls: std::sync::Mutex::new(Vec::new()),
+    };
+    let (tx, _rx) = mpsc::channel();
+    measure_spot(&be, &spot_request(), &tx).expect("spot succeeds");
+    let tails: Vec<f64> = be
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.tail as f64 / FS)
+        .collect();
+    assert_eq!(tails.len(), 3, "tails {tails:?}");
+    assert!((tails[0] - 1.0).abs() < 1e-9, "first tail {}", tails[0]);
+    for t in &tails[1..] {
+        assert!((t - 0.9).abs() < 0.01, "fitted tail {t}");
+    }
 }
