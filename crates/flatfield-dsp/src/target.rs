@@ -304,15 +304,51 @@ pub fn lf_cutoff_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 
     low_end_hz(freqs, avg_third_db, anchor_db, NATURAL_CUTOFF_DROP_DB)
 }
 
-/// As [`lf_cutoff_hz`] with a chosen drop: scanning down from the mid band, the first
-/// frequency where the 1/3-octave smoothed average falls more than `drop_db` below the
-/// mid-band level.
+/// Narrowest stretch (octaves) that counts, scanning down from the mid band: a stretch
+/// below the drop narrower than this is a dip inside the range the speaker plays (left to
+/// the dip weighting), not its limit, and a stretch back above the drop narrower than this
+/// (a room mode poking up through the roll-off) is not the speaker playing again. A
+/// recorded laptop dips 7 dB for a third of an octave at 400 Hz and plays 100-300 Hz
+/// within 4.3 dB (fixture `old_session_2spot`).
+pub const LOW_END_MIN_RUN_OCT: f64 = 0.5;
+
+/// As [`lf_cutoff_hz`] with a chosen drop: scanning down from the mid band, the top of the
+/// first stretch where the 1/3-octave smoothed average is more than `drop_db` below the
+/// mid-band level, unless that stretch is narrower than [`LOW_END_MIN_RUN_OCT`] and the
+/// level comes back above the drop for at least [`LOW_END_MIN_RUN_OCT`] (or to the bottom
+/// of the grid) below it; then the scan goes on below. `freqs[0]` when there is none. A
+/// steady roll-off never comes back, so its edge is the first crossing.
 pub fn low_end_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64, drop_db: f64) -> f64 {
-    let start = freqs.partition_point(|&f| f < MID_BAND_HZ.0);
-    (0..start)
-        .rev()
-        .find(|&i| avg_third_db[i] < anchor_db - drop_db)
-        .map_or(freqs[0], |i| freqs[i])
+    let below = |i: usize| avg_third_db[i] < anchor_db - drop_db;
+    // Lowest index of the stretch that `top` is in (all below, or all above, the drop).
+    let bottom_of = |top: usize| {
+        let mut b = top;
+        while b > 0 && below(b - 1) == below(top) {
+            b -= 1;
+        }
+        b
+    };
+    let wide = |top: usize, bottom: usize| {
+        bottom == 0 || (freqs[top] / freqs[bottom]).log2() >= LOW_END_MIN_RUN_OCT
+    };
+    let mut i = freqs.partition_point(|&f| f < MID_BAND_HZ.0);
+    while i > 0 && !below(i - 1) {
+        i -= 1;
+    }
+    while i > 0 {
+        let dip = i - 1;
+        let dip_bottom = bottom_of(dip);
+        if wide(dip, dip_bottom) {
+            return freqs[dip];
+        }
+        let plays = dip_bottom - 1;
+        let plays_bottom = bottom_of(plays);
+        if !wide(plays, plays_bottom) {
+            return freqs[dip];
+        }
+        i = plays_bottom;
+    }
+    freqs[0]
 }
 
 /// Apply targets and rules to every channel (positions are kept separate throughout).
@@ -568,6 +604,138 @@ fn prepare_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recorded two-spot laptop fixture (crates/flatfield-app/tests/fixtures).
+    fn old_session_2spot() -> Vec<ChannelMeasurements> {
+        let text = include_str!(
+            "../../flatfield-app/tests/fixtures/export_qc/old_session_2spot.channels.txt"
+        );
+        let mut out: Vec<ChannelMeasurements> = Vec::new();
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let mut parts = line.split('\t');
+            let name = parts.next().unwrap().to_string();
+            let weight: f64 = parts.next().unwrap().parse().unwrap();
+            let curve: Vec<f64> = parts
+                .next()
+                .unwrap()
+                .split(' ')
+                .map(|v| v.parse().unwrap())
+                .collect();
+            match out.iter_mut().find(|c| c.name == name) {
+                Some(c) => {
+                    c.positions.push(curve);
+                    c.weights.push(weight);
+                }
+                None => out.push(ChannelMeasurements {
+                    name,
+                    positions: vec![curve],
+                    weights: vec![weight],
+                }),
+            }
+        }
+        out
+    }
+
+    /// A dip is not the low end (fixture `old_session_2spot`: 7 dB down for a third of an
+    /// octave at 400 Hz, within 4.3 dB from 101 to 300 Hz, rolling off below ~95 Hz): the
+    /// low end lands where the speaker really stops, below 100 Hz, not at the dip.
+    #[test]
+    fn a_narrow_dip_is_not_the_low_end() {
+        let freqs = grid();
+        for ch in old_session_2spot() {
+            for curve in [HouseCurve::Laptop, HouseCurve::Flat] {
+                let r = &prepare(
+                    &freqs,
+                    std::slice::from_ref(&ch),
+                    &Target::curve(curve),
+                    &Rules::nearfield(),
+                )[0];
+                println!("{} {curve:?}: low end {:.0} Hz", ch.name, r.lf_cutoff_hz);
+                assert!(
+                    (80.0..100.0).contains(&r.lf_cutoff_hz),
+                    "{} {curve:?}: low end {:.0} Hz",
+                    ch.name,
+                    r.lf_cutoff_hz
+                );
+            }
+        }
+    }
+
+    /// The stretch rule on plain data: a 0.3-octave dip is skipped, a 0.6-octave one ends the
+    /// range, a short stretch that reaches the bottom of the grid counts, and a narrow peak
+    /// under a narrow dip does not reopen the range.
+    #[test]
+    fn low_end_stretch_rule() {
+        let freqs = grid();
+        let curve = |dips: &[(f64, f64)]| -> Vec<f64> {
+            freqs
+                .iter()
+                .map(|&f| {
+                    if dips.iter().any(|&(lo, hi)| f >= lo && f <= hi) {
+                        -10.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+        let at = |dips: &[(f64, f64)]| low_end_hz(&freqs, &curve(dips), 0.0, 6.0);
+        assert_eq!(at(&[]), freqs[0]);
+        let skip = at(&[(400.0, 400.0 * 2f64.powf(0.3))]);
+        assert_eq!(skip, freqs[0], "a 0.3-octave dip is skipped");
+        let wide = at(&[(200.0, 200.0 * 2f64.powf(0.6))]);
+        assert!(
+            (wide / (200.0 * 2f64.powf(0.6)) - 1.0).abs() < 0.02,
+            "{wide}"
+        );
+        let bottom = at(&[(0.0, 22.0)]);
+        assert!(bottom < 22.0 && bottom > 21.0, "{bottom}");
+        // A room mode poking back up for a fifth of an octave under a narrow first dip is
+        // not the speaker playing again: the edge stays at the first crossing.
+        let poke = at(&[(20.0, 300.0), (300.0 * 2f64.powf(0.2), 400.0)]);
+        assert!((poke / 400.0 - 1.0).abs() < 0.02, "{poke}");
+    }
+
+    /// A steady roll-off like the owner's laptop (7 dB down at 444 Hz, 13 at 353, 18 at
+    /// 276, steadily lower below) keeps its edge at the first crossing, within 1/6 octave
+    /// of the 457 Hz the earlier rule found.
+    #[test]
+    fn a_steady_roll_off_keeps_its_edge() {
+        let freqs = grid();
+        let pts = [
+            (276.0f64, -18.0f64),
+            (353.0, -13.0),
+            (444.0, -7.0),
+            (520.0, 0.0),
+        ];
+        let curve: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                if f >= pts[3].0 {
+                    return 0.0;
+                }
+                if f <= pts[0].0 {
+                    // Keeps falling at the 276-353 Hz slope.
+                    let s = (pts[1].1 - pts[0].1) / (pts[1].0 / pts[0].0).log2();
+                    return pts[0].1 + s * (f / pts[0].0).log2();
+                }
+                let k = pts.windows(2).position(|w| f <= w[1].0).unwrap();
+                let (a, b) = (pts[k], pts[k + 1]);
+                a.1 + (b.1 - a.1) * (f / a.0).log2() / (b.0 / a.0).log2()
+            })
+            .collect();
+        let edge = low_end_hz(&freqs, &curve, 0.0, NATURAL_CUTOFF_DROP_DB);
+        let first = (0..freqs.partition_point(|&f| f < MID_BAND_HZ.0))
+            .rev()
+            .find(|&i| curve[i] < -NATURAL_CUTOFF_DROP_DB)
+            .map(|i| freqs[i])
+            .unwrap();
+        assert_eq!(edge, first, "the first crossing");
+        assert!((edge / 457.0).log2().abs() <= 1.0 / 6.0, "{edge:.0} Hz");
+    }
 
     #[test]
     fn target_is_anchored_to_mid_band_level() {
