@@ -5,8 +5,9 @@
 //! one-line formula. Every table is written from the curve's published description
 //! (sources and what each sounds like: `docs/curves.md`), never from another tool's data.
 //! The shape is only the starting point: [`crate::target::prepare`] anchors it to the
-//! measured mid-band level, adds the person's bass and tilt knobs on top, and below the
-//! speaker's usable low end follows the speaker's own roll-off.
+//! measured mid-band level and adds the person's bass and tilt knobs on top. The target
+//! is always the curve as defined (Flat is horizontal); below the speaker's usable low end
+//! the correction simply does not chase it.
 
 /// One house curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -46,7 +47,7 @@ const HARMAN_ROOM: Table = &[
 
 /// Laptop: the Harman shape at about half strength (3 dB of bass lift, 3 dB of treble
 /// fall), since a small speaker close to the ears gets little room gain and has little
-/// bass to lift. Below the speaker's usable low end the target follows the speaker
+/// bass to lift. Below the speaker's usable low end the correction does not chase it
 /// ([`crate::target::prepare`]).
 const LAPTOP: Table = &[
     (20.0, 3.0),
