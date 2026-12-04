@@ -187,6 +187,79 @@ pub fn export_named(
     }
 }
 
+/// What goes into a one-EQ file's name, right before its extension:
+/// `Flatfield – Laptop.json` → `Flatfield – Laptop (one EQ for both speakers).json`.
+pub const ONE_EQ_SUFFIX: &str = " (one EQ for both speakers)";
+
+/// Whether `correction` is a single EQ applied identically to every channel (same filters,
+/// level and delay), so a format writes it as one EQ.
+pub fn is_one_eq(correction: &Correction) -> bool {
+    format::all_channels_identical(correction)
+}
+
+/// `file` with [`ONE_EQ_SUFFIX`] inserted right before its extension (at the end when it
+/// has none).
+pub fn one_eq_file_name(file: &str) -> String {
+    match file.rfind('.').filter(|&i| i > 0) {
+        Some(i) => format!("{}{ONE_EQ_SUFFIX}{}", &file[..i], &file[i..]),
+        None => format!("{file}{ONE_EQ_SUFFIX}"),
+    }
+}
+
+/// Write `correction`, which must be one EQ for every channel ([`is_one_eq`]), beside the
+/// per-channel files [`export_named`] writes for the same `name`, for players and apps that
+/// have only one EQ for everything. Each file is named as the format's own writer names a
+/// one-EQ file for `name`, with [`ONE_EQ_SUFFIX`] before the extension; where a format shows
+/// a name (a PipeWire device, its node names), it carries the suffix too, so both can be
+/// installed at once.
+pub fn export_one_eq(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+) -> Result<Vec<PathBuf>, ExportError> {
+    if !is_one_eq(correction) {
+        return Err(ExportError::UnsupportedCorrection {
+            profile: profile.name.clone(),
+            reason: "a one-EQ file needs the same filters, level and delay on every channel".into(),
+        });
+    }
+    let shown = match name {
+        Some(n) => format!("{n}{ONE_EQ_SUFFIX}"),
+        None => ONE_EQ_SUFFIX.trim_start().to_string(),
+    };
+    // The writer's own file names (for `name`) and its content (for the suffixed name),
+    // written in a private folder beside the output, then moved into place.
+    let tmp = out_dir.join(format!(".flatfield-one-eq-{}", std::process::id()));
+    let result = (|| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        let names = export_named(correction, profile, &tmp.join("n"), name)?;
+        let files = export_named(correction, profile, &tmp.join("c"), Some(&shown))?;
+        if names.len() != files.len() {
+            return Err(ExportError::WriteFailed {
+                path: tmp.clone(),
+                reason: "the one-EQ file set changed with its name".into(),
+            });
+        }
+        let mut written = Vec::with_capacity(files.len());
+        for (n, f) in names.iter().zip(&files) {
+            let file = n
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("flatfield");
+            let dest = out_dir.join(one_eq_file_name(file));
+            std::fs::rename(f, &dest).map_err(|e| ExportError::WriteFailed {
+                path: dest.clone(),
+                reason: e.to_string(),
+            })?;
+            written.push(dest);
+        }
+        Ok(written)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
 /// Check that the written file matches the predicted correction: parse the exported
 /// files back, rebuild the correction, and compare its magnitude response (and, where
 /// the profile supports it, delay) against the quantized correction on a

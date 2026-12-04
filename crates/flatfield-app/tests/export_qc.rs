@@ -30,14 +30,17 @@
 //! curve it offers (slow); `FLATFIELD_OWNER_SESSION=<.flatfield>` adds a private
 //! recording (never committed) through `owner_session_export_qc`.
 
-use flatfield_app::review::{compute_solve, curves_for, realize_profiles};
+use flatfield_app::review::{compute_solve, curves_for, one_eq, realize_one_eq, realize_profiles};
 use flatfield_app::{ChannelModeChoice, Decisions, TargetPreset};
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::response::log_grid;
 use flatfield_dsp::sim::{Reflection, SimSystem};
-use flatfield_dsp::target::{ChannelMeasurements, MID_BAND_HZ, grid};
-use flatfield_export::{FormatId, Profile, builtin_profiles, export_named, read_back_response_db};
+use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, MID_BAND_HZ, grid};
+use flatfield_export::{
+    FormatId, ONE_EQ_SUFFIX, Profile, builtin_profiles, export_named, export_one_eq,
+    read_back_response_db,
+};
 use flatfield_session::model::ScenarioKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -54,6 +57,12 @@ const GRAPHIC_EQ_BETWEEN_DB: f64 = 1.5;
 const ENGINE_TOL_DB: f64 = 0.1;
 /// Largest difference between the full formats' files and Review's correction, dB.
 const ONE_CORRECTION_TOL_DB: f64 = 0.05;
+/// How far above its ideal correction's error the generic PEQ list may leave a speaker on
+/// the fault-19 laptop, dB (the realization quality bar).
+const GENERIC_BAR_DB: f64 = 0.3;
+/// How far above the error of Review's correction the generic PEQ list may leave a
+/// speaker, dB (its limits are a little narrower: Q from 0.5, ±20 dB, 20 Hz–20 kHz).
+const GENERIC_VS_FULL_DB: f64 = 0.05;
 /// Largest level-trim error against the measured level difference, dB.
 const TRIM_TOL_DB: f64 = 0.1;
 /// Largest error of EasyEffects' left/right level (its equalizer `balance`) in the real
@@ -279,6 +288,26 @@ struct Saved {
     curve: HouseCurve,
     mode: ChannelModeChoice,
     case: String,
+    /// The one-EQ file written beside the per-speaker files (as Export's Save does), when
+    /// asked for and the per-speaker file is not already one EQ.
+    one_eq: Option<OneEqSaved>,
+    /// The solve's regions (each speaker's per-spot deviation from the target).
+    regions: Vec<ChannelRegion>,
+    /// Each speaker's realized error vs the target, its ideal's error, and its error
+    /// uncorrected (weighted, as the solver reports them), dB.
+    errors: Vec<(f64, f64, f64)>,
+}
+
+/// A response per channel, dB.
+type PerChannel = Vec<Vec<f64>>;
+
+/// One EQ for every speaker, saved in one format.
+struct OneEqSaved {
+    correction: Correction,
+    files: Result<Vec<PathBuf>, String>,
+    verify: Option<Result<(), String>>,
+    /// Read back on [`dense_grid`] and on [`grid`], per channel.
+    read_back: Option<Result<(PerChannel, PerChannel), String>>,
 }
 
 /// 1 Hz to just under Nyquist at 96 points per octave, plus the analysis grid.
@@ -323,14 +352,30 @@ fn mid_level(ch: &ChannelMeasurements) -> f64 {
         .sum()
 }
 
-/// Solve `case` for `curve` and `mode` the way the app does and save every format.
-fn save_all(case: &Case, curve: HouseCurve, mode: ChannelModeChoice, dir: &Path) -> Vec<Saved> {
+/// Solve `case` for `curve` and `mode` the way the app does and save every format; with
+/// `with_one_eq`, also the one-EQ files Save writes beside them.
+fn save_all(
+    case: &Case,
+    curve: HouseCurve,
+    mode: ChannelModeChoice,
+    dir: &Path,
+    with_one_eq: bool,
+) -> Vec<Saved> {
     let mut d = Decisions::for_scenario(case.scenario);
     d.target = TargetPreset::from_curve(curve);
     d.channel_mode = mode;
     let solved = compute_solve(&d, &case.channels);
     let profiles = builtin_profiles();
-    let realized = realize_profiles(&solved, &profiles);
+    let (realized, one_eqs) = std::thread::scope(|sc| {
+        let one = sc.spawn(|| {
+            if with_one_eq {
+                realize_one_eq(&solved, &profiles)
+            } else {
+                None
+            }
+        });
+        (realize_profiles(&solved, &profiles), one.join().unwrap())
+    });
     let names: Vec<String> = case.channels.iter().map(|c| c.name.clone()).collect();
     let levels: Vec<f64> = case.channels.iter().map(mid_level).collect();
     let dense = dense_grid();
@@ -361,6 +406,59 @@ fn save_all(case: &Case, curve: HouseCurve, mode: ChannelModeChoice, dir: &Path)
                 ),
                 Err(_) => (None, None),
             };
+            let one_eq = one_eqs
+                .as_ref()
+                .and_then(|m| m.get(&profile.id))
+                .filter(|_| files.is_ok() && !flatfield_export::is_one_eq(&correction))
+                .map(|one| {
+                    let files = export_one_eq(one, &profile, &pdir, Some(curve.name()))
+                        .map_err(|e| e.to_string());
+                    let (verify, read_back) = match &files {
+                        Ok(written) => (
+                            Some(
+                                flatfield_export::verify(one, &profile, written)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| {
+                                        if r.passed {
+                                            Ok(())
+                                        } else {
+                                            Err(format!(
+                                                "round trip off by {:.3} dB",
+                                                r.max_error_db
+                                            ))
+                                        }
+                                    }),
+                            ),
+                            Some(
+                                read_back_response_db(&profile, written, &names, &dense)
+                                    .and_then(|d| {
+                                        read_back_response_db(&profile, written, &names, &grid())
+                                            .map(|g| (d, g))
+                                    })
+                                    .map_err(|e| e.to_string()),
+                            ),
+                        ),
+                        Err(_) => (None, None),
+                    };
+                    OneEqSaved {
+                        correction: one.clone(),
+                        files,
+                        verify,
+                        read_back,
+                    }
+                });
+            let errors = solved
+                .regions
+                .iter()
+                .enumerate()
+                .map(|(ci, reg)| {
+                    (
+                        realized[&profile.id].channels[ci].error_vs_target_db,
+                        reg.rms_error_db(&solved.ideal.curves_db[ci]),
+                        reg.rms_error_db(&vec![0.0; solved.freqs.len()]),
+                    )
+                })
+                .collect();
             Saved {
                 what: format!(
                     "{} / {} / {:?} / {}",
@@ -380,6 +478,9 @@ fn save_all(case: &Case, curve: HouseCurve, mode: ChannelModeChoice, dir: &Path)
                 curve,
                 mode,
                 case: case.label.clone(),
+                one_eq,
+                regions: solved.regions.clone(),
+                errors,
             }
         })
         .collect()
@@ -428,7 +529,10 @@ fn matrix() -> &'static [Saved] {
                             break;
                         };
                         let dir = root.join(format!("{i:03}"));
-                        let saved = save_all(&case, curve, mode, &dir);
+                        // The one-EQ files depend only on the case and curve: written
+                        // beside the default mode and "one correction for both".
+                        let with_one_eq = mode != ChannelModeChoice::PerSpeaker;
+                        let saved = save_all(&case, curve, mode, &dir, with_one_eq);
                         out.lock().unwrap().push((i, saved));
                     }
                 });
@@ -809,6 +913,285 @@ fn f_same_limits_keep_the_fine_tuned_correction() {
     report(&fails);
 }
 
+/// The one-EQ file's name: the per-speaker file's name with [`ONE_EQ_SUFFIX`] before the
+/// extension, in the same folder; for formats that write one file per speaker, the name
+/// the format gives its one file for every speaker (`<Curve>_ALL_peq.txt`).
+fn one_eq_name_wanted(s: &Saved) -> Option<String> {
+    let files = s.files.as_ref().ok()?;
+    let first = files[0].file_name()?.to_str()?.to_string();
+    let file = match s.profile.format {
+        FormatId::GenericPeq | FormatId::GraphicEq => {
+            // `<Curve>_<Speaker>_peq.txt` → `<Curve>_ALL_peq.txt`.
+            let speaker = s.names[0].replace(' ', "_");
+            first.replacen(&format!("_{speaker}_"), "_ALL_", 1)
+        }
+        _ => {
+            assert_eq!(files.len(), 1, "{}: one per-speaker file", s.what);
+            first
+        }
+    };
+    let dot = file.rfind('.')?;
+    Some(format!("{}{ONE_EQ_SUFFIX}{}", &file[..dot], &file[dot..]))
+}
+
+/// Each speaker's unweighted RMS error vs the target over its correction range (every
+/// spot alike), with `shape` added (the correction without its constant level), dB.
+fn unweighted_error_db(reg: &ChannelRegion, shape: &[f64]) -> f64 {
+    let (mut sum, mut n) = (0.0, 0.0);
+    for dev in &reg.deviation_db {
+        for i in 0..shape.len() {
+            if reg.in_range[i] {
+                sum += (dev[i] + shape[i]).powi(2);
+                n += 1.0;
+            }
+        }
+    }
+    (sum / n).sqrt()
+}
+
+/// The one-EQ files ("one EQ for both speakers", for players with a single EQ): for every
+/// case with two or more speakers, every curve and every format, the file is there under
+/// its contract name beside the per-speaker file, reads back within
+/// [`ONE_CORRECTION_TOL_DB`] of the correction Review shows for "One correction for both
+/// speakers" made into one EQ (formats with fewer filters or points: of their own one-EQ
+/// fit, as their round-trip check), never rises above 0 dB, holds the same EQ on every
+/// speaker, and lowers every speaker's error against no correction (weighted, as the
+/// solver and Review count it; on the recorded session also unweighted).
+#[test]
+fn h_one_eq_files() {
+    let dense = dense_grid();
+    let mut fails = Vec::new();
+    let (mut checked, mut worst) = (0, 0.0f64);
+    for s in matrix() {
+        if s.names.len() < 2 || s.mode == ChannelModeChoice::PerSpeaker {
+            continue;
+        }
+        let Ok(files) = &s.files else { continue };
+        let Some(one) = &s.one_eq else {
+            fails.push(format!("{}: no one-EQ file", s.what));
+            continue;
+        };
+        checked += 1;
+        let written = match &one.files {
+            Ok(w) => w,
+            Err(e) => {
+                fails.push(format!("{}: one-EQ file not saved: {e}", s.what));
+                continue;
+            }
+        };
+        // The contract name, in the per-speaker file's folder.
+        let want_name = one_eq_name_wanted(s).expect("per-speaker file name");
+        let got: Vec<String> = written
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        if got != [want_name.clone()] {
+            fails.push(format!(
+                "{}: one-EQ files {got:?}, want [{want_name:?}]",
+                s.what
+            ));
+        }
+        if written
+            .iter()
+            .any(|f| f.parent() != files[0].parent() || !f.is_file())
+        {
+            fails.push(format!(
+                "{}: one-EQ file not beside the per-speaker file",
+                s.what
+            ));
+        }
+        if let Some(Err(e)) = &one.verify {
+            fails.push(format!("{}: one-EQ round trip: {e}", s.what));
+        }
+        let Some(Ok((rb, on_grid))) = &one.read_back else {
+            fails.push(format!("{}: one-EQ file does not read back", s.what));
+            continue;
+        };
+        // Review's "One correction for both speakers" for this case and curve.
+        let review = matrix()
+            .iter()
+            .find(|t| {
+                t.case == s.case
+                    && t.curve == s.curve
+                    && t.mode == ChannelModeChoice::SameForBoth
+                    && t.profile.id == s.profile.id
+            })
+            .map(|t| one_eq(&t.primary))
+            .expect("the same case solved as one correction for both");
+        let full = holds_whole_bank(s.profile.format);
+        let want = if full { &review } else { &one.correction };
+        let fs = s.profile.constraints.sample_rate;
+        let audible: Vec<usize> = (0..dense.len())
+            .filter(|&i| (20.0..=20_000.0).contains(&dense[i]))
+            .collect();
+        for (ci, got) in rb.iter().enumerate() {
+            let w = want.response_db(ci, fs, &dense);
+            if s.profile.format != FormatId::GraphicEq {
+                let err = audible
+                    .iter()
+                    .map(|&i| (got[i] - w[i]).abs())
+                    .fold(0.0, f64::max);
+                worst = worst.max(err);
+                if err > ONE_CORRECTION_TOL_DB {
+                    fails.push(format!(
+                        "{} {}: one-EQ file {err:.3} dB from {}",
+                        s.what,
+                        s.names[ci],
+                        if full {
+                            "Review's one correction for both"
+                        } else {
+                            "its own one-EQ fit"
+                        }
+                    ));
+                }
+            }
+            let peak = got.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if peak > 0.0 {
+                fails.push(format!(
+                    "{} {}: one-EQ file peaks at {peak:+.3} dB",
+                    s.what, s.names[ci]
+                ));
+            }
+            let apart = got
+                .iter()
+                .zip(&rb[0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            if apart > 1e-9 {
+                fails.push(format!(
+                    "{} {}: one-EQ file differs from {} by {apart:.3} dB",
+                    s.what, s.names[ci], s.names[0]
+                ));
+            }
+        }
+        // Every speaker better off than with no correction (the correction's shape:
+        // the read-back without its preamp).
+        let mut line = Vec::new();
+        for (ci, reg) in s.regions.iter().enumerate() {
+            let shape: Vec<f64> = on_grid[ci]
+                .iter()
+                .map(|v| v - one.correction.preamp_db)
+                .collect();
+            let zero = vec![0.0; shape.len()];
+            let (before, after) = (
+                unweighted_error_db(reg, &zero),
+                unweighted_error_db(reg, &shape),
+            );
+            let (w_before, w_after) = (reg.rms_error_db(&zero), reg.rms_error_db(&shape));
+            line.push(format!(
+                "{} {before:.2} → {after:.2} dB (weighted {w_before:.2} → {w_after:.2})",
+                s.names[ci]
+            ));
+            // What the solver works on, for every case; the plain (unweighted) error on
+            // the recordings. A simulated pair can differ more than one EQ can serve: the
+            // desktop workstation's right speaker alone has a 7 dB resonance at 180 Hz,
+            // and cutting it for both raises the left's unweighted error (3.98 → 4.12 dB)
+            // while its weighted error still falls (2.90 → 2.54 dB).
+            if w_after >= w_before {
+                fails.push(format!(
+                    "{} {}: one EQ leaves the weighted error at {w_after:.3} dB (uncorrected {w_before:.3} dB)",
+                    s.what, s.names[ci]
+                ));
+            }
+            if s.case.starts_with("recorded") && after >= before {
+                fails.push(format!(
+                    "{} {}: one EQ leaves the error at {after:.3} dB (uncorrected {before:.3} dB)",
+                    s.what, s.names[ci]
+                ));
+            }
+        }
+        if s.case.contains("old_session_2spot") {
+            println!("ONE EQ {}: unweighted error {}", s.what, line.join(", "));
+        }
+    }
+    println!("{checked} one-EQ file sets checked; largest difference {worst:.4} dB");
+    assert!(checked > 0, "no one-EQ file checked");
+    report(&fails);
+}
+
+/// Fault 19: the generic PEQ list gets as close as the formats that hold Review's whole
+/// correction. On the 8-spot laptop where the fault was measured (the optimizer tests'
+/// fixture), each speaker within [`GENERIC_BAR_DB`] of its ideal correction's error (the
+/// realization quality bar, which a 32-filter bank meets there; at 20 filters the list
+/// missed it, 1.256 dB against 1.036 allowed); on every case, curve and mode of the matrix,
+/// where no fixed bank reaches that bar, within [`GENERIC_VS_FULL_DB`] of the error of
+/// Review's correction.
+#[test]
+fn i_generic_list_meets_its_quality_bar() {
+    use flatfield_dsp::correction::ChannelMode;
+    use flatfield_dsp::optimize::{ideal, realize};
+    use flatfield_dsp::target::{Rules, Target, prepare};
+    let generic = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::GenericPeq)
+        .unwrap();
+    let mut fails = Vec::new();
+    let freqs = grid();
+    let regions = prepare(
+        &freqs,
+        &dsp_laptop_chans(),
+        &Target::nearfield(),
+        &Rules::nearfield(),
+    );
+    let id = ideal(&freqs, &regions);
+    let r = realize(
+        &freqs,
+        &regions,
+        &id,
+        &generic.constraints,
+        ChannelMode::PerChannel,
+    );
+    for (ci, c) in r.channels.iter().enumerate() {
+        let bar = regions[ci].rms_error_db(&id.curves_db[ci]) + GENERIC_BAR_DB;
+        println!(
+            "GENERIC fault-19 laptop {}: {:.3} dB (bar {bar:.3})",
+            c.name, c.error_vs_target_db
+        );
+        if c.error_vs_target_db > bar {
+            fails.push(format!(
+                "fault-19 laptop {}: {:.3} dB, over the bar {bar:.3} dB",
+                c.name, c.error_vs_target_db
+            ));
+        }
+    }
+    let mut worst = f64::NEG_INFINITY;
+    let mut checked = 0;
+    for s in matrix()
+        .iter()
+        .filter(|s| s.profile.format == FormatId::GenericPeq)
+    {
+        let full = matrix()
+            .iter()
+            .find(|t| {
+                t.case == s.case
+                    && t.curve == s.curve
+                    && t.mode == s.mode
+                    && t.profile.id == "pipewire"
+            })
+            .expect("PipeWire beside it");
+        for (ci, &(got, ideal, _)) in s.errors.iter().enumerate() {
+            checked += 1;
+            let review = full.errors[ci].0;
+            worst = worst.max(got - review);
+            if s.case.contains("old_session_2spot") {
+                println!(
+                    "GENERIC {} {}: {got:.3} dB (Review's {review:.3}, ideal {ideal:.3})",
+                    s.what, s.names[ci]
+                );
+            }
+            if got > review + GENERIC_VS_FULL_DB {
+                fails.push(format!(
+                    "{} {}: {got:.3} dB, Review's correction {review:.3} dB",
+                    s.what, s.names[ci]
+                ));
+            }
+        }
+    }
+    println!("{checked} generic speaker fits checked; largest excess over Review's {worst:+.3} dB");
+    assert!(checked > 0);
+    report(&fails);
+}
+
 // ---------------------------------------------------------------- fixtures
 
 /// Rebuild the committed fixture from the recorded session through the app's own
@@ -983,7 +1366,13 @@ fn owner_session_export_qc() {
     for curve in curves_for(scenario) {
         for mode in ChannelModeChoice::ALL {
             let dir = out_root().join(format!("owner-{}-{mode:?}", curve.file_stem()));
-            for s in save_all(&case, curve, mode, &dir) {
+            for s in save_all(
+                &case,
+                curve,
+                mode,
+                &dir,
+                mode != ChannelModeChoice::PerSpeaker,
+            ) {
                 match (&s.files, &s.verify, &s.read_back) {
                     (Ok(_), Some(Ok(())), Some(Ok(rb))) => {
                         for (ci, r) in rb.iter().enumerate() {
@@ -1180,8 +1569,12 @@ fn measured_gain(input: &[[f32; 2]], output: &[[f32; 2]]) -> Option<Vec<Vec<f64>
 /// Compare an engine's measured gain with the exported correction (read back from the
 /// same files) at every tone; returns the largest error.
 fn compare_engine(name: &str, s: &Saved, measured: &[Vec<f64>]) -> f64 {
+    compare_engine_files(name, s, s.files.as_ref().unwrap(), measured)
+}
+
+/// [`compare_engine`] for `files` (the per-speaker files or the one-EQ file).
+fn compare_engine_files(name: &str, s: &Saved, files: &[PathBuf], measured: &[Vec<f64>]) -> f64 {
     let t = tones();
-    let files = s.files.as_ref().unwrap();
     let want = read_back_response_db(&s.profile, files, &s.names, &t).unwrap();
     let mut worst: f64 = 0.0;
     for ci in 0..2 {
@@ -1211,7 +1604,7 @@ fn compare_engine(name: &str, s: &Saved, measured: &[Vec<f64>]) -> f64 {
 
 /// The file sets the engines play: the simulated laptop (left and right differ in shape
 /// and by −1.25 dB), each speaker separately, for its recommended curve and Flat (two
-/// curves installed side by side). Solved on their own, so the engine tests do not wait
+/// curves installed side by side), each with its one-EQ file beside it. Solved on their own, so the engine tests do not wait
 /// for the whole matrix.
 fn engine_sets() -> &'static [Saved] {
     static E: OnceLock<Vec<Saved>> = OnceLock::new();
@@ -1222,10 +1615,31 @@ fn engine_sets() -> &'static [Saved] {
             .into_iter()
             .flat_map(|curve| {
                 let dir = root.join(curve.file_stem());
-                save_all(&case, curve, ChannelModeChoice::PerSpeaker, &dir)
+                save_all(&case, curve, ChannelModeChoice::PerSpeaker, &dir, true)
             })
             .collect()
     })
+}
+
+/// The one-EQ file of an engine case.
+fn one_eq_files(s: &Saved) -> &[PathBuf] {
+    s.one_eq
+        .as_ref()
+        .expect("one-EQ file")
+        .files
+        .as_ref()
+        .expect("one-EQ file saved")
+}
+
+/// Largest difference between what an engine played and `want`, at every tone, dB.
+fn off_from(measured: &[Vec<f64>], want: &Correction, fs: f64) -> f64 {
+    let mut worst: f64 = 0.0;
+    for (ci, got) in measured.iter().enumerate() {
+        for (g, w) in got.iter().zip(want.response_db(ci, fs, &tones())) {
+            worst = worst.max((g - w).abs());
+        }
+    }
+    worst
 }
 
 fn engine_case(profile_id: &str) -> &'static Saved {
@@ -1577,7 +1991,11 @@ fn pipewire_engine() {
     let all: Vec<PathBuf> = engine_sets()
         .iter()
         .filter(|o| o.profile.id == "pipewire")
-        .flat_map(|o| o.files.clone().expect("PipeWire saved"))
+        .flat_map(|o| {
+            let mut f = o.files.clone().expect("PipeWire saved");
+            f.extend_from_slice(one_eq_files(o));
+            f
+        })
         .collect();
     let dir = engine_dir("pw");
     let pw = PrivatePw::start(&dir, 1024, &all);
@@ -1592,11 +2010,24 @@ fn pipewire_engine() {
     let signal = multisine(3.0);
     write_wav(&input, &signal);
     let measured = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, &sink)));
+    // The one-EQ file is its own device beside the per-speaker one.
+    let one_sink = format!("flatfield_eq_{tag}_one_eq_for_both_speakers_input");
+    pw.wait_for_port(&format!("{one_sink}:playback_FL"), 10.0);
+    pw.wait_for_link(
+        &format!("flatfield_eq_{tag}_one_eq_for_both_speakers_output:output_FL"),
+        10.0,
+    );
+    let one = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, &one_sink)));
     drop(pw);
     let worst = compare_engine("PipeWire", s, &measured);
+    let one_worst = compare_engine_files("PipeWire one EQ", s, one_eq_files(s), &one);
     let _ = std::fs::remove_dir_all(&dir);
     println!("pipewire_engine: {:.1} s", t0.elapsed().as_secs_f64());
     assert!(worst <= ENGINE_TOL_DB, "PipeWire off by {worst:.3} dB");
+    assert!(
+        one_worst <= ENGINE_TOL_DB,
+        "PipeWire one-EQ file off by {one_worst:.3} dB"
+    );
 }
 
 /// EasyEffects in service mode on a private PipeWire, bus and runtime dir (see
@@ -1740,8 +2171,24 @@ fn easyeffects_engine() {
     };
     let s = engine_case("easyeffects");
     let measured = ee.play(&s.files.as_ref().unwrap()[0]);
+    let one = ee.play(&one_eq_files(s)[0]);
     drop(ee);
     let worst = compare_engine("EasyEffects", s, &measured);
+    let one_worst = compare_engine_files("EasyEffects one EQ", s, one_eq_files(s), &one);
+    let one_from_fit = off_from(
+        &one,
+        &s.one_eq.as_ref().unwrap().correction,
+        s.profile.constraints.sample_rate,
+    );
+    println!("EasyEffects one EQ: {one_from_fit:.4} dB from the one-EQ correction");
+    assert!(
+        one_worst <= ENGINE_TOL_DB,
+        "EasyEffects one-EQ preset off by {one_worst:.3} dB"
+    );
+    assert!(
+        one_from_fit <= ONE_CORRECTION_TOL_DB,
+        "EasyEffects one-EQ preset plays {one_from_fit:.3} dB away from its correction"
+    );
     // What EasyEffects plays is the correction Review shows (the one bank all full
     // formats write), not only what its own file says.
     let fs = s.profile.constraints.sample_rate;
@@ -1848,11 +2295,26 @@ fn camilladsp_engine() {
     let t0 = Instant::now();
     let s = engine_case("camilladsp");
     let file = s.files.as_ref().unwrap()[0].clone();
-    let check = Command::new(&bin)
-        .arg("--check")
-        .arg(&file)
-        .output()
-        .unwrap();
+    let worst = camilladsp_run(&bin, s, &file, "camilla", "CamillaDSP");
+    let one_worst = camilladsp_run(
+        &bin,
+        s,
+        &one_eq_files(s)[0],
+        "camilla1",
+        "CamillaDSP one EQ",
+    );
+    println!("camilladsp_engine: {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(worst <= ENGINE_TOL_DB, "CamillaDSP off by {worst:.3} dB");
+    assert!(
+        one_worst <= ENGINE_TOL_DB,
+        "CamillaDSP one-EQ file off by {one_worst:.3} dB"
+    );
+}
+
+/// `camilladsp --check` the exported `file` as it is, then run it WAV to WAV (only the
+/// devices swapped); the largest error against the file.
+fn camilladsp_run(bin: &Path, s: &Saved, file: &Path, tag: &str, name: &str) -> f64 {
+    let check = Command::new(bin).arg("--check").arg(file).output().unwrap();
     assert!(
         check.status.success(),
         "camilladsp refuses the exported file as it is: {}{}",
@@ -1860,13 +2322,13 @@ fn camilladsp_engine() {
         String::from_utf8_lossy(&check.stderr)
     );
     // Same file, devices swapped for a WAV in and a WAV out (filters and pipeline untouched).
-    let dir = engine_dir("camilla");
+    let dir = engine_dir(tag);
     std::fs::create_dir_all(&dir).unwrap();
     let input = dir.join("in.wav");
     let output = dir.join("out.wav");
     let signal = multisine(2.0);
     write_wav(&input, &signal);
-    let text = std::fs::read_to_string(&file).unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
     let start = text.find("devices:\n").expect("devices block");
     let end = start + text[start..].find("\nfilters:").expect("filters block");
     let devices = format!(
@@ -1880,15 +2342,157 @@ fn camilladsp_engine() {
         format!("{}{}{}", &text[..start], devices, &text[end..]),
     )
     .unwrap();
-    let run = Command::new(&bin).arg(&run_cfg).output().unwrap();
+    let run = Command::new(bin).arg(&run_cfg).output().unwrap();
     assert!(
         run.status.success(),
         "camilladsp run: {}",
         String::from_utf8_lossy(&run.stderr)
     );
     let measured = measured_gain(&signal, &read_wav(&output)).expect("clean output");
-    let worst = compare_engine("CamillaDSP", s, &measured);
+    let worst = compare_engine_files(name, s, &[file.to_path_buf()], &measured);
     let _ = std::fs::remove_dir_all(&dir);
-    println!("camilladsp_engine: {:.1} s", t0.elapsed().as_secs_f64());
-    assert!(worst <= ENGINE_TOL_DB, "CamillaDSP off by {worst:.3} dB");
+    worst
+}
+
+/// The 8-spot laptop of the optimizer's own tests (`flatfield-dsp` optimize tests,
+/// `laptop_chans`), where fault 19 was measured: the same curves, seed and spots.
+fn dsp_laptop_chans() -> Vec<ChannelMeasurements> {
+    use flatfield_dsp::biquad::{Cascade, FilterSpec};
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn unit(&mut self) -> f64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+    let pk = |f0: f64, gain_db: f64, q: f64| FilterSpec::Peaking { f0, q, gain_db };
+    let freqs = grid();
+    let curve = |specs: &[FilterSpec]| -> Vec<f64> {
+        let c = Cascade::from_specs(specs, flatfield_dsp::optimize::IDEAL_FS);
+        freqs
+            .iter()
+            .map(|&f| 20.0 * c.response(f).norm().log10())
+            .collect()
+    };
+    let mut rng = Rng::new(7);
+    (0..2)
+        .map(|ch| {
+            let common = [
+                FilterSpec::Highpass { f0: 180.0, q: 0.8 },
+                pk(900.0, 5.0, 3.0),
+                pk(2_500.0, -4.0, 2.0),
+                pk(5_000.0, 6.0, 4.0),
+                FilterSpec::HighShelf {
+                    f0: 8_000.0,
+                    q: 0.7,
+                    gain_db: -3.0,
+                },
+            ];
+            let own = if ch == 0 {
+                pk(250.0, 4.0, 5.0)
+            } else {
+                pk(320.0, 5.0, 4.0)
+            };
+            let base: Vec<f64> = curve(&common)
+                .iter()
+                .zip(curve(&[own]))
+                .map(|(a, b)| a + b)
+                .collect();
+            let positions = (0..8)
+                .map(|_| {
+                    let f = 3_000.0 * 2f64.powf(rng.unit());
+                    let tilt = rng.unit() - 0.5;
+                    let level = 2.0 * rng.unit();
+                    let d = curve(&[pk(f, -8.0, 6.0)]);
+                    base.iter()
+                        .zip(&d)
+                        .zip(&freqs)
+                        .map(|((b, d), f)| b + d + tilt * (f / 1_000.0).log2() + level - 30.0)
+                        .collect()
+                })
+                .collect();
+            ChannelMeasurements {
+                name: ["Left", "Right"][ch].into(),
+                positions,
+                weights: vec![1.0; 8],
+            }
+        })
+        .collect()
+}
+
+/// What the one-EQ files cost the person on the recorded session, every curve: Export's
+/// fitting (one thread per curve, as `ExportState::poll`; with the one-EQ fits beside the
+/// per-app ones) and Save's writing and checking (as `run_save`), without and with them;
+/// the median of three runs each, alternating.
+/// `cargo test -p flatfield-app --test export_qc -- --ignored save_time --nocapture`.
+#[test]
+#[ignore = "timing: run on its own"]
+fn save_time() {
+    let case = cases().remove(0);
+    let profiles = builtin_profiles();
+    let solves: Vec<_> = curves_for(case.scenario)
+        .into_iter()
+        .map(|curve| {
+            let mut d = Decisions::for_scenario(case.scenario);
+            d.target = TargetPreset::from_curve(curve);
+            compute_solve(&d, &case.channels)
+        })
+        .collect();
+    let root = out_root().join("save-time");
+    let mut fit = [Vec::new(), Vec::new()];
+    let mut save = [Vec::new(), Vec::new()];
+    for round in 0..6 {
+        let with = round % 2 == 1;
+        let t = Instant::now();
+        let fits: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = solves
+                .iter()
+                .map(|s| {
+                    let p = &profiles;
+                    let one = sc.spawn(move || if with { realize_one_eq(s, p) } else { None });
+                    let per = sc.spawn(move || realize_profiles(s, p));
+                    (s.curve(), per, one)
+                })
+                .collect();
+            hs.into_iter()
+                .map(|(c, per, one)| (c, per.join().unwrap(), one.join().unwrap()))
+                .collect()
+        });
+        fit[usize::from(with)].push(t.elapsed().as_secs_f64());
+        let _ = std::fs::remove_dir_all(&root);
+        let t = Instant::now();
+        for profile in &profiles {
+            let dir = root.join(&profile.id);
+            for (curve, per, one) in &fits {
+                let c = &per[&profile.id].correction;
+                let w = export_named(c, profile, &dir, Some(curve.name())).unwrap();
+                flatfield_export::verify(c, profile, &w).unwrap();
+                if let Some(o) = one.as_ref().and_then(|m| m.get(&profile.id)) {
+                    let w = export_one_eq(o, profile, &dir, Some(curve.name())).unwrap();
+                    flatfield_export::verify(o, profile, &w).unwrap();
+                }
+            }
+        }
+        save[usize::from(with)].push(t.elapsed().as_secs_f64());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    println!(
+        "SAVE TIME ({} curves): fitting {:.2} s without one-EQ files, {:.2} s with; writing and checking {:.3} s without, {:.3} s with",
+        solves.len(),
+        median(&mut fit[0]),
+        median(&mut fit[1]),
+        median(&mut save[0]),
+        median(&mut save[1]),
+    );
 }

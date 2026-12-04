@@ -1742,6 +1742,78 @@ pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap
     out
 }
 
+/// One EQ for every speaker, under each profile's own limits (keyed by profile id), for
+/// players and apps that have a single EQ for everything: the correction Review shows for
+/// "One correction for both speakers" (one filter set fitted jointly to every speaker's
+/// measurements, from the same ideal; when `solved` already is that mode, its own possibly
+/// fine-tuned correction), made into a single EQ by [`one_eq`]. `None` for one speaker.
+/// Heavy (one realization per distinct set of limits): run it off the UI thread.
+#[must_use]
+pub fn realize_one_eq(
+    solved: &SolvedReview,
+    profiles: &[Profile],
+) -> Option<BTreeMap<String, Correction>> {
+    if solved.regions.len() < 2 {
+        return None;
+    }
+    let joint = if solved.mode == ChannelMode::Global {
+        solved.clone()
+    } else {
+        let bank = profiles
+            .iter()
+            .find(|p| p.id == solved.primary_profile_id)
+            .map(|p| p.constraints.clone())
+            .or_else(|| {
+                flatfield_export::builtin_profiles()
+                    .into_iter()
+                    .find(|p| p.id == solved.primary_profile_id)
+                    .map(|p| p.constraints)
+            })?;
+        SolvedReview {
+            mode: ChannelMode::Global,
+            primary: realize(
+                &solved.freqs,
+                &solved.regions,
+                &solved.ideal,
+                &bank,
+                ChannelMode::Global,
+            ),
+            ..solved.clone()
+        }
+    };
+    Some(
+        realize_profiles(&joint, profiles)
+            .into_iter()
+            .map(|(id, r)| (id, one_eq(&r.correction)))
+            .collect(),
+    )
+}
+
+/// `correction`'s shared EQ alone, the same on every channel: no per-channel level or
+/// delay (a single EQ cannot carry them), and the preamp lowered by the largest level trim
+/// it drops (trims are at most 0 dB), so it never rises above what the loudest-trimmed
+/// channel played: never above 0 dB. Per-channel filters (none in a one-EQ solve) are
+/// dropped.
+#[must_use]
+pub fn one_eq(correction: &Correction) -> Correction {
+    let top = correction
+        .channels
+        .iter()
+        .map(|c| c.gain_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut c = correction.clone();
+    c.mode = ChannelMode::Global;
+    if top.is_finite() {
+        c.preamp_db += top;
+    }
+    for ch in &mut c.channels {
+        ch.gain_db = 0.0;
+        ch.delay_ms = 0.0;
+        ch.filters.clear();
+    }
+    c
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_speaker_plot(
     freqs: &[f64],

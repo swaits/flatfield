@@ -4,8 +4,11 @@ id = "generic-peq"
 name = "Generic Parametric EQ Text (REW-compatible)"
 format = "generic-peq"
 
-# REW's Generic equaliser supports up to 20 filters per channel.
-max_filters = 20
+# 32 per channel, as the other parametric formats: 20 left a laptop correction 0.4 dB short
+# of what 32 reach (fault 19). Equalizer APO (and Peace, its front end) reads this text with
+# a virtually unlimited filter count; Poweramp's EQ takes up to 32 bands. A program that
+# takes fewer filters needs a file made for its own limit.
+max_filters = 32
 shelves = true
 # Safe Q range compatible with REW Generic equaliser and common PEQ importers.
 q_min = 0.5

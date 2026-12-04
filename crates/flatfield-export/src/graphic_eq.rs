@@ -185,6 +185,7 @@ pub(crate) fn parse_channels(
         && paths[0]
             .file_name()
             .and_then(|n| n.to_str())
+            .map(|n| n.replace(crate::ONE_EQ_SUFFIX, ""))
             .is_some_and(|n| n == "ALL_graphiceq.txt" || n.ends_with("_ALL_graphiceq.txt"))
     {
         let pts = parse_file(&paths[0])?;
