@@ -10,6 +10,7 @@ mod graphic_eq;
 mod instructions;
 mod pipewire;
 mod profile;
+pub mod site;
 
 use std::path::{Path, PathBuf};
 

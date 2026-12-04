@@ -5,7 +5,9 @@
 //! each one round-trip checked, plus ONE `README.md` at the top of the folder: what this
 //! is, the summary result, and one section per app (what it is for, how close it gets to
 //! the best possible correction, its files, the install steps, the check result, or the
-//! plain reason it was not saved). The README is also shown on screen. An app that refuses
+//! plain reason it was not saved). The same is written as a small web site
+//! (`flatfield_export::site`): `index.html` at the top and one page in each app folder.
+//! The README is also shown on screen. An app that refuses
 //! (e.g. EasyEffects with a left/right level difference too big for it) says so while the
 //! others still save.
 //! If the folder already exists the person is asked before anything is overwritten; the
@@ -30,7 +32,7 @@ use egui::{
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::optimize::Realized;
-use flatfield_export::{ExportError, FormatId, Profile, VerificationReport};
+use flatfield_export::{ExportError, FormatId, Profile, VerificationReport, site};
 use flatfield_session::ScenarioKind;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -1008,7 +1010,8 @@ fn export_curves(solved: &SolvedReview) -> Vec<HouseCurve> {
     order
 }
 
-/// Write every app's files, check each, and write the README. Runs off the UI thread.
+/// Write every app's files, check each, then write the web pages and the README. Runs off
+/// the UI thread.
 fn run_save(job: SaveJob) -> SaveOutcome {
     let started = Instant::now();
     std::thread::sleep(job.delay);
@@ -1016,7 +1019,12 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     let mut problems = Vec::new();
     let mut listed = remove_previous_files(&root, &mut problems);
     let mut results = Vec::with_capacity(job.apps.len());
-    let mut readme = job.readme_head;
+    let mut readme = job.readme_head.clone();
+    let mut pages = site::Site {
+        readme_head: &job.readme_head,
+        sounds: Vec::new(),
+        apps: Vec::with_capacity(job.apps.len()),
+    };
 
     for app in job.apps {
         let dir = root.join(&app.folder_name);
@@ -1031,25 +1039,35 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         let mut files: Vec<PathBuf> = Vec::new();
         let mut reports: Vec<VerificationReport> = Vec::new();
         let mut check_problem: Option<String> = None;
-        let mut steps: Option<String> = None;
+        let mut steps: Option<site::Sheet> = None;
+        let mut page_files: Vec<(String, Vec<String>)> = Vec::new();
         let mut steps_curve: Option<(String, bool)> = None;
         let mut refused_curves: Vec<(String, String)> = Vec::new();
         let mut curve_lines = String::new();
         for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
             let name = curve.name();
+            if !pages.sounds.iter().any(|s| s.name == name) {
+                pages.sounds.push(site::Sound {
+                    name: name.to_string(),
+                    sounds_like: curve.sounds_like().to_string(),
+                });
+            }
             match flatfield_export::export_named(correction, &app.profile, &dir, Some(name)) {
                 Ok(written) => {
                     let verification = flatfield_export::verify(correction, &app.profile, &written)
                         .map_err(|e| e.to_string());
                     if steps.is_none() {
-                        steps = Some(flatfield_export::instructions_named(
-                            correction,
-                            &app.profile,
-                            &written,
-                            Some(name),
-                        ));
+                        steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));
                         steps_curve = Some((name.to_string(), idx == 0));
                     }
+                    page_files.push((
+                        name.to_string(),
+                        written
+                            .iter()
+                            .filter_map(|f| f.file_name())
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .collect(),
+                    ));
                     let rels: Vec<String> = written
                         .iter()
                         .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
@@ -1099,7 +1117,10 @@ fn run_save(job: SaveJob) -> SaveOutcome {
             Ok(SavedProfileSuccess {
                 written_files: files,
                 verification,
-                instructions_markdown: steps.unwrap_or_default(),
+                instructions_markdown: steps
+                    .as_ref()
+                    .map(site::Sheet::to_markdown)
+                    .unwrap_or_default(),
                 refused_curves,
                 steps_curve: steps_curve
                     .as_ref()
@@ -1107,7 +1128,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     .unwrap_or_default(),
             })
         };
-        match &outcome {
+        let saved_page = match &outcome {
             Ok(ok) => {
                 readme.push_str("Files:\n");
                 readme.push_str(&curve_lines);
@@ -1142,11 +1163,29 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         problems.push(msg);
                     }
                 }
+                match steps {
+                    Some(sheet) => Ok(site::Saved {
+                        sheet,
+                        steps_note,
+                        check: check_note,
+                        files: page_files,
+                        not_saved: ok.refused_curves.clone(),
+                    }),
+                    None => Err("No correction to save.".to_string()),
+                }
             }
             Err(refusal) => {
                 readme.push_str(&format!("Not saved: {refusal}\n"));
+                Err(refusal.clone())
             }
-        }
+        };
+        pages.apps.push(site::App {
+            folder: app.folder_name.clone(),
+            format: app.profile.format,
+            what_it_is: plain_profile_description(&app.profile).to_string(),
+            closeness: app.closeness,
+            saved: saved_page,
+        });
         results.push(SavedProfileResult {
             profile_id: app.profile.id,
             profile_name: app.profile.name,
@@ -1156,9 +1195,29 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         });
     }
 
-    let written = std::fs::create_dir_all(&root)
-        .and_then(|()| write_saved_list(&root, &listed))
-        .and_then(|()| std::fs::write(root.join("README.md"), &readme));
+    // The apps' pages are Flatfield's own files too: listed, so the next save removes them.
+    for app in pages.apps.iter().filter(|a| a.saved.is_ok()) {
+        let page = site::page_path(&app.folder);
+        if !listed.contains(&page) {
+            listed.push(page);
+        }
+    }
+    let prepared = std::fs::create_dir_all(&root).and_then(|()| write_saved_list(&root, &listed));
+    // Last but for the README: the pages list what the app folders hold by now.
+    match prepared.as_ref().map(|()| site::write(&root, &pages)) {
+        Ok(Ok(())) => {
+            let after_title = readme.find('\n').map_or(readme.len(), |i| i + 1);
+            readme.insert_str(
+                after_title,
+                "\nFor the same steps laid out one page per app, open `index.html` in this \
+                 folder in your web browser.\n",
+            );
+        }
+        Ok(Err(e)) => problems.push(format!("Could not write the web pages: {e}")),
+        // Reported below, with the README.
+        Err(_) => {}
+    }
+    let written = prepared.and_then(|()| std::fs::write(root.join("README.md"), &readme));
     let readme_written = written.is_ok();
     if let Err(e) = written {
         problems.push(format!("Could not write README.md: {e}"));
