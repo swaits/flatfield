@@ -1,0 +1,105 @@
+# Export QC: how exports are proven before they ship
+
+Flatfield's exports must just work on the person's machine, so every check here runs at
+build time, in `cargo test`, never at runtime. The harness is one file:
+`crates/flatfield-app/tests/export_qc.rs`.
+
+## What goes in
+
+- **A recorded session.** `crates/flatfield-app/tests/fixtures/export_qc/old_session_2spot.channels.txt`
+  holds each speaker's calibrated curve at each spot of
+  `tests/fixtures/old_session_2spot.flatfield`, taken through the app's own session
+  opening and analysis (`regenerate_fixture`, which also checks the curves give the same
+  level anchors as the app's own solve). It is run through every house curve its
+  scenario offers.
+- **Simulated sessions**, one per scenario kind (laptop, desktop, desktop workstation,
+  stereo room, home theater, car, van), each with a different level difference between
+  the speakers (−1.25 dB like the real laptop, up to 4 dB for a car), plus one single
+  speaker and one 5.1 layout (the app measures two speakers today; the exporters already
+  take more).
+- **Every channel mode**: bass separate / treble shared, each speaker separately, one
+  correction for both.
+- **Every format**: PipeWire, EasyEffects, Equalizer APO, CamillaDSP, generic PEQ,
+  GraphicEQ, saved through `export_named` exactly as Export's Save does, each format from
+  its own realization (`realize_profiles`).
+
+By default each simulated scenario runs its default curve and the recording runs all of
+its curves (with the car's Car curve, every curve is covered). `FLATFIELD_QC_FULL=1` runs
+every scenario through every curve it offers.
+
+## What is checked
+
+| Test | Fails when |
+| --- | --- |
+| `a_every_format_saves` | a format refuses a case it should hold, saves one it cannot (EasyEffects with more than two speakers), goes over its filter limit, or its own round-trip check fails; also every stereo correction padded to its profile's full filter count with the speakers 1.25 dB apart must save (EasyEffects: 30 + its 2 level bands) |
+| `b_nothing_above_0_db` | any read-back response rises above 0 dB anywhere from 1 Hz to Nyquist |
+| `c_trims_match_measured_levels` | the level difference the files apply between speakers is more than 0.1 dB from the measured mid-band level difference (500 Hz–2 kHz, position weighted) |
+| `d_every_format_reads_back_the_correction` | a format's files read back more than 0.1 dB from its solved correction (20 Hz–20 kHz), or two formats with the same limits (PipeWire, Equalizer APO, CamillaDSP) hold responses more than 0.1 dB apart; GraphicEQ is held to 0.1 dB at its own points by its round-trip check and to 1.5 dB between them (the players' linear-dB interpolation across a high-Q filter); it also prints how far each format's own fit sits from Review's |
+| `e_each_channel_keeps_its_own_filters` | a speaker's file or section holds another speaker's correction (the class of the per-channel split being lost) |
+| `f_same_limits_keep_the_fine_tuned_correction` | after Refine fine-tunes the correction Review shows, a format with exactly PipeWire's limits (Equalizer APO, CamillaDSP) gets a fresh correction instead of the fine-tuned one (one export holding two corrections) |
+| `pipewire_engine` | a private PipeWire with every curve's exported `.conf` installed at once does not load them, or plays the test signal more than 0.1 dB away from the file |
+| `easyeffects_engine` | EasyEffects (service mode, offscreen, private D-Bus and runtime) refuses the exported preset or plays it more than 0.1 dB away from the file |
+| `camilladsp_engine` | `camilladsp --check` refuses the exported file as is, or a WAV-to-WAV run of it (only the devices swapped) is more than 0.1 dB away |
+
+The engine tests play a 2–4 s multisine (74 tones on exact bins, 30 Hz–16 kHz) through
+the simulated laptop's "each speaker separately" export for its recommended curve (left
+and right differ by up to 5 dB, in shape and level); PipeWire has the Flat curve's file
+installed beside it. A dropout is caught because two consecutive analysis windows must
+agree within 0.01 dB (one retry).
+
+Measured on 2026-12-03 (Intel N305, loaded): PipeWire 1.6.9 within 0.023 dB, EasyEffects
+8.3.0 within 0.042 dB, CamillaDSP 4.1.3 within 0.0000 dB of the files; trims within
+0.005 dB of the measured level difference; every PEQ format reads back within 0.001 dB;
+GraphicEQ at most 1.22 dB between its points. Each check was shown failing once by a
+deliberate break (EasyEffects at 31 bands, PipeWire preamp +1 dB, CamillaDSP trim ×3,
+generic PEQ dropping a filter, APO copying the left speaker's filters, the reader taking
+gains 5% high against the engines).
+
+Formats with fewer filters are fitted on their own, so they can differ from what Review
+shows: test `d` prints how far. On the default matrix (one or two speakers): EasyEffects
+(30 filters) up to 2.0 dB, generic PEQ (20 filters) up to 3.9 dB, GraphicEQ 0.02 dB,
+PipeWire, Equalizer APO and CamillaDSP 0.00 dB.
+
+Runtime: the matrix (40 solves, 240 file sets) takes about 60 s on this laptop, the three
+engines about 25 s together; all run in the normal `cargo test`.
+
+## Isolation
+
+The engine tests never touch the person's running audio: PipeWire and WirePlumber run
+with their own runtime, config, state and socket name (`flatfield-qc`), no realtime
+module and no hardware monitors, recording from a null sink; its folder is a short
+`/tmp/ffqc-<pid>-<engine>` because a socket path must fit 108 bytes. EasyEffects runs
+under `dbus-run-session` with a minimal bus config that starts no services (the standard
+session bus starts desktop portals, which mount a FUSE folder and outlive the test), its
+own `XDG_*` dirs and `TMPDIR`, and `QT_QPA_PLATFORM=offscreen`, so no window opens.
+EasyEffects 8.3 (Qt 6) puts its control socket in `$XDG_RUNTIME_DIR` (not `$TMPDIR` as
+the findings note says), so the private runtime dir is what keeps `easyeffects -l` away
+from the person's own EasyEffects. Every process and everything it started is killed by
+exact PID when the test ends, even on failure, and the folder removed. Exported files are
+written under the build folder (`CARGO_TARGET_TMPDIR`).
+
+## Running
+
+```sh
+cargo test -p flatfield-app --test export_qc            # the matrix and the engines
+FLATFIELD_QC_FULL=1 cargo test -p flatfield-app --test export_qc
+FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> \
+  cargo test -p flatfield-app --test export_qc -- --ignored owner_session_export_qc --nocapture
+cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture
+```
+
+An engine test whose program is missing prints `SKIP <test>: not installed: ...` and
+passes. PipeWire and EasyEffects come with the desktop; CamillaDSP is a single binary
+(`camilladsp` v4 in `PATH`, or `CAMILLADSP_BIN=<path>`), from its GitHub releases.
+
+## Windows-only formats
+
+Equalizer APO and GraphicEQ have no engine on Linux (the APO is a Windows audio driver;
+GraphicEQ players are Android apps and Equalizer APO). They are covered by the read-back
+checks above: their files are parsed back and must equal the solved correction, keep each
+speaker's own section, stay under 0 dB and carry the right trims. A real-engine check for
+both would be Equalizer APO's offline `Benchmark.exe -i in.wav -o out.wav` on a Windows CI
+runner; it is not set up. Generic PEQ text has no engine anywhere (it is an interchange
+format), so read-back is its check too.
+
+See `docs/findings/2026-12-03-export-qc.md` for how each engine was found to run headless.

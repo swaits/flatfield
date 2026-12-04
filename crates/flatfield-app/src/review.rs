@@ -1675,10 +1675,22 @@ fn effective_mode(c: &Constraints, mode: ChannelMode) -> ChannelMode {
 
 /// Realize the solved ideal under each profile's own limits (SPEC §7.5 steps 2–4). Profiles
 /// with identical limits share one realization, and the profile Review already shows
-/// reuses it. Heavy (seconds): run it off the UI thread.
+/// reuses it — and so does every profile with its limits, so a fine-tuned (Refine)
+/// correction goes into all of them, never a fresh one beside it. Heavy (seconds): run it
+/// off the UI thread.
 #[must_use]
 pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap<String, Realized> {
-    let mut cache: Vec<(Constraints, ChannelMode, Realized)> = Vec::new();
+    let mut cache: Vec<(Constraints, ChannelMode, Realized)> = profiles
+        .iter()
+        .filter(|p| p.id == solved.primary_profile_id)
+        .map(|p| {
+            (
+                p.constraints.clone(),
+                effective_mode(&p.constraints, solved.mode),
+                solved.primary.clone(),
+            )
+        })
+        .collect();
     let mut out = BTreeMap::new();
     for prof in profiles {
         let mode = effective_mode(&prof.constraints, solved.mode);

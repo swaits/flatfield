@@ -316,6 +316,54 @@ pub fn verify(
     })
 }
 
+/// Parse the exported files back and return what they hold, per channel (in the order of
+/// `channel_names`): the magnitude response in dB at each of `freqs`, preamp, filters and
+/// level trim included. GraphicEQ files give their own points, interpolated the way the
+/// players do (linear dB over log frequency). Used by the build-time export QC harness to
+/// compare formats with each other and with the solved correction.
+pub fn read_back_response_db(
+    profile: &Profile,
+    written_paths: &[PathBuf],
+    channel_names: &[String],
+    freqs: &[f64],
+) -> Result<Vec<Vec<f64>>, ExportError> {
+    let config_paths: Vec<PathBuf> = written_paths
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("md"))
+        .cloned()
+        .collect();
+    let Some(first) = config_paths.first() else {
+        return Err(ExportError::ParseFailed {
+            format: profile.name.clone(),
+            path: PathBuf::new(),
+            reason: "no exported config files to read back".into(),
+        });
+    };
+    let fs = profile.constraints.sample_rate;
+    let rebuilt = match profile.format {
+        FormatId::GraphicEq => {
+            let parsed = graphic_eq::parse_channels(&config_paths, channel_names)?;
+            return Ok(parsed
+                .iter()
+                .map(|(_, pts)| {
+                    freqs
+                        .iter()
+                        .map(|&f| graphic_eq::interpolate_log_db(pts, f))
+                        .collect()
+                })
+                .collect());
+        }
+        FormatId::Pipewire => pipewire::parse(first, channel_names)?,
+        FormatId::Easyeffects => easyeffects::parse(first, channel_names)?,
+        FormatId::EqualizerApo => equalizer_apo::parse(first, channel_names)?,
+        FormatId::Camilladsp => camilladsp::parse(first, channel_names)?,
+        FormatId::GenericPeq => generic_peq::parse(&config_paths, channel_names)?,
+    };
+    Ok((0..rebuilt.channels.len())
+        .map(|ch| rebuilt.response_db(ch, fs, freqs))
+        .collect())
+}
+
 /// Build the plain-language Markdown instruction sheet for installing `written_files`.
 pub fn instructions(
     correction: &Correction,

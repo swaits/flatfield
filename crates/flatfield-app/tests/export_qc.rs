@@ -1,0 +1,1625 @@
+//! Build-time export QC (docs/export-qc.md): measured sessions solved through the app's
+//! own path (`compute_solve` → `realize_profiles` → `export_named`, as Export's Save does)
+//! for every scenario, house curve and channel mode, saved in every format, then checked:
+//!
+//! - `a_every_format_saves`: every format accepts every case it should (filter counts
+//!   within each profile's limit, level bands included) and its own round-trip check passes;
+//! - `b_nothing_above_0_db`: no exported response rises above 0 dB anywhere;
+//! - `c_trims_match_measured_levels`: the level trims the files apply equal the measured
+//!   level difference between speakers (mid band, from the recordings) within 0.1 dB;
+//! - `d_every_format_reads_back_the_correction`: every format reads back to its solved
+//!   correction within 0.1 dB (GraphicEQ: at its points, and between them within
+//!   [`GRAPHIC_EQ_BETWEEN_DB`]), and formats with the same limits hold the same response;
+//! - `e_each_channel_keeps_its_own_filters`: each speaker's file or section carries its
+//!   own correction, not another speaker's;
+//! - `f_same_limits_keep_the_fine_tuned_correction`: formats with PipeWire's exact limits
+//!   get Review's (possibly fine-tuned) correction, never a fresh one beside it;
+//! - `pipewire_engine`, `easyeffects_engine`, `camilladsp_engine`: the real programs,
+//!   isolated from the person's own audio, process a test signal through the exported
+//!   files; the measured response must match the correction within [`ENGINE_TOL_DB`]. Each
+//!   skips with a printed reason when its program is not installed.
+//!
+//! The committed fixture is a recorded two-spot laptop session's per-speaker curves
+//! (`fixtures/export_qc/old_session_2spot.channels.txt`, made from
+//! `fixtures/old_session_2spot.flatfield` by `regenerate_fixture`). Other scenarios are
+//! generated from the simulator. `FLATFIELD_QC_FULL=1` runs every scenario through every
+//! curve it offers (slow); `FLATFIELD_OWNER_SESSION=<.flatfield>` adds a private
+//! recording (never committed) through `owner_session_export_qc`.
+
+use flatfield_app::review::{compute_solve, curves_for, realize_profiles};
+use flatfield_app::{ChannelModeChoice, Decisions, TargetPreset};
+use flatfield_dsp::correction::Correction;
+use flatfield_dsp::curves::HouseCurve;
+use flatfield_dsp::response::log_grid;
+use flatfield_dsp::sim::{Reflection, SimSystem};
+use flatfield_dsp::target::{ChannelMeasurements, MID_BAND_HZ, grid};
+use flatfield_export::{FormatId, Profile, builtin_profiles, export_named, read_back_response_db};
+use flatfield_session::model::ScenarioKind;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// Largest difference between a format's read-back and its solved correction, dB.
+const READ_BACK_TOL_DB: f64 = 0.1;
+/// Largest difference a GraphicEQ player makes between its 127 points (linear dB over log
+/// frequency) against the exact correction, dB: the narrowest filters the solver uses
+/// (Q up to 6) peak between points. Measured over the whole matrix; see docs/export-qc.md.
+const GRAPHIC_EQ_BETWEEN_DB: f64 = 1.5;
+/// Largest difference between a real engine's measured response and the correction, dB.
+const ENGINE_TOL_DB: f64 = 0.1;
+/// Largest level-trim error against the measured level difference, dB.
+const TRIM_TOL_DB: f64 = 0.1;
+
+// ---------------------------------------------------------------- cases
+
+/// One measured setup: a scenario and each speaker's curve at each spot.
+#[derive(Clone)]
+struct Case {
+    label: String,
+    scenario: ScenarioKind,
+    channels: Vec<ChannelMeasurements>,
+}
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// Read a channels file: one line per speaker and spot, `name<TAB>weight<TAB>dB dB ...`
+/// on [`grid`].
+fn read_channels(path: &Path) -> Vec<ChannelMeasurements> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let mut out: Vec<ChannelMeasurements> = Vec::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let mut parts = line.split('\t');
+        let name = parts.next().unwrap().to_string();
+        let weight: f64 = parts.next().unwrap().parse().unwrap();
+        let curve: Vec<f64> = parts
+            .next()
+            .unwrap()
+            .split(' ')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(curve.len(), grid().len(), "{path:?}: curve not on the grid");
+        match out.iter_mut().find(|c| c.name == name) {
+            Some(c) => {
+                c.positions.push(curve);
+                c.weights.push(weight);
+            }
+            None => out.push(ChannelMeasurements {
+                name,
+                positions: vec![curve],
+                weights: vec![weight],
+            }),
+        }
+    }
+    out
+}
+
+fn write_channels(path: &Path, channels: &[ChannelMeasurements], note: &str) {
+    let mut s =
+        format!("# {note}\n# name<TAB>spot weight<TAB>dB on the 20 Hz-20 kHz 48/oct grid\n");
+    for c in channels {
+        for (p, w) in c.positions.iter().zip(&c.weights) {
+            let v: Vec<String> = p.iter().map(|x| format!("{x:.3}")).collect();
+            s.push_str(&format!("{}\t{w}\t{}\n", c.name, v.join(" ")));
+        }
+    }
+    std::fs::write(path, s).unwrap();
+}
+
+/// A simulated speaker heard at `spots` places: the reflections move from spot to spot
+/// (the comb that makes spots differ), `level_db` sets the speaker's own level.
+fn simulated(sys: &SimSystem, name: &str, level_db: f64, spots: usize) -> ChannelMeasurements {
+    let freqs = grid();
+    let positions = (0..spots)
+        .map(|s| {
+            let mut sys = sys.clone();
+            for (k, r) in sys.reflections.iter_mut().enumerate() {
+                r.delay_s *= 1.0 + 0.13 * s as f64 * (k as f64 + 1.0);
+            }
+            freqs
+                .iter()
+                .map(|&f| 20.0 * sys.true_response(f).norm().log10() + level_db)
+                .collect()
+        })
+        .collect();
+    ChannelMeasurements {
+        name: name.into(),
+        positions,
+        weights: vec![1.0; spots],
+    }
+}
+
+fn room(fs: f64) -> SimSystem {
+    let mut s = SimSystem::laptop(fs);
+    s.speaker = flatfield_dsp::biquad::Cascade::from_specs(
+        &[
+            flatfield_dsp::biquad::FilterSpec::Highpass { f0: 45.0, q: 0.7 },
+            flatfield_dsp::biquad::FilterSpec::Peaking {
+                f0: 2_500.0,
+                q: 1.5,
+                gain_db: 3.0,
+            },
+        ],
+        fs,
+    );
+    s.reflections = vec![
+        Reflection {
+            delay_s: 4.2e-3,
+            gain: 0.5,
+        },
+        Reflection {
+            delay_s: 9.5e-3,
+            gain: 0.35,
+        },
+    ];
+    s
+}
+
+/// The committed recording plus one simulated setup per scenario. Trims differ per case
+/// (the −1.25 dB of the real laptop, a 4 dB car door, ...).
+fn cases() -> Vec<Case> {
+    let fs = 48_000.0;
+    let laptop = SimSystem::laptop(fs);
+    let room = room(fs);
+    let mut car = room.clone();
+    car.room_modes = flatfield_dsp::biquad::Cascade::from_specs(
+        &[flatfield_dsp::biquad::FilterSpec::Peaking {
+            f0: 70.0,
+            q: 3.0,
+            gain_db: 9.0,
+        }],
+        fs,
+    );
+    // The right speaker differs in shape too (its own resonance and reflections), so
+    // "each speaker separately" gives each its own filters.
+    let stereo = |sys: &SimSystem, right_db: f64, spots: usize| {
+        let mut right = sys.clone();
+        right.room_modes = flatfield_dsp::biquad::Cascade::from_specs(
+            &[flatfield_dsp::biquad::FilterSpec::Peaking {
+                f0: 180.0,
+                q: 4.0,
+                gain_db: 7.0,
+            }],
+            sys.fs,
+        );
+        for r in &mut right.reflections {
+            r.delay_s *= 1.37;
+        }
+        vec![
+            simulated(sys, "Left", 0.0, spots),
+            simulated(&right, "Right", right_db, spots),
+        ]
+    };
+    let case = |label: &str, scenario, channels| Case {
+        label: label.into(),
+        scenario,
+        channels,
+    };
+    vec![
+        case(
+            "recorded laptop (old_session_2spot)",
+            ScenarioKind::Laptop,
+            read_channels(&fixture_dir().join("export_qc/old_session_2spot.channels.txt")),
+        ),
+        case("laptop", ScenarioKind::Laptop, stereo(&laptop, -1.25, 3)),
+        case("desktop", ScenarioKind::Desktop, stereo(&room, 0.6, 3)),
+        case(
+            "desktop workstation",
+            ScenarioKind::DesktopWorkstation,
+            stereo(&room, -0.4, 2),
+        ),
+        case(
+            "stereo room",
+            ScenarioKind::StereoRoom,
+            stereo(&room, -2.0, 3),
+        ),
+        case(
+            "home theater",
+            ScenarioKind::HomeTheater,
+            stereo(&room, -3.0, 3),
+        ),
+        case("car", ScenarioKind::Car, stereo(&car, -4.0, 3)),
+        case("van", ScenarioKind::Van, stereo(&car, 2.5, 2)),
+        case(
+            "laptop, one speaker",
+            ScenarioKind::Laptop,
+            vec![simulated(&laptop, "Speaker", 0.0, 3)],
+        ),
+        case(
+            "home theater, 5.1 (export only: the app measures two speakers today)",
+            ScenarioKind::HomeTheater,
+            [
+                "Left",
+                "Right",
+                "Center",
+                "LFE",
+                "Surround left",
+                "Surround right",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| simulated(&room, n, -(i as f64) * 0.7, 2))
+            .collect(),
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- the matrix
+
+/// One saved file set: a case, curve and channel mode written in one format.
+struct Saved {
+    what: String,
+    profile: Profile,
+    /// The correction this format was asked to write (the app's realization for it).
+    correction: Correction,
+    /// The correction Review shows (PipeWire's realization).
+    primary: Correction,
+    names: Vec<String>,
+    files: Result<Vec<PathBuf>, String>,
+    /// `verify`'s verdict, `None` when nothing was written.
+    verify: Option<Result<(), String>>,
+    /// Read back from the files on [`dense_grid`], per channel.
+    read_back: Option<Result<Vec<Vec<f64>>, String>>,
+    /// Each speaker's measured mid-band level, position weighted (calibrated curves).
+    measured_levels: Vec<f64>,
+    curve: HouseCurve,
+    mode: ChannelModeChoice,
+    case: String,
+}
+
+/// 1 Hz to just under Nyquist at 96 points per octave, plus the analysis grid.
+fn dense_grid() -> Vec<f64> {
+    let mut g = log_grid(1.0, 23_990.0, 96);
+    g.extend(grid());
+    g.sort_by(f64::total_cmp);
+    g.dedup();
+    g
+}
+
+/// A short private folder for an engine run (a PipeWire socket path must fit 108 bytes).
+fn engine_dir(name: &str) -> PathBuf {
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    base.join(format!("ffqc-{}-{name}", std::process::id()))
+}
+
+fn out_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("export-qc-{}", std::process::id()))
+}
+
+fn mid_level(ch: &ChannelMeasurements) -> f64 {
+    let freqs = grid();
+    let wsum: f64 = ch.weights.iter().sum();
+    ch.positions
+        .iter()
+        .zip(&ch.weights)
+        .map(|(p, w)| {
+            let (mut s, mut n) = (0.0, 0.0);
+            for (f, v) in freqs.iter().zip(p) {
+                if *f >= MID_BAND_HZ.0 && *f <= MID_BAND_HZ.1 {
+                    s += v;
+                    n += 1.0;
+                }
+            }
+            w / wsum * s / n
+        })
+        .sum()
+}
+
+/// Solve `case` for `curve` and `mode` the way the app does and save every format.
+fn save_all(case: &Case, curve: HouseCurve, mode: ChannelModeChoice, dir: &Path) -> Vec<Saved> {
+    let mut d = Decisions::for_scenario(case.scenario);
+    d.target = TargetPreset::from_curve(curve);
+    d.channel_mode = mode;
+    let solved = compute_solve(&d, &case.channels);
+    let profiles = builtin_profiles();
+    let realized = realize_profiles(&solved, &profiles);
+    let names: Vec<String> = case.channels.iter().map(|c| c.name.clone()).collect();
+    let levels: Vec<f64> = case.channels.iter().map(mid_level).collect();
+    let dense = dense_grid();
+    profiles
+        .into_iter()
+        .map(|profile| {
+            let correction = realized[&profile.id].correction.clone();
+            let pdir = dir.join(&profile.id);
+            let files = export_named(&correction, &profile, &pdir, Some(curve.name()))
+                .map_err(|e| e.to_string());
+            let (verify, read_back) = match &files {
+                Ok(written) => (
+                    Some(
+                        flatfield_export::verify(&correction, &profile, written)
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| {
+                                if r.passed {
+                                    Ok(())
+                                } else {
+                                    Err(format!("round trip off by {:.3} dB", r.max_error_db))
+                                }
+                            }),
+                    ),
+                    Some(
+                        read_back_response_db(&profile, written, &names, &dense)
+                            .map_err(|e| e.to_string()),
+                    ),
+                ),
+                Err(_) => (None, None),
+            };
+            Saved {
+                what: format!(
+                    "{} / {} / {:?} / {}",
+                    case.label,
+                    curve.name(),
+                    mode,
+                    profile.id
+                ),
+                profile,
+                correction,
+                primary: solved.primary.correction.clone(),
+                names: names.clone(),
+                files,
+                verify,
+                read_back,
+                measured_levels: levels.clone(),
+                curve,
+                mode,
+                case: case.label.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Every case through its curves and every channel mode. By default each scenario gets
+/// its own default curve and the recorded laptop every curve it offers (with the car
+/// case's Car curve, every curve is covered); `FLATFIELD_QC_FULL=1` gives every
+/// scenario every curve.
+fn matrix() -> &'static [Saved] {
+    static M: OnceLock<Vec<Saved>> = OnceLock::new();
+    M.get_or_init(|| {
+        let full = std::env::var_os("FLATFIELD_QC_FULL").is_some();
+        let root = out_root();
+        let _ = std::fs::remove_dir_all(&root);
+        let started = Instant::now();
+        let mut jobs = Vec::new();
+        for (ci, case) in cases().into_iter().enumerate() {
+            let curves = if full || ci == 0 {
+                curves_for(case.scenario)
+            } else {
+                vec![curves_for(case.scenario)[0]]
+            };
+            for curve in curves {
+                let modes: &[ChannelModeChoice] = if case.channels.len() > 1 {
+                    &ChannelModeChoice::ALL
+                } else {
+                    &[ChannelModeChoice::PerSpeaker]
+                };
+                for &mode in modes {
+                    jobs.push((case.clone(), curve, mode));
+                }
+            }
+        }
+        let n = jobs.len();
+        // The solves are independent: run them side by side, two at a time (each solve
+        // already uses several cores).
+        let next = std::sync::Mutex::new(jobs.into_iter().enumerate());
+        let out = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    loop {
+                        let job = next.lock().unwrap().next();
+                        let Some((i, (case, curve, mode))) = job else {
+                            break;
+                        };
+                        let dir = root.join(format!("{i:03}"));
+                        let saved = save_all(&case, curve, mode, &dir);
+                        out.lock().unwrap().push((i, saved));
+                    }
+                });
+            }
+        });
+        let mut all = out.into_inner().unwrap();
+        all.sort_by_key(|(i, _)| *i);
+        let all: Vec<Saved> = all.into_iter().flat_map(|(_, s)| s).collect();
+        println!(
+            "export QC matrix: {n} solves, {} file sets, {:.1} s",
+            all.len(),
+            started.elapsed().as_secs_f64()
+        );
+        all
+    })
+}
+
+/// Whether `format` should refuse this case (and so is checked for refusing plainly).
+fn refusal_expected(s: &Saved) -> bool {
+    s.profile.format == FormatId::Easyeffects && s.names.len() > 2
+}
+
+fn report(failures: &[String]) {
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------- invariants
+
+#[test]
+fn a_every_format_saves() {
+    let mut fails = Vec::new();
+    let mut checked = 0;
+    for s in matrix() {
+        match (&s.files, refusal_expected(s)) {
+            (Ok(_), false) => {
+                checked += 1;
+                if let Some(Err(e)) = &s.verify {
+                    fails.push(format!("{}: saved, but its own check failed: {e}", s.what));
+                }
+            }
+            (Err(e), false) => fails.push(format!("{}: refused: {e}", s.what)),
+            (Ok(_), true) => fails.push(format!("{}: saved a case it cannot hold", s.what)),
+            (Err(e), true) => assert!(!e.is_empty()),
+        }
+        // Filter count within the profile's limit, per channel (shared + own).
+        for ch in &s.correction.channels {
+            let n = s.correction.shared.len() + ch.filters.len();
+            if n > s.profile.constraints.max_filters {
+                fails.push(format!(
+                    "{} {}: {n} filters, limit {}",
+                    s.what, ch.name, s.profile.constraints.max_filters
+                ));
+            }
+        }
+    }
+    println!("{checked} file sets saved and passed their own check");
+    // At the limit: the optimizer may use every filter a profile allows on every channel,
+    // with the speakers at different levels (EasyEffects then also needs its two level
+    // bands: 30 + 2). Each format must still save it, as the profile promises.
+    let mut at_limit = 0;
+    for s in matrix() {
+        if s.files.is_err() || s.names.len() != 2 || s.mode != ChannelModeChoice::PerSpeaker {
+            continue;
+        }
+        let mut c = s.correction.clone();
+        c.channels[1].gain_db = c.channels[0].gain_db - 1.25;
+        let max = s.profile.constraints.max_filters;
+        for ch in &mut c.channels {
+            let mut k = 0;
+            while c.shared.len() + ch.filters.len() < max {
+                ch.filters.push(flatfield_dsp::biquad::FilterSpec::Peaking {
+                    f0: 1_000.0 + 37.0 * k as f64,
+                    q: 2.0,
+                    gain_db: -0.1,
+                });
+                k += 1;
+            }
+        }
+        let dir = out_root().join("at-limit").join(&s.profile.id);
+        match export_named(&c, &s.profile, &dir, Some(s.curve.name())) {
+            Ok(files) => {
+                at_limit += 1;
+                match flatfield_export::verify(&c, &s.profile, &files) {
+                    Ok(r) if r.passed => {}
+                    other => fails.push(format!(
+                        "{} at {max} filters: saved, but its check failed: {other:?}",
+                        s.what
+                    )),
+                }
+            }
+            Err(e) => fails.push(format!(
+                "{} at {max} filters per channel: refused: {e}",
+                s.what
+            )),
+        }
+    }
+    println!("{at_limit} file sets saved at their profile's full filter count");
+    assert!(at_limit > 0);
+    report(&fails);
+}
+
+#[test]
+fn b_nothing_above_0_db() {
+    let mut fails = Vec::new();
+    let dense = dense_grid();
+    for s in matrix() {
+        let Some(Ok(rb)) = &s.read_back else { continue };
+        for (ci, r) in rb.iter().enumerate() {
+            let (i, peak) = r
+                .iter()
+                .enumerate()
+                .fold((0, f64::MIN), |a, (i, &v)| if v > a.1 { (i, v) } else { a });
+            if peak > 0.0 {
+                fails.push(format!(
+                    "{} {}: +{peak:.3} dB at {:.0} Hz",
+                    s.what, s.names[ci], dense[i]
+                ));
+            }
+        }
+    }
+    report(&fails);
+}
+
+#[test]
+fn c_trims_match_measured_levels() {
+    let mut fails = Vec::new();
+    let dense = dense_grid();
+    let mid: Vec<usize> = (0..dense.len())
+        .filter(|&i| dense[i] >= MID_BAND_HZ.0 && dense[i] <= MID_BAND_HZ.1)
+        .collect();
+    let mean = |v: &[f64]| mid.iter().map(|&i| v[i]).sum::<f64>() / mid.len() as f64;
+    let mut worst: f64 = 0.0;
+    for s in matrix() {
+        let Some(Ok(rb)) = &s.read_back else { continue };
+        if s.names.len() < 2 || s.profile.format == FormatId::GraphicEq {
+            // GraphicEQ is checked through `d` (its points carry the trim).
+            continue;
+        }
+        // What the file does to each speaker in the mid band, minus what its filters do
+        // there, is preamp + that speaker's trim.
+        let fs = s.profile.constraints.sample_rate;
+        let filters_only = |ci: usize| {
+            let mut c = s.correction.clone();
+            c.preamp_db = 0.0;
+            for ch in &mut c.channels {
+                ch.gain_db = 0.0;
+            }
+            mean(&c.response_db(ci, fs, &dense))
+        };
+        let applied: Vec<f64> = (0..rb.len())
+            .map(|ci| mean(&rb[ci]) - filters_only(ci))
+            .collect();
+        let top = applied.iter().copied().fold(f64::MIN, f64::max);
+        let ref_ci = applied.iter().position(|&a| a == top).unwrap();
+        for ci in 0..rb.len() {
+            // Trim relative to the speaker the file leaves loudest.
+            let got = applied[ci] - applied[ref_ci];
+            let want = s.measured_levels[ref_ci] - s.measured_levels[ci];
+            worst = worst.max((got - want).abs());
+            if (got - want).abs() > TRIM_TOL_DB {
+                fails.push(format!(
+                    "{} {}: trim {got:+.2} dB, measured level difference says {want:+.2} dB",
+                    s.what, s.names[ci]
+                ));
+            }
+        }
+    }
+    println!("largest trim error: {worst:.3} dB");
+    report(&fails);
+}
+
+/// Index range of `dense_grid` inside `lo..=hi` Hz.
+fn band(lo: f64, hi: f64) -> Vec<usize> {
+    let dense = dense_grid();
+    (0..dense.len())
+        .filter(|&i| dense[i] >= lo && dense[i] <= hi)
+        .collect()
+}
+
+#[test]
+fn d_every_format_reads_back_the_correction() {
+    let mut fails = Vec::new();
+    let dense = dense_grid();
+    let audible = band(20.0, 20_000.0);
+    let mut worst_peq: f64 = 0.0;
+    let mut worst_geq: f64 = 0.0;
+    for s in matrix() {
+        let Some(rb) = &s.read_back else { continue };
+        let rb = match rb {
+            Ok(rb) => rb,
+            Err(e) => {
+                fails.push(format!("{}: cannot read back: {e}", s.what));
+                continue;
+            }
+        };
+        let fs = s.profile.constraints.sample_rate;
+        let q = flatfield_export::quantize_correction(&s.correction, &s.profile.constraints);
+        for (ci, got) in rb.iter().enumerate() {
+            let want = q.response_db(ci, fs, &dense);
+            let (tol, idx): (f64, &[usize]) = if s.profile.format == FormatId::GraphicEq {
+                (GRAPHIC_EQ_BETWEEN_DB, &audible)
+            } else {
+                (READ_BACK_TOL_DB, &audible)
+            };
+            let (i, err) = idx
+                .iter()
+                .map(|&i| (i, (got[i] - want[i]).abs()))
+                .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            if s.profile.format == FormatId::GraphicEq {
+                worst_geq = worst_geq.max(err);
+            } else {
+                worst_peq = worst_peq.max(err);
+            }
+            if err > tol {
+                fails.push(format!(
+                    "{} {}: reads back {:.2} dB from the correction at {:.0} Hz",
+                    s.what, s.names[ci], err, dense[i]
+                ));
+            }
+        }
+    }
+    // The same correction in every format with the same limits: one export never holds
+    // two different corrections where it need not.
+    for s in matrix() {
+        let Some(Ok(rb)) = &s.read_back else { continue };
+        for t in matrix() {
+            if t.case != s.case
+                || t.curve != s.curve
+                || t.mode != s.mode
+                || t.profile.id <= s.profile.id
+                || t.profile.constraints.max_filters != s.profile.constraints.max_filters
+                || t.profile.constraints.gain_max_db != s.profile.constraints.gain_max_db
+                || t.profile.constraints.q_min != s.profile.constraints.q_min
+                || t.profile.format == FormatId::GraphicEq
+                || s.profile.format == FormatId::GraphicEq
+            {
+                continue;
+            }
+            let Some(Ok(rt)) = &t.read_back else { continue };
+            for ci in 0..rb.len() {
+                let err = audible
+                    .iter()
+                    .map(|&i| (rb[ci][i] - rt[ci][i]).abs())
+                    .fold(0.0, f64::max);
+                if err > READ_BACK_TOL_DB {
+                    fails.push(format!(
+                        "{} and {}: {} differs by {err:.2} dB (same limits, so the same correction)",
+                        s.what, t.profile.id, s.names[ci]
+                    ));
+                }
+            }
+        }
+    }
+    // Every format stays near what Review shows (formats with fewer filters are allowed
+    // their own fit, shown here).
+    // Shape only: preamp and trims may differ between formats (less boost, less preamp).
+    let mut spread: Vec<(String, f64, String)> = Vec::new();
+    let in_range = band(50.0, 10_000.0);
+    for s in matrix().iter().filter(|s| s.names.len() <= 2) {
+        let fs = s.profile.constraints.sample_rate;
+        for ci in 0..s.correction.channels.len() {
+            let a = s.correction.response_db(ci, fs, &dense);
+            let b = s.primary.response_db(ci, fs, &dense);
+            let off = in_range.iter().map(|&i| a[i] - b[i]).sum::<f64>() / in_range.len() as f64;
+            let (i, w) = in_range
+                .iter()
+                .map(|&i| (i, (a[i] - b[i] - off).abs()))
+                .fold((0, 0.0), |x, y| if y.1 > x.1 { y } else { x });
+            let at = format!("{} {} at {:.0} Hz", s.what, s.names[ci], dense[i]);
+            match spread.iter_mut().find(|(p, _, _)| *p == s.profile.id) {
+                Some(e) if w > e.1 => *e = (s.profile.id.clone(), w, at),
+                Some(_) => {}
+                None => spread.push((s.profile.id.clone(), w, at)),
+            }
+        }
+    }
+    println!(
+        "largest read-back error: PEQ formats {worst_peq:.3} dB, GraphicEQ between points {worst_geq:.3} dB"
+    );
+    for (p, w, at) in spread {
+        println!(
+            "{p}: shape up to {w:.2} dB from Review's correction, 50 Hz-10 kHz, one or two speakers ({at})"
+        );
+    }
+    report(&fails);
+}
+
+#[test]
+fn e_each_channel_keeps_its_own_filters() {
+    let mut fails = Vec::new();
+    let dense = dense_grid();
+    let audible = band(20.0, 20_000.0);
+    let mut checked = 0;
+    for s in matrix() {
+        let Some(Ok(rb)) = &s.read_back else { continue };
+        let fs = s.profile.constraints.sample_rate;
+        let q = flatfield_export::quantize_correction(&s.correction, &s.profile.constraints);
+        let want: Vec<Vec<f64>> = (0..rb.len())
+            .map(|ci| q.response_db(ci, fs, &dense))
+            .collect();
+        let tol = if s.profile.format == FormatId::GraphicEq {
+            GRAPHIC_EQ_BETWEEN_DB
+        } else {
+            READ_BACK_TOL_DB
+        };
+        let dist = |a: &[f64], b: &[f64]| {
+            audible
+                .iter()
+                .map(|&i| (a[i] - b[i]).abs())
+                .fold(0.0, f64::max)
+        };
+        for ci in 0..rb.len() {
+            for cj in 0..rb.len() {
+                // Where two speakers' corrections differ by more than the tolerance, each
+                // file or section must hold its own speaker's, not the other's.
+                if ci == cj || dist(&want[ci], &want[cj]) <= 3.0 * tol {
+                    continue;
+                }
+                checked += 1;
+                if dist(&rb[ci], &want[ci]) >= dist(&rb[ci], &want[cj]) {
+                    fails.push(format!(
+                        "{}: {} holds {}'s correction",
+                        s.what, s.names[ci], s.names[cj]
+                    ));
+                }
+            }
+        }
+    }
+    println!("{checked} speaker pairs with different corrections checked");
+    assert!(
+        checked > 0,
+        "no case has speakers with different corrections"
+    );
+    report(&fails);
+}
+
+/// Refine fine-tunes the correction Review shows (PipeWire's); Export then realizes the
+/// other formats from that solve. A format with exactly PipeWire's limits (Equalizer APO,
+/// CamillaDSP) must get the fine-tuned correction too, not a fresh one: otherwise one
+/// export holds two different corrections (seen: PipeWire and APO 2.6 dB apart at 322 Hz).
+#[test]
+fn f_same_limits_keep_the_fine_tuned_correction() {
+    let case = cases().into_iter().find(|c| c.label == "laptop").unwrap();
+    let mut d = Decisions::for_scenario(case.scenario);
+    d.channel_mode = ChannelModeChoice::PerSpeaker;
+    let mut solved = compute_solve(&d, &case.channels);
+    // A fine-tune: one filter moved by 1.5 dB, as Refine does from what it measured.
+    let ch = &mut solved.primary.correction.channels[0];
+    if let Some(flatfield_dsp::biquad::FilterSpec::Peaking { gain_db, .. }) = ch
+        .filters
+        .iter_mut()
+        .find(|f| matches!(f, flatfield_dsp::biquad::FilterSpec::Peaking { .. }))
+    {
+        *gain_db -= 1.5;
+    } else {
+        panic!("no peaking filter to fine-tune");
+    }
+    let profiles = builtin_profiles();
+    let primary = profiles.iter().find(|p| p.id == "pipewire").unwrap();
+    let realized = realize_profiles(&solved, &profiles);
+    let mut fails = Vec::new();
+    for p in &profiles {
+        if p.constraints == primary.constraints {
+            let got = &realized[&p.id].correction;
+            if *got != solved.primary.correction {
+                fails.push(format!(
+                    "{}: same limits as PipeWire but not the fine-tuned correction",
+                    p.id
+                ));
+            }
+        }
+    }
+    report(&fails);
+}
+
+// ---------------------------------------------------------------- fixtures
+
+/// Rebuild the committed fixture from the recorded session through the app's own
+/// session opening and analysis:
+/// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
+#[test]
+#[ignore = "rewrites tests/fixtures/export_qc/old_session_2spot.channels.txt"]
+fn regenerate_fixture() {
+    let (_, channels) = session_channels(&fixture_dir().join("old_session_2spot.flatfield"));
+    let dir = fixture_dir().join("export_qc");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_channels(
+        &dir.join("old_session_2spot.channels.txt"),
+        &channels,
+        "per-speaker curves of tests/fixtures/old_session_2spot.flatfield, from export_qc.rs regenerate_fixture",
+    );
+}
+
+/// Open a `.flatfield` session in the app, let it analyse every spot, and return its
+/// scenario and each speaker's calibrated curves as the solve sees them (checked: the
+/// anchors match the app's own solve).
+fn session_channels(path: &Path) -> (ScenarioKind, Vec<ChannelMeasurements>) {
+    use egui::Vec2;
+    use egui_kittest::Harness;
+    use flatfield_app::{FlatfieldApp, RecentSessions, synthetic_laptop_backend};
+    let opened = flatfield_session::Session::open(path).expect("open session");
+    let scenario = opened.session.manifest.scenario;
+    let cal = opened.session.calibration.as_ref().and_then(|c| {
+        let f = match c.active_orientation {
+            flatfield_session::model::CalibrationOrientation::NinetyDeg => c.ninety_deg.as_ref(),
+            _ => c.zero_deg.as_ref(),
+        }?;
+        flatfield_cal::Calibration::parse(&f.raw_text).ok()
+    });
+    let dir = out_root().join("session-store");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sessions, recents) = (
+        dir.join("sessions"),
+        RecentSessions::at(dir.join("recent.json")),
+    );
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_session_store(Some(sessions), Some(recents));
+            a
+        });
+    while h.state().devices_loading() {
+        h.step();
+    }
+    h.state_mut().open_session(path);
+    assert_eq!(h.state().error_message(), None);
+    let started = Instant::now();
+    while h.state().is_solving() || h.state().solved_review().is_none() {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(started.elapsed().as_secs() < 900, "solve did not finish");
+    }
+    let app = h.state();
+    let spots: Vec<_> = (0..app.spot_count())
+        .map(|i| app.spot_measurement(i).cloned())
+        .collect();
+    let channels =
+        flatfield_app::review::build_channel_measurements(&spots, app.spot_weights(), cal.as_ref());
+    let solved = app.solved_review().unwrap();
+    let mine = compute_solve(&solved.decisions, &channels);
+    for (a, b) in mine.regions.iter().zip(&solved.regions) {
+        assert!(
+            (a.anchor_db - b.anchor_db).abs() < 1e-6,
+            "{}: anchor {:.3} here, {:.3} in the app (calibration not applied the same?)",
+            a.name,
+            a.anchor_db,
+            b.anchor_db
+        );
+    }
+    (scenario, channels)
+}
+
+/// The owner's own recording through every curve, mode and format (never committed):
+/// `FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> cargo test -p flatfield-app
+/// --test export_qc -- --ignored owner_session_export_qc --nocapture`.
+#[test]
+#[ignore = "needs a copy of the owner's session (FLATFIELD_OWNER_SESSION)"]
+fn owner_session_export_qc() {
+    let path = std::env::var("FLATFIELD_OWNER_SESSION").expect("set FLATFIELD_OWNER_SESSION");
+    let (scenario, channels) = session_channels(Path::new(&path));
+    let case = Case {
+        label: "owner session".into(),
+        scenario,
+        channels,
+    };
+    let mut fails = Vec::new();
+    for curve in curves_for(scenario) {
+        for mode in ChannelModeChoice::ALL {
+            let dir = out_root().join(format!("owner-{}-{mode:?}", curve.file_stem()));
+            for s in save_all(&case, curve, mode, &dir) {
+                match (&s.files, &s.verify, &s.read_back) {
+                    (Ok(_), Some(Ok(())), Some(Ok(rb))) => {
+                        for (ci, r) in rb.iter().enumerate() {
+                            let peak = r.iter().copied().fold(f64::MIN, f64::max);
+                            if peak > 0.0 {
+                                fails.push(format!("{} {}: +{peak:.2} dB", s.what, s.names[ci]));
+                            }
+                        }
+                    }
+                    (Err(e), _, _) => fails.push(format!("{}: refused: {e}", s.what)),
+                    (_, Some(Err(e)), _) => fails.push(format!("{}: check: {e}", s.what)),
+                    (_, _, Some(Err(e))) => fails.push(format!("{}: read back: {e}", s.what)),
+                    _ => {}
+                }
+                if s.profile.id == "pipewire" && s.correction.channels.len() == 2 {
+                    let t: Vec<f64> = s.correction.channels.iter().map(|c| c.gain_db).collect();
+                    let l = &s.measured_levels;
+                    println!(
+                        "{}: trims {:+.2} / {:+.2} dB, measured levels {:.2} / {:.2} dB",
+                        s.what, t[0], t[1], l[0], l[1]
+                    );
+                }
+            }
+        }
+    }
+    report(&fails);
+}
+
+// ---------------------------------------------------------------- real engines
+
+/// Test-signal tone frequencies: on exact bins of a 24 000-sample window (2 Hz apart),
+/// log spaced 30 Hz-16 kHz.
+fn tones() -> Vec<f64> {
+    let mut t: Vec<f64> = log_grid(30.0, 16_000.0, 8)
+        .into_iter()
+        .map(|f| (f / 2.0).round() * 2.0)
+        .collect();
+    t.dedup();
+    t
+}
+
+const WIN: usize = 24_000;
+const FS: f64 = 48_000.0;
+
+/// A stereo multisine (Schroeder phases), peak 0.25, `seconds` long; right channel uses
+/// the same tones.
+fn multisine(seconds: f64) -> Vec<[f32; 2]> {
+    let t = tones();
+    let n = (seconds * FS) as usize;
+    let k = t.len() as f64;
+    let mut x: Vec<f64> = (0..n)
+        .map(|i| {
+            t.iter()
+                .enumerate()
+                .map(|(j, f)| {
+                    let ph = std::f64::consts::PI * (j as f64) * (j as f64 + 1.0) / k;
+                    (2.0 * std::f64::consts::PI * f * i as f64 / FS + ph).cos()
+                })
+                .sum()
+        })
+        .collect();
+    let peak = x.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    for v in &mut x {
+        *v *= 0.25 / peak;
+    }
+    x.iter().map(|&v| [v as f32, v as f32]).collect()
+}
+
+fn write_wav(path: &Path, frames: &[[f32; 2]]) {
+    let data_len = (frames.len() * 8) as u32;
+    let mut b = Vec::with_capacity(44 + data_len as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&48_000u32.to_le_bytes());
+    b.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+    b.extend_from_slice(&8u16.to_le_bytes());
+    b.extend_from_slice(&32u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for f in frames {
+        b.extend_from_slice(&f[0].to_le_bytes());
+        b.extend_from_slice(&f[1].to_le_bytes());
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+/// Read a 2-channel 32-bit float WAV (any extra chunks skipped).
+fn read_wav(path: &Path) -> Vec<[f32; 2]> {
+    let b = std::fs::read(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let mut i = 12;
+    let mut fmt_ok = false;
+    while i + 8 <= b.len() {
+        let id = &b[i..i + 4];
+        let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
+        let body = i + 8;
+        if id == b"fmt " {
+            let tag = u16::from_le_bytes([b[body], b[body + 1]]);
+            let ch = u16::from_le_bytes([b[body + 2], b[body + 3]]);
+            let bits = u16::from_le_bytes([b[body + 14], b[body + 15]]);
+            fmt_ok = (tag == 3 || tag == 0xFFFE) && ch == 2 && bits == 32;
+        }
+        if id == b"data" {
+            assert!(fmt_ok, "{path:?}: not 2-channel 32-bit float");
+            let end = (body + len).min(b.len());
+            return b[body..end]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| {
+                    [
+                        f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    ]
+                })
+                .collect();
+        }
+        i = body + len + (len & 1);
+    }
+    panic!("{path:?}: no data chunk");
+}
+
+/// Magnitude of bin `f` in `x[start..start + WIN]`.
+fn bin(frames: &[[f32; 2]], ch: usize, start: usize, f: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * f / FS;
+    let (mut re, mut im) = (0.0, 0.0);
+    for n in 0..WIN {
+        let v = frames[start + n][ch] as f64;
+        re += v * (w * n as f64).cos();
+        im -= v * (w * n as f64).sin();
+    }
+    (re * re + im * im).sqrt()
+}
+
+/// Measured gain in dB per channel at each tone: output window vs the input signal,
+/// from two windows that must agree (a dropout makes them disagree). `None` when the
+/// recording holds no clean steady stretch.
+fn measured_gain(input: &[[f32; 2]], output: &[[f32; 2]]) -> Option<Vec<Vec<f64>>> {
+    let t = tones();
+    let onset = output
+        .iter()
+        .position(|f| f[0].abs() > 1e-4 || f[1].abs() > 1e-4)?;
+    let end = output
+        .iter()
+        .rposition(|f| f[0].abs() > 1e-4 || f[1].abs() > 1e-4)?;
+    // Skip 0.5 s for the filters to settle; need two windows before the end.
+    let mut start = onset + 24_000;
+    let reference: Vec<Vec<f64>> = (0..2)
+        .map(|ch| t.iter().map(|&f| bin(input, ch, 0, f)).collect())
+        .collect();
+    while start + 2 * WIN + 4_800 <= end {
+        let g = |s: usize| -> Vec<Vec<f64>> {
+            (0..2)
+                .map(|ch| {
+                    t.iter()
+                        .enumerate()
+                        .map(|(j, &f)| 20.0 * (bin(output, ch, s, f) / reference[ch][j]).log10())
+                        .collect()
+                })
+                .collect()
+        };
+        let (a, b) = (g(start), g(start + WIN));
+        let agree = a
+            .iter()
+            .zip(&b)
+            .all(|(x, y)| x.iter().zip(y).all(|(p, q)| (p - q).abs() < 0.01));
+        if agree {
+            return Some(a);
+        }
+        start += WIN / 2;
+    }
+    None
+}
+
+/// Compare an engine's measured gain with the exported correction (read back from the
+/// same files) at every tone; returns the largest error.
+fn compare_engine(name: &str, s: &Saved, measured: &[Vec<f64>]) -> f64 {
+    let t = tones();
+    let files = s.files.as_ref().unwrap();
+    let want = read_back_response_db(&s.profile, files, &s.names, &t).unwrap();
+    let mut worst: f64 = 0.0;
+    for ci in 0..2 {
+        for (j, &f) in t.iter().enumerate() {
+            let err = (measured[ci][j] - want[ci][j]).abs();
+            if err > worst {
+                worst = err;
+            }
+            if err > ENGINE_TOL_DB {
+                println!(
+                    "{name} {} {f:.0} Hz: measured {:+.3} dB, file says {:+.3} dB",
+                    s.names[ci], measured[ci][j], want[ci][j]
+                );
+            }
+        }
+    }
+    // The two speakers' corrections differ, and the engine kept them apart.
+    let lr: f64 = (0..t.len())
+        .map(|j| (want[0][j] - want[1][j]).abs())
+        .fold(0.0, f64::max);
+    println!(
+        "{name}: largest error {worst:.4} dB over {} tones; left/right differ by up to {lr:.2} dB",
+        t.len()
+    );
+    worst
+}
+
+/// The file sets the engines play: the simulated laptop (left and right differ in shape
+/// and by −1.25 dB), each speaker separately, for its recommended curve and Flat (two
+/// curves installed side by side). Solved on their own, so the engine tests do not wait
+/// for the whole matrix.
+fn engine_sets() -> &'static [Saved] {
+    static E: OnceLock<Vec<Saved>> = OnceLock::new();
+    E.get_or_init(|| {
+        let case = cases().into_iter().find(|c| c.label == "laptop").unwrap();
+        let root = out_root().join("engines");
+        [curves_for(ScenarioKind::Laptop)[0], HouseCurve::Flat]
+            .into_iter()
+            .flat_map(|curve| {
+                let dir = root.join(curve.file_stem());
+                save_all(&case, curve, ChannelModeChoice::PerSpeaker, &dir)
+            })
+            .collect()
+    })
+}
+
+fn engine_case(profile_id: &str) -> &'static Saved {
+    engine_sets()
+        .iter()
+        .find(|s| s.curve == curves_for(ScenarioKind::Laptop)[0] && s.profile.id == profile_id)
+        .expect("engine case")
+}
+
+fn which(prog: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|d| Path::new(d).join(prog))
+        .find(|p| p.is_file())
+}
+
+fn missing(progs: &[&str]) -> Option<String> {
+    let m: Vec<&str> = progs
+        .iter()
+        .copied()
+        .filter(|p| which(p).is_none())
+        .collect();
+    (!m.is_empty()).then(|| m.join(", "))
+}
+
+/// Kills its processes (exact PIDs) when dropped, so a failed test leaves none behind.
+struct Procs(Vec<Child>);
+
+impl Drop for Procs {
+    fn drop(&mut self) {
+        for c in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// A private PipeWire + WirePlumber under `dir` (docs/findings/2026-12-03-export-qc.md):
+/// its own runtime dir, config and socket name, no realtime module, no hardware, a null
+/// sink to record from. Never touches the person's running audio.
+struct PrivatePw {
+    dir: PathBuf,
+    procs: Procs,
+}
+
+/// Every process below `pid` (children first found, then theirs).
+fn descendants(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut todo = vec![pid];
+    while let Some(p) = todo.pop() {
+        let Ok(o) = Command::new("pgrep").args(["-P", &p.to_string()]).output() else {
+            continue;
+        };
+        for c in String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .filter_map(|c| c.parse().ok())
+        {
+            out.push(c);
+            todo.push(c);
+        }
+    }
+    out
+}
+
+impl Drop for PrivatePw {
+    /// Stop every process and everything it started (exact PIDs), then remove the folder.
+    fn drop(&mut self) {
+        for c in self.procs.0.iter_mut().rev() {
+            for pid in descendants(c.id()).into_iter().rev() {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl PrivatePw {
+    fn env(dir: &Path, cmd: &mut Command) {
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .env("HOME", dir.join("home"))
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("TMPDIR", dir.join("tmp"))
+            .env("PIPEWIRE_RUNTIME_DIR", dir.join("run"))
+            .env("PIPEWIRE_CONFIG_DIR", dir.join("config/pipewire"))
+            .env("PIPEWIRE_CORE", "flatfield-qc")
+            .env("PIPEWIRE_REMOTE", "flatfield-qc")
+            .env("QT_QPA_PLATFORM", "offscreen");
+    }
+
+    fn cmd(&self, prog: &str) -> Command {
+        let mut c = Command::new(prog);
+        Self::env(&self.dir, &mut c);
+        c.stdin(Stdio::null());
+        c
+    }
+
+    fn start(dir: &Path, quantum: u32, conf_d: &[PathBuf]) -> Self {
+        let _ = std::fs::remove_dir_all(dir);
+        for d in [
+            "home",
+            "run",
+            "config/pipewire/pipewire.conf.d",
+            "config/wireplumber/wireplumber.conf.d",
+            "data",
+            "cache",
+            "state",
+            "tmp",
+        ] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700));
+        }
+        let pw = format!(
+            r#"context.properties = {{
+    core.daemon = true
+    core.name = flatfield-qc
+    support.dbus = false
+    default.clock.rate = 48000
+    default.clock.allowed-rates = [ 48000 ]
+    default.clock.quantum = {quantum}
+    default.clock.min-quantum = {quantum}
+    default.clock.max-quantum = {quantum}
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-metadata }}
+    {{ name = libpipewire-module-spa-node-factory }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-access }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-link-factory }}
+    {{ name = libpipewire-module-session-manager }}
+]
+context.objects = [
+    {{ factory = spa-node-factory
+      args = {{ factory.name = support.node.driver node.name = Dummy-Driver
+               priority.driver = 20000 }} }}
+    {{ factory = adapter
+      args = {{ factory.name = support.null-audio-sink node.name = qc_null_sink
+               media.class = Audio/Sink audio.position = [ FL FR ] audio.rate = 48000
+               monitor.passthrough = true monitor.channel-volumes = false }} }}
+]
+"#
+        );
+        std::fs::write(dir.join("config/pipewire/pipewire.conf"), pw).unwrap();
+        let client = r#"context.properties = { support.dbus = false }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-session-manager }
+]
+"#;
+        std::fs::write(dir.join("config/pipewire/client.conf"), client).unwrap();
+        std::fs::write(
+            dir.join("config/wireplumber/wireplumber.conf.d/10-qc.conf"),
+            r#"wireplumber.profiles = {
+  qc-headless = {
+    inherits = [ policy, mixin.systemwide-session, mixin.stateless ]
+    support.dbus = disabled
+    monitor.alsa = disabled
+    monitor.bluez = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+}
+"#,
+        )
+        .unwrap();
+        for f in conf_d {
+            std::fs::copy(
+                f,
+                dir.join("config/pipewire/pipewire.conf.d")
+                    .join(f.file_name().unwrap()),
+            )
+            .unwrap();
+        }
+        let mut me = Self {
+            dir: dir.to_path_buf(),
+            procs: Procs(Vec::new()),
+        };
+        let log = |n: &str| std::fs::File::create(dir.join(n)).unwrap();
+        let pw = me
+            .cmd("pipewire")
+            .args(["-c", "pipewire.conf"])
+            .stdout(log("pipewire.log"))
+            .stderr(log("pipewire.err"))
+            .spawn()
+            .expect("start pipewire");
+        me.procs.0.push(pw);
+        let t = Instant::now();
+        while !dir.join("run/flatfield-qc").exists() {
+            assert!(
+                t.elapsed().as_secs() < 10,
+                "private PipeWire never opened its socket"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // WirePlumber configures the nodes' ports and links them.
+        let wp = me
+            .cmd("wireplumber")
+            .args(["-p", "qc-headless"])
+            .stdout(log("wireplumber.log"))
+            .stderr(log("wireplumber.err"))
+            .spawn()
+            .expect("start wireplumber");
+        me.procs.0.push(wp);
+        me.wait_for_port("qc_null_sink:monitor_FL", 10.0);
+        me
+    }
+
+    fn ports(&self) -> String {
+        let out = self.cmd("pw-link").args(["-o", "-i"]).output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn wait_for_port(&self, port: &str, secs: f64) {
+        let t = Instant::now();
+        while !self.ports().lines().any(|l| l.trim() == port) {
+            assert!(
+                t.elapsed().as_secs_f64() < secs,
+                "port {port} never appeared; ports:\n{}",
+                self.ports()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_for_link(&self, needle: &str, secs: f64) {
+        let t = Instant::now();
+        loop {
+            let out = self.cmd("pw-link").arg("-l").output().unwrap();
+            if String::from_utf8_lossy(&out.stdout).contains(needle) {
+                return;
+            }
+            assert!(
+                t.elapsed().as_secs_f64() < secs,
+                "{needle} never linked:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Play `input` into `target` while recording the null sink; returns the recording.
+    fn play_record(&self, input: &Path, target: &str) -> Vec<[f32; 2]> {
+        let out = self.dir.join("out.wav");
+        let _ = std::fs::remove_file(&out);
+        let mut rec = self
+            .cmd("pw-cat")
+            .args([
+                "--record",
+                "--target=qc_null_sink",
+                "-P",
+                r#"{"stream.capture.sink":true,"node.name":"qc_rec"}"#,
+                "--rate=48000",
+                "--channels=2",
+                "--format=f32",
+            ])
+            .arg(&out)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("pw-cat record");
+        std::thread::sleep(Duration::from_millis(300));
+        let play = self
+            .cmd("pw-cat")
+            .args(["--playback", &format!("--target={target}"), "-P"])
+            .arg(r#"{"node.name":"qc_play"}"#)
+            .arg(input)
+            .output()
+            .expect("pw-cat play");
+        assert!(play.status.success(), "pw-cat play: {play:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        // SIGINT lets pw-cat finish the WAV header.
+        let _ = Command::new("kill")
+            .args(["-INT", &rec.id().to_string()])
+            .status();
+        let _ = rec.wait();
+        read_wav(&out)
+    }
+}
+
+/// Run `measure` up to twice (a busy machine can drop a block); `None` both times fails.
+fn measure_twice(mut measure: impl FnMut() -> Option<Vec<Vec<f64>>>) -> Vec<Vec<f64>> {
+    measure()
+        .or_else(|| {
+            println!("no clean stretch in the recording (a dropout?); once more");
+            measure()
+        })
+        .expect("no clean stretch in two recordings")
+}
+
+#[test]
+fn pipewire_engine() {
+    if let Some(m) = missing(&["pipewire", "wireplumber", "pw-cat", "pw-link"]) {
+        println!("SKIP pipewire_engine: not installed: {m}");
+        return;
+    }
+    let t0 = Instant::now();
+    let s = engine_case("pipewire");
+    // Install every curve's file at once, as the README says: each is its own device.
+    let all: Vec<PathBuf> = engine_sets()
+        .iter()
+        .filter(|o| o.profile.id == "pipewire")
+        .flat_map(|o| o.files.clone().expect("PipeWire saved"))
+        .collect();
+    let dir = engine_dir("pw");
+    let pw = PrivatePw::start(&dir, 1024, &all);
+    let tag = s.curve.name().to_lowercase().replace([' ', '-'], "_");
+    let sink = format!("flatfield_eq_{tag}_input");
+    for o in &all {
+        println!("installed {}", o.file_name().unwrap().to_string_lossy());
+    }
+    pw.wait_for_port(&format!("{sink}:playback_FL"), 10.0);
+    pw.wait_for_link(&format!("flatfield_eq_{tag}_output:output_FL"), 10.0);
+    let input = dir.join("in.wav");
+    let signal = multisine(3.0);
+    write_wav(&input, &signal);
+    let measured = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, &sink)));
+    drop(pw);
+    let worst = compare_engine("PipeWire", s, &measured);
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("pipewire_engine: {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(worst <= ENGINE_TOL_DB, "PipeWire off by {worst:.3} dB");
+}
+
+#[test]
+fn easyeffects_engine() {
+    if let Some(m) = missing(&[
+        "easyeffects",
+        "dbus-run-session",
+        "pipewire",
+        "wireplumber",
+        "pw-cat",
+        "pw-link",
+    ]) {
+        println!("SKIP easyeffects_engine: not installed: {m}");
+        return;
+    }
+    if !Path::new("/usr/lib/lv2/lsp-plugins.lv2").exists() {
+        println!("SKIP easyeffects_engine: LSP plugins (lsp-plugins-lv2) not installed");
+        return;
+    }
+    let t0 = Instant::now();
+    let s = engine_case("easyeffects");
+    let dir = engine_dir("ee");
+    let mut pw = PrivatePw::start(&dir, 4096, &[]);
+    let presets = dir.join("data/easyeffects/output");
+    std::fs::create_dir_all(&presets).unwrap();
+    let preset = s.files.as_ref().unwrap()[0].clone();
+    std::fs::copy(&preset, presets.join(preset.file_name().unwrap())).unwrap();
+    let name = preset.file_stem().unwrap().to_string_lossy().into_owned();
+    let log = dir.join("ee.log");
+    // A private bus with no services to start: nothing else (portals) comes up on it.
+    let bus = dir.join("bus.conf");
+    std::fs::write(
+        &bus,
+        format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
+             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+             <busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
+            dir.join("run").display()
+        ),
+    )
+    .unwrap();
+    let ee = pw
+        .cmd("dbus-run-session")
+        .arg(format!("--config-file={}", bus.display()))
+        .args([
+            "--",
+            "easyeffects",
+            "--service-mode",
+            "--hide-window",
+            "--debug",
+        ])
+        .env("QT_FORCE_STDERR_LOGGING", "1")
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::fs::File::create(dir.join("ee.err")).unwrap())
+        .spawn()
+        .expect("start easyeffects");
+    pw.procs.0.push(ee);
+    // EasyEffects 8 (Qt 6) listens in $XDG_RUNTIME_DIR, private here.
+    let t = Instant::now();
+    while !dir.join("run/EasyEffectsServer").exists() {
+        assert!(
+            t.elapsed().as_secs() < 30,
+            "EasyEffects never started its socket:\n{}\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default(),
+            std::fs::read_to_string(dir.join("ee.err")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let load = pw.cmd("easyeffects").args(["-l", &name]).output().unwrap();
+    assert!(load.status.success(), "easyeffects -l: {load:?}");
+    let _ = pw.cmd("easyeffects").args(["-b", "2"]).output();
+    pw.wait_for_link("ee_soe_equalizer", 20.0);
+    pw.wait_for_port("easyeffects_sink:playback_FL", 10.0);
+    let input = dir.join("in.wav");
+    let signal = multisine(4.0);
+    write_wav(&input, &signal);
+    let measured =
+        measure_twice(|| measured_gain(&signal, &pw.play_record(&input, "easyeffects_sink")));
+    let _ = pw.cmd("easyeffects").arg("-q").output();
+    drop(pw);
+    let worst = compare_engine("EasyEffects", s, &measured);
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("easyeffects_engine: {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(worst <= ENGINE_TOL_DB, "EasyEffects off by {worst:.3} dB");
+}
+
+fn camilladsp_bin() -> Option<PathBuf> {
+    std::env::var_os("CAMILLADSP_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| which("camilladsp"))
+}
+
+#[test]
+fn camilladsp_engine() {
+    let Some(bin) = camilladsp_bin() else {
+        println!(
+            "SKIP camilladsp_engine: camilladsp not installed (put v4 in PATH or set CAMILLADSP_BIN)"
+        );
+        return;
+    };
+    let t0 = Instant::now();
+    let s = engine_case("camilladsp");
+    let file = s.files.as_ref().unwrap()[0].clone();
+    let check = Command::new(&bin)
+        .arg("--check")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "camilladsp refuses the exported file as it is: {}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    // Same file, devices swapped for a WAV in and a WAV out (filters and pipeline untouched).
+    let dir = engine_dir("camilla");
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let output = dir.join("out.wav");
+    let signal = multisine(2.0);
+    write_wav(&input, &signal);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let start = text.find("devices:\n").expect("devices block");
+    let end = start + text[start..].find("\nfilters:").expect("filters block");
+    let devices = format!(
+        "devices:\n  samplerate: 48000\n  chunksize: 1024\n  capture:\n    type: WavFile\n    filename: \"{}\"\n    extra_samples: 4096\n  playback:\n    type: File\n    channels: 2\n    filename: \"{}\"\n    format: F32_LE\n    wav_header: true\n",
+        input.display(),
+        output.display()
+    );
+    let run_cfg = dir.join("run.yml");
+    std::fs::write(
+        &run_cfg,
+        format!("{}{}{}", &text[..start], devices, &text[end..]),
+    )
+    .unwrap();
+    let run = Command::new(&bin).arg(&run_cfg).output().unwrap();
+    assert!(
+        run.status.success(),
+        "camilladsp run: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let measured = measured_gain(&signal, &read_wav(&output)).expect("clean output");
+    let worst = compare_engine("CamillaDSP", s, &measured);
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("camilladsp_engine: {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(worst <= ENGINE_TOL_DB, "CamillaDSP off by {worst:.3} dB");
+}
