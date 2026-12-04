@@ -20,19 +20,16 @@
 //! matches the chosen channel mode, so the other mode's per-channel values
 //! are never shown as current.
 
-use crate::plot::{
-    NEARFIELD_F1_HZ, auto_y_bounds, db_y_spacer, format_db_tick, format_freq_tick, log_x_spacer,
-};
+use crate::chart::{FrequencyChart, Header, Line};
+use crate::plot::{NEARFIELD_F1_HZ, PlotPoint};
 use crate::spots::SpotMeasurement;
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM,
     SPACE_XS, Tokens, heading_style,
 };
 use egui::{
-    Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Slider, Stroke,
-    TextStyle, vec2,
+    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Slider, Stroke, TextStyle, vec2,
 };
-use egui_plot::{AxisHints, HoverPosition, Line, LineStyle, Plot, PlotPoint, PlotPoints, Span};
 use flatfield_audio::spot::TOGETHER_LABEL;
 use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
@@ -385,6 +382,10 @@ impl Decisions {
 pub struct SpeakerReviewPlot {
     /// Plain channel name ("Left", "Right", or "Speaker").
     pub name: String,
+    /// "Left speaker".
+    pub title: String,
+    /// The chart's id, `review:<name>` (see [`crate::chart::painted`]).
+    pub chart_id: String,
     /// Each measured spot's level-normalized curve (`f >= 50 Hz`).
     pub spot_curves: Vec<Vec<PlotPoint>>,
     /// Spatial power average across all measured spots (`f >= 50 Hz`).
@@ -393,18 +394,23 @@ pub struct SpeakerReviewPlot {
     pub target_curve: Vec<PlotPoint>,
     /// Predicted response after applying the correction to the overall measured curve (`f >= 50 Hz`).
     pub predicted_curve: Vec<PlotPoint>,
+    /// Lowest and highest spot curve per point (empty with one spot).
+    pub spread_min: Vec<PlotPoint>,
+    pub spread_max: Vec<PlotPoint>,
+    /// The correction's filters without preamp and trim (`f >= 50 Hz`).
+    pub correction: Vec<PlotPoint>,
     /// Natural LF -6 dB roll-off cutoff, Hz.
     pub lf_cutoff_hz: f64,
     /// Upper frequency limit of full correction, Hz.
     pub upper_limit_hz: f64,
-    /// Auto-ranged y-axis minimum, dB.
-    pub y_min: f64,
-    /// Auto-ranged y-axis maximum, dB.
-    pub y_max: f64,
     /// RMS error vs target before correction, dB.
     pub error_before_db: f64,
     /// RMS error vs target after correction, dB.
     pub error_after_db: f64,
+    /// Chart header: unweighted RMS distance of the spot average from the target over
+    /// the corrected range (low end to "Correct up to"), before and after, dB.
+    pub miss_before_db: f64,
+    pub miss_after_db: f64,
 }
 
 /// Complete solved correction bundle produced on the background worker thread.
@@ -758,6 +764,13 @@ impl ReviewState {
                 else {
                     break;
                 };
+                // The new numbers' glyphs are drawn here, off the UI thread, so the
+                // frame the solve lands on only lays them out.
+                for sp in &s.speaker_plots {
+                    if let Some(h) = speaker_chart(sp, s.curve().name()).header {
+                        h.prewarm(&ctx_clone);
+                    }
+                }
                 set.put(s);
                 ctx_clone.request_repaint();
             }
@@ -802,12 +815,12 @@ impl ReviewState {
 
         // The before/after graphs, one card per speaker, full width.
         if let Some(solved) = &self.solved {
-            let plot_h = if compact { 185.0 } else { 220.0 };
+            let curve = solved.curve().name();
             for (idx, sp) in solved.speaker_plots.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(gutter);
                 }
-                draw_speaker_graph_card(ui, tokens, sp, pad, plot_h, compact);
+                draw_speaker_graph_card(ui, tokens, sp, pad, curve);
             }
         } else {
             card_frame(tokens, pad).show(ui, |ui| {
@@ -1231,286 +1244,64 @@ fn draw_speaker_graph_card(
     tokens: &Tokens,
     sp: &SpeakerReviewPlot,
     pad: i8,
-    height: f32,
-    compact: bool,
+    curve: &str,
 ) {
     card_frame(tokens, pad).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let heading = if sp.name == "Speaker" {
-            "Speaker".to_string()
-        } else {
-            format!("{} speaker", sp.name)
-        };
-        let heading = RichText::new(&heading)
-            .text_style(heading_style())
-            .color(tokens.text);
-        let error = RichText::new(format!(
-            "±{:.1} dB from target (was ±{:.1} dB)",
-            sp.error_after_db, sp.error_before_db
-        ))
-        .text_style(TextStyle::Small)
-        .monospace()
-        .color(tokens.text_muted);
-        if compact {
-            // Narrow: the error line under the heading, so neither overlaps the other.
-            ui.label(heading);
-            ui.label(error);
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(heading);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(error);
-                });
-            });
-        }
-        ui.add_space(4.0);
-
-        // Legend row (wraps when narrow, never wider than the card)
-        ui.horizontal_wrapped(|ui| {
-            legend_swatch(ui, tokens.data_measured, false, "Measured");
-            ui.add_space(SPACE_SM);
-            legend_swatch(ui, tokens.data_target, true, "Target");
-            ui.add_space(SPACE_SM);
-            legend_swatch(ui, tokens.data_predicted, false, "With correction");
-        });
-        ui.add_space(4.0);
-
-        draw_speaker_plot(ui, tokens, sp, height);
+        speaker_chart(sp, curve).show(ui, tokens);
     });
 }
 
-fn legend_swatch(ui: &mut egui::Ui, color: Color32, dashed: bool, label: &str) {
-    let (sw, _) = ui.allocate_exact_size(vec2(18.0, 10.0), egui::Sense::hover());
-    let p = ui.painter();
-    if dashed {
-        let mid_y = sw.center().y;
-        p.line_segment(
-            [
-                egui::pos2(sw.left(), mid_y),
-                egui::pos2(sw.left() + 7.0, mid_y),
-            ],
-            Stroke::new(1.8, color),
-        );
-        p.line_segment(
-            [
-                egui::pos2(sw.right() - 7.0, mid_y),
-                egui::pos2(sw.right(), mid_y),
-            ],
-            Stroke::new(1.8, color),
-        );
+/// "Left speaker"; a lone speaker is just "Speaker".
+#[must_use]
+pub fn speaker_title(name: &str) -> String {
+    if name == "Speaker" {
+        "Speaker".to_string()
     } else {
-        p.line_segment(
-            [sw.left_center(), sw.right_center()],
-            Stroke::new(2.0, color),
-        );
+        format!("{name} speaker")
     }
-    ui.label(
-        RichText::new(label)
-            .text_style(TextStyle::Small)
-            .color(ui.visuals().text_color()),
-    );
 }
 
-fn draw_speaker_plot(ui: &mut egui::Ui, tokens: &Tokens, sp: &SpeakerReviewPlot, height: f32) {
-    let x_lo = 20.0_f64.log10();
-    let x_hi = 20_000.0_f64.log10();
-
-    let x_axis = AxisHints::new_x()
-        .label(
-            RichText::new("Frequency (Hz)")
-                .size(12.0)
-                .color(tokens.text_muted),
-        )
-        .formatter(format_freq_tick)
-        .tick_label_color(tokens.text_muted)
-        .tick_label_font(FontId::proportional(12.0))
-        .label_spacing(8.0..=16.0);
-    let y_axis = AxisHints::new_y()
-        .label(RichText::new("dB").size(12.0).color(tokens.text_muted))
-        .formatter(format_db_tick)
-        .tick_label_color(tokens.text_muted)
-        .tick_label_font(FontId::proportional(12.0))
-        .label_spacing(8.0..=14.0);
-
-    let faint_spot_color = Color32::from_rgba_unmultiplied(
-        tokens.data_measured.r(),
-        tokens.data_measured.g(),
-        tokens.data_measured.b(),
-        90,
-    );
-
-    ui.scope(|ui| {
-        let visuals = ui.visuals_mut();
-        visuals.extreme_bg_color = tokens.surface_card;
-        let grid_alpha = if tokens.dark_mode { 200 } else { 255 };
-        visuals.override_text_color = Some(Color32::from_rgba_unmultiplied(
-            tokens.border.r(),
-            tokens.border.g(),
-            tokens.border.b(),
-            grid_alpha,
-        ));
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, tokens.border);
-
-        Plot::new(format!("review_plot_{}", sp.name))
-            .height(height)
-            .show_background(false)
-            .show_grid(true)
-            .x_grid_spacer(log_x_spacer)
-            .y_grid_spacer(db_y_spacer)
-            .custom_x_axes(vec![x_axis])
-            .custom_y_axes(vec![y_axis])
-            .allow_scroll(false)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_boxed_zoom(false)
-            .allow_double_click_reset(false)
-            .label_formatter(|pos| {
-                let value = match pos {
-                    HoverPosition::NearDataPoint { position, .. }
-                    | HoverPosition::Elsewhere { position } => position,
-                };
-                let freq = 10.0_f64.powf(value.x);
-                if freq >= 1_000.0 {
-                    Some(format!("{:.2} kHz\n{:+.1} dB", freq / 1_000.0, value.y))
-                } else {
-                    Some(format!("{:.0} Hz\n{:+.1} dB", freq, value.y))
-                }
-            })
-            .show(ui, |plot_ui| {
-                plot_ui.set_plot_bounds_x(x_lo..=x_hi);
-                plot_ui.set_plot_bounds_y(sp.y_min..=sp.y_max);
-
-                let excluded_lo = sp.lf_cutoff_hz.max(NEARFIELD_F1_HZ);
-                if excluded_lo > 20.0 {
-                    plot_ui.span(
-                        Span::new("", x_lo..=excluded_lo.log10())
-                            .fill(tokens.data_excluded)
-                            .border_width(0.0),
-                    );
-                    band_label(
-                        plot_ui,
-                        tokens,
-                        x_lo,
-                        excluded_lo.log10(),
-                        sp.y_max,
-                        LOW_BAND_LABELS,
-                    );
-                }
-                if sp.upper_limit_hz < 20_000.0 {
-                    plot_ui.span(
-                        Span::new("", sp.upper_limit_hz.log10()..=x_hi)
-                            .fill(tokens.data_excluded)
-                            .border_width(0.0),
-                    );
-                    band_label(
-                        plot_ui,
-                        tokens,
-                        sp.upper_limit_hz.log10(),
-                        x_hi,
-                        sp.y_max,
-                        HIGH_BAND_LABELS,
-                    );
-                }
-
-                // 1a. Individual spots as faint lines (when more than 1 spot is measured).
-                if sp.spot_curves.len() > 1 {
-                    for (idx, pts) in sp.spot_curves.iter().enumerate() {
-                        plot_ui.line(
-                            Line::new(format!("Spot {}", idx + 1), PlotPoints::Borrowed(pts))
-                                .color(faint_spot_color)
-                                .width(1.0),
-                        );
-                    }
-                }
-
-                // 1b. Overall measured curve (2 px muted).
-                plot_ui.line(
-                    Line::new("Measured", PlotPoints::Borrowed(&sp.overall_measured))
-                        .color(tokens.data_measured)
-                        .width(2.0),
-                );
-
-                // 2. Target curve (dashed). epaint draws a dash as one shape per path
-                // segment, so 480 sub-pixel segments break a dash into faint specks at
-                // phone width: draw it through points at least 4 px apart (the curves
-                // are straight on this axis between such points; the data is exact).
-                let px_per_pt =
-                    plot_ui.transform().frame().width() / sp.target_curve.len().max(1) as f32;
-                let stride = (4.0 / px_per_pt.max(0.01)).ceil().max(1.0) as usize;
-                let mut target_pts: Vec<PlotPoint> =
-                    sp.target_curve.iter().step_by(stride).copied().collect();
-                if let Some(last) = sp.target_curve.last()
-                    && target_pts.last().map(|p| p.x) != Some(last.x)
-                {
-                    target_pts.push(*last);
-                }
-                plot_ui.line(
-                    Line::new("Target", PlotPoints::Owned(target_pts))
-                        .color(tokens.data_target)
-                        .style(LineStyle::dashed_loose())
-                        .width(1.5),
-                );
-
-                // 3. Predicted curve with correction (2 px amber accent).
-                plot_ui.line(
-                    Line::new("With correction", PlotPoints::Borrowed(&sp.predicted_curve))
-                        .color(tokens.data_predicted)
-                        .width(2.0),
-                );
-            });
-    });
-}
-
-/// The low shaded band's label, longest first: the longest that fits the band is drawn.
-pub const LOW_BAND_LABELS: &[&str] = &[
-    "Your speaker can't play this low: not corrected",
-    "Too low for your speaker:\nnot corrected",
-    "Too low to play:\nnot corrected",
-    "Too low",
-];
-/// The high shaded band's label (above "Correct up to": only broad balance there).
-pub const HIGH_BAND_LABELS: &[&str] = &["Broad balance\nonly", "Broad\nonly"];
-
-/// Small muted label at the top left of a shaded band from `x0` to `x1` (log10 Hz): the
-/// longest of `labels` whose widest line fits the band; none if even the shortest does not.
-fn band_label(
-    plot_ui: &mut egui_plot::PlotUi<'_>,
-    tokens: &Tokens,
-    x0: f64,
-    x1: f64,
-    y_top: f64,
-    labels: &[&str],
-) {
-    let size = 11.0;
-    let t = plot_ui.transform();
-    let px = (t.position_from_point(&PlotPoint::new(x1, y_top)).x
-        - t.position_from_point(&PlotPoint::new(x0, y_top)).x)
-        - 8.0;
-    let font = FontId::proportional(size);
-    let fits = |l: &&&str| {
-        plot_ui.ctx().fonts_mut(|f| {
-            l.lines()
-                .map(|line| {
-                    f.layout_no_wrap(line.to_owned(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                })
-                .fold(0.0f32, f32::max)
-        }) <= px
+/// Review's chart for one speaker (`docs/charts.md` §12): its id is `review:<name>`.
+fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChart<'a> {
+    let low = sp.lf_cutoff_hz.max(NEARFIELD_F1_HZ);
+    let low_end = (sp.lf_cutoff_hz > NEARFIELD_F1_HZ).then_some(sp.lf_cutoff_hz);
+    let (lo, hi) = (low.log10(), sp.upper_limit_hz.log10());
+    let inside = || {
+        sp.correction
+            .iter()
+            .filter(move |p| p.x >= lo - 1e-9 && p.x <= hi + 1e-9)
     };
-    let Some(label) = labels.iter().find(fits) else {
-        return;
-    };
-    let at =
-        t.value_from_position(t.position_from_point(&PlotPoint::new(x0, y_top)) + vec2(4.0, 4.0));
-    plot_ui.text(
-        egui_plot::Text::new(
-            "",
-            at,
-            RichText::new(*label).size(size).color(tokens.text_muted),
-        )
-        .anchor(egui::Align2::LEFT_TOP),
-    );
+    let cut = inside()
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .map_or((0.0, 1_000.0), |p| (p.y, 10f64.powf(p.x)));
+    let lift = inside()
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .map(|p| (p.y, 10f64.powf(p.x)));
+    FrequencyChart {
+        id: sp.chart_id.as_str(),
+        f_lo: NEARFIELD_F1_HZ,
+        low_end,
+        broad_above: (sp.upper_limit_hz < 20_000.0).then_some(sp.upper_limit_hz),
+        spread: (!sp.spread_min.is_empty()).then_some((&sp.spread_min, &sp.spread_max)),
+        lines: vec![
+            (Line::Before, &sp.overall_measured),
+            (Line::Target, &sp.target_curve),
+            (Line::After, &sp.predicted_curve),
+        ],
+        correction: Some(&sp.correction),
+        header: Some(Header {
+            title: sp.title.as_str(),
+            curve,
+            before_db: sp.miss_before_db,
+            after_db: sp.miss_after_db,
+            range: (low, sp.upper_limit_hz),
+            cut,
+            lift,
+            cant_help_below: low_end,
+        }),
+        ..FrequencyChart::default()
+    }
 }
 
 fn format_filter_line(index: usize, spec: FilterSpec) -> String {
@@ -2001,54 +1792,54 @@ fn build_speaker_plot(
     // spatially averaged response.
     let pred_db: Vec<f64> = avg_db.iter().zip(&corr_db).map(|(m, c)| m + c).collect();
 
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-
-    // The y-range covers the whole target and every measured and predicted line where
-    // the correction works in full (from the speaker's low end to "Correct up to"):
-    // outside it the speaker's roll-off may run off the bottom of the chart, inside a
-    // shaded, labelled band, so the differences that matter are not squeezed flat by a
-    // 60 dB fall.
-    let to_pts = |curve: &[f64], whole: bool, lo: &mut f64, hi: &mut f64| -> Vec<PlotPoint> {
+    let to_pts = |curve: &[f64]| -> Vec<PlotPoint> {
         freqs
             .iter()
             .zip(curve)
             .filter(|&(&f, _)| f >= NEARFIELD_F1_HZ)
-            .map(|(&f, &db)| {
-                if whole || (f >= reg.lf_cutoff_hz && f <= upper_limit_hz) {
-                    *lo = lo.min(db);
-                    *hi = hi.max(db);
-                }
-                PlotPoint::new(f.log10(), db)
-            })
+            .map(|(&f, &db)| PlotPoint::new(f.log10(), db))
             .collect()
     };
+    let spot_curves: Vec<Vec<PlotPoint>> = norm_positions.iter().map(|p| to_pts(p)).collect();
+    let (spread_min, spread_max) = if norm_positions.len() > 1 {
+        let pick = |f: fn(f64, f64) -> f64| -> Vec<f64> {
+            (0..n)
+                .map(|i| norm_positions.iter().map(|p| p[i]).reduce(f).unwrap_or(0.0))
+                .collect()
+        };
+        (to_pts(&pick(f64::min)), to_pts(&pick(f64::max)))
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
-    // The faint per-spot lines count toward the y-range too, so none is clipped where
-    // the speaker plays.
-    let spot_curves: Vec<Vec<PlotPoint>> = norm_positions
-        .iter()
-        .map(|p| to_pts(p, false, &mut lo, &mut hi))
-        .collect();
-
-    let overall_measured = to_pts(&avg_db, false, &mut lo, &mut hi);
-    let target_curve = to_pts(&reg.target_db, true, &mut lo, &mut hi);
-    let predicted_curve = to_pts(&pred_db, false, &mut lo, &mut hi);
-
-    let (y_min, y_max) = auto_y_bounds(lo, hi);
+    // The header's numbers: unweighted RMS distance from the target over the corrected
+    // range, on the solve's grid.
+    let low = reg.lf_cutoff_hz.max(NEARFIELD_F1_HZ);
+    let rms = |curve: &[f64]| -> f64 {
+        let d: Vec<f64> = (0..n)
+            .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz)
+            .map(|i| curve[i] - reg.target_db[i])
+            .collect();
+        (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
+    };
 
     SpeakerReviewPlot {
         name: ch.name.clone(),
+        title: speaker_title(&ch.name),
+        chart_id: format!("review:{}", ch.name),
         spot_curves,
-        overall_measured,
-        target_curve,
-        predicted_curve,
+        overall_measured: to_pts(&avg_db),
+        target_curve: to_pts(&reg.target_db),
+        predicted_curve: to_pts(&pred_db),
+        spread_min,
+        spread_max,
+        correction: to_pts(&corr_db),
         lf_cutoff_hz: reg.lf_cutoff_hz,
         upper_limit_hz,
-        y_min,
-        y_max,
         error_before_db,
         error_after_db,
+        miss_before_db: rms(&avg_db),
+        miss_after_db: rms(&pred_db),
     }
 }
 
@@ -2110,8 +1901,6 @@ mod tests {
             freqs_hz: grid(),
             uncalibrated_db: db,
             points: Vec::new(),
-            y_min: -30.0,
-            y_max: 10.0,
             calibrated: false,
             f_lo: NEARFIELD_F1_HZ,
         }

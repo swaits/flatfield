@@ -30,36 +30,39 @@ Measure: `current-measure-1280.png`.
 ```rust
 pub struct FrequencyChart<'a> {
     pub id: &'a str,
-    pub preset: Preset,              // Review | Verify | Mini
-    pub freqs: &'a [f64],            // shared grid, Hz (48/oct)
+    pub mini: bool,                  // Measure's small form (else Review)
     pub f_lo: f64,                   // sweep's lower edge (50 Hz laptop); nothing drawn below
-    pub layers: Vec<Layer<'a>>,      // any order: painted by Layer::priority()
-    pub correction: Option<&'a [f64]>, // filters only (no preamp/trim): the Correction lane
+    pub low_end: Option<f64>,        // can't-lift region below this Hz
+    pub broad_above: Option<f64>,    // above "Correct up to": broad changes only
+    pub spread: Option<(&'a [PlotPoint], &'a [PlotPoint])>, // per-spot min, max
+    pub lines: Vec<(Line, &'a [PlotPoint])>,  // any order: painted in `Line` order
+    pub correction: Option<&'a [PlotPoint]>,  // filters only (no preamp/trim): the lane
     pub header: Option<Header<'a>>,
 }
-pub enum Layer<'a> {
-    CantLift { below_hz: f64 },      // region the correction may not boost (low end)
-    BroadOnly { above_hz: f64 },     // above "Correct up to": broad changes only
-    Spread { min: &'a [f64], max: &'a [f64] },  // per-spot min..max
-    LatestSweep(&'a [f64]),          // Measure only
-    Before(&'a [f64]),               // measured (spot power average, or the spot's estimate)
-    Target(&'a [f64]),               // the house curve, exactly as defined (§4)
-    After(&'a [f64]),                // predicted with the correction
-    Verified(&'a [f64]),             // re-measured through the installed correction
-    MissBefore, MissAfter,           // fills between Before/After and Target (direction B only)
+pub enum Line {        // declared in painting order
+    Latest,            // Measure only
+    Before,            // measured (spot power average, or the spot's estimate)
+    Target,            // the house curve, exactly as defined (§4)
+    Verified,          // re-measured through the installed correction
+    After,             // predicted with the correction: the hero
 }
 pub struct Header<'a> { title: &'a str, curve: &'a str, before_db: f64, after_db: f64,
-                        range: (f64, f64), cut: (f64, f64), lift: Option<(f64, f64)>, cant_help_below: f64 }
-impl FrequencyChart<'_> { pub fn show(&self, ui: &mut egui::Ui, tokens: &Tokens, size: Vec2) -> Response; }
+                        range: (f64, f64), cut: (f64, f64), lift: Option<(f64, f64)>,
+                        cant_help_below: Option<f64> }
+impl FrequencyChart<'_> {
+    pub fn show(&self, ui: &mut egui::Ui, tokens: &Tokens) -> Response;       // Review
+    pub fn paint_in(&self, ui: &egui::Ui, tokens: &Tokens, rect: Rect) -> (Geom, Response);
+}
 ```
 
 - Painted with `egui::Painter` directly (no `egui_plot`): the lane alignment, hatch, line
   casing and direct labels need it, and Measure already paints this way. One code path.
-- Values are dB on the shared grid; the chart turns them into screen polylines once per data
-  change (cache keyed by the solve generation and the rect), never per frame.
+- Values are dB; the chart turns them into screen polylines once per data change (cache keyed
+  by the data and the size), never per frame.
 - `MeasuredCurve` stays as the data type; `review.rs`, `measure_loop.rs` and `plot.rs` lose
   their drawing code. Size budget: `chart.rs` ≤ 700 lines with tests; the app's line count
   must drop.
+- A separate Verify screen, when built, adds its own hero rule; nothing for it exists yet.
 
 ## 3. Painting order (painter's algorithm)
 
@@ -136,7 +139,7 @@ Amber means "what Flatfield does": the After line and the Correction lane only. 
   bottom-left; the largest boost and largest cut inside the corrected range are labelled in
   place (`+5.8 dB`, right of the point).
 
-## 7. Directions (presets differ only in layer set and layout)
+## 7. Directions (they differ only in layer set and layout)
 
 **A · Overlay + correction lane (recommended).** One response panel (Spread, Before, Target,
 After) with the Correction lane under it on the same frequency axis. Direct labels at the
@@ -156,7 +159,7 @@ range; a 170 px left column holds each row's name and number ("3.5 dB off", "−
 Why A: it keeps Before, Target and After on one scale (compare at a glance), shows the EQ
 itself in the lane, fits Review's 2:1 card at 1280 and a 420 px phone, and its Mini form is the
 same picture. C reads best as a story but triples the height and repeats the target; B hides
-the correction amounts. To swap, change `Preset` layout and the layer set only; tokens, axes,
+the correction amounts. To swap, change the layout and the layer set only; tokens, axes,
 order, header and interaction stay as written.
 
 ## 8. Header (Review, Verify)
@@ -203,7 +206,7 @@ The chart's height depends on the width alone, so nothing below moves as data ar
 
 ## 12. Screens
 
-| Screen | Preset | Layers | Header | Lane |
+| Screen | Form | Layers | Header | Lane |
 |---|---|---|---|---|
 | Review, one card per speaker | Review | CantLift, BroadOnly, Spread, Before, Target, After | yes | yes (A, C) |
 | Measure, three live charts (Left, Right, All together) | Mini | CantLift, BroadOnly, LatestSweep, Before (the estimate so far), Target, After (predicted), Verified (measured through the correction) | one right-aligned mono line `3.5 → 1.4 dB off` once a solve exists | no |
@@ -231,7 +234,32 @@ on the chart's x mapping (`FrequencyChart::x_of`).
 8. `draw_speaker_plot`, `draw_response_plot*` and `measure_loop::draw_chart`'s painting are
    gone; `grep -n "egui_plot" crates/flatfield-app/src` finds nothing (drop the dependency).
 
-## 14. Notes from the previews
+## 14. As built (2026-12-04)
+
+- `chart.rs` is the only code that draws frequency data: Review (`review::speaker_chart`,
+  id `review:<speaker>`) and Measure's live charts (`measure_loop::draw_chart`, Mini, id
+  `measure:<speaker>`). `plot.rs` keeps only the data (`MeasuredCurve`, `PlotPoint`);
+  `egui_plot` is gone. `chart::painted(ctx, id)` returns the layer names in the order a
+  chart last painted them (kittests use it).
+- Lines take `&[PlotPoint]` (x = log10 Hz, y = dB) rather than a shared `freqs` slice:
+  Measure's curves and the solver's lines sit on different grids.
+- The painted shapes are built once per change of data, size, scale or theme (an Fx-style
+  hash of every point) and replayed each frame, translated to where the chart sits; only the
+  hover readout is drawn per frame.
+- Not built: `MissBefore`/`MissAfter` (direction B only) and the Verify screen's form
+  (§3's priority 85 and §12's row).
+- The solve thread lays each speaker's new header text out before it hands the solve over
+  (`Header::prewarm`), and at most one chart is rebuilt per frame, so the frame a solve
+  lands on stays well inside its budget.
+- Header chips wrap by whole chip; no chip or card passes the window's edge at 360 px.
+- `chart.rs` is still over the 700-line budget.
+- Header numbers on `old_session_2spot`, Laptop, today's solve: 3.5 dB → 1.5 dB (both
+  speakers). The previews' 1.4 dB came from the correction stored in
+  `old_session_2spot.expected.txt`, an older solve.
+- Measure's targets are the curve as defined over the whole axis, at the spot's level (the
+  offset averaged over the in-range 500 Hz–2 kHz points).
+
+## 15. Notes from the previews
 
 - On `old_session_2spot` the low end comes out at 450 Hz because of a dip at ~400 Hz, though
   the speaker plays 120–300 Hz within 1–5 dB of the target: the scan in

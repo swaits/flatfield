@@ -20,12 +20,16 @@ Chosen direction: **A (Studio graphite) dark** as default, plus a **C-style ligh
 | `ok` | `#4ADE80` | `#16A34A` | small status dots and check icons **only** |
 | `warn` | `#F5B52E` | `#B7790F` | warning icon + title; warning row uses `accent.tint` |
 | `danger` | `#EF4444` | `#DC2626` | **Stop sound button only** |
-| `data.measured` | `#8C898C` | `#8A8690` | measured curve (thicker, 2 px) |
-| `data.target` | `#F4F2EE` @60% | `#17161A` @60% | target curve, dashed |
+| `data.measured` | `#A19EA3` | `#7E7A84` | measured curve (Before, 1.6 px) |
+| `data.target` | `#F4F2EE` @80% | `#17161A` @78% | target curve, dashed 7/4 |
 | `data.predicted` | `= accent` | `= accent.text` | predicted curve, 2 px |
 | `data.verified` | `#5AB8F0` | `#2563EB` | verified curve, 2 px |
 | `data.band` | `accent` @12% | `accent.text` @10% | tolerance band around target |
-| `data.excluded` | `#FFFFFF` @5% | `#000000` @5% | shaded "not corrected" regions |
+| `data.grid` | `#2C2B2F` | `#EEEBE6` | chart grid lines |
+| `data.region` | `#FFFFFF` @3.5% | `#000000` @3% | "can't lift" and "broad only" shading |
+| `data.hatch` | `text` @10% | `text` @9% | 45° hatch over "can't lift" |
+| `data.spread` | `#A19EA3` @22% | `#7E7A84` @20% | band between the spots' lowest and highest curve |
+| `data.lane` | `#F5B52E` @28% | `#B7790F` @24% | correction lane fill |
 | `data.channel[]` | `#F5B52E`, `#5AB8F0`, `#C084FC`, `#4ADE80`, `#F472B6`, `#A3A3A3` | darker variants | per-channel series (L, R, C, Sub, …); always also labelled |
 
 **Color discipline (hard rules, learned from mockup failures):**
@@ -62,6 +66,6 @@ Fonts: **Inter** (UI) and **JetBrains Mono** (numbers), both OFL-1.1. OFL is a p
 
 - Build two `egui::Visuals` (dark/light) from these tokens in one `theme.rs`; respect the OS preference with a manual override.
 - `widgets.inactive/hovered/active` derive from `surface.input` + `border`; `selection.bg_fill = accent`, `selection.stroke = accent.on`.
-- Plot: `egui_plot` with a log-frequency x-axis (custom grid spacer + formatter for 20…20k), dB y-axis, `data.*` colors.
+- Charts: every frequency chart is `chart.rs` (painted with `egui::Painter`, no `egui_plot`); layers, widths and order in `docs/charts.md`.
 - Icons: a permissive icon font (e.g., Lucide, ISC license) rendered as text glyphs.
 - Everything must render identically in native and WASM builds.

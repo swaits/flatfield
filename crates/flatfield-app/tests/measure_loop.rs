@@ -406,7 +406,7 @@ fn old_session_opens_and_solves_like_before() {
 fn rms_to_target(
     curve: &flatfield_app::plot::MeasuredCurve,
     played: &flatfield_app::plot::MeasuredCurve,
-    target: &[[f64; 2]],
+    target: &[flatfield_app::plot::PlotPoint],
 ) -> (f64, f64) {
     let at = |c: &flatfield_app::plot::MeasuredCurve, f: f64| {
         let k = c
@@ -417,14 +417,14 @@ fn rms_to_target(
     };
     let mid: Vec<f64> = target
         .iter()
-        .map(|[x, t]| (10f64.powf(*x), t))
+        .map(|p| (10f64.powf(p.x), &p.y))
         .filter(|(f, _)| (500.0..=2_000.0).contains(f))
         .map(|(f, t)| at(played, f) - t)
         .collect();
     let off = mid.iter().sum::<f64>() / mid.len().max(1) as f64;
     let d: Vec<f64> = target
         .iter()
-        .map(|[x, t]| (10f64.powf(*x), *t))
+        .map(|p| (10f64.powf(p.x), p.y))
         .filter(|(f, t)| at(played, *f) - t - off >= -6.0)
         .map(|(f, t)| at(curve, f) - t)
         .collect();

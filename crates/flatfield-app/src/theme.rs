@@ -78,7 +78,16 @@ pub struct Tokens {
     pub data_predicted: Color32,
     pub data_verified: Color32,
     pub data_band: Color32,
-    pub data_excluded: Color32,
+    /// Chart grid lines (docs/charts.md §5).
+    pub data_grid: Color32,
+    /// Shade of a region the correction treats differently ("can't lift", "broad only").
+    pub data_region: Color32,
+    /// 45° hatch over the "can't lift" region.
+    pub data_hatch: Color32,
+    /// Band between the measured spots' lowest and highest curve.
+    pub data_spread: Color32,
+    /// Fill of the correction lane.
+    pub data_lane: Color32,
     pub data_channels: [Color32; 6],
 }
 
@@ -102,12 +111,16 @@ impl Tokens {
             ok: Color32::from_rgb(0x4A, 0xDE, 0x80),
             warn: accent,
             danger: Color32::from_rgb(0xEF, 0x44, 0x44),
-            data_measured: Color32::from_rgb(0x8C, 0x89, 0x8C),
-            data_target: Color32::from_rgba_unmultiplied(0xF4, 0xF2, 0xEE, 153),
+            data_measured: Color32::from_rgb(0xA1, 0x9E, 0xA3),
+            data_target: Color32::from_rgba_unmultiplied(0xF4, 0xF2, 0xEE, 204),
             data_predicted: accent,
             data_verified: Color32::from_rgb(0x5A, 0xB8, 0xF0),
             data_band: Color32::from_rgba_unmultiplied(0xF5, 0xB5, 0x2E, 31),
-            data_excluded: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 13),
+            data_grid: Color32::from_rgb(0x2C, 0x2B, 0x2F),
+            data_region: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 9),
+            data_hatch: Color32::from_rgba_unmultiplied(0xF4, 0xF2, 0xEE, 26),
+            data_spread: Color32::from_rgba_unmultiplied(0xA1, 0x9E, 0xA3, 56),
+            data_lane: Color32::from_rgba_unmultiplied(0xF5, 0xB5, 0x2E, 71),
             data_channels: [
                 Color32::from_rgb(0xF5, 0xB5, 0x2E),
                 Color32::from_rgb(0x5A, 0xB8, 0xF0),
@@ -139,12 +152,16 @@ impl Tokens {
             ok: Color32::from_rgb(0x16, 0xA3, 0x4A),
             warn: accent_text,
             danger: Color32::from_rgb(0xDC, 0x26, 0x26),
-            data_measured: Color32::from_rgb(0x8A, 0x86, 0x90),
-            data_target: Color32::from_rgba_unmultiplied(0x17, 0x16, 0x1A, 153),
+            data_measured: Color32::from_rgb(0x7E, 0x7A, 0x84),
+            data_target: Color32::from_rgba_unmultiplied(0x17, 0x16, 0x1A, 199),
             data_predicted: accent_text,
             data_verified: Color32::from_rgb(0x25, 0x63, 0xEB),
             data_band: Color32::from_rgba_unmultiplied(0xB7, 0x79, 0x0F, 26),
-            data_excluded: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 13),
+            data_grid: Color32::from_rgb(0xEE, 0xEB, 0xE6),
+            data_region: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 8),
+            data_hatch: Color32::from_rgba_unmultiplied(0x17, 0x16, 0x1A, 23),
+            data_spread: Color32::from_rgba_unmultiplied(0x7E, 0x7A, 0x84, 51),
+            data_lane: Color32::from_rgba_unmultiplied(0xB7, 0x79, 0x0F, 61),
             data_channels: [
                 Color32::from_rgb(0xB7, 0x79, 0x0F),
                 Color32::from_rgb(0x25, 0x63, 0xEB),
@@ -190,12 +207,16 @@ fn mono_light_family() -> FontFamily {
 /// Rasterize every glyph the screens use, once, at start-up: the first frame
 /// of each screen would otherwise pay for it (SPEC: no slow first frame).
 pub fn warm_glyphs(ctx: &egui::Context) {
-    let text: String = (' '..='~').chain("—–·…×✓°µ±≈→↓←↑•".chars()).collect();
+    let text: String = (' '..='~').chain("—–−·…×✓°µ±≈→↓←↑•".chars()).collect();
     let digits = "0123456789.,-+% ".to_string();
+    // Sizes include the charts' (docs/charts.md): ticks, labels, header numbers.
     let styles = [
         (FontFamily::Proportional, vec![11.0, 12.0, 13.0, 14.0]),
-        (semibold_family(), vec![14.0, 18.0, 28.0]),
-        (FontFamily::Monospace, vec![12.0, 14.0, 18.0]),
+        (semibold_family(), vec![11.0, 12.0, 13.0, 14.0, 18.0, 28.0]),
+        (
+            FontFamily::Monospace,
+            vec![10.0, 11.0, 12.0, 14.0, 15.4, 18.0, 18.2, 22.0, 26.0],
+        ),
     ];
     ctx.fonts_mut(|f| {
         for (family, sizes) in &styles {

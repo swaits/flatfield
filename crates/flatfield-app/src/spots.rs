@@ -672,8 +672,6 @@ mod tests {
             uncalibrated_db: vec![0.0; freqs.len()],
             freqs_hz: freqs,
             points: Vec::new(),
-            y_min: -30.0,
-            y_max: 10.0,
             calibrated: false,
             f_lo: crate::plot::NEARFIELD_F1_HZ,
         };

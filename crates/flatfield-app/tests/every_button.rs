@@ -299,9 +299,21 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
         assert!(!sp.predicted_curve.is_empty());
         assert_eq!(sp.spot_curves.len(), 2);
     }
-    assert_eq!(h.query_all_by_label("Measured").count(), 2);
-    assert_eq!(h.query_all_by_label("Target").count(), 2);
-    assert_eq!(h.query_all_by_label("With correction").count(), 2);
+    // Each speaker's chart is the shared chart (chart.rs), its layers painted in the
+    // spec's order: context first, the answer (After) last.
+    for name in ["Left", "Right"] {
+        let painted = flatfield_app::chart::painted(&h.ctx, &format!("review:{name}"));
+        let lines: Vec<&str> = painted
+            .iter()
+            .copied()
+            .filter(|l| ["Grid", "Before", "Target", "After", "Lane", "Labels"].contains(l))
+            .collect();
+        assert_eq!(
+            lines,
+            ["Grid", "Lane", "Before", "Target", "After", "Labels"],
+            "{name}: {painted:?}"
+        );
+    }
 
     // Setting the "Maximum boost" slider to 3 re-solves, and the resulting
     // correction's largest boost stays at the 3 dB cap. The slider lives in the
@@ -409,11 +421,24 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
     // A drag: moving the knob only marks "Working out your correction…"; the solve starts on release.
     h.state_mut().review_state_mut().set_debounce_ms(600_000);
     let g1 = h.state().solved_review().unwrap().generation;
-    let rect = h
-        .get_all_by_label("Maximum boost")
+    // The chart cards can push the knob below the fold: bring it on screen first, as a
+    // pointer only reaches what is shown.
+    let slider = |h: &Harness<'_, FlatfieldApp>| {
+        h.get_all_by_label("Maximum boost")
+            .find(|n| n.accesskit_node().role() == egui::Role::Slider)
+            .expect("Maximum boost slider")
+            .rect()
+    };
+    h.get_all_by_label("Maximum boost")
         .find(|n| n.accesskit_node().role() == egui::Role::Slider)
         .expect("Maximum boost slider")
-        .rect();
+        .scroll_to_me();
+    h.run_steps(30);
+    let rect = slider(&h);
+    assert!(
+        rect.bottom() <= 1600.0 - BOTTOM_BAR_HEIGHT,
+        "the slider is on screen: {rect:?}"
+    );
     let y = rect.center().y;
     let at = |t: f32| egui::pos2(rect.left() + rect.width() * t, y);
     h.hover_at(at(0.5));

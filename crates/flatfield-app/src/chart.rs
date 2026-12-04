@@ -1,0 +1,1174 @@
+//! The one frequency chart (`docs/charts.md`): every screen that draws a frequency
+//! response draws it here, painted in one fixed order (context first, the answer last)
+//! on one log-frequency axis.
+//!
+//! One response panel (spread, Before, Target, After) with the Correction lane under
+//! it on the same x mapping, direct labels at the line ends on a wide card, a key row
+//! on a narrow one, and a hover/keyboard readout. The painted shapes are built once per
+//! change of data, size or theme and replayed each frame.
+
+use crate::plot::PlotPoint;
+use crate::theme::{Tokens, heading_style};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{
+    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Margin, Mesh, Pos2, Rect,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
+use std::sync::Arc;
+
+/// A curve the chart can show, declared in painting order: context first, the answer
+/// last (docs/charts.md §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Line {
+    /// Measure only: the latest sweep.
+    Latest,
+    /// What the speaker does now.
+    Before,
+    /// The house curve exactly as defined.
+    Target,
+    /// Re-measured through the correction.
+    Verified,
+    /// Predicted with the correction: the hero, drawn from the low end up.
+    After,
+}
+
+impl Line {
+    /// Its name in [`painted`], and in a chart's own key row.
+    const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Latest => ("LatestSweep", "Latest sweep"),
+            Self::Before => ("Before", "Before"),
+            Self::Target => ("Target", "Target"),
+            Self::Verified => ("Verified", "Measured"),
+            Self::After => ("After", "After"),
+        }
+    }
+}
+
+/// A line's stroke and whether it is dashed (docs/charts.md §5).
+fn line_stroke(tokens: &Tokens, line: Line) -> (Stroke, bool) {
+    let (w, c) = match line {
+        Line::Latest => (1.0, tokens.data_measured.gamma_multiply(0.6)),
+        Line::Before => (1.6, tokens.data_measured),
+        Line::Target => (1.6, tokens.data_target),
+        Line::After => (2.6, tokens.accent_text),
+        Line::Verified => (2.6, tokens.data_verified),
+    };
+    (Stroke::new(w, c), line == Line::Target)
+}
+
+/// A key row's line sample in `r`.
+pub fn swatch(painter: &egui::Painter, r: Rect, tokens: &Tokens, line: Line) {
+    let (stroke, dashed) = line_stroke(tokens, line);
+    let seg = [r.left_center(), r.right_center()];
+    if dashed {
+        painter.extend(Shape::dashed_line(&seg, stroke, 5.0, 3.0));
+    } else {
+        painter.line_segment(seg, stroke);
+    }
+}
+
+/// Review's summary over the chart (docs/charts.md §8).
+#[derive(Clone, Copy, Debug)]
+pub struct Header<'a> {
+    pub title: &'a str,
+    pub curve: &'a str,
+    pub before_db: f64,
+    pub after_db: f64,
+    /// Corrected range the numbers cover, Hz.
+    pub range: (f64, f64),
+    /// Largest cut (dB, Hz).
+    pub cut: (f64, f64),
+    /// Largest boost (dB, Hz), when there is one.
+    pub lift: Option<(f64, f64)>,
+    pub cant_help_below: Option<f64>,
+}
+
+/// One frequency chart. Everything but the id and `f_lo` is optional.
+#[derive(Default)]
+pub struct FrequencyChart<'a> {
+    /// Unique per chart; also the key of [`painted`].
+    pub id: &'a str,
+    /// Measure's small form: three ticks, no lane, band words or labels.
+    pub mini: bool,
+    /// The sweep's lower edge: nothing is drawn below it.
+    pub f_lo: f64,
+    /// Below this the correction may not boost (the speaker's low end), Hz.
+    pub low_end: Option<f64>,
+    /// Above this ("Correct up to") only broad changes, Hz.
+    pub broad_above: Option<f64>,
+    /// Per-spot lowest and highest curve.
+    pub spread: Option<(&'a [PlotPoint], &'a [PlotPoint])>,
+    /// The curves, in any order: [`Line`] decides what paints over what.
+    pub lines: Vec<(Line, &'a [PlotPoint])>,
+    /// The correction's filters (no preamp or trim): the Correction lane.
+    pub correction: Option<&'a [PlotPoint]>,
+    pub header: Option<Header<'a>>,
+}
+
+/// The chart's mapping from Hz and dB to points.
+#[derive(Clone, Copy, Debug)]
+pub struct Geom {
+    pub plot: Rect,
+    lane: Option<Rect>,
+    x: (f64, f64),
+    y: (f64, f64),
+    /// The lane's scale: ±`lane_db`.
+    lane_db: f64,
+}
+
+impl Geom {
+    #[must_use]
+    pub fn x_of(&self, hz: f64) -> f32 {
+        self.x_log(hz.log10())
+    }
+    fn x_log(&self, x: f64) -> f32 {
+        let t = ((x - self.x.0) / (self.x.1 - self.x.0)).clamp(0.0, 1.0);
+        self.plot.left() + t as f32 * self.plot.width()
+    }
+    fn log_at(&self, px: f32) -> f64 {
+        self.x.0 + f64::from((px - self.plot.left()) / self.plot.width()) * (self.x.1 - self.x.0)
+    }
+    fn y_of(&self, db: f64) -> f32 {
+        let t = (db - self.y.0) / (self.y.1 - self.y.0);
+        self.plot.bottom() - t as f32 * self.plot.height()
+    }
+    fn lane_y(&self, lane: Rect, db: f64) -> f32 {
+        lane.center().y - (db / self.lane_db) as f32 * lane.height() / 2.0
+    }
+    fn translate(mut self, by: Vec2) -> Self {
+        self.plot = self.plot.translate(by);
+        self.lane = self.lane.map(|r| r.translate(by));
+        self
+    }
+}
+
+const X_HI: f64 = 20_000.0;
+/// Width (inside the card) from which the chart takes its wide form.
+const WIDE_MIN: f32 = 560.0;
+const LEFT_W: f32 = 36.0;
+const LABEL_GUTTER: f32 = 118.0;
+const LANE_GAP: f32 = 8.0;
+const TICKS_H: f32 = 18.0;
+const BANDS_H: f32 = 26.0;
+const KEY_H: f32 = 22.0;
+
+struct Dims {
+    wide: bool,
+    direct: bool,
+    response: f32,
+    lane: f32,
+}
+
+fn dims(width: f32) -> Dims {
+    let wide = width >= WIDE_MIN;
+    let (response, lane) = if wide { (236.0, 78.0) } else { (200.0, 64.0) };
+    Dims {
+        wide,
+        direct: width - LEFT_W - LABEL_GUTTER >= 480.0,
+        response,
+        lane,
+    }
+}
+
+fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// Layer names in the order the chart with `id` painted them last frame (tests).
+#[must_use]
+pub fn painted(ctx: &egui::Context, id: &str) -> Vec<&'static str> {
+    ctx.data(|d| d.get_temp(Id::unique(("chart_painted", id))))
+        .unwrap_or_default()
+}
+
+/// Signed number with a true minus: `+5`, `0`, `−10`.
+fn signed(v: f64, decimals: usize) -> String {
+    let s = format!("{v:+.decimals$}");
+    if s[1..].chars().all(|c| matches!(c, '0' | '.')) {
+        s[1..].to_string()
+    } else {
+        s.replace('-', "−")
+    }
+}
+
+/// Frequency to two significant figures: `450 Hz`, `4.1 kHz`, `10 kHz`.
+fn hz_short(f: f64) -> String {
+    let mag = 10f64.powf(f.log10().floor() - 1.0);
+    match (f / mag).round() * mag {
+        r if r >= 10_000.0 => format!("{:.0} kHz", r / 1_000.0),
+        r if r >= 1_000.0 => format!("{:.1} kHz", r / 1_000.0),
+        r => format!("{r:.0} Hz"),
+    }
+}
+
+fn tick_label(f: f64) -> String {
+    if f >= 1_000.0 {
+        format!("{}k", f / 1_000.0)
+    } else {
+        format!("{f}")
+    }
+}
+
+/// Measure's one-line summary: `3.5 → 1.4 dB off`.
+#[must_use]
+pub fn mini_note(before: f64, after: f64) -> String {
+    format!("{before:.1} → {after:.1} dB off")
+}
+
+/// The y range: every drawn value, padded 2 dB, rounded out to 5 dB, at least 20 dB.
+fn y_range(lo: f64, hi: f64) -> (f64, f64) {
+    if !lo.is_finite() || !hi.is_finite() {
+        return (-15.0, 5.0);
+    }
+    let mut a = ((lo - 2.0) / 5.0).floor() * 5.0;
+    let mut b = ((hi + 2.0) / 5.0).ceil() * 5.0;
+    while b - a < 20.0 {
+        if hi - a > b - lo { b += 5.0 } else { a -= 5.0 }
+    }
+    (a, b)
+}
+
+/// The index of the point of `pts` nearest `x` (log10 Hz).
+fn nearest(pts: &[PlotPoint], x: f64) -> Option<usize> {
+    let i = pts.partition_point(|p| p.x < x);
+    [i.checked_sub(1), (i < pts.len()).then_some(i)]
+        .into_iter()
+        .flatten()
+        .min_by(|&a, &b| (pts[a].x - x).abs().total_cmp(&(pts[b].x - x).abs()))
+}
+
+fn at(pts: &[PlotPoint], x: f64) -> Option<f64> {
+    nearest(pts, x).map(|i| pts[i].y)
+}
+
+/// Filled band between two polylines with the same x positions.
+fn band(upper: &[Pos2], lower: &[Pos2], color: Color32) -> Shape {
+    let mut m = Mesh::default();
+    for (u, l) in upper.iter().zip(lower) {
+        let i = m.vertices.len() as u32;
+        m.colored_vertex(*u, color);
+        m.colored_vertex(*l, color);
+        if i >= 2 {
+            m.add_triangle(i - 2, i - 1, i);
+            m.add_triangle(i - 1, i, i + 1);
+        }
+    }
+    Shape::mesh(m)
+}
+
+/// Laid-out text kept across rebuilds (egui's own cache drops what a frame did not
+/// use): a new solve lays out only its new numbers.
+type Texts = std::collections::HashMap<u64, Arc<egui::Galley>>;
+
+/// Shapes recorded once (relative to the chart's top-left), each with its clip.
+struct Rec<'a> {
+    p: &'a egui::Painter,
+    clip: Option<Rect>,
+    out: Vec<(Option<Rect>, Shape)>,
+    texts: &'a mut Texts,
+}
+
+impl Rec<'_> {
+    fn add(&mut self, s: impl Into<Shape>) {
+        self.out.push((self.clip, s.into()));
+    }
+    fn seg(&mut self, a: Pos2, b: Pos2, s: Stroke) {
+        self.add(Shape::line_segment([a, b], s));
+    }
+    fn text(&mut self, at: Pos2, anchor: Align2, text: &str, font: FontId, c: Color32) -> Rect {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (text, &font, c, self.p.pixels_per_point().to_bits()).hash(&mut h);
+        let p = self.p;
+        let g = self
+            .texts
+            .entry(h.finish())
+            .or_insert_with(|| p.layout_no_wrap(text.to_string(), font, c));
+        let r = anchor.anchor_size(at, g.size());
+        let g = Arc::clone(g);
+        self.add(Shape::galley(r.min, g, c));
+        r
+    }
+}
+
+/// What a frame replays: the shapes and the mapping, for one data/size/theme key.
+struct Built {
+    key: u64,
+    shapes: Vec<(Option<Rect>, Shape)>,
+    names: Vec<&'static str>,
+    geom: Geom,
+}
+
+impl FrequencyChart<'_> {
+    /// The part of a line that is drawn: from `f_lo` up, and After from the low end.
+    fn drawn<'p>(&self, line: Line, pts: &'p [PlotPoint]) -> &'p [PlotPoint] {
+        let lo = if line == Line::After {
+            self.low_end.unwrap_or(0.0).max(self.f_lo)
+        } else {
+            self.f_lo
+        };
+        &pts[pts.partition_point(|p| p.x < lo.log10() - 1e-9)..]
+    }
+
+    fn line(&self, line: Line) -> Option<&[PlotPoint]> {
+        self.lines.iter().find(|l| l.0 == line).map(|l| l.1)
+    }
+
+    /// Height of the whole chart at `width` (Review): depends on the width alone.
+    #[must_use]
+    pub fn height(&self, width: f32) -> f32 {
+        let d = dims(width);
+        let key = if d.direct { 0.0 } else { KEY_H };
+        let lane = self.correction.map_or(0.0, |_| LANE_GAP + d.lane);
+        key + d.response + lane + TICKS_H + BANDS_H
+    }
+
+    /// Review: the header, the key row (narrow), then the chart.
+    pub fn show(&self, ui: &mut Ui, tokens: &Tokens) -> Response {
+        let width = ui.available_width();
+        let d = dims(width);
+        if let Some(h) = &self.header {
+            header(ui, tokens, h, d.wide);
+            ui.add_space(12.0);
+        }
+        let mut h = self.height(width);
+        if !d.direct {
+            self.key_row(ui, tokens);
+            h -= KEY_H;
+        }
+        let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+        self.paint_in(ui, tokens, rect).1
+    }
+
+    fn key_row(&self, ui: &mut Ui, tokens: &Tokens) {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), KEY_H), Sense::hover());
+        let p = ui.painter();
+        let mut x = row.left() + LEFT_W;
+        for &(line, _) in &self.lines {
+            let sw = Rect::from_min_size(pos2(x, row.center().y - 5.0), vec2(18.0, 10.0));
+            swatch(p, sw, tokens, line);
+            let at = pos2(sw.right() + 6.0, row.center().y);
+            let name = line.names().1;
+            let font = FontId::proportional(12.0);
+            x = p
+                .text(at, Align2::LEFT_CENTER, name, font, tokens.text)
+                .right()
+                + 16.0;
+        }
+    }
+
+    /// Everything the built shapes depend on, hashed (Fx-style: a few ns per value).
+    fn key(&self, tokens: &Tokens, size: Vec2, ppp: f32) -> u64 {
+        fn words(tag: u64, p: &[PlotPoint]) -> impl Iterator<Item = u64> {
+            [tag, p.len() as u64]
+                .into_iter()
+                .chain(p.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits()]))
+        }
+        let spread = self.spread.into_iter().flat_map(|s| [(5, s.0), (6, s.1)]);
+        let curves = (self.lines.iter().map(|&(l, p)| (l as u64, p)))
+            .chain(spread)
+            .chain(self.correction.map(|c| (7, c)))
+            .flat_map(|(tag, p)| words(tag, p));
+        let scalars = [
+            f64::from(size.x),
+            f64::from(size.y),
+            f64::from(ppp),
+            self.f_lo,
+            self.low_end.unwrap_or(0.0),
+            self.broad_above.unwrap_or(0.0),
+        ];
+        let flags = u64::from(tokens.dark_mode) << 1 | u64::from(self.mini);
+        let curve = self.header.map_or("", |h| h.curve);
+        curves
+            .chain(scalars.map(f64::to_bits))
+            .chain(curve.bytes().map(u64::from))
+            .chain([flags])
+            .fold(0, |h: u64, v| {
+                (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95)
+            })
+    }
+
+    /// Paint the chart into `rect` (axes included) and handle hover and keys.
+    pub fn paint_in(&self, ui: &Ui, tokens: &Tokens, rect: Rect) -> (Geom, Response) {
+        let ctx = ui.ctx();
+        let resp = ui.interact(rect, Id::unique(("chart", self.id)), Sense::click());
+        let slot = Id::unique(("chart_built", self.id));
+        let key = self.key(tokens, rect.size(), ctx.pixels_per_point());
+        // At most one chart is rebuilt per frame; another shows its last shapes for
+        // that one frame, so a solve landing never pays for every chart at once.
+        let (pass, turn) = (ctx.cumulative_pass_nr(), Id::unique("chart_built_pass"));
+        let old = ctx.data(|d| d.get_temp::<Arc<Built>>(slot));
+        let built = match old {
+            Some(b) if b.key == key => b,
+            Some(b) if ctx.data(|d| d.get_temp::<u64>(turn)) == Some(pass) => {
+                ctx.request_repaint();
+                b
+            }
+            _ => {
+                let texts: Arc<std::sync::Mutex<Texts>> = ctx
+                    .data_mut(|d| Arc::clone(d.get_temp_mut_or_default(Id::unique("chart_texts"))));
+                let mut texts = texts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if texts.len() > 1_000 {
+                    texts.clear();
+                }
+                let b = Arc::new(self.build(ui.painter(), tokens, rect.size(), key, &mut texts));
+                ctx.data_mut(|d| {
+                    d.insert_temp(slot, Arc::clone(&b));
+                    d.insert_temp(turn, pass);
+                });
+                b
+            }
+        };
+        let delta = rect.min.to_vec2();
+        let p = ui.painter();
+        for (clip, s) in &built.shapes {
+            let mut s = s.clone();
+            s.translate(delta);
+            match clip {
+                Some(c) => p
+                    .with_clip_rect(c.translate(delta).intersect(p.clip_rect()))
+                    .add(s),
+                None => p.add(s),
+            };
+        }
+        let g = built.geom.translate(delta);
+        let mut names = built.names.clone();
+        resp.widget_info(|| {
+            let curves: Vec<&str> = self.lines.iter().map(|l| l.0.names().1).collect();
+            let label = format!("Frequency chart: {}", curves.join(", "));
+            egui::WidgetInfo::labeled(egui::Role::Image, true, label)
+        });
+        if let Some(x) = self.crosshair(ui, &resp, &g) {
+            names.push("Hover");
+            let pinned = self.mini || !dims(rect.width()).wide;
+            self.paint_hover(p, tokens, &g, x, pinned);
+        }
+        ctx.data_mut(|d| d.insert_temp(Id::unique(("chart_painted", self.id)), names));
+        (g, resp)
+    }
+
+    /// The mapping for a chart of `size` at the origin: panels, and a y range over
+    /// everything drawn.
+    fn geom(&self, size: Vec2) -> Geom {
+        let d = dims(size.x);
+        let lane_h = match self.correction {
+            Some(_) if !self.mini => LANE_GAP + d.lane,
+            _ => 0.0,
+        };
+        let (left, right, bottom) = match (self.mini, d.direct) {
+            (true, _) => (30.0, 6.0, 14.0),
+            (false, direct) => (
+                LEFT_W,
+                if direct { LABEL_GUTTER } else { 8.0 },
+                TICKS_H + BANDS_H + lane_h,
+            ),
+        };
+        let plot = Rect::from_min_max(pos2(left, 0.0), (size - vec2(right, bottom)).to_pos2());
+        let lane = (lane_h > 0.0).then(|| {
+            let at = pos2(left, plot.bottom() + LANE_GAP);
+            Rect::from_min_size(at, vec2(plot.width(), d.lane))
+        });
+        let spread = self
+            .spread
+            .into_iter()
+            .flat_map(|s| [(Line::Before, s.0), (Line::Before, s.1)]);
+        let (lo, hi) = (self.lines.iter().copied().chain(spread))
+            .flat_map(|(l, p)| self.drawn(l, p))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
+                (lo.min(q.y), hi.max(q.y))
+            });
+        // Lane scale: ±M, M = max(6, ⌈max |correction| / 3⌉·3).
+        let big = self
+            .drawn(Line::Before, self.correction.unwrap_or(&[]))
+            .iter()
+            .fold(0.0f64, |a, p| a.max(p.y.abs()));
+        Geom {
+            plot,
+            lane,
+            x: (self.f_lo.log10(), X_HI.log10()),
+            y: y_range(lo, hi),
+            lane_db: ((big / 3.0).ceil() * 3.0).max(6.0),
+        }
+    }
+
+    /// Record every static shape for a chart of `size` at the origin.
+    fn build(
+        &self,
+        painter: &egui::Painter,
+        tokens: &Tokens,
+        size: Vec2,
+        key: u64,
+        texts: &mut Texts,
+    ) -> Built {
+        let g = self.geom(size);
+        let mut r = Rec {
+            p: painter,
+            clip: None,
+            out: Vec::new(),
+            texts,
+        };
+        let mut names = Vec::with_capacity(10);
+        if g.plot.width() >= 10.0 && g.plot.height() >= 10.0 {
+            self.regions(&mut r, tokens, &g, &mut names);
+            names.push("Grid");
+            r.clip = None;
+            self.grid(&mut r, tokens, &g);
+            if let Some(lane) = g.lane {
+                names.push("Lane");
+                self.lane(&mut r, tokens, &g, lane);
+            }
+            self.curves(&mut r, tokens, &g, &mut names);
+            if !self.mini {
+                names.push("Labels");
+                r.clip = None;
+                self.labels(&mut r, tokens, &g, dims(size.x).direct);
+            }
+        }
+        Built {
+            key,
+            shapes: r.out,
+            names,
+            geom: g,
+        }
+    }
+
+    /// The context under everything: broad-only shade, then the can't-lift hatch.
+    fn regions(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, names: &mut Vec<&'static str>) {
+        let panels = || std::iter::once(g.plot).chain(g.lane);
+        if let Some(above) = self.broad_above {
+            names.push("BroadOnly");
+            for p in panels() {
+                let reg = Rect::from_min_max(pos2(g.x_of(above), p.top()), p.max);
+                r.add(Shape::rect_filled(reg, 0.0, tokens.data_region));
+            }
+        }
+        if let Some(below) = self.low_end {
+            names.push("CantLift");
+            for p in panels() {
+                let reg = Rect::from_min_max(p.min, pos2(g.x_of(below), p.bottom()));
+                r.clip = Some(reg);
+                r.add(Shape::rect_filled(reg, 0.0, tokens.data_region));
+                let mut x = reg.left() - reg.height();
+                while x < reg.right() {
+                    let to = pos2(x + reg.height(), reg.top());
+                    r.seg(
+                        pos2(x, reg.bottom()),
+                        to,
+                        Stroke::new(2.5, tokens.data_hatch),
+                    );
+                    x += 7.0 * std::f32::consts::SQRT_2;
+                }
+            }
+        }
+    }
+
+    /// The spread band, then every line in [`Line`] order, After over a casing.
+    fn curves(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, names: &mut Vec<&'static str>) {
+        let to = |line, s: &[PlotPoint]| -> Vec<Pos2> {
+            let drawn = self.drawn(line, s).iter();
+            drawn.map(|q| pos2(g.x_log(q.x), g.y_of(q.y))).collect()
+        };
+        r.clip = Some(g.plot);
+        if let Some((min, max)) = self.spread {
+            names.push("Spread");
+            let (max, min) = (to(Line::Before, max), to(Line::Before, min));
+            r.add(band(&max, &min, tokens.data_spread));
+        }
+        let mut order = self.lines.clone();
+        order.sort_by_key(|l| l.0);
+        for (line, pts) in order {
+            names.push(line.names().0);
+            let (mut stroke, dashed) = line_stroke(tokens, line);
+            if line == Line::Verified {
+                stroke.width = 1.6;
+            }
+            let mut pts = to(line, pts);
+            if dashed {
+                // One dash shape per path segment: points ≥ 4 px apart, so a dash is
+                // never cut into specks.
+                let last = pts.last().copied();
+                pts.dedup_by(|b, a| b.x - a.x < 4.0);
+                pts.extend(last.filter(|l| pts.last() != Some(l)));
+                for s in Shape::dashed_line(&pts, stroke, 7.0, 4.0) {
+                    r.add(s);
+                }
+            } else {
+                pts.dedup();
+                if line == Line::After {
+                    let casing = Stroke::new(5.6, tokens.surface_card);
+                    r.add(Shape::line(pts.clone(), casing));
+                }
+                r.add(Shape::line(pts, stroke));
+            }
+        }
+    }
+
+    fn lane(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, lane: Rect) {
+        let pts: Vec<Pos2> = self
+            .drawn(Line::Before, self.correction.unwrap_or(&[]))
+            .iter()
+            .map(|q| pos2(g.x_log(q.x), g.lane_y(lane, q.y)))
+            .collect();
+        let zero: Vec<Pos2> = pts.iter().map(|q| pos2(q.x, lane.center().y)).collect();
+        r.clip = Some(lane);
+        r.add(band(&pts, &zero, tokens.data_lane));
+        r.add(Shape::line(pts, Stroke::new(1.6, tokens.accent_text)));
+        r.clip = None;
+    }
+
+    /// Grid lines, tick and dB labels, and the band words under the ticks.
+    fn grid(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom) {
+        let grid = Stroke::new(1.0, tokens.data_grid);
+        let font = FontId::monospace(if self.mini { 10.0 } else { 11.0 });
+        let muted = tokens.text_muted;
+        let (plot, lane) = (g.plot, g.lane);
+        let all = [20.0, 50.0, 100.0, 200.0, 500.0, 1e3, 2e3, 5e3, 1e4, 2e4_f64];
+        let ticks: &[f64] = match plot.width() {
+            w if self.mini || w < 300.0 => &[100.0, 1e3, 1e4],
+            w if w < 520.0 => &all[2..9],
+            _ => &all,
+        };
+        let bottom = lane.map_or(plot.bottom(), |l| l.bottom());
+        for &f in ticks.iter().filter(|&&f| f >= self.f_lo - 1e-6) {
+            let x = g.x_of(f);
+            for p in std::iter::once(plot).chain(lane) {
+                r.seg(pos2(x, p.top()), pos2(x, p.bottom()), grid);
+            }
+            let at = pos2(x, bottom + 3.0);
+            r.text(at, Align2::CENTER_TOP, &tick_label(f), font.clone(), muted);
+        }
+        // A horizontal line at `yy`, and its dB number left of it.
+        let mut level = |p: Rect, yy: f32, stroke: Stroke, db: Option<f64>| {
+            r.seg(pos2(p.left(), yy), pos2(p.right(), yy), stroke);
+            if let Some(db) = db {
+                let at = pos2(p.left() - 6.0, yy);
+                r.text(
+                    at,
+                    Align2::RIGHT_CENTER,
+                    &signed(db, 0),
+                    font.clone(),
+                    muted,
+                );
+            }
+        };
+        // Grid step: the smallest of 3/5/10 dB leaving ≥ 24 px between labels.
+        let (y0, y1) = g.y;
+        let px_db = plot.height() / (y1 - y0) as f32;
+        let step = [3.0, 5.0, 10.0]
+            .into_iter()
+            .find(|s| *s as f32 * px_db >= 24.0)
+            .unwrap_or(20.0);
+        let mut db = (y0 / step).ceil() * step;
+        while db <= y1 + 1e-9 {
+            let yy = g.y_of(db);
+            let room = yy - plot.top() >= 6.0 && plot.bottom() - yy >= 6.0;
+            level(plot, yy, grid, room.then_some(db));
+            db += step;
+        }
+        if let Some(l) = lane {
+            let zero = Stroke::new(1.0, tokens.border);
+            for v in [g.lane_db / 2.0, 0.0, -g.lane_db / 2.0] {
+                level(
+                    l,
+                    g.lane_y(l, v),
+                    if v == 0.0 { zero } else { grid },
+                    Some(v),
+                );
+            }
+        }
+        if self.mini {
+            return;
+        }
+        // Band words under the ticks, each over a bar spanning its range.
+        let top = bottom + TICKS_H + 2.0;
+        let bands = [
+            (self.f_lo, 250.0, "bass"),
+            (250.0, 4e3, "mids"),
+            (4e3, X_HI, "treble"),
+        ];
+        for (lo, hi, word) in bands {
+            let (a, b) = (g.x_of(lo) + 2.0, g.x_of(hi) - 2.0);
+            if b - a >= 20.0 {
+                r.seg(pos2(a, top), pos2(b, top), Stroke::new(2.0, tokens.border));
+                let at = pos2((a + b) / 2.0, top + 4.0);
+                r.text(
+                    at,
+                    Align2::CENTER_TOP,
+                    word,
+                    FontId::proportional(11.0),
+                    muted,
+                );
+            }
+        }
+    }
+
+    /// Region words, the lane's words and extremes, and the labels at the line ends.
+    fn labels(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, direct: bool) {
+        let small = FontId::proportional(11.0);
+        let muted = tokens.text_muted;
+        let plot = g.plot;
+        if let Some(below) = self.low_end {
+            let words = match g.x_of(below) - plot.left() {
+                w if w >= 150.0 => {
+                    let f = hz_short(below);
+                    format!("Can't be lifted below {f}\nspeaker too weak here")
+                }
+                w if w >= 70.0 => "Can't lift".to_string(),
+                _ => String::new(),
+            };
+            let at = plot.left_top() + vec2(6.0, 5.0);
+            r.text(at, Align2::LEFT_TOP, &words, small.clone(), muted);
+        }
+        if let Some(above) = self.broad_above {
+            let words = match plot.right() - g.x_of(above) {
+                w if w >= 110.0 => {
+                    let f = tick_label((above / 100.0).round() * 100.0);
+                    format!("Broad only above {f}")
+                }
+                w if w >= 46.0 => "Broad only".to_string(),
+                _ => String::new(),
+            };
+            let at = plot.right_top() + vec2(-6.0, 5.0);
+            r.text(at, Align2::RIGHT_TOP, &words, small.clone(), muted);
+        }
+        if let (Some(c), Some(lane)) = (self.correction, g.lane) {
+            // The largest boost and cut inside the corrected range, labelled in place.
+            let (lo, hi) = (
+                self.low_end.unwrap_or(0.0).max(self.f_lo).log10(),
+                self.broad_above.unwrap_or(X_HI).log10(),
+            );
+            let inside = || c.iter().filter(|q| q.x >= lo - 1e-9 && q.x <= hi + 1e-9);
+            let boost = inside()
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .filter(|q| q.y >= 0.5);
+            let cut = inside()
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .filter(|q| q.y <= -0.5);
+            for q in boost.into_iter().chain(cut) {
+                let yy = g
+                    .lane_y(lane, q.y)
+                    .clamp(lane.top() + 7.0, lane.bottom() - 7.0);
+                let words = format!("{} dB", signed(q.y, 1));
+                let at = pos2(g.x_log(q.x) + 6.0, yy);
+                r.text(
+                    at,
+                    Align2::LEFT_CENTER,
+                    &words,
+                    FontId::monospace(11.0),
+                    tokens.text,
+                );
+            }
+            let mut at = lane.left_top() + vec2(6.0, 3.0);
+            let name = (Align2::LEFT_CENTER, "Correction", tokens.accent_text);
+            if direct {
+                let right = pos2(lane.right() + 8.0, lane.center().y);
+                r.text(right, name.0, name.1, semibold(13.0), name.2);
+            } else {
+                at.x = r
+                    .text(at, Align2::LEFT_TOP, name.1, semibold(11.0), name.2)
+                    .right()
+                    + 6.0;
+            }
+            r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted);
+            let at = lane.left_bottom() + vec2(6.0, -3.0);
+            r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted);
+        }
+        if direct {
+            self.end_labels(r, tokens, g);
+        }
+    }
+
+    /// Direct labels at the line ends, de-collided by one line height.
+    fn end_labels(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom) {
+        let plot = g.plot;
+        let curve = self.header.map_or("", |h| h.curve);
+        let regular = FontId::proportional(13.0);
+        let mut labels: Vec<(f32, String, Color32, FontId)> = Vec::new();
+        for &(line, pts) in &self.lines {
+            let (text, color, font) = match line {
+                Line::After => (
+                    "After correction".into(),
+                    tokens.accent_text,
+                    semibold(13.0),
+                ),
+                Line::Target if curve.is_empty() => ("Target".into(), tokens.text, regular.clone()),
+                Line::Target => (format!("Target · {curve}"), tokens.text, regular.clone()),
+                Line::Before => ("Before".into(), tokens.data_measured, regular.clone()),
+                Line::Verified => ("Measured".into(), tokens.data_verified, semibold(13.0)),
+                Line::Latest => continue,
+            };
+            if let Some(last) = self.drawn(line, pts).last() {
+                let y = g.y_of(last.y).clamp(plot.top() + 7.0, plot.bottom() - 7.0);
+                labels.push((y, text, color, font));
+            }
+        }
+        labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for i in 1..labels.len() {
+            labels[i].0 = labels[i].0.max(labels[i - 1].0 + 16.0);
+        }
+        let over = labels
+            .last()
+            .map_or(0.0, |l| (l.0 - (plot.bottom() - 7.0)).max(0.0));
+        for (y, text, color, font) in labels {
+            let at = pos2(plot.right() + 8.0, y - over);
+            r.text(at, Align2::LEFT_CENTER, &text, font, color);
+        }
+    }
+
+    /// The crosshair's frequency (log10 Hz) from the pointer, or the keys while focused,
+    /// snapped to the nearest grid frequency of After (else the first line).
+    fn crosshair(&self, ui: &Ui, resp: &Response, g: &Geom) -> Option<f64> {
+        let key = Id::unique(("chart_cross", self.id));
+        let ctx = ui.ctx();
+        let area = g.lane.map_or(g.plot, |r| g.plot.union(r));
+        let hover = resp.hover_pos().filter(|p| area.contains(*p));
+        let focused = resp.has_focus();
+        let mut x = match hover {
+            Some(p) => Some(g.log_at(p.x)),
+            None => ctx.data(|d| d.get_temp::<f64>(key)).filter(|_| focused),
+        };
+        if focused {
+            let filter = egui::EventFilter {
+                horizontal_arrows: true,
+                escape: true,
+                ..Default::default()
+            };
+            ctx.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
+            let step = 2f64.log10() / 6.0;
+            ui.input(|i| {
+                for (k, by) in [(egui::Key::ArrowRight, step), (egui::Key::ArrowLeft, -step)] {
+                    if i.key_pressed(k) {
+                        x = Some(x.unwrap_or(3.0) + by);
+                    }
+                }
+                if i.key_pressed(egui::Key::Escape) {
+                    x = None;
+                }
+            });
+        }
+        let x = x.map(|v| v.clamp(g.x.0, g.x.1));
+        ctx.data_mut(|d| match x {
+            Some(v) => {
+                d.insert_temp(key, v);
+            }
+            None => d.remove::<f64>(key),
+        });
+        let grid = self
+            .line(Line::After)
+            .or_else(|| self.lines.first().map(|l| l.1))?;
+        nearest(grid, x?).map(|i| grid[i].x)
+    }
+
+    /// The crosshair, a dot on After and the readout card at `x`.
+    fn paint_hover(&self, p: &egui::Painter, tokens: &Tokens, g: &Geom, x: f64, pinned: bool) {
+        let plot = g.plot;
+        let px = g.x_log(x);
+        let bottom = g.lane.map_or(plot.bottom(), |r| r.bottom());
+        let hair = Stroke::new(1.0, tokens.text_muted);
+        p.line_segment([pos2(px, plot.top()), pos2(px, bottom)], hair);
+        let target = self.line(Line::Target).and_then(|t| at(t, x));
+        let value = |line, pts| {
+            let shown = self
+                .drawn(line, pts)
+                .first()
+                .is_some_and(|q| q.x <= x + 1e-9);
+            at(pts, x).filter(|_| shown)
+        };
+        if let Some(v) = self
+            .line(Line::After)
+            .and_then(|pts| value(Line::After, pts))
+        {
+            let ring = Stroke::new(1.5, tokens.surface_card);
+            p.circle(pos2(px, g.y_of(v)), 3.5, tokens.accent_text, ring);
+        }
+        let db = |v: f64| format!("{} dB", signed(v, 1));
+        let mut rows: Vec<(Color32, &str, String)> = Vec::new();
+        for &(line, pts) in &self.lines {
+            if matches!(line, Line::Target | Line::Latest) {
+                continue;
+            }
+            if let Some(v) = value(line, pts) {
+                let words = target.map_or(db(v), |t| format!("{} vs target", db(v - t)));
+                rows.push((line_stroke(tokens, line).0.color, line.names().1, words));
+            }
+        }
+        if let Some(c) = self.correction.and_then(|c| at(c, x)) {
+            rows.push((tokens.accent_text, "Correction", db(c)));
+        }
+        let lay = |s: &str, f: FontId| p.layout_no_wrap(s.to_string(), f, tokens.text);
+        let title = lay(&hz_short(10f64.powf(x)), semibold(12.0));
+        let lines: Vec<_> = rows
+            .iter()
+            .map(|(c, n, v)| {
+                let name = lay(n, FontId::proportional(12.0));
+                (*c, name, lay(v, FontId::monospace(12.0)))
+            })
+            .collect();
+        let name_w = lines.iter().map(|l| l.1.size().x).fold(0.0, f32::max);
+        let value_w = lines.iter().map(|l| l.2.size().x).fold(0.0, f32::max);
+        let w = (name_w + value_w + 26.0).max(title.size().x) + 20.0;
+        let h = 10.0 + 18.0 * (1 + lines.len()) as f32;
+        let beside = if px + 10.0 + w > plot.right() {
+            px - 10.0 - w
+        } else {
+            px + 10.0
+        };
+        let corner = if pinned {
+            plot.left_top() + vec2(4.0, 4.0)
+        } else {
+            pos2(beside.max(plot.left()), plot.center().y - h / 2.0)
+        };
+        let card = Rect::from_min_size(corner, vec2(w, h));
+        let edge = Stroke::new(1.0, tokens.border);
+        p.rect(card, 6.0, tokens.bg, edge, StrokeKind::Inside);
+        p.galley(card.min + vec2(10.0, 6.0), title, tokens.text);
+        for (k, (c, n, v)) in lines.into_iter().enumerate() {
+            let y = card.top() + 15.0 + 18.0 * (k + 1) as f32;
+            p.circle_filled(pos2(card.left() + 13.0, y), 3.0, c);
+            let at = pos2(card.left() + 22.0, y - n.size().y / 2.0);
+            p.galley(at, n, tokens.text);
+            let at = pos2(card.right() - 10.0 - v.size().x, y - v.size().y / 2.0);
+            p.galley(at, v, tokens.text);
+        }
+    }
+}
+
+impl Header<'_> {
+    fn numbers(&self, tokens: &Tokens, wide: bool) -> LayoutJob {
+        let size = if wide { 26.0 } else { 22.0 };
+        let mut job = LayoutJob::default();
+        let (was, now) = (tokens.text_muted, tokens.accent_text);
+        for (text, size, color) in [
+            (format!("{:.1}", self.before_db), size, was),
+            (" dB → ".into(), size * 0.7, was),
+            (format!("{:.1}", self.after_db), size, now),
+            (" dB".into(), size * 0.7, now),
+        ] {
+            let format = TextFormat::simple(FontId::monospace(size), color);
+            job.append(&text, 0.0, format);
+        }
+        job
+    }
+
+    fn covers(&self) -> String {
+        let (a, b) = (hz_short(self.range.0), hz_short(self.range.1));
+        format!(
+            "Target: {} curve · average miss from {a} to {b}",
+            self.curve
+        )
+    }
+
+    /// Each chip's text and whether it is tinted (else outlined).
+    fn chips(&self, tokens: &Tokens) -> impl Iterator<Item = (LayoutJob, bool)> {
+        let at = |(db, f): (f64, f64)| format!(" {} dB at {}", signed(db, 1), hz_short(f));
+        let lift = self.lift.filter(|l| l.0 >= 0.05);
+        let low = self.cant_help_below;
+        let words = [
+            (self.cut.0 <= -0.05).then(|| ("Cuts", at(self.cut), true)),
+            lift.map(|l| ("Lifts", at(l), true)),
+            low.map(|f| ("Can't help", format!(" bass below {}", hz_short(f)), false)),
+        ];
+        let (bold, mono) = (semibold(12.0), FontId::monospace(12.0));
+        let color = tokens.text;
+        words
+            .into_iter()
+            .flatten()
+            .map(move |(name, rest, tinted)| {
+                let mut job = LayoutJob::default();
+                job.append(name, 0.0, TextFormat::simple(bold.clone(), color));
+                job.append(&rest, 0.0, TextFormat::simple(mono.clone(), color));
+                (job, tinted)
+            })
+    }
+
+    /// Lay the header's text out ahead (the solve thread does), so the frame that
+    /// first shows it finds its glyphs already drawn into the font atlas. Does nothing
+    /// on a context without the app's fonts.
+    pub(crate) fn prewarm(&self, ctx: &egui::Context) {
+        let family = semibold(12.0).family;
+        if ctx.cumulative_pass_nr() == 0
+            || !ctx.fonts(|f| f.definitions().families.contains_key(&family))
+        {
+            return;
+        }
+        let tokens = Tokens::dark(); // colour does not change a glyph
+        let covers =
+            LayoutJob::simple_singleline(self.covers(), FontId::proportional(12.0), tokens.text);
+        let jobs = [
+            self.numbers(&tokens, true),
+            self.numbers(&tokens, false),
+            covers,
+        ];
+        for job in jobs.into_iter().chain(self.chips(&tokens).map(|c| c.0)) {
+            ctx.fonts_mut(|f| f.layout_job(job));
+        }
+    }
+}
+
+/// Title, what the numbers cover, the before → after numbers and the chips (§8).
+fn header(ui: &mut Ui, tokens: &Tokens, h: &Header<'_>, wide: bool) {
+    let numbers = |ui: &mut Ui| {
+        ui.label(h.numbers(tokens, wide));
+    };
+    let titles = |ui: &mut Ui| {
+        let title = RichText::new(h.title).text_style(heading_style());
+        ui.label(title.color(tokens.text));
+        ui.label(
+            RichText::new(h.covers())
+                .size(12.0)
+                .color(tokens.text_muted),
+        );
+    };
+    if wide {
+        ui.horizontal(|ui| {
+            ui.vertical(titles);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), numbers);
+        });
+    } else {
+        ui.vertical(titles);
+        numbers(ui);
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (job, tinted) in h.chips(tokens) {
+            chip(ui, tokens, job, tinted);
+        }
+    });
+}
+
+/// One chip of the header; a row of them wraps by whole chips.
+fn chip(ui: &mut Ui, tokens: &Tokens, job: LayoutJob, tinted: bool) {
+    // The frame adds its margin and stroke; the room is what is left on this row
+    // (`available_width` is the whole row in a wrapping layout).
+    let w = ui.painter().layout_job(job.clone()).size().x + 22.0;
+    if w > ui.available_size_before_wrap().x && ui.cursor().min.x > ui.max_rect().left() {
+        ui.end_row();
+    }
+    let f = Frame::new()
+        .inner_margin(Margin::symmetric(10, 4))
+        .corner_radius(CornerRadius::same(6));
+    let f = if tinted {
+        f.fill(tokens.accent_tint)
+    } else {
+        f.stroke(Stroke::new(1.0, tokens.border))
+    };
+    f.show(ui, |ui| ui.add(egui::Label::new(job).extend()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(f: impl Fn(f64) -> f64) -> Vec<PlotPoint> {
+        flatfield_dsp::response::log_grid(50.0, 20_000.0, 24)
+            .into_iter()
+            .map(|hz| PlotPoint::new(hz.log10(), f(hz)))
+            .collect()
+    }
+
+    fn chart<'a>(lines: Vec<(Line, &'a [PlotPoint])>) -> FrequencyChart<'a> {
+        FrequencyChart {
+            id: "t",
+            f_lo: 50.0,
+            lines,
+            ..FrequencyChart::default()
+        }
+    }
+
+    /// Paint `c` at width `w`; the context and the geometry.
+    fn paint(c: &FrequencyChart<'_>, w: f32) -> (egui::Context, Geom) {
+        let ctx = egui::Context::default();
+        let mut geom = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, c.height(w)));
+            geom = Some(c.paint_in(ui, &Tokens::dark(), r).0);
+        })
+        .textures_delta
+        .clear();
+        (ctx, geom.unwrap())
+    }
+
+    /// Lines given in reverse order paint in the spec's order (§3, check 1).
+    #[test]
+    fn layers_paint_in_priority_order_whatever_the_insertion_order() {
+        let (b, t, a, corr) = (line(|_| -3.0), line(|_| 0.0), line(|_| -1.0), line(|_| 1.0));
+        let c = FrequencyChart {
+            low_end: Some(300.0),
+            broad_above: Some(10_000.0),
+            spread: Some((&b, &a)),
+            correction: Some(&corr),
+            ..chart(vec![
+                (Line::After, &a),
+                (Line::Target, &t),
+                (Line::Before, &b),
+            ])
+        };
+        let want = [
+            "BroadOnly",
+            "CantLift",
+            "Grid",
+            "Lane",
+            "Spread",
+            "Before",
+            "Target",
+            "After",
+            "Labels",
+        ];
+        assert_eq!(painted(&paint(&c, 900.0).0, "t"), want);
+    }
+
+    /// The hero is not drawn below the low end; Before is (check 3); the y range holds
+    /// every drawn value, at least 20 dB (check 4).
+    #[test]
+    fn hero_starts_at_the_low_end_and_range_holds_every_drawn_value() {
+        let b = line(|f| if f < 300.0 { -30.0 } else { 0.0 });
+        let a = line(|f| if f < 300.0 { 40.0 } else { 1.0 });
+        let c = FrequencyChart {
+            low_end: Some(300.0),
+            ..chart(vec![(Line::Before, &b), (Line::After, &a)])
+        };
+        let drawn = c.drawn(Line::After, &a);
+        assert!(drawn.iter().all(|p| p.x >= 300f64.log10() - 1e-9));
+        assert_eq!(c.drawn(Line::Before, &b).len(), b.len());
+        assert_eq!(c.geom(vec2(900.0, 300.0)).y, (-35.0, 5.0));
+        assert_eq!(y_range(-1.0, 1.0).1 - y_range(-1.0, 1.0).0, 20.0);
+        let (lo, hi) = y_range(-12.3, 4.1);
+        assert!(lo <= -14.3 && hi >= 6.1 && (lo / 5.0).fract() == 0.0);
+    }
+
+    /// The lane and the response panel share their left and right edges (check 5).
+    #[test]
+    fn lane_shares_the_response_panels_x_mapping() {
+        let (b, corr) = (line(|_| 0.0), line(|f| (f / 1000.0).log2()));
+        for w in [364.0, 620.0, 960.0] {
+            let c = FrequencyChart {
+                correction: Some(&corr),
+                ..chart(vec![(Line::Before, &b)])
+            };
+            let g = paint(&c, w).1;
+            let lane = g.lane.unwrap();
+            assert!(lane.height() >= 56.0);
+            assert_eq!((lane.left(), lane.right()), (g.plot.left(), g.plot.right()));
+            assert_eq!(
+                (g.x_of(50.0), g.x_of(20_000.0)),
+                (g.plot.left(), g.plot.right())
+            );
+        }
+    }
+
+    #[test]
+    fn words_and_numbers() {
+        assert_eq!(signed(-10.0, 0), "−10");
+        assert_eq!(signed(0.0, 0), "0");
+        assert_eq!(signed(-0.01, 1), "0.0");
+        assert_eq!(signed(5.8, 1), "+5.8");
+        assert_eq!(hz_short(452.0), "450 Hz");
+        assert_eq!(hz_short(4_130.0), "4.1 kHz");
+        assert_eq!(hz_short(10_000.0), "10 kHz");
+        assert_eq!(mini_note(3.46, 1.44), "3.5 → 1.4 dB off");
+    }
+}

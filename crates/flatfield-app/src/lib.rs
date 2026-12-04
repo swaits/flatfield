@@ -1,6 +1,7 @@
 //! Flatfield GUI library: theme, icons, response plotting, and `FlatfieldApp`.
 
 pub mod app;
+pub mod chart;
 pub mod export_step;
 pub mod icons;
 pub mod measure_loop;

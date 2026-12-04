@@ -76,7 +76,7 @@ fn solve_lines(s: &SolvedReview, ci: usize) -> Lines {
 }
 
 /// The drawn line `pts` (x = log10 Hz) at grid frequency `f`, if drawn there.
-fn drawn_at(pts: &[egui_plot::PlotPoint], f: f64) -> Option<f64> {
+fn drawn_at(pts: &[flatfield_app::plot::PlotPoint], f: f64) -> Option<f64> {
     pts.iter()
         .find(|p| (p.x - f.log10()).abs() < 1e-9)
         .map(|p| p.y)
