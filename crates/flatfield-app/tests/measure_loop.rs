@@ -330,7 +330,8 @@ fn noisy_spot_takes_more_rounds_never_more_than_six() {
 /// two spots) opens and solves as that build solved it (its numbers were written by
 /// that build, main at c1000fe, into `old_session_2spot.expected.txt`; re-written on
 /// gate-solver, whose Linked-HF untying and agreed-dip rule change the solve on purpose,
-/// docs/dsp-rationale.md). The captures
+/// docs/dsp-rationale.md, and on review-curves, where the target became the curve as
+/// defined; `FLATFIELD_REWRITE_EXPECTED=1` re-writes it). The captures
 /// keep their 24-bit FLAC format with the samples rounded to 14 bits, which keeps the
 /// file under 3 MB and moves that build's correction by under 0.00001 dB.
 #[test]
@@ -374,23 +375,58 @@ fn old_session_opens_and_solves_like_before() {
         }
     }
     eprintln!("old session: worst {worst:.4} dB from the earlier build");
+    // FLATFIELD_REWRITE_EXPECTED=1 re-writes the numbers after a deliberate solver change
+    // (review-curves 2026-12-04: the target is the curve as defined, not bent to the
+    // speaker's roll-off, so the correction just above the low end changes).
+    if std::env::var_os("FLATFIELD_REWRITE_EXPECTED").is_some() {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (ch, c) in s.primary.correction.channels.iter().enumerate() {
+            let got = s.primary.correction.response_db(ch, 48_000.0, &freqs);
+            let pairs: Vec<String> = freqs
+                .iter()
+                .zip(&got)
+                .step_by(8)
+                .map(|(f, g)| format!("{f:.2}:{g:.6}"))
+                .collect();
+            let _ = writeln!(out, "{} {}", c.name, pairs.join(" "));
+        }
+        std::fs::write(dir.join("old_session_2spot.expected.txt"), out).unwrap();
+        eprintln!("re-wrote old_session_2spot.expected.txt");
+        worst = 0.0;
+    }
     assert!(worst <= 0.05, "{worst:.3} dB");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// RMS distance from `curve` to `target` over the target's range, dB: as is, and with
-/// the mean offset removed (shape only).
-fn rms_to_target(curve: &flatfield_app::plot::MeasuredCurve, target: &[[f64; 2]]) -> (f64, f64) {
+/// RMS distance from `curve` to `target` over the target's range where `played` (the
+/// estimate) sits no more than 6 dB under the target's level (the target is the curve as
+/// defined, so below the speaker's low end it is out of reach and the correction never
+/// boosts there), dB: as is, and with the mean offset removed (shape only).
+fn rms_to_target(
+    curve: &flatfield_app::plot::MeasuredCurve,
+    played: &flatfield_app::plot::MeasuredCurve,
+    target: &[[f64; 2]],
+) -> (f64, f64) {
+    let at = |c: &flatfield_app::plot::MeasuredCurve, f: f64| {
+        let k = c
+            .freqs_hz
+            .partition_point(|&g| g < f)
+            .min(c.freqs_hz.len() - 1);
+        c.uncalibrated_db[k]
+    };
+    let mid: Vec<f64> = target
+        .iter()
+        .map(|[x, t]| (10f64.powf(*x), t))
+        .filter(|(f, _)| (500.0..=2_000.0).contains(f))
+        .map(|(f, t)| at(played, f) - t)
+        .collect();
+    let off = mid.iter().sum::<f64>() / mid.len().max(1) as f64;
     let d: Vec<f64> = target
         .iter()
-        .map(|[x, t]| {
-            let f = 10f64.powf(*x);
-            let k = curve
-                .freqs_hz
-                .partition_point(|&g| g < f)
-                .min(curve.freqs_hz.len() - 1);
-            curve.uncalibrated_db[k] - t
-        })
+        .map(|[x, t]| (10f64.powf(*x), *t))
+        .filter(|(f, t)| at(played, *f) - t - off >= -6.0)
+        .map(|(f, t)| at(curve, f) - t)
         .collect();
     let n = d.len() as f64;
     let mean = d.iter().sum::<f64>() / n;
@@ -413,8 +449,8 @@ fn predicted_line_is_flatter_toward_target_than_the_estimate() {
             eprintln!("{}: no target", c.label);
             continue;
         }
-        let (er, es) = rms_to_target(est, &c.target);
-        let (pr, ps) = rms_to_target(pred, &c.target);
+        let (er, es) = rms_to_target(est, est, &c.target);
+        let (pr, ps) = rms_to_target(pred, est, &c.target);
         eprintln!(
             "PREDICTED {}: RMS to target over {} points: estimate {er:.2} dB (shape {es:.2}), \
              predicted {pr:.2} dB (shape {ps:.2})",

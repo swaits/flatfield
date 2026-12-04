@@ -28,6 +28,10 @@ struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
     fail_first: AtomicUsize,
+    /// Measure streams played so far.
+    played: Arc<AtomicUsize>,
+    /// The stream (1-based count) a noise spoils; `usize::MAX` for none.
+    bark_on: Arc<AtomicUsize>,
 }
 
 fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
@@ -56,7 +60,9 @@ impl Laptop {
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
             .collect();
-        let n = AtomicUsize::new(0);
+        let played = Arc::new(AtomicUsize::new(0));
+        let bark = Arc::new(AtomicUsize::new(bark_on.unwrap_or(usize::MAX)));
+        let (n, b) = (Arc::clone(&played), Arc::clone(&bark));
         Arc::new(Self {
             level,
             measure: FakeBackend::with_closure(move |played| {
@@ -64,7 +70,7 @@ impl Laptop {
                 let mut sys = SimSystem::laptop(48_000.0);
                 sys.seed = k as u64;
                 let mut y = sys.run(played, 48_000);
-                if bark_on == Some(k) {
+                if b.load(Ordering::SeqCst) == k {
                     let mut rng = Rng::new(99);
                     // Halfway through the stream: inside its one sweep.
                     let at = played.len() / 2;
@@ -75,7 +81,15 @@ impl Laptop {
                 y
             }),
             fail_first: AtomicUsize::new(fail_first),
+            played,
+            bark_on: bark,
         })
+    }
+
+    /// Spoil the stream `ahead` streams from now (1 = the next one).
+    fn bark_in(&self, ahead: usize) {
+        self.bark_on
+            .store(self.played.load(Ordering::SeqCst) + ahead, Ordering::SeqCst);
     }
 
     fn gate(&self, input: &str) -> Result<()> {
@@ -487,7 +501,10 @@ fn connect_page_reads_in_plain_words() {
 
 #[test]
 fn whole_path_every_rail_item_and_primary_button() {
-    let mut h = app(Laptop::new(0, Some(10))); // stream 10: spot 2, round 2, Left (spoiled)
+    // Spot 2's round 2 Left sweep is spoiled (armed once spot 1 is done, so it does not
+    // depend on how many rounds spot 1 took).
+    let backend = Laptop::new(0, None);
+    let mut h = app(Arc::clone(&backend));
     let st = |h: &Harness<'_, FlatfieldApp>| h.state().screen();
 
     // Home: the app opens here, with no Back; "New measurement" starts.
@@ -579,7 +596,9 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert!(h.query_by_label("Spot 1 measured").is_some());
     assert!(h.query_by_label("Measure this spot again").is_some());
 
-    // Next spot, then measure spot 2: its second Left sweep is spoiled.
+    // Next spot, then measure spot 2: its second Left sweep is spoiled (each round plays
+    // Left, Right, Both: round 2 Left is the 4th stream from here).
+    backend.bark_in(4);
     click(&mut h, "Next spot", true);
     assert_eq!(h.state().current_spot(), 1);
     assert!(

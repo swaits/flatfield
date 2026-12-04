@@ -254,6 +254,111 @@ fn curve_buttons_switch_instantly_without_solving() {
     assert_eq!(h.state().review_state().solves_started(), solves);
 }
 
+/// One curve's drawn target and prediction lines, per speaker.
+type Drawn = (HouseCurve, Vec<Vec<f64>>, Vec<Vec<f64>>);
+
+/// The target a curve's solve aims at, relative to the mid-band anchor: the curve's own
+/// definition, shifted only so its mid band sits at the measured level (owner 2026-12-04:
+/// "The curve is the fucking curve").
+fn definition(curve: HouseCurve, freqs: &[f64]) -> Vec<f64> {
+    let (lo, hi) = flatfield_dsp::target::MID_BAND_HZ;
+    let mid: Vec<f64> = freqs
+        .iter()
+        .filter(|f| (lo..=hi).contains(*f))
+        .map(|&f| curve.shape_db(f))
+        .collect();
+    let mid = mid.iter().sum::<f64>() / mid.len() as f64;
+    freqs.iter().map(|&f| curve.shape_db(f) - mid).collect()
+}
+
+/// Every curve chip clicked: the chart draws exactly that curve's solve (target,
+/// prediction = measured + correction, to 0.01 dB), the drawn target is the curve's own
+/// definition point for point (Flat horizontal), never bent by the speaker, and curves
+/// whose solves differ draw different lines.
+#[test]
+fn chart_draws_each_curves_own_solve_and_definition() {
+    let mut h = app(Laptop::new());
+    review_solved(&mut h);
+    wait_all_curves(&mut h);
+    let curves = h.state().review_state().curves();
+    let mut drawn: Vec<Drawn> = Vec::new();
+    let mut order = curves[1..].to_vec();
+    order.push(curves[0]);
+    for curve in order {
+        click(&mut h, &button_label(curve, curves[0]), true);
+        let shown = h.state().solved_review().unwrap().clone();
+        assert_eq!(shown.curve(), curve);
+        let own = shown.curves.get(curve).expect("solved");
+        let def = definition(curve, &own.freqs);
+        let (mut targets, mut preds) = (Vec::new(), Vec::new());
+        for (ci, sp) in shown.speaker_plots.iter().enumerate() {
+            let reg = &own.regions[ci];
+            assert!(
+                reg.lf_cutoff_hz > 50.0,
+                "the synthetic laptop has a low end"
+            );
+            let c = &own.primary.correction;
+            let off = c.preamp_db + c.channels[ci].gain_db;
+            let corr = c.response_db(ci, 48_000.0, &own.freqs);
+            let i0 = own.freqs.partition_point(|&f| f < 50.0);
+            assert_eq!(sp.target_curve.len(), own.freqs.len() - i0);
+            for (k, p) in sp.target_curve.iter().enumerate() {
+                let i = i0 + k;
+                let f = own.freqs[i];
+                assert!((p.x - f.log10()).abs() < 1e-12);
+                assert!(
+                    (p.y - reg.anchor_db - def[i]).abs() < 0.01,
+                    "{} {}: drawn target {:.3} dB at {f:.0} Hz, the curve says {:.3} dB",
+                    curve.name(),
+                    sp.name,
+                    p.y - reg.anchor_db,
+                    def[i]
+                );
+                assert!(
+                    (p.y - reg.target_db[i]).abs() < 0.01,
+                    "{} target vs solve",
+                    curve.name()
+                );
+                let m = sp.overall_measured[k].y;
+                let want = m + corr[i] - off;
+                assert!(
+                    (sp.predicted_curve[k].y - want).abs() < 0.01,
+                    "{} {}: drawn prediction at {f:.0} Hz is not measured + correction",
+                    curve.name(),
+                    sp.name
+                );
+            }
+            targets.push(ys(&sp.target_curve));
+            preds.push(ys(&sp.predicted_curve));
+        }
+        drawn.push((curve, targets, preds));
+    }
+    // Curves whose solves differ draw lines that differ by more than a hair.
+    for (a, ta, pa) in &drawn {
+        for (b, tb, pb) in &drawn {
+            if a >= b {
+                continue;
+            }
+            let apart = |x: &[Vec<f64>], y: &[Vec<f64>]| {
+                x.iter()
+                    .zip(y)
+                    .flat_map(|(p, q)| p.iter().zip(q).map(|(u, v)| (u - v).abs()))
+                    .fold(0.0f64, f64::max)
+            };
+            assert!(
+                apart(ta, tb) > 0.5,
+                "{a:?} vs {b:?}: targets {:.2} dB apart",
+                apart(ta, tb)
+            );
+            assert!(
+                apart(pa, pb) > 0.1,
+                "{a:?} vs {b:?}: predictions {:.2} dB apart",
+                apart(pa, pb)
+            );
+        }
+    }
+}
+
 /// Each scenario starts on its own default curve: Laptop → Laptop, Desktop workstation →
 /// Flat, Stereo room → Harman room, Car → Car, and Flat is always offered.
 #[test]

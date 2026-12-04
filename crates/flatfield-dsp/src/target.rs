@@ -91,7 +91,7 @@ impl Target {
     }
 
     /// How far below the mid-band level the speaker's response must fall to mark its
-    /// usable low end, below which the target follows the speaker (§7.2): the natural
+    /// usable low end, below which the correction neither boosts nor chases the target (§7.2): the natural
     /// −6 dB point, and for the Laptop curve the boost cap, never exceeding the natural
     /// −6 dB cutoff (SPEC "Laptop curve").
     pub fn low_end_drop_db(&self, rules: &Rules) -> f64 {
@@ -293,8 +293,8 @@ fn median(mut v: Vec<f64>) -> f64 {
 pub const NATURAL_CUTOFF_DROP_DB: f64 = 6.0;
 /// The Laptop curve's low-end drop never goes under this, even with a tiny boost cap.
 pub const LOW_END_MIN_DROP_DB: f64 = 1.0;
-/// Octaves above `lf_cutoff_hz` over which the target blends smoothly from the speaker's
-/// roll-off into the chosen house curve.
+/// Octaves above `lf_cutoff_hz` over which the solver's pull toward the target blends in
+/// from none (at and below the low end) to full.
 pub const LOW_END_BLEND_OCT: f64 = 0.5;
 
 /// Natural LF −6 dB point: scanning down from the mid band, the first frequency where the
@@ -457,7 +457,7 @@ fn prepare_channel(
         median(in_range)
     };
     let spread_scale = SPREAD_DB.max(SPREAD_REL * typical);
-    let weight: Vec<f64> = (0..n)
+    let mut weight: Vec<f64> = (0..n)
         .map(|i| {
             let f = freqs[i];
             if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) {
@@ -495,25 +495,23 @@ fn prepare_channel(
         }
     }
 
-    // Target: anchored to the mid band; below the LF cutoff it follows the roll-off,
-    // then blends smoothly into the curve over [`LOW_END_BLEND_OCT`] octaves above it.
+    // Target: the curve exactly as defined, anchored to the mid band, at every frequency
+    // (Flat is horizontal). Below the speaker's low end the solver does not chase it: no
+    // weight and no boost there (below), so the correction leaves what the speaker cannot
+    // play alone; its pull blends in over [`LOW_END_BLEND_OCT`] octaves above the low end.
     let shape: Vec<f64> = freqs.iter().map(|&f| target.shape_db(f)).collect();
     let shape_mid = mid_band_mean(freqs, &shape);
-    let has_cutoff = lf_cutoff > freqs[0];
-    let target_db: Vec<f64> = (0..n)
-        .map(|i| {
-            let curve_db = anchor + shape[i] - shape_mid;
-            if !has_cutoff {
-                curve_db
-            } else if freqs[i] <= lf_cutoff {
-                third_db[i]
+    let target_db: Vec<f64> = shape.iter().map(|s| anchor + s - shape_mid).collect();
+    if lf_cutoff > freqs[0] {
+        for i in 0..n {
+            let t = ((freqs[i] / lf_cutoff).log2() / LOW_END_BLEND_OCT).clamp(0.0, 1.0);
+            weight[i] *= if freqs[i] <= lf_cutoff {
+                0.0
             } else {
-                let t = ((freqs[i] / lf_cutoff).log2() / LOW_END_BLEND_OCT).clamp(0.0, 1.0);
-                let w = t * t * (3.0 - 2.0 * t);
-                third_db[i] + w * (curve_db - third_db[i])
-            }
-        })
-        .collect();
+                t * t * (3.0 - 2.0 * t)
+            };
+        }
+    }
 
     let mut min_db = vec![rules.cut_floor_db; n];
     let mut max_db = vec![rules.boost_cap_db; n];
@@ -783,10 +781,12 @@ mod tests {
         );
     }
 
-    /// B8: Target blends smoothly from the speaker's roll-off into the curve over ~half
-    /// an octave above `lf_cutoff`, with no step over 1 dB between adjacent grid points.
+    /// Every curve's target is the curve exactly as defined, at every frequency, whatever
+    /// the speaker does (owner 2026-12-04: "Flat means flat"): Flat is horizontal at the
+    /// mid-band level, under both rule sets. Below the low end the solver neither boosts nor
+    /// pulls (weight 0), and its pull blends in smoothly above it.
     #[test]
-    fn synthetic_laptop_target_blends_smoothly_across_low_end_cutoff() {
+    fn target_is_the_curve_and_flat_is_horizontal() {
         let freqs = grid();
         let speaker = |f: f64| {
             if f < 250.0 {
@@ -803,23 +803,42 @@ mod tests {
             ],
             weights: vec![1.0, 1.0],
         };
-        let rules = Rules::nearfield();
-        for curve in HouseCurve::ALL {
-            let r = &prepare(
-                &freqs,
-                std::slice::from_ref(&ch),
-                &Target::curve(curve),
-                &rules,
-            )[0];
-            let max_step = r
-                .target_db
-                .windows(2)
-                .map(|w| (w[1] - w[0]).abs())
-                .fold(0.0f64, f64::max);
-            assert!(
-                max_step <= 1.0,
-                "{curve:?}: largest adjacent target_db step is {max_step:.3} dB (limit 1.0 dB)"
-            );
+        for rules in [Rules::nearfield(), Rules::room()] {
+            for curve in HouseCurve::ALL {
+                let t = Target::curve(curve);
+                let r = &prepare(&freqs, std::slice::from_ref(&ch), &t, &rules)[0];
+                assert!(
+                    r.lf_cutoff_hz > 100.0,
+                    "{curve:?}: low end {}",
+                    r.lf_cutoff_hz
+                );
+                let shape_mid = mid_band_mean(
+                    &freqs,
+                    &freqs.iter().map(|&f| t.shape_db(f)).collect::<Vec<_>>(),
+                );
+                for (i, &f) in freqs.iter().enumerate() {
+                    let want = r.anchor_db + t.shape_db(f) - shape_mid;
+                    assert!((r.target_db[i] - want).abs() < 1e-9, "{curve:?} {f} Hz");
+                    if curve == HouseCurve::Flat {
+                        assert!(
+                            (r.target_db[i] - r.anchor_db).abs() < 1e-9,
+                            "Flat at {f} Hz"
+                        );
+                    }
+                    if f <= r.lf_cutoff_hz {
+                        assert_eq!(r.weight[i], 0.0, "{curve:?} {f} Hz");
+                    }
+                    if f < r.lf_cutoff_hz {
+                        assert_eq!(r.max_db[i], 0.0, "{curve:?} {f} Hz");
+                    }
+                }
+                let max_step = r
+                    .weight
+                    .windows(2)
+                    .map(|w| (w[1] - w[0]).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(max_step <= 0.25, "{curve:?}: weight step {max_step:.3}");
+            }
         }
     }
 }
