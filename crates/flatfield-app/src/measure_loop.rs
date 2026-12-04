@@ -1420,16 +1420,24 @@ pub fn draw_chart(
         ));
     }
     if chart.steady.is_none() {
-        let mut job = egui::text::LayoutJob::simple(
-            "Waiting for the first sweep".to_string(),
-            egui::FontId::proportional(12.0),
-            tokens.text_muted,
-            plot.width(),
-        );
-        job.halign = egui::Align::Center;
-        let words = p.layout_job(job);
-        let at = plot.center() - vec2(0.0, words.size().y / 2.0);
-        p.galley(at, words, tokens.text_muted);
+        // One line inside the plot: the longest of these that fits, never wrapped
+        // over the grid and its numbers.
+        let fits = ["Waiting for the first sweep", "No sweep yet", "No data"]
+            .into_iter()
+            .map(|words| {
+                p.layout_no_wrap(
+                    words.to_string(),
+                    egui::FontId::proportional(12.0),
+                    tokens.text_muted,
+                )
+            })
+            .find(|g| g.size().x <= plot.width() - 6.0);
+        if let Some(words) = fits {
+            let at = Rect::from_center_size(plot.center(), words.size());
+            // Backed, so no grid line strikes through it.
+            p.rect_filled(at.expand2(vec2(2.0, 1.0)), 2.0, tokens.surface_card);
+            p.galley(at.min, words, tokens.text_muted);
+        }
     }
     // Readiness strip: one cell per 1/3-octave band at its place on the axis.
     let strip_top = rect.bottom() - strip_h - 6.0;

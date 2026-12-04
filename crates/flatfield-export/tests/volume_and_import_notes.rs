@@ -1,10 +1,11 @@
 //! What every instruction sheet must tell the person about loudness and about importing:
-//! how far to raise the volume to make up for the correction's preamp, that the Equalizer
-//! APO file does not belong in EasyEffects, and, for per-channel filter text, each file's
+//! how far to raise the volume to make up for the correction's preamp, what to use in
+//! EasyEffects instead of the per-speaker Equalizer APO file, and, for per-channel filter text, each file's
 //! own `Preamp:` value.
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Correction};
@@ -33,11 +34,17 @@ fn correction(right_trim_db: f64) -> Correction {
 }
 
 fn sheet(profile: &Profile, corr: &Correction) -> String {
+    // Tests run side by side: every call gets a folder nobody else uses (this
+    // process, this test, this call), or they delete each other's files.
+    static CALL: AtomicUsize = AtomicUsize::new(0);
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("test")
+        .replace(':', "-");
     let dir: PathBuf = std::env::temp_dir().join(format!(
-        "flatfield-notes-{}-{}-{}",
+        "flatfield-notes-{}-{test}-{}",
         std::process::id(),
-        profile.id,
-        (corr.channels[1].gain_db.abs() * 100.0).round() as u64
+        CALL.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
@@ -70,19 +77,50 @@ fn every_sheet_says_how_far_to_raise_the_volume() {
     }
 }
 
+/// EasyEffects and Equalizer APO sheets say what to do about EasyEffects: not the
+/// per-speaker APO file (its Left and Right filters are lost), but the EasyEffects
+/// preset, or the one-EQ file for an app that only has one EQ.
 #[test]
-fn easyeffects_and_apo_sheets_warn_against_importing_the_apo_file_into_easyeffects() {
+fn easyeffects_and_apo_sheets_say_what_to_use_in_easyeffects() {
     for profile in builtin_profiles() {
         let md = sheet(&profile, &correction(-1.25));
-        let warns = md.contains("Do not import the Equalizer APO file into EasyEffects")
-            && md.contains("separate Left and Right filters are lost");
+        let says = md.contains(
+            "importing the per-speaker Equalizer APO file into EasyEffects loses the separate Left and Right filters",
+        ) && md.contains("use the EasyEffects preset (best, it keeps both speakers exact)")
+            && md.contains(
+                "if an app only has one EQ, use the file marked \"(one EQ for both speakers)\"",
+            );
         match profile.format {
             FormatId::Easyeffects | FormatId::EqualizerApo => {
-                assert!(warns, "{}: no import warning: {md}", profile.id);
+                assert!(says, "{}: no EasyEffects note: {md}", profile.id);
             }
-            _ => assert!(!warns, "{}: warning out of place", profile.id),
+            _ => assert!(!says, "{}: note out of place", profile.id),
         }
+        // The old blanket "no" is wrong now that the one-EQ files exist.
+        assert!(
+            !md.contains("Do not import the Equalizer APO file into EasyEffects"),
+            "{}: {md}",
+            profile.id
+        );
     }
+}
+
+/// Where a list-of-filters app gets one file per speaker, the step also names the
+/// one-EQ file as the choice for an app with a single EQ.
+#[test]
+fn generic_steps_name_the_one_eq_file_for_single_eq_apps() {
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::GenericPeq)
+        .expect("generic PEQ profile");
+    let md = sheet(&profile, &correction(-1.25));
+    assert!(
+        md.contains(
+            "if your app has only one EQ, use the file marked \"(one EQ for both speakers)\" instead"
+        ),
+        "{md}"
+    );
+    assert!(!md.contains("ALL_peq.txt"), "{md}");
 }
 
 #[test]

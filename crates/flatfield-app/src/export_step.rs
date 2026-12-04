@@ -15,11 +15,10 @@
 //! so no stale file survives, and nothing else is deleted. Writing and checking happen on
 //! a background thread while the screen says "Saving…".
 
-use crate::Scenario;
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::{
-    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_one_eq,
-    realize_profiles, working_label,
+    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_one_eq_until,
+    realize_profiles_until, working_label,
 };
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
@@ -31,11 +30,12 @@ use egui::{
 };
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::curves::HouseCurve;
-use flatfield_dsp::optimize::Realized;
-use flatfield_export::{ExportError, FormatId, Profile, VerificationReport, site};
+use flatfield_dsp::optimize::{Realized, Stop};
+use flatfield_export::{ExportError, FormatId, Profile, VerificationReport, WHICH_KIND, site};
 use flatfield_session::ScenarioKind;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -93,6 +93,8 @@ struct SaveOutcome {
     results: Vec<SavedProfileResult>,
     readme: String,
     readme_written: bool,
+    /// The folder's web pages (`index.html`) were written.
+    pages_written: bool,
     problems: Vec<String>,
     took: Duration,
 }
@@ -101,6 +103,8 @@ struct SaveOutcome {
 struct Saved {
     dir: PathBuf,
     readme_written: bool,
+    /// The folder's web pages (`index.html`) were written.
+    pages_written: bool,
     /// Things that went wrong around the app files, in plain words.
     problems: Vec<String>,
     took: Duration,
@@ -119,6 +123,62 @@ type CurveRealizations = BTreeMap<HouseCurve, CurveFits>;
 /// Where the background realization leaves its result.
 type RealizedSlot = Arc<Mutex<Option<CurveRealizations>>>;
 
+/// A background realization in flight. Dropping it (the correction changed, the person
+/// left Export or started afresh) tells its threads to stop.
+struct Pending {
+    /// The Review solve it belongs to.
+    generation: u64,
+    slot: RealizedSlot,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Fit every one of `curves` to each app's limits, with its one EQ for both speakers:
+/// two threads per curve, since each realization is independent. `None` once `stop`
+/// returns true (every thread looks at it inside the solver's loops).
+fn fit_curves(
+    curves: &[SolvedReview],
+    profiles: &[Profile],
+    stop: Stop<'_>,
+) -> Option<CurveRealizations> {
+    let map: CurveRealizations = std::thread::scope(|sc| {
+        let handles: Vec<_> = curves
+            .iter()
+            .map(|c| {
+                let one_eq = sc.spawn(move || {
+                    lower_thread_priority();
+                    realize_one_eq_until(c, profiles, stop)
+                });
+                let per_app = sc.spawn(move || {
+                    lower_thread_priority();
+                    realize_profiles_until(c, profiles, stop)
+                });
+                (c.curve(), per_app, one_eq)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|(curve, per_app, one_eq)| {
+                let per_app = per_app.join().ok()?;
+                let one_eq = one_eq.join().ok()?;
+                Some((
+                    curve,
+                    CurveFits {
+                        per_app: per_app?,
+                        one_eq: one_eq?,
+                    },
+                ))
+            })
+            .collect()
+    });
+    (!stop()).then_some(map)
+}
+
 /// State of the Export step screen.
 pub struct ExportState {
     profiles: Vec<Profile>,
@@ -126,9 +186,8 @@ pub struct ExportState {
     /// Folder that holds the named folder (default `~/Documents/Flatfield`).
     parent_text: String,
     show_folder_edit: bool,
-    scenario_in_name: Scenario,
-    /// What the default name and README call that setup (see [`setup_title`]).
-    title: &'static str,
+    /// The session's setup, which the default name and README name.
+    kind: ScenarioKind,
     /// Asked before saving over an existing folder.
     confirm_overwrite: bool,
     results: Vec<SavedProfileResult>,
@@ -157,30 +216,29 @@ pub struct ExportState {
     refined_curve: Option<HouseCurve>,
     pending_refined: Option<HouseCurve>,
     realized_for: Option<u64>,
-    /// A background realization in flight, for the Review solve with this generation.
-    pending: Option<(u64, RealizedSlot)>,
+    /// A background realization in flight.
+    pending: Option<Pending>,
     /// Test hook: extra level on the last speaker of every app's correction, dB.
     level_difference_db: f64,
 }
 
 impl Default for ExportState {
     fn default() -> Self {
-        Self::new(Scenario::Laptop)
+        Self::new(ScenarioKind::Laptop)
     }
 }
 
 impl ExportState {
     #[must_use]
-    pub fn new(scenario: Scenario) -> Self {
+    pub fn new(kind: ScenarioKind) -> Self {
         let profiles = flatfield_export::list_profiles()
             .unwrap_or_else(|_| flatfield_export::builtin_profiles());
         Self {
             profiles,
-            name_text: default_name(scenario.title()),
+            name_text: default_name(kind.title()),
             parent_text: default_parent_folder().to_string_lossy().into_owned(),
             show_folder_edit: false,
-            scenario_in_name: scenario,
-            title: scenario.title(),
+            kind,
             confirm_overwrite: false,
             results: Vec::new(),
             saved: None,
@@ -202,19 +260,13 @@ impl ExportState {
         }
     }
 
-    /// Follow the scenario in the default name, unless the person already typed their own.
-    pub fn sync_scenario(&mut self, scenario: Scenario) {
-        if self.scenario_in_name != scenario {
-            self.scenario_in_name = scenario;
-            self.set_title(scenario.title());
+    /// Follow the session's setup in the default name, unless the person already typed
+    /// their own.
+    pub fn sync_scenario(&mut self, kind: ScenarioKind) {
+        if self.name_text == default_name(self.kind.title()) {
+            self.name_text = default_name(kind.title());
         }
-    }
-
-    fn set_title(&mut self, title: &'static str) {
-        if self.name_text == default_name(self.title) {
-            self.name_text = default_name(title);
-        }
-        self.title = title;
+        self.kind = kind;
     }
 
     #[must_use]
@@ -325,6 +377,12 @@ impl ExportState {
         self.save_delay = Duration::from_millis(ms);
     }
 
+    /// The person left the Export screen: stop any fitting still running. Coming back
+    /// starts it again.
+    pub fn leave(&mut self) {
+        self.pending = None;
+    }
+
     /// True while the per-app numbers for the current correction are being worked out.
     #[must_use]
     pub fn is_preparing(&self) -> bool {
@@ -341,21 +399,20 @@ impl ExportState {
     /// Runs on the Export screen only, so Review's own solve never competes with it.
     /// Waits until Review has solved every house curve, then realizes all of them.
     pub fn poll(&mut self, ctx: &egui::Context, solved: &SolvedReview) {
-        self.set_title(setup_title(self.scenario_in_name, solved));
-        if let Some((generation, slot)) = &self.pending {
-            let done = slot.lock().ok().and_then(|mut g| g.take());
+        // A fit for a correction that is no longer shown: stop it.
+        self.pending.take_if(|p| p.generation != solved.generation);
+        if let Some(pending) = &self.pending {
+            let done = pending.slot.lock().ok().and_then(|mut g| g.take());
             if let Some(map) = done {
-                if *generation == solved.generation {
-                    self.realized = map
-                        .get(&solved.curve())
-                        .map(|f| f.per_app.clone())
-                        .unwrap_or_default();
-                    self.all_realized = map;
-                    self.curve_order = export_curves(solved);
-                    self.realized_set = Some(Arc::clone(&solved.curves));
-                    self.refined_curve = self.pending_refined;
-                    self.realized_for = Some(*generation);
-                }
+                self.realized = map
+                    .get(&solved.curve())
+                    .map(|f| f.per_app.clone())
+                    .unwrap_or_default();
+                self.all_realized = map;
+                self.curve_order = export_curves(solved);
+                self.realized_set = Some(Arc::clone(&solved.curves));
+                self.refined_curve = self.pending_refined;
+                self.realized_for = Some(solved.generation);
                 self.pending = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -413,45 +470,28 @@ impl ExportState {
             .collect();
         let profiles = self.profiles.clone();
         let generation = solved.generation;
-        let slot = Arc::new(Mutex::new(None));
+        let slot: RealizedSlot = Arc::default();
         let slot_tx = Arc::clone(&slot);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
         let ctx_tx = ctx.clone();
         std::thread::spawn(move || {
             lower_thread_priority();
-            // Two threads per curve, the per-app fits and the one-EQ fits side by side:
-            // each realization is independent.
-            let mut map: CurveRealizations = std::thread::scope(|sc| {
-                let handles: Vec<_> = curves
-                    .iter()
-                    .map(|c| {
-                        let profiles = &profiles;
-                        let one_eq = sc.spawn(move || {
-                            lower_thread_priority();
-                            realize_one_eq(c, profiles)
-                        });
-                        let per_app = sc.spawn(move || {
-                            lower_thread_priority();
-                            realize_profiles(c, profiles)
-                        });
-                        (c.curve(), per_app, one_eq)
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|(curve, per_app, one_eq)| {
-                        let per_app = per_app.join().ok()?;
-                        let one_eq = one_eq.join().ok()?;
-                        Some((curve, CurveFits { per_app, one_eq }))
-                    })
-                    .collect()
-            });
+            let stop = || cancelled.load(Ordering::Relaxed);
+            let Some(mut map) = fit_curves(&curves, &profiles, &stop) else {
+                return;
+            };
             map.extend(keep);
             if let Ok(mut g) = slot_tx.lock() {
                 *g = Some(map);
             }
             ctx_tx.request_repaint();
         });
-        self.pending = Some((generation, slot));
+        self.pending = Some(Pending {
+            generation,
+            slot,
+            cancel,
+        });
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
@@ -517,6 +557,7 @@ impl ExportState {
                 self.saved = Some(Saved {
                     dir: done.root,
                     readme_written: done.readme_written,
+                    pages_written: done.pages_written,
                     problems: done.problems,
                     took: done.took,
                 });
@@ -525,6 +566,7 @@ impl ExportState {
                 self.saved = Some(Saved {
                     dir: self.folder(),
                     readme_written: false,
+                    pages_written: false,
                     problems: vec!["Saving stopped unexpectedly. Please try again.".to_string()],
                     took: Duration::ZERO,
                 });
@@ -593,12 +635,12 @@ impl ExportState {
         let order = self.export_order(solved);
         let recommended = order.first().copied().unwrap_or_else(|| solved.curve());
         let mut curves_md = format!(
-            "## Which sound to pick\n\nEvery app's folder has one file (or preset) per \
+            "## Which sound to pick\n\nEvery app's folder has a file (or preset) for each \
              sound, named after it. Start with **{}**: it is the one recommended for your {}. \
              Switching later is just loading another of the files the same way, nothing \
              to measure again.\n\n",
             recommended.name(),
-            self.title.to_lowercase(),
+            self.kind.title().to_lowercase(),
         );
         for c in &order {
             let tag = if *c == recommended {
@@ -614,7 +656,7 @@ impl ExportState {
              Pick the one you use, open its folder and follow its steps.\n\n{curves_md}",
             clean_name(&self.name_text),
             today_ymd(),
-            self.title.to_lowercase(),
+            self.kind.title().to_lowercase(),
             speakers.join(" and "),
             if solved.spot_count == 1 {
                 "1 listening spot".to_string()
@@ -703,6 +745,7 @@ impl ExportState {
         if review_busy {
             // The correction on screen is about to change: don't fit or save the old one.
             self.confirm_overwrite = false;
+            self.pending = None;
         } else {
             self.poll(ui.ctx(), solved);
         }
@@ -724,8 +767,9 @@ impl ExportState {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Flatfield saves a version for every sound app it supports, plus one README \
-                     that explains how to turn each one on. Pick the app you use.",
+                    "Flatfield saves a version for every sound app it supports, plus a README \
+                     and an index.html page. Open index.html in your web browser for \
+                     step-by-step instructions.",
                 )
                 .text_style(TextStyle::Small)
                 .color(tokens.text_muted),
@@ -935,6 +979,14 @@ impl ExportState {
                     )
                     .wrap(),
                 );
+                if saved.pages_written {
+                    ui.label(
+                        RichText::new(
+                            "Open index.html there in your web browser for step-by-step instructions.",
+                        )
+                        .color(tokens.text),
+                    );
+                }
                 if refused > 0 {
                     ui.label(
                         RichText::new(if refused == 1 {
@@ -1090,6 +1142,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         let mut steps_curve: Option<(String, bool)> = None;
         let mut refused_curves: Vec<(String, String)> = Vec::new();
         let mut curve_lines = String::new();
+        let mut both_kinds = false;
         for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
             let name = curve.name();
             if !pages.sounds.iter().any(|s| s.name == name) {
@@ -1158,6 +1211,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             check_problem.get_or_insert(e);
                         }
                     }
+                    both_kinds |= !one_eq_files.is_empty();
                     files.extend(written);
                     files.extend(one_eq_files);
                 }
@@ -1199,6 +1253,9 @@ fn run_save(job: SaveJob) -> SaveOutcome {
             Ok(ok) => {
                 readme.push_str("Files:\n");
                 readme.push_str(&curve_lines);
+                if both_kinds {
+                    readme.push_str(&format!("\n{WHICH_KIND}\n"));
+                }
                 let check_note = if ok.refused_curves.is_empty() {
                     plain_verification_text(&ok.verification)
                 } else {
@@ -1271,8 +1328,10 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     }
     let prepared = std::fs::create_dir_all(&root).and_then(|()| write_saved_list(&root, &listed));
     // Last but for the README: the pages list what the app folders hold by now.
+    let mut pages_written = false;
     match prepared.as_ref().map(|()| site::write(&root, &pages)) {
         Ok(Ok(())) => {
+            pages_written = true;
             let after_title = readme.find('\n').map_or(readme.len(), |i| i + 1);
             readme.insert_str(
                 after_title,
@@ -1294,6 +1353,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         results,
         readme,
         readme_written,
+        pages_written,
         problems,
         took: started.elapsed(),
     }
@@ -1399,17 +1459,6 @@ fn clean_name(name: &str) -> String {
 
 fn default_name(title: &str) -> String {
     format!("{} {title}", today_ymd())
-}
-
-/// What to call the setup being exported. A Stereo room session opens as
-/// [`Scenario::Desktop`]; of the kinds that do, only it recommends the Harman room
-/// sound, which is how the solve still tells it apart.
-fn setup_title(scenario: Scenario, solved: &SolvedReview) -> &'static str {
-    if scenario == Scenario::Desktop && solved.curves.recommended == Some(HouseCurve::HarmanRoom) {
-        ScenarioKind::StereoRoom.title()
-    } else {
-        scenario.title()
-    }
 }
 
 fn default_parent_folder() -> PathBuf {
@@ -1741,8 +1790,10 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::{Decisions, compute_solve};
     use flatfield_dsp::biquad::FilterSpec;
     use flatfield_dsp::correction::{ChannelCorrection, ChannelMode};
+    use flatfield_dsp::target::ChannelMeasurements;
 
     fn make_correction(right_gain_db: f64) -> Correction {
         Correction {
@@ -1835,12 +1886,13 @@ mod tests {
         assert_eq!(ok.refused_curves.len(), 1);
         assert_eq!(ok.refused_curves[0].0, "Laptop");
 
-        let mut ex = ExportState::new(Scenario::Laptop);
+        let mut ex = ExportState::new(ScenarioKind::Laptop);
         ex.results = outcome.results;
         ex.readme = outcome.readme;
         ex.saved = Some(Saved {
             dir: outcome.root,
             readme_written: outcome.readme_written,
+            pages_written: outcome.pages_written,
             problems: outcome.problems,
             took: outcome.took,
         });
@@ -1879,20 +1931,22 @@ mod tests {
             "README must name Laptop when recommended succeeds:\n{}",
             outcome_ok.readme
         );
-        let mut ex_ok = ExportState::new(Scenario::Laptop);
+        let mut ex_ok = ExportState::new(ScenarioKind::Laptop);
         ex_ok.results = outcome_ok.results;
         ex_ok.readme = outcome_ok.readme;
         ex_ok.saved = Some(Saved {
             dir: outcome_ok.root,
             readme_written: outcome_ok.readme_written,
+            pages_written: outcome_ok.pages_written,
             problems: outcome_ok.problems,
             took: outcome_ok.took,
         });
         assert!(ex_ok.all_saved_cleanly());
     }
 
-    /// A Stereo room session reaches Export as `Scenario::Desktop` (as `show_session`
-    /// does it); its default folder name and README still say "Stereo room".
+    /// The export is named for the session's own setup: a Stereo room (which shares its
+    /// measuring steps with desktop speakers) says "Stereo room" in the default folder
+    /// name and the README, a desktop never does.
     #[test]
     fn stereo_room_export_is_named_stereo_room() {
         use crate::review::ReviewState;
@@ -1923,15 +1977,15 @@ mod tests {
             (ScenarioKind::Desktop, "Desktop speakers", "Stereo room"),
             (
                 ScenarioKind::DesktopWorkstation,
-                "Desktop speakers",
+                "Desktop workstation",
                 "Stereo room",
             ),
             (ScenarioKind::HomeTheater, "Home theater", "Stereo room"),
         ] {
             let mut review = ReviewState::new();
             review.set_scenario(kind);
-            let mut ex = ExportState::new(Scenario::Laptop);
-            ex.sync_scenario(Scenario::from_session_kind(kind));
+            let mut ex = ExportState::new(ScenarioKind::Laptop);
+            ex.sync_scenario(kind);
             let start = Instant::now();
             while review.solved().is_none() {
                 assert!(start.elapsed() < Duration::from_secs(120), "never solved");
@@ -1955,9 +2009,56 @@ mod tests {
             );
             // A name the person typed is theirs.
             ex.set_name("My den");
-            ex.sync_scenario(Scenario::Car);
+            ex.sync_scenario(ScenarioKind::Car);
             ex.poll(&ctx, solved);
             assert_eq!(ex.name(), "My den");
         }
+    }
+
+    /// Leaving, a changed correction or a new measurement stops Export's fitting: the
+    /// flag its threads look at is set, and a fit told to stop gives nothing back after
+    /// a few checks, not after the seconds of a whole fit.
+    #[test]
+    fn dropping_a_fit_in_flight_stops_it() {
+        use std::sync::atomic::AtomicUsize;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut ex = ExportState::new(ScenarioKind::Laptop);
+        ex.pending = Some(Pending {
+            generation: 1,
+            slot: Arc::default(),
+            cancel: Arc::clone(&cancel),
+        });
+        ex.leave();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!ex.is_preparing());
+
+        let solved = compute_solve(
+            &Decisions::for_scenario(ScenarioKind::Laptop),
+            &two_speakers(),
+        );
+        let profiles = flatfield_export::builtin_profiles();
+        let checks = AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, Ordering::SeqCst) >= 10;
+        assert!(fit_curves(std::slice::from_ref(&solved), &profiles, &stop).is_none());
+        // Two threads: each sees "stop" once, plus the checks on the way out.
+        let after = checks.load(Ordering::SeqCst) - 10;
+        assert!(after <= 6, "{after} checks after the stop");
+    }
+
+    fn two_speakers() -> Vec<ChannelMeasurements> {
+        let freqs = flatfield_dsp::target::grid();
+        ["Left", "Right"]
+            .into_iter()
+            .map(|name| ChannelMeasurements {
+                name: name.into(),
+                positions: vec![
+                    freqs
+                        .iter()
+                        .map(|f| 80.0 + 4.0 * (-((f / 800.0).log2()).powi(2)).exp())
+                        .collect(),
+                ],
+                weights: vec![1.0],
+            })
+            .collect()
     }
 }

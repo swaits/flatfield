@@ -19,6 +19,38 @@ const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 const SEPARATE: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED: &str =
     "One EQ for both speakers (for apps that only have one EQ; loses the left/right level match)";
+const WHICH_KIND: &str = "Which kind to pick: a separate EQ per speaker is best if your app supports it; the file marked \"(one EQ for both speakers)\" is for apps with only one EQ, and it cannot keep the left/right level match, so it is a compromise when your speakers differ.";
+const SOUNDS: [&str; 5] = ["Laptop", "Flat", "Harman room", "B&K", "Gentle tilt"];
+
+/// The sound a saved file's name stands for ("B&K" is "BK" in plain file names).
+fn sound_of(file: &str) -> &'static str {
+    SOUNDS
+        .into_iter()
+        .find(|s| {
+            let plain = if *s == "B&K" {
+                "BK".into()
+            } else {
+                s.replace(' ', "_")
+            };
+            file.starts_with(&format!("{plain}_"))
+                || [format!("-{plain}"), format!("– {s}")].iter().any(|mark| {
+                    file.contains(&format!("{mark}.")) || file.contains(&format!("{mark} ("))
+                })
+        })
+        .unwrap_or_else(|| panic!("no sound in {file}"))
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
 
 /// This laptop's devices with fake audio behind them (as in `every_button.rs`), in a
 /// room whose noise is steady and does not follow the level a sweep plays at.
@@ -298,17 +330,15 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
     // The session name is free text: it must be escaped on the pages.
     let name = "Desk <b> & \"room\"";
     let root = tmp.join(name);
-    // Files that appear in the app folders next to the ones saved now (the "one EQ for
-    // both speakers" files) must be picked up by looking in the folder.
-    let apo_combined = "flatfield-Laptop (one EQ for both speakers).txt";
-    let generic_combined = "Harman_room_peq (one EQ for both speakers).txt";
-    for (folder, file) in [
-        ("Equalizer APO", apo_combined),
-        ("Generic EQ list", generic_combined),
-    ] {
-        std::fs::create_dir_all(root.join(folder)).unwrap();
-        std::fs::write(root.join(folder).join(file), "Preamp: -6 dB\n").unwrap();
-    }
+    // A file the person's folder gains besides the ones saved now must be picked up by
+    // looking in the folder.
+    let planted = "Harman_room_peq (one EQ for both speakers).txt";
+    std::fs::create_dir_all(root.join("Generic EQ list")).unwrap();
+    std::fs::write(
+        root.join("Generic EQ list").join(planted),
+        "Preamp: -6 dB\n",
+    )
+    .unwrap();
     h.state_mut().export_state_mut().set_parent_folder(&tmp);
     h.state_mut().export_state_mut().set_name(name);
     h.step();
@@ -418,38 +448,83 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         pages.push((page_path, page));
     }
 
-    // The planted files are linked and labelled, next to the separate ones.
-    for (folder, file, encoded, curve) in [
-        (
-            "Equalizer APO",
-            apo_combined,
-            "flatfield-Laptop%20%28one%20EQ%20for%20both%20speakers%29.txt",
-            "Laptop",
-        ),
-        (
-            "Generic EQ list",
-            generic_combined,
-            "Harman_room_peq%20%28one%20EQ%20for%20both%20speakers%29.txt",
-            "Harman room",
-        ),
-    ] {
-        let page = &std::fs::read_to_string(root.join(folder).join("index.html")).unwrap();
-        let item = visible_text(&format!("<body>{}", item_of(page, encoded)));
-        assert!(item.contains(file) && item.contains(COMBINED), "{item}");
-        assert!(!item.contains(SEPARATE), "{item}");
-        // It sits in its own curve's group, with that curve's separate file(s).
-        let at = page.find(encoded).unwrap();
-        let group = &page[page[..at].rfind("<section").unwrap()..];
-        let group = &group[..group.find("</section>").unwrap()];
-        assert!(
-            visible_text(&format!("<body>{group}")).starts_with(curve),
-            "{group}"
+    // Every one-EQ file the save wrote (and the planted one) is linked on its app's
+    // page, labelled as one EQ, inside its own sound's group beside the separate
+    // file(s), which carry the other label.
+    for res in &results {
+        let dir = root.join(&res.plain_name);
+        let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        let ok = res.outcome.as_ref().expect("saved");
+        let mut one_eq: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(" (one EQ for both speakers)"))
+            .collect();
+        one_eq.sort();
+        let wrote = ok
+            .written_files
+            .iter()
+            .filter(|f| f.to_string_lossy().contains(" (one EQ for both speakers)"))
+            .count();
+        assert_eq!(
+            wrote,
+            SOUNDS.len(),
+            "{}: one one-EQ file per sound: {one_eq:?}",
+            res.plain_name
         );
-        assert!(group.contains(SEPARATE), "{group}");
+        for file in &one_eq {
+            let encoded = percent_encode(file);
+            let item = visible_text(&format!("<body>{}", item_of(&page, &encoded)));
+            assert!(
+                item.contains(file.as_str()) && item.contains(COMBINED),
+                "{item}"
+            );
+            assert!(!item.contains(SEPARATE), "{item}");
+            let sound = sound_of(file);
+            let at = page.find(&format!("href=\"{encoded}\"")).unwrap();
+            let group = &page[page[..at].rfind("<section").unwrap()..];
+            let group = &group[..group.find("</section>").unwrap()];
+            let text = visible_text(&format!("<body>{group}"));
+            assert!(text.starts_with(sound), "{file} under {sound}: {text}");
+            // Its sound's separate file(s) are there too, labelled as separate.
+            let separate: Vec<String> = ok
+                .written_files
+                .iter()
+                .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+                .filter(|n| !n.contains(" (one EQ for both speakers)") && sound_of(n) == sound)
+                .collect();
+            assert!(!separate.is_empty(), "{}: {sound}", res.plain_name);
+            for plain in separate {
+                let item = visible_text(&format!(
+                    "<body>{}",
+                    item_of(group, &percent_encode(&plain))
+                ));
+                assert!(
+                    item.contains(SEPARATE) && !item.contains(COMBINED),
+                    "{item}"
+                );
+            }
+        }
+        // One sentence on when to pick which: once on the page, once in the README
+        // section.
+        assert_eq!(
+            visible_text(&page).matches(WHICH_KIND).count(),
+            1,
+            "{}: page",
+            res.plain_name
+        );
+        let start = readme
+            .find(&format!("\n## {}\n", res.plain_name))
+            .expect("README section");
+        let section = &readme[start + 1..];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        assert_eq!(
+            section.matches(WHICH_KIND).count(),
+            1,
+            "{}: README section\n{section}",
+            res.plain_name
+        );
     }
-    // Nothing to tell apart where there is only one kind.
-    let pipewire = std::fs::read_to_string(root.join("PipeWire/index.html")).unwrap();
-    assert!(!pipewire.contains(COMBINED) && !pipewire.contains(SEPARATE));
 
     for (path, html) in &pages {
         for target in links(path, html) {

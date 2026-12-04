@@ -159,7 +159,7 @@ pub(crate) fn sheet(
         FormatId::Easyeffects | FormatId::EqualizerApo
     ) {
         notes.push(
-            "**Do not import the Equalizer APO file into EasyEffects:** any separate Left and Right filters are lost on the way in, and the result can clip. For EasyEffects, use the preset in the EasyEffects folder.".to_string(),
+            "**EasyEffects and the Equalizer APO file:** importing the per-speaker Equalizer APO file into EasyEffects loses the separate Left and Right filters, and the result can clip. In EasyEffects, use the EasyEffects preset (best, it keeps both speakers exact); if an app only has one EQ, use the file marked \"(one EQ for both speakers)\".".to_string(),
         );
     }
     notes.push(match profile.format {
@@ -265,9 +265,11 @@ pub(crate) fn sheet(
             );
             vec![
                 Step::new(format!("Locate your exported filter file(s): {file_list}.")),
-                Step::new(
-                    "Open your equalizer or DSP app and import the REW-compatible filter text file for each channel (or `ALL_peq.txt` for a shared global EQ).",
-                ),
+                Step::new(if files.len() > 1 {
+                    "Open your equalizer or DSP app and import each speaker's REW-compatible filter text file into that speaker's channel; if your app has only one EQ, use the file marked \"(one EQ for both speakers)\" instead."
+                } else {
+                    "Open your equalizer or DSP app and import the REW-compatible filter text file."
+                }),
                 Step::new(format!(
                     "Check that your app also applied each file's own `Preamp:` line ({each}). If your app ignores `Preamp:` lines, set that channel's input gain/preamp to the same value by hand; if it has only one preamp for all channels, use {lowest} dB (the speakers' level matching is then lost)."
                 )),

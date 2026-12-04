@@ -499,7 +499,8 @@ pub struct FlatfieldApp {
     error_message: Option<String>,
     pending_file_pick: Option<FilePickFuture>,
     screen: Screen,
-    scenario: Scenario,
+    /// The session's setup, exactly as saved (several kinds share a picker card).
+    kind: ScenarioKind,
     scenario_confirmed: bool,
     active_level: Option<ActiveLevel>,
     level_view: Option<LevelUpdate>,
@@ -601,7 +602,7 @@ impl FlatfieldApp {
             error_message: None,
             pending_file_pick: None,
             screen: Screen::Home,
-            scenario: Scenario::Laptop,
+            kind: ScenarioKind::Laptop,
             scenario_confirmed: false,
             active_level: None,
             level_view: None,
@@ -626,7 +627,7 @@ impl FlatfieldApp {
             loop_views: Vec::new(),
             charts_rect: None,
             page_rect: None,
-            export: ExportState::new(Scenario::Laptop),
+            export: ExportState::new(ScenarioKind::Laptop),
             sessions_dir: if is_fake_audio {
                 None
             } else {
@@ -791,7 +792,7 @@ impl FlatfieldApp {
 
     #[must_use]
     pub fn scenario(&self) -> Scenario {
-        self.scenario
+        Scenario::from_session_kind(self.kind)
     }
 
     /// Switch screens. Ignored while a spot is being measured; stops the
@@ -802,6 +803,9 @@ impl FlatfieldApp {
         }
         if self.screen == Screen::Review {
             self.start_packing();
+        }
+        if self.screen == Screen::Export {
+            self.export.leave();
         }
         if self.screen == Screen::Scenario {
             self.scenario_confirmed = true;
@@ -845,7 +849,9 @@ impl FlatfieldApp {
         self.overall.clear();
         self.review.notify_measurements_changed();
         self.loop_views.clear();
-        self.export = ExportState::new(self.scenario);
+        // A new measurement is the setup its card on the picker says.
+        self.kind = self.scenario().to_session_kind();
+        self.export = ExportState::new(self.kind);
         self.error_message = None;
         self.retry = None;
         self.screen = Screen::Scenario;
@@ -941,9 +947,9 @@ impl FlatfieldApp {
         self.active_session_path = Some(path.clone());
         self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
         self.opened_from_disk = true;
-        self.scenario = Scenario::from_session_kind(session.manifest.scenario);
-        self.review.set_scenario(session.manifest.scenario);
-        self.export.sync_scenario(self.scenario);
+        self.kind = session.manifest.scenario;
+        self.review.set_scenario(self.kind);
+        self.export.sync_scenario(self.kind);
         self.scenario_confirmed = true;
         if let Some(cal) = loaded.calibration {
             self.calibration = Some(cal);
@@ -1099,7 +1105,7 @@ impl FlatfieldApp {
                 })
                 .collect(),
         };
-        let mut m = Manifest::new(self.scenario.to_session_kind(), layout);
+        let mut m = Manifest::new(self.kind, layout);
         let out_dev = self.selected_output.as_ref().map(|name| {
             let dev = self.devices.iter().find(|d| d.is_output && &d.name == name);
             let rate = dev
@@ -1178,7 +1184,7 @@ impl FlatfieldApp {
         let dir = self.sessions_dir.as_ref()?.clone();
         let _ = std::fs::create_dir_all(&dir);
         let ts = readable_timestamp(&now_utc_iso8601());
-        let sc = self.scenario.title();
+        let sc = self.kind.title();
         let mut target_path = dir.join(format!("{ts} {sc}.flatfield"));
         let mut suffix = 2u32;
         while target_path.exists() || work_dir_for(&target_path).exists() {
@@ -1543,7 +1549,7 @@ impl FlatfieldApp {
     /// Whether the 90° calibration fits the scenario (mic pointing at the
     /// ceiling in rooms and cars; at the speaker for laptop and desk).
     fn wants_ninety_deg(&self) -> bool {
-        matches!(self.scenario, Scenario::HomeTheater | Scenario::Car)
+        matches!(self.scenario(), Scenario::HomeTheater | Scenario::Car)
     }
 
     /// Keep the store and the loaded calibration in step with the connected
@@ -2883,10 +2889,14 @@ impl FlatfieldApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &sc in row {
-                    if scenario_card(ui, tokens, sc, sc == self.scenario, vec2(card_w, card_h)) {
-                        self.scenario = sc;
-                        self.export.sync_scenario(sc);
-                        self.review.set_scenario(sc.to_session_kind());
+                    let chosen = sc == self.scenario();
+                    if scenario_card(ui, tokens, sc, chosen, vec2(card_w, card_h)) {
+                        // Clicking the card already chosen keeps the session's own kind.
+                        if !chosen {
+                            self.kind = sc.to_session_kind();
+                            self.export.sync_scenario(self.kind);
+                            self.review.set_scenario(self.kind);
+                        }
                         self.sync_cal_store();
                     }
                 }
@@ -2897,7 +2907,7 @@ impl FlatfieldApp {
         let w = ui.available_width();
         ui.allocate_ui_with_layout(vec2(w, 44.0), Layout::top_down(Align::LEFT), |ui| {
             ui.set_min_size(vec2(w, 44.0));
-            if let Some(note) = self.scenario.not_built() {
+            if let Some(note) = self.scenario().not_built() {
                 ui.horizontal(|ui| {
                     paint_warn_glyph(ui, 16.0, tokens.warn);
                     ui.add(egui::Label::new(RichText::new(note).color(tokens.text)).wrap());
@@ -4120,7 +4130,9 @@ mod tests {
     }
 
     use super::*;
+    use crate::review::TargetPreset;
     use flatfield_audio::level::{BandReading, LevelJudge};
+    use flatfield_dsp::curves::HouseCurve;
 
     /// Flat speaker reading `level` dB SPL in every band over a quiet room.
     fn judge_flat(level: f64) -> Instruction {
@@ -4133,6 +4145,83 @@ mod tests {
             })
             .collect();
         LevelJudge::new(LEVEL_TARGETS).assess(&readings).instruction
+    }
+
+    /// A session on disk of `kind`, opened in a fresh app with its own folders.
+    fn opened(
+        path: &std::path::Path,
+        dir: &std::path::Path,
+    ) -> egui_kittest::Harness<'static, FlatfieldApp> {
+        let backend = Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1));
+        let sessions = dir.join("sessions");
+        let recents = RecentSessions::at(dir.join("recent.json"));
+        let mut h = egui_kittest::Harness::builder().build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, backend, true);
+            a.set_session_store(Some(sessions), Some(recents));
+            a
+        });
+        h.state_mut().open_session(path);
+        assert_eq!(h.state().error_message(), None);
+        h
+    }
+
+    /// Fault 38: a Stereo room session reopened and saved again is stored as Stereo
+    /// room (not Desktop, which shares its measuring steps), and its export is named
+    /// for a Stereo room; a Desktop session stays Desktop even with the Harman room
+    /// sound chosen.
+    #[test]
+    fn session_kind_survives_save_reopen_save() {
+        let dir =
+            std::env::temp_dir().join(format!("flatfield-app-session-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for (kind, title) in [
+            (ScenarioKind::StereoRoom, "Stereo room"),
+            (ScenarioKind::Desktop, "Desktop speakers"),
+        ] {
+            let first = dir.join(format!("{kind:?}-1.flatfield"));
+            Session::new(Manifest::new(kind, ChannelLayout::stereo()))
+                .save(&first)
+                .expect("save");
+            let mut path = first;
+            for round in 2..4 {
+                let mut h = opened(&path, &dir);
+                let app = h.state_mut();
+                let mut d = app.decisions().clone();
+                d.target = TargetPreset::from_curve(HouseCurve::HarmanRoom);
+                app.set_decisions(d);
+                assert_eq!(app.scenario(), Scenario::Desktop);
+                let name = app.export_state().name().to_string();
+                assert!(name.ends_with(title), "{kind:?}: export named {name:?}");
+                // Saved again as a new file, from what the app holds.
+                let manifest = app.build_session_manifest();
+                assert_eq!(manifest.scenario, kind, "round {round}");
+                path = dir.join(format!("{kind:?}-{round}.flatfield"));
+                Session::new(manifest).save(&path).expect("save again");
+                assert_eq!(
+                    Session::open(&path)
+                        .expect("reopen")
+                        .session
+                        .manifest
+                        .scenario,
+                    kind
+                );
+            }
+            // Starting afresh offers what the picker shows, and saves that.
+            let mut h = opened(&path, &dir);
+            h.state_mut().start_new_measurement();
+            assert_eq!(
+                h.state().build_session_manifest().scenario,
+                ScenarioKind::Desktop
+            );
+            assert!(
+                h.state()
+                    .export_state()
+                    .name()
+                    .ends_with("Desktop speakers")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The window drawn on the meter and the Good decision are the same

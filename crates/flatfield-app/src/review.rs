@@ -38,9 +38,7 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
-use flatfield_dsp::optimize::{
-    Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize, realize_until,
-};
+use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize_until};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
 use flatfield_export::Profile;
 use flatfield_session::model::ScenarioKind;
@@ -1621,6 +1619,9 @@ pub fn compute_solve_until(
     let mut after_sq_sum = 0.0;
 
     for (ci, reg) in regions.iter().enumerate() {
+        if stop() {
+            return None;
+        }
         let err_before = reg.rms_error_db(&zero_corr);
         let err_after = primary
             .channels
@@ -1704,6 +1705,17 @@ fn effective_mode(c: &Constraints, mode: ChannelMode) -> ChannelMode {
 /// off the UI thread.
 #[must_use]
 pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap<String, Realized> {
+    realize_profiles_until(solved, profiles, &never).expect("a fit that never stops ends")
+}
+
+/// [`realize_profiles`] that gives up as soon as `stop` returns true (checked before each
+/// profile and inside the solver's iteration loops); `None` when it gave up.
+#[must_use]
+pub fn realize_profiles_until(
+    solved: &SolvedReview,
+    profiles: &[Profile],
+    stop: Stop<'_>,
+) -> Option<BTreeMap<String, Realized>> {
     let mut cache: Vec<(Constraints, ChannelMode, Realized)> = profiles
         .iter()
         .filter(|p| p.id == solved.primary_profile_id)
@@ -1717,6 +1729,9 @@ pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap
         .collect();
     let mut out = BTreeMap::new();
     for prof in profiles {
+        if stop() {
+            return None;
+        }
         let mode = effective_mode(&prof.constraints, solved.mode);
         let found = if prof.id == solved.primary_profile_id {
             Some(solved.primary.clone())
@@ -1726,20 +1741,24 @@ pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap
                 .find(|(c, m, _)| c == &prof.constraints && *m == mode)
                 .map(|(_, _, r)| r.clone())
         };
-        let realized = found.unwrap_or_else(|| {
-            let r = realize(
-                &solved.freqs,
-                &solved.regions,
-                &solved.ideal,
-                &prof.constraints,
-                mode,
-            );
-            cache.push((prof.constraints.clone(), mode, r.clone()));
-            r
-        });
+        let realized = match found {
+            Some(r) => r,
+            None => {
+                let r = realize_until(
+                    &solved.freqs,
+                    &solved.regions,
+                    &solved.ideal,
+                    &prof.constraints,
+                    mode,
+                    stop,
+                )?;
+                cache.push((prof.constraints.clone(), mode, r.clone()));
+                r
+            }
+        };
         out.insert(prof.id.clone(), realized);
     }
-    out
+    Some(out)
 }
 
 /// One EQ for every speaker, under each profile's own limits (keyed by profile id), for
@@ -1753,8 +1772,22 @@ pub fn realize_one_eq(
     solved: &SolvedReview,
     profiles: &[Profile],
 ) -> Option<BTreeMap<String, Correction>> {
-    if solved.regions.len() < 2 {
+    realize_one_eq_until(solved, profiles, &never).expect("a fit that never stops ends")
+}
+
+/// [`realize_one_eq`] that gives up as soon as `stop` returns true; the outer `None` when
+/// it gave up.
+#[must_use]
+pub fn realize_one_eq_until(
+    solved: &SolvedReview,
+    profiles: &[Profile],
+    stop: Stop<'_>,
+) -> Option<Option<BTreeMap<String, Correction>>> {
+    if stop() {
         return None;
+    }
+    if solved.regions.len() < 2 {
+        return Some(None);
     }
     let joint = if solved.mode == ChannelMode::Global {
         solved.clone()
@@ -1768,25 +1801,29 @@ pub fn realize_one_eq(
                     .into_iter()
                     .find(|p| p.id == solved.primary_profile_id)
                     .map(|p| p.constraints)
-            })?;
+            });
+        let Some(bank) = bank else {
+            return Some(None);
+        };
         SolvedReview {
             mode: ChannelMode::Global,
-            primary: realize(
+            primary: realize_until(
                 &solved.freqs,
                 &solved.regions,
                 &solved.ideal,
                 &bank,
                 ChannelMode::Global,
-            ),
+                stop,
+            )?,
             ..solved.clone()
         }
     };
-    Some(
-        realize_profiles(&joint, profiles)
+    Some(Some(
+        realize_profiles_until(&joint, profiles, stop)?
             .into_iter()
             .map(|(id, r)| (id, one_eq(&r.correction)))
             .collect(),
-    )
+    ))
 }
 
 /// `correction`'s shared EQ alone, the same on every channel: no per-channel level or
@@ -1955,6 +1992,7 @@ mod tests {
     use crate::plot::MeasuredCurve;
     use crate::spots::SpeakerCurve;
     use flatfield_cal::CalPoint;
+    use std::collections::HashMap;
     use std::hint::black_box;
 
     /// Full-grid dB curve: flat `base_db` plus a triangular bump of `bump_db`
@@ -2230,53 +2268,136 @@ mod tests {
         assert_eq!(rs.solved().map(|s| s.generation), Some(2));
     }
 
-    /// Stop ends a solve within 100 ms wherever it is (prepare, the ideal, the
-    /// realization), and the stopped solve returns nothing.
-    #[test]
-    fn a_stopped_solve_ends_within_100_ms() {
-        use std::sync::atomic::AtomicBool;
+    /// CPU time of the calling thread, ms (0 where it cannot be read). Unlike the clock
+    /// on the wall, a thread that gets no processor on a loaded machine does not age.
+    fn thread_cpu_ms() -> f64 {
+        #[cfg(target_os = "linux")]
+        {
+            let mut t = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `clock_gettime` writes one `timespec` into `t`, which lives here.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) };
+            t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6
+        }
+        #[cfg(not(target_os = "linux"))]
+        0.0
+    }
+
+    /// Most stop checks that may follow the one that first says "stop": one per other
+    /// solver thread, and the checks on the way out.
+    const MAX_CHECKS_AFTER_STOP: usize = 4;
+    /// Most CPU time any solver thread may work between two of its stop checks, ms: what
+    /// bounds the work left after a stop. Generous for a slow, busy processor.
+    const MAX_CPU_BETWEEN_CHECKS_MS: f64 = 300.0;
+    /// Only a guard against a hang: wall-clock time depends on what else is running.
+    const HANG_GUARD: Duration = Duration::from_secs(1);
+
+    /// `run` stops where it is told to: counted in its own stop checks (the same every
+    /// run), so the machine's load cannot change the verdict. First a full run counts the
+    /// checks and the most CPU time between two; then the stop flag is set at chosen
+    /// checks, early to last, and the run must give up with only a few checks after.
+    fn assert_stops_at_once(what: &str, run: &(dyn Fn(Stop<'_>) -> bool + Sync)) {
+        use std::sync::atomic::AtomicUsize;
+        let last: Mutex<HashMap<std::thread::ThreadId, f64>> = Mutex::new(HashMap::new());
+        let checks = AtomicUsize::new(0);
+        let widest = Mutex::new(0.0f64);
+        let caller = std::thread::current().id();
+        last.lock().unwrap().insert(caller, thread_cpu_ms());
+        assert!(
+            run(&|| {
+                checks.fetch_add(1, Ordering::SeqCst);
+                let now = thread_cpu_ms();
+                // A thread's first check ends the work it did since it started.
+                let gap = now
+                    - last
+                        .lock()
+                        .unwrap()
+                        .insert(std::thread::current().id(), now)
+                        .unwrap_or(0.0);
+                let mut w = widest.lock().unwrap();
+                *w = w.max(gap);
+                false
+            }),
+            "{what}: a run that is never stopped gives a result"
+        );
+        let tail = thread_cpu_ms() - last.lock().unwrap()[&caller];
+        let total = checks.load(Ordering::SeqCst);
+        let widest = widest.into_inner().unwrap().max(tail);
+        println!(
+            "{what}: {total} stop checks, at most {widest:.1} ms of CPU between two ({tail:.1} ms after the last)"
+        );
+        assert!(total >= 20, "{what}: only {total} stop checks");
+        assert!(
+            widest <= MAX_CPU_BETWEEN_CHECKS_MS,
+            "{what}: {widest:.0} ms of CPU without looking at the stop flag"
+        );
+        for share in [0.05, 0.3, 0.6, 0.9, 1.0] {
+            let at = ((total as f64 * share).round() as usize).clamp(1, total);
+            let checks = AtomicUsize::new(0);
+            let told = Mutex::new(None);
+            let finished = run(&|| {
+                let n = checks.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == at {
+                    *told.lock().unwrap() = Some(Instant::now());
+                }
+                n >= at
+            });
+            let late = told.into_inner().unwrap().expect("stopped").elapsed();
+            let after = checks.load(Ordering::SeqCst) - at;
+            println!(
+                "{what}: stopped at check {at} of {total}: {after} more checks, {:.1} ms",
+                late.as_secs_f64() * 1e3
+            );
+            assert!(
+                !finished,
+                "{what}: stopped at check {at}, it still gave a result"
+            );
+            assert!(
+                after <= MAX_CHECKS_AFTER_STOP,
+                "{what}: stopped at check {at}, {after} more checks"
+            );
+            assert!(
+                late < HANG_GUARD,
+                "{what}: stopped at check {at}, took {late:?}"
+            );
+        }
+    }
+
+    fn stop_test_channels() -> (Decisions, Vec<ChannelMeasurements>) {
         let left = db_curve(80.0, 300.0, 1.5, 6.0);
         let right = db_curve(80.0, 3_000.0, 1.0, -5.0);
         let spots = two_spots(left, right);
-        let channels = build_channel_measurements(&spots, &[], Some(&flat_cal()));
-        let d = Decisions::for_scenario(ScenarioKind::Laptop);
-        let started = Instant::now();
-        let full = compute_solve(&d, &channels);
-        let whole = started.elapsed();
-        assert_eq!(full.primary.correction.channels.len(), 2);
-        for share in [0.05, 0.3, 0.6, 0.9] {
-            let flag = AtomicBool::new(false);
-            let after = whole.mul_f64(share);
-            let (out, late) = std::thread::scope(|s| {
-                let h = s
-                    .spawn(|| compute_solve_until(&d, &channels, &|| flag.load(Ordering::Relaxed)));
-                std::thread::sleep(after);
-                flag.store(true, Ordering::Relaxed);
-                let at = Instant::now();
-                let out = h.join().unwrap();
-                (out, at.elapsed())
-            });
-            println!(
-                "stopped {:.0} ms into a {:.0} ms solve: ended {:.1} ms later",
-                after.as_secs_f64() * 1e3,
-                whole.as_secs_f64() * 1e3,
-                late.as_secs_f64() * 1e3
-            );
-            assert!(
-                late <= Duration::from_millis(100),
-                "stopped {:.0} ms into a {:.0} ms solve, it took {:.0} ms more to end",
-                after.as_secs_f64() * 1e3,
-                whole.as_secs_f64() * 1e3,
-                late.as_secs_f64() * 1e3
-            );
-            // Near the end the solve may finish before the flag lands; earlier it must not.
-            assert!(
-                share > 0.75 || out.is_none(),
-                "stopped {:.0} ms into a {:.0} ms solve, it still returned a correction",
-                after.as_secs_f64() * 1e3,
-                whole.as_secs_f64() * 1e3
-            );
-        }
+        (
+            Decisions::for_scenario(ScenarioKind::Laptop),
+            build_channel_measurements(&spots, &[], Some(&flat_cal())),
+        )
+    }
+
+    /// Stop ends a solve at its next check wherever it is (the ideal, the realization,
+    /// the plots), and the stopped solve returns nothing.
+    #[test]
+    fn a_stopped_solve_ends_at_its_next_check() {
+        let (d, channels) = stop_test_channels();
+        assert_stops_at_once("solve", &|stop| {
+            compute_solve_until(&d, &channels, stop).is_some()
+        });
+    }
+
+    /// Export's fitting (every app's own limits, and the one EQ for both speakers) stops
+    /// the same way (fault 43): before, nothing could stop it.
+    #[test]
+    fn a_stopped_export_fit_ends_at_its_next_check() {
+        let (d, channels) = stop_test_channels();
+        let solved = compute_solve(&d, &channels);
+        let profiles = flatfield_export::builtin_profiles();
+        assert_stops_at_once("one-EQ fit", &|stop| {
+            realize_one_eq_until(&solved, &profiles, stop).is_some()
+        });
+        assert_stops_at_once("per-app fit", &|stop| {
+            realize_profiles_until(&solved, &profiles, stop).is_some()
+        });
     }
 
     /// Poll until the in-flight background solve has landed.
