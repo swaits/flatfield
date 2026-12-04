@@ -11,7 +11,7 @@
 //! of them ([`flatfield_dsp::repeats::combine`]). The spot ends when every 1/3-octave
 //! band in the correction range is steady ([`flatfield_dsp::stopping`]).
 
-use crate::chart::{FrequencyChart, Layer, Line, Preset};
+use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
@@ -1292,12 +1292,12 @@ const KEY_WRAPPED_LINES: f32 = 3.0;
 /// One speaker's chart in `rect`: curves above, a readiness strip (one cell per band,
 /// filled when steady) along the bottom. Painted directly: no layout, no allocation
 /// beyond the polylines.
-pub fn draw_chart(
+pub fn draw_chart<'a>(
     ui: &egui::Ui,
     tokens: &Tokens,
     rect: Rect,
     title: &str,
-    chart: &Chart,
+    chart: &'a Chart,
     view: &LoopView,
 ) {
     let p = ui.painter_at(rect);
@@ -1345,46 +1345,24 @@ pub fn draw_chart(
         rect.left_top() + vec2(4.0, title_h + 4.0),
         rect.right_bottom() - vec2(4.0, strip_h + 8.0),
     );
-    fn pts(c: &Option<MeasuredCurve>) -> &[PlotPoint] {
-        c.as_ref().map_or(&[], |c| c.points.as_slice())
-    }
-    let mut layers = Vec::with_capacity(7);
-    if let Some(l) = chart.limits {
-        layers.push(Layer::CantLift { below_hz: l.low_hz });
-        if l.upper_hz < 20_000.0 {
-            layers.push(Layer::BroadOnly {
-                above_hz: l.upper_hz,
-            });
-        }
-    }
-    for (show, layer) in [
-        (
-            chart.latest.is_some(),
-            Layer::LatestSweep(pts(&chart.latest)),
-        ),
-        (chart.steady.is_some(), Layer::Before(pts(&chart.steady))),
-        (chart.target.len() > 1, Layer::Target(&chart.target)),
-        (
-            chart.predicted.is_some(),
-            Layer::After(pts(&chart.predicted)),
-        ),
-        (
-            chart.through.is_some(),
-            Layer::Verified(pts(&chart.through)),
-        ),
-    ] {
-        if show {
-            layers.push(layer);
-        }
-    }
+    let curve = |line, c: &'a Option<MeasuredCurve>| c.as_ref().map(|c| (line, &c.points[..]));
+    let target = (chart.target.len() > 1).then_some((Line::Target, &chart.target[..]));
+    let lines = [
+        curve(Line::Latest, &chart.latest),
+        curve(Line::Before, &chart.steady),
+        target,
+        curve(Line::After, &chart.predicted),
+        curve(Line::Verified, &chart.through),
+    ];
     let id = format!("measure:{}", chart.label);
     let mini = FrequencyChart {
         id: &id,
-        preset: Preset::Mini,
+        mini: true,
         f_lo: chart.steady.as_ref().map_or(NEARFIELD_F1_HZ, |c| c.f_lo),
-        layers,
-        correction: None,
-        header: None,
+        low_end: chart.limits.map(|l| l.low_hz),
+        broad_above: chart.limits.map(|l| l.upper_hz).filter(|&hz| hz < 20_000.0),
+        lines: lines.into_iter().flatten().collect(),
+        ..FrequencyChart::default()
     };
     let (geom, _) = mini.paint_in(ui, tokens, area);
     let plot = geom.plot;

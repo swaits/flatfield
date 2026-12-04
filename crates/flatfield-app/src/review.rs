@@ -20,7 +20,7 @@
 //! matches the chosen channel mode, so the other mode's per-channel values
 //! are never shown as current.
 
-use crate::chart::{FrequencyChart, Header, Layer, Preset};
+use crate::chart::{FrequencyChart, Header, Line};
 use crate::plot::{NEARFIELD_F1_HZ, PlotPoint};
 use crate::spots::SpotMeasurement;
 use crate::theme::{
@@ -764,6 +764,13 @@ impl ReviewState {
                 else {
                     break;
                 };
+                // The new numbers' glyphs are drawn here, off the UI thread, so the
+                // frame the solve lands on only lays them out.
+                for sp in &s.speaker_plots {
+                    if let Some(h) = speaker_chart(sp, s.curve().name()).header {
+                        h.prewarm(&ctx_clone);
+                    }
+                }
                 set.put(s);
                 ctx_clone.request_repaint();
             }
@@ -1258,28 +1265,7 @@ pub fn speaker_title(name: &str) -> String {
 /// Review's chart for one speaker (`docs/charts.md` §12): its id is `review:<name>`.
 fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChart<'a> {
     let low = sp.lf_cutoff_hz.max(NEARFIELD_F1_HZ);
-    let mut layers = Vec::with_capacity(6);
-    if sp.lf_cutoff_hz > NEARFIELD_F1_HZ {
-        layers.push(Layer::CantLift {
-            below_hz: sp.lf_cutoff_hz,
-        });
-    }
-    if sp.upper_limit_hz < 20_000.0 {
-        layers.push(Layer::BroadOnly {
-            above_hz: sp.upper_limit_hz,
-        });
-    }
-    if !sp.spread_min.is_empty() {
-        layers.push(Layer::Spread {
-            min: &sp.spread_min,
-            max: &sp.spread_max,
-        });
-    }
-    layers.extend([
-        Layer::Before(&sp.overall_measured),
-        Layer::Target(&sp.target_curve),
-        Layer::After(&sp.predicted_curve),
-    ]);
+    let low_end = (sp.lf_cutoff_hz > NEARFIELD_F1_HZ).then_some(sp.lf_cutoff_hz);
     let (lo, hi) = (low.log10(), sp.upper_limit_hz.log10());
     let inside = || {
         sp.correction
@@ -1294,9 +1280,15 @@ fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChar
         .map(|p| (p.y, 10f64.powf(p.x)));
     FrequencyChart {
         id: sp.chart_id.as_str(),
-        preset: Preset::Review,
         f_lo: NEARFIELD_F1_HZ,
-        layers,
+        low_end,
+        broad_above: (sp.upper_limit_hz < 20_000.0).then_some(sp.upper_limit_hz),
+        spread: (!sp.spread_min.is_empty()).then_some((&sp.spread_min, &sp.spread_max)),
+        lines: vec![
+            (Line::Before, &sp.overall_measured),
+            (Line::Target, &sp.target_curve),
+            (Line::After, &sp.predicted_curve),
+        ],
         correction: Some(&sp.correction),
         header: Some(Header {
             title: sp.title.as_str(),
@@ -1306,8 +1298,9 @@ fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChar
             range: (low, sp.upper_limit_hz),
             cut,
             lift,
-            cant_help_below: (sp.lf_cutoff_hz > NEARFIELD_F1_HZ).then_some(sp.lf_cutoff_hz),
+            cant_help_below: low_end,
         }),
+        ..FrequencyChart::default()
     }
 }
 

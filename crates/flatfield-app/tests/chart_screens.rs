@@ -151,6 +151,57 @@ fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// On a phone-width window Review's header chips wrap whole onto new lines inside the
+/// card: no chip and no card reaches past the window.
+#[test]
+fn review_chips_and_cards_fit_a_narrow_window() {
+    let mut failures = Vec::new();
+    for w in [420.0f32, 360.0] {
+        let dir = temp(&format!("narrow-{w}"));
+        let mut h = harness(Vec2::new(w, 860.0), false, &dir);
+        review_session(&mut h, &dir);
+        let page = h.state().page_content_rect().expect("page drawn");
+        if page.right() > w + 0.5 {
+            failures.push(format!("{w}: the page ends at {:.0}", page.right()));
+        }
+        let card = flatfield_app::theme::Tokens::dark().surface_card;
+        let cards: Vec<egui::Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == card && r.rect.height() > 300.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(!cards.is_empty(), "{w}: no speaker card found");
+        for c in &cards {
+            if c.right() > w + 0.5 {
+                failures.push(format!("{w}: a card ends at {:.0}", c.right()));
+            }
+        }
+        for name in ["Cuts ", "Lifts ", "Can't help "] {
+            let chips: Vec<egui::Rect> = h
+                .query_all_by_label_contains(name)
+                .map(|n| n.rect())
+                .collect();
+            assert!(!chips.is_empty(), "{w}: no {name:?} chip");
+            for chip in chips {
+                // Inside its card, with the chip's own padding to spare.
+                let right = cards[0].right().min(w) - 10.0;
+                if chip.right() > right {
+                    failures.push(format!(
+                        "{w}: {name:?} chip ends at {:.0}, past {right:.0}",
+                        chip.right()
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Measure's live charts are the Mini chart: once the first solve lands, each speaker's
 /// chart paints the low-end region, grid, the latest sweep, the estimate (Before), the
 /// target and the prediction (After) last.
