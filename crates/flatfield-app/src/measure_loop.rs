@@ -11,7 +11,8 @@
 //! of them ([`flatfield_dsp::repeats::combine`]). The spot ends when every 1/3-octave
 //! band in the correction range is steady ([`flatfield_dsp::stopping`]).
 
-use crate::plot::{MeasuredCurve, auto_y_bounds};
+use crate::chart::{FrequencyChart, Layer, Line, Preset};
+use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
 };
@@ -85,8 +86,10 @@ pub struct Chart {
     pub latest: Option<MeasuredCurve>,
     /// The spot's estimate so far (median of every round).
     pub steady: Option<MeasuredCurve>,
-    /// Target at this spot, dB at `(log10 Hz, dB)`.
-    pub target: Vec<[f64; 2]>,
+    /// Target at this spot (the curve as defined, at the spot's level) over the axis.
+    pub target: Vec<PlotPoint>,
+    /// The solve's low end, "Correct up to" and miss numbers, once a solve exists.
+    pub limits: Option<Limits>,
     /// The estimate played through a correction, read as a measurement is: after a
     /// round, the correction it played (beside `through`); after a solve, the one the
     /// next round plays.
@@ -94,6 +97,17 @@ pub struct Chart {
     /// The latest round as measured through the correction (from round 2), until the
     /// next solve changes the correction.
     pub through: Option<MeasuredCurve>,
+}
+
+/// What a solve says about one speaker's chart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// Below this the correction may not lift, Hz.
+    pub low_hz: f64,
+    /// Above this broad changes only, Hz.
+    pub upper_hz: f64,
+    /// RMS miss from the target over the corrected range, before and after, dB.
+    pub miss: (f64, f64),
 }
 
 /// A snapshot the screen draws; the loop thread replaces it as it goes.
@@ -486,7 +500,8 @@ pub fn run_spot(
     let mut correction: Option<Correction> = None;
     let mut bands: Vec<f64> = Vec::new();
     // Each chart's target at this spot, as the last solve set it.
-    let mut targets: Vec<Vec<[f64; 2]>> = labels.iter().map(|_| Vec::new()).collect();
+    let mut targets: Vec<(Vec<PlotPoint>, Option<Limits>)> =
+        labels.iter().map(|_| (Vec::new(), None)).collect();
     let mut last: Option<SpotMeasurement> = None;
     sh.update(|v| {
         *v = LoopView {
@@ -641,7 +656,8 @@ pub fn run_spot(
                     .then(|| irs.last().map(|ir| MeasuredCurve::from_ir(ir, cal)))
                     .flatten(),
                 steady: Some(steady.clone()),
-                target: targets[li].clone(),
+                target: targets[li].0.clone(),
+                limits: targets[li].1,
                 ..Chart::default()
             };
             // The latest round a noise did not spoil, through the correction it played.
@@ -780,7 +796,8 @@ pub fn run_spot(
         let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
         set_targets(&mut charts, &s, prior, cal);
         for (slot, chart) in targets.iter_mut().zip(&charts) {
-            slot.clone_from(&chart.target);
+            slot.0.clone_from(&chart.target);
+            slot.1 = chart.limits;
         }
         let sweep = sweep_filters(&corr, &req.channels);
         for (chart, ir) in charts.iter_mut().zip(&estimates) {
@@ -828,33 +845,55 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>) ->
     }
 }
 
-/// Each chart's target at this spot from `s`, dB at `(log10 Hz, dB)`: the estimate
-/// minus its deviation from target. `prior` is how many spots were measured before.
+/// Each chart's target at this spot from `s`: the curve as defined (the solve's
+/// `target_db`) over the whole axis, at the level the spot's estimate sits at (the
+/// estimate minus its deviation from target). `prior` is how many spots were measured
+/// before.
 fn set_targets(
     charts: &mut [Chart],
     s: &crate::review::SolvedReview,
     prior: usize,
     cal: Option<&Calibration>,
 ) {
-    for (chart, reg) in charts.iter_mut().zip(&s.regions) {
-        if let (Some(st), Some(dev)) = (&chart.steady, reg.deviation_db.get(prior)) {
-            chart.target = s
-                .freqs
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| reg.in_range[*i])
-                .map(|(i, &f)| {
-                    let k = st
-                        .freqs_hz
-                        .partition_point(|&g| g < f)
-                        .min(st.freqs_hz.len() - 1);
-                    let at = cal.map_or(st.uncalibrated_db[k], |c| {
-                        c.apply_db(st.freqs_hz[k], st.uncalibrated_db[k])
-                    });
-                    [f.log10(), at - dev[i]]
-                })
-                .collect();
+    for (ci, (chart, reg)) in charts.iter_mut().zip(&s.regions).enumerate() {
+        let (Some(st), Some(dev)) = (&chart.steady, reg.deviation_db.get(prior)) else {
+            continue;
+        };
+        // The offset is a constant: averaged over the in-range mid band, so one noisy
+        // point cannot move the line.
+        let pick: Vec<usize> = (0..s.freqs.len())
+            .filter(|&i| reg.in_range[i] && (500.0..=2_000.0).contains(&s.freqs[i]))
+            .collect();
+        if pick.is_empty() {
+            continue;
         }
+        let shift = pick
+            .iter()
+            .map(|&i| {
+                let f = s.freqs[i];
+                let k = st
+                    .freqs_hz
+                    .partition_point(|&g| g < f)
+                    .min(st.freqs_hz.len() - 1);
+                let at = cal.map_or(st.uncalibrated_db[k], |c| {
+                    c.apply_db(st.freqs_hz[k], st.uncalibrated_db[k])
+                });
+                at - dev[i] - reg.target_db[i]
+            })
+            .sum::<f64>()
+            / pick.len() as f64;
+        chart.target = s
+            .freqs
+            .iter()
+            .zip(&reg.target_db)
+            .filter(|(f, _)| **f >= st.f_lo)
+            .map(|(f, t)| PlotPoint::new(f.log10(), t + shift))
+            .collect();
+        chart.limits = s.speaker_plots.get(ci).map(|sp| Limits {
+            low_hz: sp.lf_cutoff_hz,
+            upper_hz: sp.upper_limit_hz,
+            miss: (sp.miss_before_db, sp.miss_after_db),
+        });
     }
 }
 
@@ -1147,43 +1186,21 @@ pub fn mic_meter(ui: &mut egui::Ui, tokens: &Tokens, peak_dbfs: Option<f64>, wid
     );
 }
 
-fn x_of(rect: Rect, f: f64) -> f32 {
-    let (lo, hi) = (50f64.log10(), 20_000f64.log10());
-    rect.left() + ((f.log10() - lo) / (hi - lo)).clamp(0.0, 1.0) as f32 * rect.width()
-}
-
-fn polyline(c: &MeasuredCurve, rect: Rect, y: &impl Fn(f64) -> f32) -> Vec<Pos2> {
-    c.points
-        .iter()
-        .map(|p| Pos2::new(x_of(rect, 10f64.powf(p.x)), y(p.y)))
-        .collect()
-}
-
-/// The legend shared by every chart: (name, colour, width, dashed).
+/// The legend shared by every chart: (name, line look from `chart.rs`).
 #[must_use]
-pub fn legend(tokens: &Tokens) -> [(&'static str, Color32, f32, bool); 5] {
+pub const fn legend() -> [(&'static str, Line); 5] {
     [
-        (
-            "Latest sweep",
-            tokens.data_measured.gamma_multiply(0.6),
-            1.0,
-            false,
-        ),
-        ("Estimate so far", tokens.text, 2.5, false),
-        ("Target", tokens.data_target, 1.5, true),
-        (
-            "Predicted with correction",
-            tokens.data_predicted,
-            2.0,
-            false,
-        ),
-        ("Measured with correction", tokens.data_verified, 1.5, false),
+        ("Latest sweep", Line::Latest),
+        ("Estimate so far", Line::Before),
+        ("Target", Line::Target),
+        ("Predicted with correction", Line::After),
+        ("Measured with correction", Line::Verified),
     ]
 }
 
 /// The legend entries for lines some chart draws now, in [`legend`] order.
 #[must_use]
-pub fn legend_shown(tokens: &Tokens, view: &LoopView) -> Vec<(&'static str, Color32, f32, bool)> {
+pub fn legend_shown(view: &LoopView) -> Vec<(&'static str, Line)> {
     let any = |f: fn(&Chart) -> bool| view.charts.iter().any(f);
     let drawn = [
         any(|c| c.latest.is_some()),
@@ -1192,7 +1209,7 @@ pub fn legend_shown(tokens: &Tokens, view: &LoopView) -> Vec<(&'static str, Colo
         any(|c| c.predicted.is_some()),
         any(|c| c.through.is_some()),
     ];
-    legend(tokens)
+    legend()
         .into_iter()
         .zip(drawn)
         .filter_map(|(e, d)| d.then_some(e))
@@ -1217,7 +1234,7 @@ pub fn draw_key(ui: &mut egui::Ui, tokens: &Tokens, view: &LoopView) -> bool {
             .layout_no_wrap(name.to_string(), font.clone(), tokens.text);
         swatch + inner + text.size().x
     };
-    let all = legend(tokens);
+    let all = legend();
     let full = all.iter().map(|e| entry_w(ui, LINE_SW, e.0)).sum::<f32>()
         + entry_w(ui, CELL_SW, STEADY)
         + gap * all.len() as f32;
@@ -1231,9 +1248,9 @@ pub fn draw_key(ui: &mut egui::Ui, tokens: &Tokens, view: &LoopView) -> bool {
     };
     let (slot, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
 
-    let mut entries: Vec<(&str, f32, Option<KeyLine>)> = legend_shown(tokens, view)
+    let mut entries: Vec<(&str, f32, Option<Line>)> = legend_shown(view)
         .into_iter()
-        .map(|(name, color, w, dashed)| (name, LINE_SW, Some((w, color, dashed))))
+        .map(|(name, line)| (name, LINE_SW, Some(line)))
         .collect();
     if !view.bands.is_empty() {
         entries.push((STEADY, CELL_SW, None));
@@ -1251,18 +1268,7 @@ pub fn draw_key(ui: &mut egui::Ui, tokens: &Tokens, view: &LoopView) -> bool {
         );
         let (sw, _) = entry.allocate_exact_size(vec2(swatch, 10.0), Sense::hover());
         match line {
-            Some((width, color, true)) => entry.painter().extend(egui::Shape::dashed_line(
-                &[sw.left_center(), sw.right_center()],
-                Stroke::new(width, color),
-                4.0,
-                3.0,
-            )),
-            Some((width, color, false)) => {
-                entry.painter().line_segment(
-                    [sw.left_center(), sw.right_center()],
-                    Stroke::new(width, color),
-                );
-            }
+            Some(line) => crate::chart::swatch(entry.painter(), sw, tokens, line),
             None => {
                 entry.painter().rect_filled(sw, 2.0, tokens.accent);
             }
@@ -1279,9 +1285,6 @@ pub fn draw_key(ui: &mut egui::Ui, tokens: &Tokens, view: &LoopView) -> bool {
     }
     wrapped
 }
-
-/// A key entry's line sample: (width, colour, dashed).
-type KeyLine = (f32, Color32, bool);
 
 /// Lines reserved for the chart key where it does not fit on one.
 const KEY_WRAPPED_LINES: f32 = 3.0;
@@ -1307,118 +1310,84 @@ pub fn draw_chart(
     );
     let title_h = 20.0;
     let strip_h = 10.0;
-    let axis_h = 14.0;
-    let left_w = 30.0;
+    // Once a solve exists: "3.5 → 1.4 dB off", right-aligned in the title row.
+    let note = chart.limits.map(|l| {
+        p.layout_no_wrap(
+            crate::chart::mini_note(l.miss.0, l.miss.1),
+            egui::FontId::monospace(10.0),
+            tokens.text_muted,
+        )
+    });
+    // Only where the title keeps 80 px beside it.
+    let note = note.filter(|g| g.size().x + 80.0 < rect.width());
+    let note_w = note.as_ref().map_or(0.0, |g| g.size().x + 8.0);
     // A name too long even in its short form ends in "…", never sliced at the edge.
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_string(),
         egui::FontId::proportional(CHART_TITLE_SIZE),
         tokens.text,
     );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - CHART_TITLE_INSET);
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width(rect.width() - CHART_TITLE_INSET - note_w);
     p.galley(
         rect.left_top() + vec2(10.0, 4.0),
         p.layout_job(job),
         tokens.text,
     );
-    let plot = Rect::from_min_max(
-        rect.left_top() + vec2(left_w, title_h + 4.0),
-        rect.right_bottom() - vec2(10.0, strip_h + axis_h + 8.0),
-    );
-    if plot.height() < 10.0 || plot.width() < 10.0 {
-        return;
+    if let Some(g) = note {
+        p.galley(
+            Pos2::new(rect.right() - 10.0 - g.size().x, rect.top() + 7.0),
+            g,
+            tokens.text_muted,
+        );
     }
-    let curves = [
-        &chart.steady,
-        &chart.latest,
-        &chart.predicted,
-        &chart.through,
-    ];
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for c in curves.iter().copied().flatten() {
-        for pt in &c.points {
-            lo = lo.min(pt.y);
-            hi = hi.max(pt.y);
+    let area = Rect::from_min_max(
+        rect.left_top() + vec2(4.0, title_h + 4.0),
+        rect.right_bottom() - vec2(4.0, strip_h + 8.0),
+    );
+    fn pts(c: &Option<MeasuredCurve>) -> &[PlotPoint] {
+        c.as_ref().map_or(&[], |c| c.points.as_slice())
+    }
+    let mut layers = Vec::with_capacity(7);
+    if let Some(l) = chart.limits {
+        layers.push(Layer::CantLift { below_hz: l.low_hz });
+        if l.upper_hz < 20_000.0 {
+            layers.push(Layer::BroadOnly {
+                above_hz: l.upper_hz,
+            });
         }
     }
-    let (y0, y1) = auto_y_bounds(lo, hi);
-    let y =
-        |db: f64| plot.bottom() - ((db - y0) / (y1 - y0)).clamp(-0.05, 1.05) as f32 * plot.height();
-    let grid = Stroke::new(1.0, tokens.border);
-    let small = egui::FontId::proportional(10.0);
-    for f in [100.0, 1_000.0, 10_000.0] {
-        let x = x_of(plot, f);
-        p.line_segment(
-            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
-            grid,
-        );
-        p.text(
-            Pos2::new(x, plot.bottom() + 2.0),
-            egui::Align2::CENTER_TOP,
-            if f >= 1_000.0 {
-                format!("{}k", f / 1_000.0)
-            } else {
-                format!("{f}")
-            },
-            small.clone(),
-            tokens.text_muted,
-        );
+    for (show, layer) in [
+        (
+            chart.latest.is_some(),
+            Layer::LatestSweep(pts(&chart.latest)),
+        ),
+        (chart.steady.is_some(), Layer::Before(pts(&chart.steady))),
+        (chart.target.len() > 1, Layer::Target(&chart.target)),
+        (
+            chart.predicted.is_some(),
+            Layer::After(pts(&chart.predicted)),
+        ),
+        (
+            chart.through.is_some(),
+            Layer::Verified(pts(&chart.through)),
+        ),
+    ] {
+        if show {
+            layers.push(layer);
+        }
     }
-    let mut db = (y0 / 10.0).ceil() * 10.0;
-    while db <= y1 {
-        let yy = y(db);
-        p.line_segment(
-            [Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)],
-            grid,
-        );
-        p.text(
-            Pos2::new(plot.left() - 4.0, yy),
-            egui::Align2::RIGHT_CENTER,
-            format!("{db:.0}"),
-            small.clone(),
-            tokens.text_muted,
-        );
-        db += 10.0;
-    }
-    let lg = legend(tokens);
-    let clip = p.with_clip_rect(plot);
-    if let Some(c) = &chart.latest {
-        clip.add(egui::Shape::line(
-            polyline(c, plot, &y),
-            Stroke::new(lg[0].2, lg[0].1),
-        ));
-    }
-    if chart.target.len() > 1 {
-        let pts: Vec<Pos2> = chart
-            .target
-            .iter()
-            .map(|[x, d]| Pos2::new(x_of(plot, 10f64.powf(*x)), y(*d)))
-            .collect();
-        clip.extend(egui::Shape::dashed_line(
-            &pts,
-            Stroke::new(lg[2].2, lg[2].1),
-            6.0,
-            4.0,
-        ));
-    }
-    if let Some(c) = &chart.through {
-        clip.add(egui::Shape::line(
-            polyline(c, plot, &y),
-            Stroke::new(lg[4].2, lg[4].1),
-        ));
-    }
-    if let Some(c) = &chart.predicted {
-        clip.add(egui::Shape::line(
-            polyline(c, plot, &y),
-            Stroke::new(lg[3].2, lg[3].1),
-        ));
-    }
-    if let Some(c) = &chart.steady {
-        clip.add(egui::Shape::line(
-            polyline(c, plot, &y),
-            Stroke::new(lg[1].2, lg[1].1),
-        ));
-    }
+    let id = format!("measure:{}", chart.label);
+    let mini = FrequencyChart {
+        id: &id,
+        preset: Preset::Mini,
+        f_lo: chart.steady.as_ref().map_or(NEARFIELD_F1_HZ, |c| c.f_lo),
+        layers,
+        correction: None,
+        header: None,
+    };
+    let (geom, _) = mini.paint_in(ui, tokens, area);
+    let plot = geom.plot;
     if chart.steady.is_none() {
         // One line inside the plot: the longest of these that fits, never wrapped
         // over the grid and its numbers.
@@ -1439,13 +1408,13 @@ pub fn draw_chart(
             p.galley(at.min, words, tokens.text_muted);
         }
     }
-    // Readiness strip: one cell per 1/3-octave band at its place on the axis.
+    // Readiness strip: one cell per 1/3-octave band at its place on the chart's axis.
     let strip_top = rect.bottom() - strip_h - 6.0;
     let edge = 2f64.powf(1.0 / 6.0);
     for (b, &c) in view.bands.iter().enumerate() {
         let r = Rect::from_min_max(
-            Pos2::new(x_of(plot, c / edge) + 1.0, strip_top),
-            Pos2::new(x_of(plot, c * edge) - 1.0, strip_top + strip_h),
+            Pos2::new(geom.x_of(c / edge) + 1.0, strip_top),
+            Pos2::new(geom.x_of(c * edge) - 1.0, strip_top + strip_h),
         );
         if view.steady.get(b).copied().unwrap_or(false) {
             p.rect_filled(r, 2.0, tokens.accent);
@@ -1525,18 +1494,15 @@ mod tests {
 
     #[test]
     fn legend_lists_only_lines_some_chart_draws() {
-        let tokens = Tokens::dark();
         let curve = MeasuredCurve {
             freqs_hz: vec![100.0, 1000.0],
             uncalibrated_db: vec![0.0, 0.0],
             points: Vec::new(),
-            y_min: 0.0,
-            y_max: 0.0,
             calibrated: false,
             f_lo: 50.0,
         };
         let names = |view: &LoopView| -> Vec<&'static str> {
-            legend_shown(&tokens, view).iter().map(|e| e.0).collect()
+            legend_shown(view).iter().map(|e| e.0).collect()
         };
         let mut view = LoopView::default();
         assert!(names(&view).is_empty(), "nothing drawn, nothing listed");
@@ -1547,7 +1513,7 @@ mod tests {
         assert_eq!(names(&view), ["Estimate so far"]);
         view.charts.push(Chart {
             steady: Some(curve.clone()),
-            target: vec![[2.0, 0.0], [3.0, 0.0]],
+            target: vec![PlotPoint::new(2.0, 0.0), PlotPoint::new(3.0, 0.0)],
             predicted: Some(curve),
             ..Chart::default()
         });

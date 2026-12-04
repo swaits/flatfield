@@ -231,7 +231,27 @@ on the chart's x mapping (`FrequencyChart::x_of`).
 8. `draw_speaker_plot`, `draw_response_plot*` and `measure_loop::draw_chart`'s painting are
    gone; `grep -n "egui_plot" crates/flatfield-app/src` finds nothing (drop the dependency).
 
-## 14. Notes from the previews
+## 14. As built (2026-12-04)
+
+- `chart.rs` is the only code that draws frequency data: Review (`review::speaker_chart`,
+  id `review:<speaker>`) and Measure's live charts (`measure_loop::draw_chart`, Mini, id
+  `measure:<speaker>`). `plot.rs` keeps only the data (`MeasuredCurve`, `PlotPoint`);
+  `egui_plot` is gone. `chart::painted(ctx, id)` returns the layer names in the order a
+  chart last painted them (kittests use it).
+- Layers take `&[PlotPoint]` (x = log10 Hz, y = dB) rather than a shared `freqs` slice:
+  Measure's curves and the solver's lines sit on different grids.
+- The painted shapes are built once per change of data, size, scale or theme (an Fx-style
+  hash of every point) and replayed each frame, translated to where the chart sits; only the
+  hover readout is drawn per frame.
+- Not built: `MissBefore`/`MissAfter` (direction B only); the Verify preset exists but no
+  screen uses it yet.
+- Header numbers on `old_session_2spot`, Laptop, today's solve: 3.5 dB → 1.5 dB (both
+  speakers). The previews' 1.4 dB came from the correction stored in
+  `old_session_2spot.expected.txt`, an older solve.
+- Measure's targets are the curve as defined over the whole axis, at the spot's level (the
+  offset averaged over the in-range 500 Hz–2 kHz points).
+
+## 15. Notes from the previews
 
 - On `old_session_2spot` the low end comes out at 450 Hz because of a dip at ~400 Hz, though
   the speaker plays 120–300 Hz within 1–5 dB of the target: the scan in

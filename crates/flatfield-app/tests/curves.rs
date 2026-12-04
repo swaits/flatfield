@@ -167,7 +167,7 @@ fn button_label(curve: HouseCurve, default: HouseCurve) -> String {
     }
 }
 
-fn ys(points: &[egui_plot::PlotPoint]) -> Vec<f64> {
+fn ys(points: &[flatfield_app::plot::PlotPoint]) -> Vec<f64> {
     points.iter().map(|p| p.y).collect()
 }
 

@@ -299,9 +299,21 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
         assert!(!sp.predicted_curve.is_empty());
         assert_eq!(sp.spot_curves.len(), 2);
     }
-    assert_eq!(h.query_all_by_label("Measured").count(), 2);
-    assert_eq!(h.query_all_by_label("Target").count(), 2);
-    assert_eq!(h.query_all_by_label("With correction").count(), 2);
+    // Each speaker's chart is the shared chart (chart.rs), its layers painted in the
+    // spec's order: context first, the answer (After) last.
+    for name in ["Left", "Right"] {
+        let painted = flatfield_app::chart::painted(&h.ctx, &format!("review:{name}"));
+        let lines: Vec<&str> = painted
+            .iter()
+            .copied()
+            .filter(|l| ["Grid", "Before", "Target", "After", "Lane", "Labels"].contains(l))
+            .collect();
+        assert_eq!(
+            lines,
+            ["Grid", "Lane", "Before", "Target", "After", "Labels"],
+            "{name}: {painted:?}"
+        );
+    }
 
     // Setting the "Maximum boost" slider to 3 re-solves, and the resulting
     // correction's largest boost stays at the 3 dB cap. The slider lives in the

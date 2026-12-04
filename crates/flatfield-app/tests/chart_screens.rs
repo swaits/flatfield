@@ -1,0 +1,234 @@
+//! Every screen's frequency chart goes through `chart.rs` with its spec layers in the
+//! spec's painting order (`docs/charts.md` §3, §12), and Review's header numbers are the
+//! solve's (§13 check 6, on `old_session_2spot` with the Laptop curve).
+//!
+//! `chart_screenshots` (ignored: writes files) saves offscreen wgpu renders, never a
+//! window, under `target/chart-shots/`.
+
+use egui::Vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use flatfield_app::chart::painted;
+use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
+use flatfield_dsp::curves::HouseCurve;
+use std::path::{Path, PathBuf};
+
+fn step_until(h: &mut Harness<'_, FlatfieldApp>, what: &str, done: impl Fn(&FlatfieldApp) -> bool) {
+    let started = std::time::Instant::now();
+    while !done(h.state()) {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(started.elapsed().as_secs() < 900, "{what} did not finish");
+    }
+    h.run_steps(2);
+}
+
+fn harness(size: Vec2, wgpu: bool, dir: &Path) -> Harness<'static, FlatfieldApp> {
+    let (sessions, recents) = (
+        dir.join("sessions"),
+        RecentSessions::at(dir.join("recent.json")),
+    );
+    let b = Harness::builder().with_size(size).with_render_cursor(false);
+    let b = if wgpu { b.wgpu() } else { b };
+    let mut h = b.build_eframe(move |cc| {
+        let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+        a.set_session_store(Some(sessions), Some(recents));
+        a.set_countdown_s(0.0);
+        a
+    });
+    step_until(&mut h, "devices", |s| !s.devices_loading());
+    h
+}
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("flatfield-chart-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Review on the recorded two-spot session, every curve solved, Laptop selected.
+fn review_session(h: &mut Harness<'_, FlatfieldApp>, dir: &Path) {
+    let path = dir.join("old.flatfield");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old_session_2spot.flatfield");
+    std::fs::copy(fixture, &path).unwrap();
+    h.state_mut().open_session(&path);
+    h.step();
+    h.state_mut().set_screen(Screen::Review);
+    step_until(h, "every curve", |a| {
+        !a.is_solving() && a.review_state().all_curves_ready()
+    });
+    if h.state().solved_review().unwrap().curve() != HouseCurve::Laptop {
+        let label = h
+            .get_all_by_role(egui::Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.starts_with("Laptop"))
+            })
+            .expect("Laptop curve button");
+        label.click();
+        h.run_steps(3);
+    }
+    assert_eq!(
+        h.state().solved_review().unwrap().curve(),
+        HouseCurve::Laptop
+    );
+}
+
+/// Review draws each speaker through chart.rs: CantLift, BroadOnly, Grid + lane, Spread,
+/// Before, Target, After (the hero, last), labels; the header numbers are the solve's.
+#[test]
+fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
+    let dir = temp("review");
+    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    review_session(&mut h, &dir);
+    let s = h.state().solved_review().unwrap().clone();
+    for sp in &s.speaker_plots {
+        let order = painted(&h.ctx, &sp.chart_id);
+        let want: Vec<&str> = [
+            "BroadOnly",
+            "CantLift",
+            "Grid",
+            "Lane",
+            "Spread",
+            "Before",
+            "Target",
+            "After",
+            "Labels",
+        ]
+        .into_iter()
+        .filter(|l| *l != "Spread" || !sp.spread_min.is_empty())
+        .collect();
+        assert_eq!(order, want, "{}", sp.name);
+        println!(
+            "{}: {:.2} dB -> {:.2} dB, low end {:.0} Hz, up to {:.0} Hz",
+            sp.name, sp.miss_before_db, sp.miss_after_db, sp.lf_cutoff_hz, sp.upper_limit_hz
+        );
+        // The header's numbers are the drawn lines' unweighted RMS distance from the
+        // drawn target over the corrected range.
+        let range =
+            |x: f64| x >= sp.lf_cutoff_hz.log10() - 1e-9 && x <= sp.upper_limit_hz.log10() + 1e-9;
+        let rms = |line: &[flatfield_app::plot::PlotPoint]| {
+            let d: Vec<f64> = line
+                .iter()
+                .zip(&sp.target_curve)
+                .filter(|(p, _)| range(p.x))
+                .map(|(p, t)| p.y - t.y)
+                .collect();
+            (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt()
+        };
+        assert!((rms(&sp.overall_measured) - sp.miss_before_db).abs() < 1e-9);
+        assert!((rms(&sp.predicted_curve) - sp.miss_after_db).abs() < 1e-9);
+        // The previews showed 3.5 → 1.4 dB from the correction stored in
+        // `old_session_2spot.expected.txt` (an older solve); today's solve gives 1.5.
+        assert_eq!(format!("{:.1}", sp.miss_before_db), "3.5", "{}", sp.name);
+        assert_eq!(format!("{:.1}", sp.miss_after_db), "1.5", "{}", sp.name);
+        // What a ten-second reading of the chart claims, as numbers.
+        for hz in [100.0, 450.0, 900.0, 2_000.0, 4_200.0, 10_000.0, 18_000.0] {
+            let at = |l: &[flatfield_app::plot::PlotPoint]| {
+                l.iter()
+                    .min_by(|a, b| {
+                        (a.x - f64::log10(hz))
+                            .abs()
+                            .total_cmp(&(b.x - f64::log10(hz)).abs())
+                    })
+                    .map_or(f64::NAN, |p| p.y)
+            };
+            let t = at(&sp.target_curve);
+            println!(
+                "{} {hz:>6.0} Hz: before {:+.1} after {:+.1} vs target, correction {:+.1} dB",
+                sp.name,
+                at(&sp.overall_measured) - t,
+                at(&sp.predicted_curve) - t,
+                at(&sp.correction)
+            );
+        }
+        let title = format!("{} speaker", sp.name);
+        assert!(h.query_by_label(&title).is_some(), "{title}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Measure's live charts are the Mini chart: once the first solve lands, each speaker's
+/// chart paints the low-end region, grid, the latest sweep, the estimate (Before), the
+/// target and the prediction (After) last.
+#[test]
+fn measure_charts_are_the_shared_mini_chart() {
+    let dir = temp("measure");
+    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    measure_until_corrected(&mut h);
+    let order = painted(&h.ctx, "measure:Left");
+    assert_eq!(order[..2], ["BroadOnly", "CantLift"], "{order:?}");
+    let lines: Vec<&str> = order
+        .iter()
+        .copied()
+        .filter(|l| {
+            [
+                "Grid",
+                "LatestSweep",
+                "Before",
+                "Target",
+                "After",
+                "Verified",
+            ]
+            .contains(l)
+        })
+        .filter(|l| *l != "Verified")
+        .collect();
+    assert_eq!(
+        lines,
+        ["Grid", "LatestSweep", "Before", "Target", "After"],
+        "{order:?}"
+    );
+    assert_eq!(
+        order.last(),
+        Some(&"After"),
+        "the prediction is painted last: {order:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Measure spot 1 until a solve has set the target and the prediction.
+fn measure_until_corrected(h: &mut Harness<'_, FlatfieldApp>) {
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    h.get_all_by_label("Measure spot 1")
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .expect("Measure spot 1")
+        .click();
+    step_until(h, "a solve during the spot", |s| {
+        s.loop_view_of(0).is_some_and(|v| {
+            v.rounds >= 2
+                && v.charts
+                    .iter()
+                    .any(|c| c.limits.is_some() && c.predicted.is_some() && c.latest.is_some())
+        })
+    });
+}
+
+/// Offscreen wgpu renders (never a window): Review at 420x860 and 1280x720 and Measure at
+/// 420x860, dark, under `target/chart-shots/`.
+#[test]
+#[ignore = "writes screenshots to target/chart-shots"]
+fn chart_screenshots() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/chart-shots");
+    std::fs::create_dir_all(&out).unwrap();
+    for (w, hgt) in [(420.0f32, 860.0f32), (1280.0, 720.0)] {
+        let dir = temp(&format!("shot-{w}"));
+        let mut h = harness(Vec2::new(w, hgt), true, &dir);
+        review_session(&mut h, &dir);
+        let file = out.join(format!("review-{w}x{hgt}.png"));
+        h.render().expect("render").save(&file).unwrap();
+        println!("saved {}", file.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let dir = temp("shot-measure");
+    let mut h = harness(Vec2::new(420.0, 860.0), true, &dir);
+    measure_until_corrected(&mut h);
+    let file = out.join("measure-420x860.png");
+    h.render().expect("render").save(&file).unwrap();
+    println!("saved {}", file.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
