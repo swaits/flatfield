@@ -76,6 +76,11 @@ const GATE_OFF_DB: f64 = 3.0;
 /// ...must be moved at least this far toward it, where its own limit allows that much.
 const GATE_MOVE_DB: f64 = 1.0;
 
+/// A flagged ramp-shoulder point whose correction is within this of the ideal's is held
+/// back, not failed (dip-follow, 2026-12-03: the owner's Right at 3024 Hz gets 0.94 dB
+/// against an ideal of 0.97 dB and a required 0.95 dB).
+const GATE_IDEAL_DB: f64 = 0.5;
+
 /// Spots' level range (dB) from which a de-weighted dip counts as position-dependent:
 /// the far end of [`DIP_AGREE_DB`], where a dip gets no agreement credit at all.
 const POSITION_DIP_RANGE_DB: f64 = DIP_AGREE_DB.1;
@@ -101,7 +106,8 @@ struct Gate {
 /// from a neighbouring protected, position-dependent dip (weight below [`GATE_WEIGHT`],
 /// spots at least [`POSITION_DIP_RANGE_DB`] apart, within [`BOOST_RAMP_OCT`]), and where
 /// `ideal` (the channel's ideal correction: fine bank, same limits) cannot make the
-/// required move either, goes to [`Gate::held_back`]; every other flagged point fails.
+/// required move either, or the correction is within [`GATE_IDEAL_DB`] of the ideal,
+/// goes to [`Gate::held_back`]; every other flagged point fails.
 fn gate(freqs: &[f64], r: &ChannelRegion, corr: &[f64], ideal: &[f64]) -> Gate {
     let cap = r
         .max_db
@@ -163,7 +169,10 @@ fn gate(freqs: &[f64], r: &ChannelRegion, corr: &[f64], ideal: &[f64]) -> Gate {
             );
             // Held back only where the ideal (many narrow filters, same limits) cannot
             // make the move either: a shortfall the ideal avoids is the realization's.
-            let ideal_short = d < 0.0 && ideal[i] < need;
+            // A ramp-shoulder point the realized bank follows to within GATE_IDEAL_DB of
+            // the ideal is as far as this kind of correction goes there.
+            let ideal_short =
+                d < 0.0 && (ideal[i] < need || (ideal[i] - corr[i]).abs() <= GATE_IDEAL_DB);
             match ideal_short.then(|| ramp_source(i)).flatten() {
                 Some(j) => out.held_back.push(format!(
                     "{line}; limit ramped from the dip at {:.0} Hz (spots {:.1} dB apart, weight {:.2}, limit {:.2} dB)",

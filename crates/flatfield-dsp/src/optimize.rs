@@ -849,11 +849,86 @@ const SHELF_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// One member of an output's bank, as the output stores it.
 type Member = (Kind, f64, f64);
 
+/// An output bank's local spacing over a protected dip and its ramp, octaves: fine
+/// enough to follow a V-shaped boost limit about a third of an octave wide (see
+/// [`dip_protection`]).
+pub const DIP_SPACING_OCT: f64 = 1.0 / 8.0;
+/// A point counts as fully protected once its boost limit is this share of the cap below
+/// the cap (smooth from 0).
+const DIP_FROM_SHARE: f64 = 0.5;
+const DIP_FULL_SHARE: f64 = 0.9;
+/// At most this share of an output's peaking filters goes to the protected dips; the rest
+/// keeps the scenario's density.
+const DIP_MAX_SHARE: f64 = 0.6;
+/// The protection spreads this far either side of a protected point, tapering to 0.
+const DIP_REACH_OCT: f64 = 0.4;
+/// ...then tapers to 0 over this many octaves more.
+const DIP_TAPER_OCT: f64 = 0.3;
+/// Cells per octave of the numeric layout of [`peak_layout`].
+const LAYOUT_CELLS_PER_OCT: f64 = 192.0;
+
+/// How protected each grid point is, in `[0, 1]`, over every channel: how far the boost
+/// limit there falls below the channel's cap (a de-weighted, position-dependent dip, its
+/// boost-limit ramp, or a distortion mask; [`crate::target::prepare`]), a cubic
+/// smoothstep reaching 1 at [`DIP_FULL_SHARE`] of the cap. Known before any solve, and
+/// continuous in the data. Not counted below the LF cutoff's own boost ramp (that edge
+/// is no dip) or outside the correction range.
+fn dip_protection(freqs: &[f64], channels: &[ChannelRegion]) -> Vec<(f64, f64)> {
+    let mut p = vec![0.0f64; freqs.len()];
+    for ch in channels {
+        let cap = ch
+            .max_db
+            .iter()
+            .zip(&ch.in_range)
+            .filter(|(_, r)| **r)
+            .fold(0.0f64, |m, (x, _)| m.max(*x));
+        if cap <= 0.0 {
+            continue;
+        }
+        let from = ch.lf_cutoff_hz * 2f64.powf(crate::target::BOOST_RAMP_OCT);
+        for (i, pi) in p.iter_mut().enumerate() {
+            if !ch.in_range[i] || freqs[i] < from {
+                continue;
+            }
+            let t = (((cap - ch.max_db[i]) / cap - DIP_FROM_SHARE)
+                / (DIP_FULL_SHARE - DIP_FROM_SHARE))
+                .clamp(0.0, 1.0);
+            *pi = pi.max(t * t * (3.0 - 2.0 * t));
+        }
+    }
+    // Spread over the shoulders: the ideal's boost peaks just past each ramp.
+    let reach = DIP_REACH_OCT + DIP_TAPER_OCT;
+    let oct: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+    let spread: Vec<f64> = (0..freqs.len())
+        .map(|i| {
+            let a = oct.partition_point(|&x| x < oct[i] - reach);
+            let b = oct.partition_point(|&x| x <= oct[i] + reach);
+            (a..b)
+                .map(|j| {
+                    let d = (oct[j] - oct[i]).abs() - DIP_REACH_OCT;
+                    p[j] * (1.0 - (d / DIP_TAPER_OCT).max(0.0))
+                })
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    freqs.iter().copied().zip(spread).collect()
+}
+
 /// Centres and bandwidths (octaves) of `peaks` peaking filters from `lo` to `hi` (both
 /// included; a single one sits at their geometric mean): evenly spaced in density-weighted
-/// octaves (`density` as in [`BankDensity`]), each [`OUTPUT_BW_SPACINGS`] local spacings
-/// wide.
-fn peak_layout(lo: f64, hi: f64, peaks: usize, density: BankDensity) -> Vec<(f64, f64)> {
+/// octaves, each [`OUTPUT_BW_SPACINGS`] local spacings wide. The density is the scenario's
+/// (`density` as in [`BankDensity`]), raised over protected dips (`dips`: `(Hz,
+/// protection)` as [`dip_protection`] gives, sorted by frequency) to a local spacing of
+/// [`DIP_SPACING_OCT`] at full protection. The filters a dip gains come out of the rest
+/// of the band in proportion to its density, so the count never changes; no step chooses
+/// a filter, and the layout moves continuously with the protection.
+fn peak_layout(
+    lo: f64,
+    hi: f64,
+    peaks: usize,
+    density: BankDensity,
+    dips: &[(f64, f64)],
+) -> Vec<(f64, f64)> {
     let oct = (hi / lo).log2().max(1e-6);
     match peaks {
         0 => return Vec::new(),
@@ -866,7 +941,17 @@ fn peak_layout(lo: f64, hi: f64, peaks: usize, density: BankDensity) -> Vec<(f64
             .find(|&&(a, b, _)| f >= a && f < b)
             .map_or(1.0, |b| b.2)
     };
-    // Segments of constant density, in octaves above `lo`: (start, end, density).
+    let prot = |f: f64| -> f64 {
+        let k = dips.partition_point(|d| d.0 < f);
+        if k == 0 || k == dips.len() {
+            return 0.0;
+        }
+        let ((fa, pa), (fb, pb)) = (dips[k - 1], dips[k]);
+        let t = ((f / fa).log2() / (fb / fa).log2()).clamp(0.0, 1.0);
+        pa + t * (pb - pa)
+    };
+    // Segments of constant scenario density, in octaves above `lo`, cut into cells of at
+    // most 1/LAYOUT_CELLS_PER_OCT octave: (start, end, density, protection).
     let mut cuts: Vec<f64> = density
         .iter()
         .flat_map(|&(a, b, _)| [a, b])
@@ -876,31 +961,64 @@ fn peak_layout(lo: f64, hi: f64, peaks: usize, density: BankDensity) -> Vec<(f64
         .collect();
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
-    let segs: Vec<(f64, f64, f64)> = cuts
-        .windows(2)
-        .map(|w| (w[0], w[1], rho(lo * 2f64.powf(0.5 * (w[0] + w[1])))))
-        .collect();
+    let mut cells: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for w in cuts.windows(2) {
+        let r = rho(lo * 2f64.powf(0.5 * (w[0] + w[1])));
+        let m = (((w[1] - w[0]) * LAYOUT_CELLS_PER_OCT).ceil() as usize).max(1);
+        for j in 0..m {
+            let a = w[0] + (w[1] - w[0]) * j as f64 / m as f64;
+            let b = w[0] + (w[1] - w[0]) * (j + 1) as f64 / m as f64;
+            cells.push((a, b, r, prot(lo * 2f64.powf(0.5 * (a + b)))));
+        }
+    }
     assert!(
-        segs.iter().all(|s| s.2 > 0.0),
+        cells.iter().all(|s| s.2 > 0.0),
         "bank density must be positive"
     );
-    let total: f64 = segs.iter().map(|&(a, b, r)| (b - a) * r).sum();
-    let step = total / (peaks - 1) as f64;
+    // A cell's density at bank step `step`: a fully protected one is spaced
+    // DIP_SPACING_OCT apart. The dips' pull on the count is capped at DIP_MAX_SHARE.
+    let gaps = (peaks - 1) as f64;
+    let pull: f64 = cells.iter().map(|c| (c.1 - c.0) * c.3).sum::<f64>() / DIP_SPACING_OCT;
+    let scale = if pull > 0.0 {
+        (DIP_MAX_SHARE * gaps / pull).min(1.0)
+    } else {
+        1.0
+    };
+    let dens = |c: &(f64, f64, f64, f64), step: f64| c.2.max(scale * c.3 * step / DIP_SPACING_OCT);
+    let total = |step: f64| -> f64 { cells.iter().map(|c| (c.1 - c.0) * dens(c, step)).sum() };
+    // The step at which the peaks span the band: `gaps · step = total(step)`, one root
+    // since the left side grows faster (by the cap above); found by bisection.
+    let base = total(0.0);
+    let step = if pull == 0.0 {
+        base / gaps
+    } else {
+        let (mut a, mut b) = (base / gaps, base / ((1.0 - DIP_MAX_SHARE) * gaps));
+        for _ in 0..200 {
+            let m = 0.5 * (a + b);
+            if gaps * m < total(m) { a = m } else { b = m }
+        }
+        0.5 * (a + b)
+    };
+    // Each filter OUTPUT_BW_SPACINGS local spacings wide; over a protected dip as wide as
+    // the ideal's filters ([`BANK_BW_OCT`], two spacings), so neighbours overlap enough
+    // to hold a plateau beside the notch.
+    let bw = |c: &(f64, f64, f64, f64), step: f64, r: f64| {
+        (OUTPUT_BW_SPACINGS * step / r).max(scale * c.3 * 2.0 * DIP_SPACING_OCT)
+    };
     (0..peaks)
         .map(|k| {
             let mut u = step * k as f64;
-            for &(a, b, r) in &segs {
-                let w = (b - a) * r;
+            for c in &cells {
+                let r = dens(c, step);
+                let w = (c.1 - c.0) * r;
                 if u <= w {
-                    return (
-                        lo * 2f64.powf((a + u / r).min(b)),
-                        OUTPUT_BW_SPACINGS * step / r,
-                    );
+                    return (lo * 2f64.powf((c.0 + u / r).min(c.1)), bw(c, step, r));
                 }
                 u -= w;
             }
             // The last centre, past the end by rounding only.
-            (hi, OUTPUT_BW_SPACINGS * step / segs[segs.len() - 1].2)
+            let c = &cells[cells.len() - 1];
+            (hi, bw(c, step, dens(c, step)))
         })
         .collect()
 }
@@ -915,10 +1033,11 @@ fn layout(
     n: usize,
     shelves: bool,
     density: BankDensity,
+    dips: &[(f64, f64)],
     c: &Constraints,
 ) -> Vec<Member> {
     let edges = shelves && n >= 4;
-    let peaks = peak_layout(lo, hi, if edges { n - 2 } else { n }, density);
+    let peaks = peak_layout(lo, hi, if edges { n - 2 } else { n }, density, dips);
     let stored = |kind: Kind, f0: f64, q: f64| -> Member {
         let spec = match kind {
             Kind::Peak => FilterSpec::Peaking {
@@ -993,6 +1112,7 @@ fn realize_with(
     let (lo, hi) = bank_range(freqs, channels, c);
     let n = c.max_filters;
     let density = channels.first().map_or(&[][..], |ch| ch.bank_density);
+    let dips = dip_protection(freqs, channels);
     // Every filter of the bank, and one chain (neighbours in frequency) per owner.
     let mut fl: Vec<Filt> = Vec::new();
     let mut chains: Vec<Vec<usize>> = Vec::new();
@@ -1011,20 +1131,20 @@ fn realize_with(
     let open = f64::INFINITY;
     match mode {
         ChannelMode::PerChannel => {
-            let bank = layout(lo, hi, n, c.shelves, density, c);
+            let bank = layout(lo, hi, n, c.shelves, density, &dips, c);
             for ci in 0..nch {
                 add(Owner::Channel(ci), &bank, open);
             }
         }
         ChannelMode::Global => add(
             Owner::Shared,
-            &layout(lo, hi, n, c.shelves, density, c),
+            &layout(lo, hi, n, c.shelves, density, &dips, c),
             open,
         ),
         // Each channel its own bank, tied to the same curve above the link (see
         // [`tie_weight`]), so every channel passes exactly `n` filters.
         ChannelMode::LinkedHf { .. } => {
-            let bank = layout(lo, hi, n, c.shelves, density, c);
+            let bank = layout(lo, hi, n, c.shelves, density, &dips, c);
             for ci in 0..nch {
                 add(Owner::Channel(ci), &bank, open);
             }
@@ -1034,10 +1154,10 @@ fn realize_with(
             let r = if n < 2 { 0 } else { (n / 4).max(1) };
             add(
                 Owner::Shared,
-                &layout(lo, hi, n - r, c.shelves, density, c),
+                &layout(lo, hi, n - r, c.shelves, density, &dips, c),
                 open,
             );
-            let trims = layout(lo, hi, r, false, density, c);
+            let trims = layout(lo, hi, r, false, density, &[], c);
             for ci in 0..nch {
                 add(Owner::Channel(ci), &trims, RESIDUAL_GAIN_DB);
             }

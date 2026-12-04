@@ -208,7 +208,7 @@ fn recovers_known_optimum_every_seed() {
         &plain_rules(),
     );
     let (lo, hi) = bank_range(&freqs, &flat, &c);
-    let bank = layout(lo, hi, n, c.shelves, flat[0].bank_density, &c);
+    let bank = layout(lo, hi, n, c.shelves, flat[0].bank_density, &[], &c);
     let mid = bank
         .iter()
         .enumerate()
@@ -2123,5 +2123,75 @@ mod session_analysis {
                     .join(", ")
             );
         }
+    }
+}
+
+/// A protected (position-dependent) notch a third of an octave wide inside a broad
+/// shortfall that wants about +4 dB: the ideal follows the boost limit's ramp down into
+/// the notch and back up, and an output's bank must follow it too. Owner's session
+/// 2026-12-03, Right at 2.58–2.90 kHz: the 0.37-octave bank gave a flat +0.2–0.3 dB over
+/// the whole stretch. With the bank densified over the dip, every shoulder point
+/// (weight ≥ 0.5, ideal boost ≥ 1 dB, within 0.6 octave) comes within 0.5 dB of the
+/// ideal, and the bank still holds exactly the output's filter count.
+#[test]
+fn bank_follows_ideal_beside_protected_notch() {
+    let freqs = grid();
+    let f0 = 2_700.0;
+    let q_third = q_of_bw(1.0 / 3.0);
+    let spots: Vec<Vec<f64>> = [-12.0, -4.0]
+        .iter()
+        .map(|&g| curve(&[pk(f0, -4.0, 0.9), pk(f0, g, q_third)], &freqs))
+        .collect();
+    let rules = Rules::nearfield();
+    let regions = prepare(&freqs, &one_channel(spots), &Target::flat(), &rules);
+    let id = ideal(&freqs, &regions);
+    let reg = &regions[0];
+    for n in [20, 30, 32] {
+        let c = Constraints {
+            shelves: true,
+            q_min: 0.1,
+            q_max: 20.0,
+            freq_decimals: Some(2),
+            gain_decimals: Some(2),
+            q_decimals: Some(3),
+            ..constraints(n)
+        };
+        let (lo, hi) = bank_range(&freqs, &regions, &c);
+        let dips = dip_protection(&freqs, &regions);
+        assert_eq!(
+            layout(lo, hi, n, c.shelves, reg.bank_density, &dips, &c).len(),
+            n,
+            "bank of {n}"
+        );
+        if n < 30 {
+            continue;
+        }
+        let r = realize(&freqs, &regions, &id, &c, ChannelMode::PerChannel);
+        let off = r.correction.preamp_db + r.correction.channels[0].gain_db;
+        let real: Vec<f64> = r
+            .correction
+            .response_db(0, c.sample_rate, &freqs)
+            .iter()
+            .map(|x| x - off)
+            .collect();
+        let mut shoulders = 0;
+        let mut worst = 0.0f64;
+        for i in 0..freqs.len() {
+            let ideal = id.curves_db[0][i];
+            if (freqs[i] / f0).log2().abs() > 0.6 || reg.weight[i] < 0.5 || ideal < 1.0 {
+                continue;
+            }
+            shoulders += 1;
+            eprintln!(
+                "{n} filters, {:.0} Hz: ideal {ideal:.2} dB, realized {:.2} dB, limit {:.2} dB",
+                freqs[i], real[i], reg.max_db[i]
+            );
+            worst = worst.max((real[i] - ideal).abs());
+        }
+        assert!(shoulders >= 10, "only {shoulders} shoulder points");
+        assert!(
+            worst <= 0.5,
+            "{n} filters: realized bank {worst:.2} dB from the ideal on the notch's shoulders"
+        );
     }
 }
