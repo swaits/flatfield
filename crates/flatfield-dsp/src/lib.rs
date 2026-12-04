@@ -4,6 +4,7 @@
 
 pub mod biquad;
 pub mod correction;
+pub mod curves;
 pub mod deconv;
 pub mod fdw;
 pub mod fft;
@@ -16,6 +17,7 @@ pub mod resample;
 pub mod response;
 pub mod sim;
 pub mod smoothing;
+pub mod stopping;
 pub mod sweep;
 pub mod target;
 pub mod timing;

@@ -244,9 +244,14 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
+    name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let content = render(correction, profile)?;
-    let path = out_dir.join("flatfield.json");
+    // EasyEffects names a preset after its file: "Flatfield – Laptop".
+    let path = out_dir.join(match name {
+        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
+        None => "flatfield.json".to_string(),
+    });
     Ok(vec![write_text(&path, &content)?])
 }
 

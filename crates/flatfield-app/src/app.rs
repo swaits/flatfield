@@ -10,12 +10,12 @@ use crate::icons::{
     paint_brand_mark, paint_home_indicator, paint_status_dot, paint_step_indicator,
     paint_stop_glyph, paint_theme_glyph, paint_warn_glyph,
 };
-use crate::refine_step::{RefineAction, RefineEnv, RefineState};
-use crate::review::{Decisions, ReviewState, SolvedReview, WORKING_TITLE, working_label};
+use crate::measure_loop::{LoopRequest, LoopView, RecordTake, RecordVerdicts, Work};
+use crate::review::{Decisions, ReviewState, SolvedReview};
 use crate::spot_diagram;
 use crate::spots::{
-    Dot, LAPTOP_SPOTS, SpeakerCurve, Spot, SpotMeasurement, SpotStatus, TargetDots, average_curve,
-    measured_weights, speaker_name, spot_label, spot_table_for, spot_weights,
+    LAPTOP_SPOTS, SpeakerCurve, Spot, SpotMeasurement, SpotStatus, average_curve, spot_label,
+    spot_table_for, spot_weights,
 };
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT,
@@ -29,16 +29,13 @@ use egui::{
 };
 use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
-use flatfield_audio::spot::{
-    SpotChannel, SpotEvent, SpotRequest, TOGETHER_LABEL, TakeObserver, measure_spot,
-};
+use flatfield_audio::spot::{SpotChannel, SpotEvent, TOGETHER_LABEL};
 use flatfield_audio::{
     AudioError, Backend, Capture, DEFAULT_LEVEL_DBFS, DeviceInfo, Exclusive, Instruction,
     LevelOutcome, LevelRequest, LevelTargets, LevelUpdate, MeasureError, MeasureRequest,
     MeasureResult, NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, dbfs_to_linear, run_level,
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
-use flatfield_dsp::correction::Correction;
 use flatfield_dsp::repeats::{TakeReport, Verdict};
 use flatfield_dsp::timing::RefParams;
 use flatfield_session::{
@@ -48,7 +45,6 @@ use flatfield_session::{
     work_dir_for,
 };
 use std::future::Future;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,8 +55,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MIN_LEVEL_DBFS: f64 = -80.0;
-/// Generations of Export's refined solves start here, so they never meet Review's.
-const REFINED_GENERATION: u64 = 1 << 63;
 /// Countdown before the first sound at each spot (SPEC §4 step 5).
 pub const DEFAULT_COUNTDOWN_S: f64 = 3.0;
 
@@ -81,19 +75,17 @@ pub enum Screen {
     Level,
     Measure,
     Review,
-    Refine,
     Export,
 }
 
 impl Screen {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Home,
         Self::Scenario,
         Self::Connect,
         Self::Level,
         Self::Measure,
         Self::Review,
-        Self::Refine,
         Self::Export,
     ];
 
@@ -107,7 +99,6 @@ impl Screen {
             Self::Level => "Level",
             Self::Measure => "Measure",
             Self::Review => "Review",
-            Self::Refine => "Refine",
             Self::Export => "Export",
         }
     }
@@ -314,7 +305,6 @@ enum Action {
     LevelNext,
     MeasureSpot,
     GoSpot(usize),
-    Refine(RefineAction),
 }
 
 /// Default `$XDG_DATA_HOME/flatfield/sessions` folder for autosaved measurements.
@@ -540,17 +530,8 @@ pub struct FlatfieldApp {
     /// Each speaker's mean over the measured spots (precomputed for Review).
     overall: Vec<SpeakerCurve>,
     review: ReviewState,
-    /// The Refine step (SPEC §4 step 6b).
-    refine: RefineState,
-    /// Review solve generation Refine holds as its source; `None` when it holds none.
-    refine_source_generation: Option<u64>,
-    /// Fingerprint of the calibrated measurements Refine's source belongs to.
-    refine_measurements: u64,
-    /// What Export saves once Refine changed the correction, and the Review solve
-    /// generation it came from.
-    refined_export: Option<(u64, SolvedReview)>,
-    /// Refined solves made so far.
-    refined_exports: u64,
+    /// Each spot's measuring loop: charts, rounds, steadiness (SPEC §4 step 5).
+    loop_views: Vec<Arc<Mutex<LoopView>>>,
     export: ExportState,
     /// Directory where new autosaved `.flatfield` sessions are created.
     sessions_dir: Option<PathBuf>,
@@ -635,11 +616,7 @@ impl FlatfieldApp {
             screens_warm: false,
             overall: Vec::new(),
             review: ReviewState::new(),
-            refine: RefineState::new(),
-            refine_source_generation: None,
-            refine_measurements: 0,
-            refined_export: None,
-            refined_exports: 0,
+            loop_views: Vec::new(),
             export: ExportState::new(Scenario::Laptop),
             sessions_dir: if is_fake_audio {
                 None
@@ -794,191 +771,7 @@ impl FlatfieldApp {
     /// Whether a spot is being measured.
     #[must_use]
     pub fn is_measuring(&self) -> bool {
-        self.spot_run.is_some() || self.refine.is_running()
-    }
-
-    /// The Refine step: its result and the correction Export should write
-    /// ([`RefineState::correction_for_export`]).
-    #[must_use]
-    pub fn refine(&self) -> &RefineState {
-        &self.refine
-    }
-
-    /// The Refine step, e.g. to hand it Review's solved correction
-    /// ([`RefineState::set_source`]).
-    pub fn refine_mut(&mut self) -> &mut RefineState {
-        &mut self.refine
-    }
-
-    fn refine_env(&self) -> RefineEnv<'_> {
-        RefineEnv {
-            backend: &self.backend,
-            output: self.selected_output.as_deref(),
-            input: self.selected_input.as_deref(),
-            level_dbfs: self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS),
-            countdown_s: self.countdown_s,
-            cal: self.calibration.as_ref().map(|c| &c.cal),
-            channels: self.spot_channels(),
-            labels: self.spot_labels(),
-            spots: &self.spots,
-            spot_table: self.spot_table,
-            spot_labels: &self.spot_labels,
-        }
-    }
-
-    /// Keep Refine on the correction Review shows now: every new solve is handed
-    /// over, which clears whatever Refine had found for the earlier one.
-    fn sync_refine_source(&mut self) {
-        if self.review.is_solving() || self.refine.is_running() {
-            return;
-        }
-        let Some(solved) = self.review.solved() else {
-            return;
-        };
-        if self.refine_source_generation == Some(solved.generation) {
-            return;
-        }
-        let spots: Vec<&SpotMeasurement> = self.spots.iter().flatten().collect();
-        if spots.is_empty() || spots.len() != solved.spot_count {
-            return;
-        }
-        let correction = solved.primary.correction.clone();
-        let labels: Vec<String> = correction.channels.iter().map(|c| c.name.clone()).collect();
-        let cal = self.calibration.as_ref().map(|c| &c.cal);
-        let mut measured = crate::refine_step::channel_curves(&spots, &labels, cal);
-        let weights = measured_weights(self.spot_table, &self.spots);
-        for m in &mut measured {
-            m.weights.clone_from(&weights);
-        }
-        let plain_irs = (measured.len() == labels.len())
-            .then(|| crate::refine_step::channel_irs(&spots, &measured))
-            .flatten();
-        let Some(plain_irs) = plain_irs else {
-            // Nothing to predict from: Refine keeps nothing from an earlier correction.
-            self.refine_source_generation = Some(solved.generation);
-            self.refine = RefineState::new();
-            return;
-        };
-        let mut input = crate::refine_step::default_input(measured, plain_irs);
-        input.freqs.clone_from(&solved.freqs);
-        input.target = solved.decisions.to_target();
-        input.rules = solved.decisions.to_rules();
-        input.mode = correction.mode;
-        if let Some(p) = self
-            .export
-            .profiles()
-            .iter()
-            .find(|p| p.id == solved.primary_profile_id)
-        {
-            input.constraints = p.constraints.clone();
-        }
-        self.refine_source_generation = Some(solved.generation);
-        self.refine.set_source(input, correction, cal.cloned());
-    }
-
-    /// Drop Refine's source and result.
-    fn reset_refine(&mut self) {
-        self.refine.stop();
-        self.refine = RefineState::new();
-        self.refine_source_generation = None;
-        self.refined_export = None;
-    }
-
-    /// Refine's result belongs to the measurements (and calibration) it was checked
-    /// against: when they change, it is dropped and the source handed over again.
-    fn refine_follow_measurements(&mut self) {
-        let cal = self.calibration.as_ref().map(|c| &c.cal);
-        let mut h = DefaultHasher::new();
-        for (i, m) in self.spots.iter().enumerate() {
-            let Some(m) = m else { continue };
-            i.hash(&mut h);
-            for c in &m.curves {
-                c.label.hash(&mut h);
-                for (&f, &raw) in c.curve.freqs_hz.iter().zip(&c.curve.uncalibrated_db) {
-                    cal.map_or(raw, |k| k.apply_db(f, raw))
-                        .to_bits()
-                        .hash(&mut h);
-                }
-            }
-        }
-        let now = h.finish();
-        if now == self.refine_measurements {
-            return;
-        }
-        self.refine_measurements = now;
-        self.refine_source_generation = None;
-        // A sweep that is playing finishes first; the new hand-over then clears it.
-        if !self.refine.is_running() {
-            self.refine = RefineState::new();
-        }
-    }
-
-    /// Spots are measured, but Refine does not yet hold the correction Review shows.
-    fn refine_waiting(&self) -> bool {
-        !self.refine.is_running()
-            && self.measured_spots() > 0
-            && (self.review.is_solving()
-                || self
-                    .review
-                    .solved()
-                    .is_none_or(|s| self.refine_source_generation != Some(s.generation)))
-    }
-
-    fn draw_refine_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        if self.refine_waiting() {
-            let pad = if compact { 12 } else { CARD_PADDING as i8 };
-            card_frame(tokens, pad).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    working_label(
-                        ui,
-                        tokens,
-                        WORKING_TITLE,
-                        "Refine starts as soon as it is ready.",
-                    );
-                });
-            });
-            return;
-        }
-        let mut refine = std::mem::take(&mut self.refine);
-        let err = refine.draw(ui, tokens, compact, &self.refine_env());
-        self.refine = refine;
-        if let Some(e) = err {
-            self.show_error(e, None);
-        }
-    }
-
-    /// Keep [`Self::refined_export`] in step with Refine: it exists exactly while a
-    /// Refine pass has changed the correction Review shows.
-    fn sync_refined_export(&mut self) {
-        let wanted = self.review.solved().and_then(|s| {
-            let corr = self.refine.correction_for_export()?;
-            (self.refine.refined_correction().is_some()
-                && self.refine_source_generation == Some(s.generation)
-                && *corr != s.primary.correction)
-                .then_some((s, corr))
-        });
-        let Some((solved, corr)) = wanted else {
-            self.refined_export = None;
-            return;
-        };
-        if self
-            .refined_export
-            .as_ref()
-            .is_some_and(|(g, e)| *g == solved.generation && e.primary.correction == *corr)
-        {
-            return;
-        }
-        self.refined_exports += 1;
-        let fs = self
-            .export
-            .profiles()
-            .iter()
-            .find(|p| p.id == solved.primary_profile_id)
-            .map_or(48_000.0, |p| p.constraints.sample_rate);
-        let generation = REFINED_GENERATION + self.refined_exports;
-        let refined = refined_solve(solved, corr, fs, generation);
-        self.refined_export = Some((solved.generation, refined));
+        self.spot_run.is_some()
     }
 
     /// Current screen.
@@ -1009,9 +802,6 @@ impl FlatfieldApp {
         }
         if screen == Screen::Home {
             self.refresh_recents();
-        }
-        if screen == Screen::Refine {
-            self.sync_refine_source();
         }
         self.screen = screen;
     }
@@ -1045,7 +835,7 @@ impl FlatfieldApp {
         self.spot_status = None;
         self.overall.clear();
         self.review.notify_measurements_changed();
-        self.reset_refine();
+        self.loop_views.clear();
         self.export = ExportState::new(self.scenario);
         self.error_message = None;
         self.retry = None;
@@ -1143,6 +933,8 @@ impl FlatfieldApp {
         self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
         self.opened_from_disk = true;
         self.scenario = Scenario::from_session_kind(session.manifest.scenario);
+        self.review.set_scenario(session.manifest.scenario);
+        self.export.sync_scenario(self.scenario);
         self.scenario_confirmed = true;
         if let Some(cal) = loaded.calibration {
             self.calibration = Some(cal);
@@ -1158,7 +950,7 @@ impl FlatfieldApp {
         discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
         self.rebuild_overall();
-        self.reset_refine();
+        self.loop_views.clear();
         self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
         self.spot_status = None;
 
@@ -1864,7 +1656,6 @@ impl FlatfieldApp {
             })
             .collect();
         self.review.notify_measurements_changed();
-        self.refine_follow_measurements();
     }
 
     /// The speakers measured at each spot ("Left", "Right"; one "Speaker"
@@ -1925,136 +1716,142 @@ impl FlatfieldApp {
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
         base.preset = SweepPreset::Laptop;
         base.stop = stop.clone();
-        let mut req = SpotRequest::new(base.clone(), self.spot_channels());
-        req.start_delay_s = self.countdown_s;
-
+        let mut record = None;
         if let Some(autosave) = self.ensure_autosave() {
             let spot_idx = self.current_spot + 1;
             let auto_take = Arc::clone(&autosave);
             let auto_verdicts = Arc::clone(&autosave);
-            let base_req = base;
-            req.observer = Some(TakeObserver {
-                on_take: Arc::new(
-                    move |label: &str, played: &[usize], take: usize, res: &MeasureResult| {
-                        let fs = f64::from(res.output_sample_rate);
-                        let eff = res.effective_level_dbfs;
-                        let amp = dbfs_to_linear(eff);
-                        let sweep = base_req.preset.params(fs, amp);
-                        let mut ref_p = RefParams::default_at(fs);
-                        ref_p.amplitude = amp;
-                        let stim = StimulusParams::standard(
-                            sweep,
-                            ref_p,
-                            base_req.tail_s,
-                            eff,
-                            base_req.ceiling_dbfs,
-                        );
-                        let mut entry = CaptureEntry::sweep(
-                            spot_idx,
-                            label,
-                            played.to_vec(),
-                            take,
-                            res.input_sample_rate,
-                            stim,
-                        );
-                        entry.output_sample_rate_hz = res.output_sample_rate;
-                        entry.playback_start_sample = res.capture.playback_start;
-                        entry.timing = Some(TimingObservation {
-                            ref_arrivals_samples: None,
-                            drift_ppm: Some(res.drift_ppm),
-                            drift_corrected: res.drift_corrected,
-                            latency_s: Some(res.latency_s),
-                            arrival_s: Some(res.arrival_s),
-                            snr_db: Some(res.snr_db),
-                            peak_dbfs: Some(res.peak_dbfs),
-                            clipping: res.clipping,
-                        });
-                        let q =
-                            SessionCapture::from_f64_samples(entry.clone(), &res.capture.samples);
-                        if let Ok(mut g) = auto_take.lock() {
-                            let _ = g.record_capture(entry, &q.samples);
-                            // The manifest's device rates come from the
-                            // device list; replace them with the rates this
-                            // take actually ran at (SPEC §5.5).
-                            let (in_rate, out_rate) =
-                                (res.input_sample_rate, res.output_sample_rate);
-                            let devs = &g.session().manifest.devices;
-                            let stale = devs
-                                .input
+            let base_req = base.clone();
+            let on_take: Arc<RecordTake> = Arc::new(
+                move |label: &str,
+                      played: &[usize],
+                      take: usize,
+                      res: &MeasureResult,
+                      through: Option<flatfield_session::PlayedCorrection>| {
+                    let fs = f64::from(res.output_sample_rate);
+                    let eff = res.effective_level_dbfs;
+                    let amp = dbfs_to_linear(eff);
+                    let sweep = base_req.preset.params(fs, amp);
+                    let mut ref_p = RefParams::default_at(fs);
+                    ref_p.amplitude = amp;
+                    let stim = StimulusParams::standard(
+                        sweep,
+                        ref_p,
+                        base_req.tail_s,
+                        eff,
+                        base_req.ceiling_dbfs,
+                    );
+                    let mut entry = CaptureEntry::sweep(
+                        spot_idx,
+                        label,
+                        played.to_vec(),
+                        take,
+                        res.input_sample_rate,
+                        stim,
+                    );
+                    entry.played_through = through;
+                    entry.output_sample_rate_hz = res.output_sample_rate;
+                    entry.playback_start_sample = res.capture.playback_start;
+                    entry.timing = Some(TimingObservation {
+                        ref_arrivals_samples: None,
+                        drift_ppm: Some(res.drift_ppm),
+                        drift_corrected: res.drift_corrected,
+                        latency_s: Some(res.latency_s),
+                        arrival_s: Some(res.arrival_s),
+                        snr_db: Some(res.snr_db),
+                        peak_dbfs: Some(res.peak_dbfs),
+                        clipping: res.clipping,
+                    });
+                    let q = SessionCapture::from_f64_samples(entry.clone(), &res.capture.samples);
+                    if let Ok(mut g) = auto_take.lock() {
+                        let _ = g.record_capture(entry, &q.samples);
+                        // The manifest's device rates come from the device list;
+                        // replace them with the rates this take ran at (SPEC §5.5).
+                        let (in_rate, out_rate) = (res.input_sample_rate, res.output_sample_rate);
+                        let devs = &g.session().manifest.devices;
+                        let stale = devs
+                            .input
+                            .as_ref()
+                            .is_some_and(|d| d.actual_sample_rate_hz != in_rate)
+                            || devs
+                                .output
                                 .as_ref()
-                                .is_some_and(|d| d.actual_sample_rate_hz != in_rate)
-                                || devs
-                                    .output
-                                    .as_ref()
-                                    .is_some_and(|d| d.actual_sample_rate_hz != out_rate);
-                            if stale {
-                                let _ = g.update_manifest(|m| {
-                                    if let Some(d) = &mut m.devices.input {
-                                        d.actual_sample_rate_hz = in_rate;
-                                    }
-                                    if let Some(d) = &mut m.devices.output {
-                                        d.actual_sample_rate_hz = out_rate;
-                                    }
-                                });
-                            }
-                        }
-                    },
-                ),
-                on_verdicts: Arc::new(move |label: &str, reports: &[TakeReport]| {
-                    if let Ok(mut g) = auto_verdicts.lock() {
-                        // The manifest's capture list is synced from the
-                        // session's captures, so a verdict is written by
-                        // re-recording that take with its flag updated.
-                        // Verdicts are reported after every combine, and a
-                        // retake can change an earlier one, so sync the flag
-                        // both ways: the last report wins.
-                        for (i, rep) in reports.iter().enumerate() {
-                            let take_num = i + 1;
-                            let cap = g
-                                .session()
-                                .captures
-                                .iter()
-                                .find(|c| {
-                                    c.entry.spot_index == Some(spot_idx)
-                                        && c.entry.target_label == label
-                                        && c.entry.take == take_num
-                                })
-                                .cloned();
-                            let Some(cap) = cap else { continue };
-                            let (spoiled, reason) = match rep.verdict {
-                                Verdict::Spoiled { excess_db } => (
-                                    true,
-                                    Some(format!("noise {excess_db:.0} dB above the other sweeps")),
-                                ),
-                                Verdict::Kept => (false, None),
-                            };
-                            if cap.entry.spoiled != spoiled {
-                                let mut entry = cap.entry;
-                                entry.spoiled = spoiled;
-                                entry.spoiled_reason = reason;
-                                let _ = g.record_capture(entry, &cap.samples);
-                            }
+                                .is_some_and(|d| d.actual_sample_rate_hz != out_rate);
+                        if stale {
+                            let _ = g.update_manifest(|m| {
+                                if let Some(d) = &mut m.devices.input {
+                                    d.actual_sample_rate_hz = in_rate;
+                                }
+                                if let Some(d) = &mut m.devices.output {
+                                    d.actual_sample_rate_hz = out_rate;
+                                }
+                            });
                         }
                     }
-                }),
-            });
+                },
+            );
+            let on_verdicts: Arc<RecordVerdicts> =
+                Arc::new(move |label: &str, reports: &[TakeReport]| {
+                    let Ok(mut g) = auto_verdicts.lock() else {
+                        return;
+                    };
+                    // One take per round; a later round can change an earlier
+                    // verdict, so sync the flag both ways (the last report wins).
+                    for (i, rep) in reports.iter().enumerate() {
+                        let take_num = i + 1;
+                        let cap = g
+                            .session()
+                            .captures
+                            .iter()
+                            .find(|c| {
+                                c.entry.spot_index == Some(spot_idx)
+                                    && c.entry.target_label == label
+                                    && c.entry.take == take_num
+                            })
+                            .cloned();
+                        let Some(cap) = cap else { continue };
+                        let (spoiled, reason) = match rep.verdict {
+                            Verdict::Spoiled { excess_db } => (
+                                true,
+                                Some(format!("noise {excess_db:.0} dB above the other sweeps")),
+                            ),
+                            Verdict::Kept => (false, None),
+                        };
+                        if cap.entry.spoiled != spoiled {
+                            let mut entry = cap.entry;
+                            entry.spoiled = spoiled;
+                            entry.spoiled_reason = reason;
+                            let _ = g.record_capture(entry, &cap.samples);
+                        }
+                    }
+                });
+            record = Some((on_take, on_verdicts));
         }
 
-        self.spot_status = Some(SpotStatus::new(
-            &self.spot_labels(),
-            req.repeats,
-            self.countdown_s,
-        ));
-
-        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
+        self.spot_status = Some(SpotStatus::new(&self.spot_labels(), 1, self.countdown_s));
+        let req = LoopRequest {
+            base,
+            channels: self.spot_channels(),
+            countdown_s: self.countdown_s,
+            spot: self.current_spot,
+            spots: self.spots.clone(),
+            weights: self.spot_weights.clone(),
+            decisions: self.review.decisions().clone(),
+            cal: self.calibration.as_ref().map(|c| c.cal.clone()),
+            record,
+        };
+        let view = self.loop_view(self.current_spot);
+        if let Ok(mut v) = view.lock() {
+            *v = LoopView::default();
+        }
         let outcome = Arc::new(Mutex::new(None));
         let outcome_tx = Arc::clone(&outcome);
         let backend = Arc::clone(&self.backend);
         let ctx_clone = ctx.clone();
         let (tx, rx) = channel();
+        let view_tx = Arc::clone(&view);
         std::thread::spawn(move || {
-            let res = measure_spot(&*backend, &req, &tx)
-                .map(|r| SpotMeasurement::from_result(&r, cal.as_ref()));
+            let res = crate::measure_loop::run_spot(&*backend, &req, &view_tx, &tx, &ctx_clone);
             if let Ok(mut g) = outcome_tx.lock() {
                 *g = Some(res);
             }
@@ -2067,6 +1864,21 @@ impl FlatfieldApp {
             outcome,
         });
         ctx.request_repaint();
+    }
+
+    /// Spot `i`'s loop view (created on first use).
+    fn loop_view(&mut self, i: usize) -> Arc<Mutex<LoopView>> {
+        while self.loop_views.len() <= i {
+            self.loop_views
+                .push(Arc::new(Mutex::new(LoopView::default())));
+        }
+        Arc::clone(&self.loop_views[i])
+    }
+
+    /// The loop view of spot `i`, if it was measured in this run of the app.
+    #[must_use]
+    pub fn loop_view_of(&self, i: usize) -> Option<LoopView> {
+        self.loop_views.get(i)?.lock().ok().map(|v| v.clone())
     }
 
     fn poll_spot(&mut self, ctx: &egui::Context) {
@@ -2153,7 +1965,6 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
-        self.refine.stop();
     }
 
     fn start_level(&mut self, ctx: &egui::Context) {
@@ -2275,18 +2086,7 @@ impl FlatfieldApp {
         self.poll_spot(ctx);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
         self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
-        self.sync_refine_source();
         self.export.poll_save(ctx);
-        match self.refine.poll(ctx) {
-            Some(MeasureError::Stopped) => {
-                self.error_message = Some("Measurement stopped.".to_string());
-            }
-            Some(err) => {
-                let msg = self.plain_error(&err);
-                self.show_error(msg, None);
-            }
-            None => {}
-        }
 
         if let Some(mut fut) = self.pending_file_pick.take() {
             let waker = repaint_waker(ctx);
@@ -2363,7 +2163,6 @@ impl FlatfieldApp {
                     self.autosave.is_none() || self.spots.iter().all(Option::is_some)
                 }
                 Screen::Scenario | Screen::Connect | Screen::Level => true,
-                Screen::Refine => self.refine.passes() > 0 || self.refine.skipped(),
             };
         }
         match s {
@@ -2379,7 +2178,6 @@ impl FlatfieldApp {
             Screen::Level => self.level_setting.is_some(),
             Screen::Measure => self.spots.iter().all(Option::is_some),
             Screen::Review => self.review.solved().is_some(),
-            Screen::Refine => self.refine.passes() > 0 || self.refine.skipped(),
             Screen::Export => self.export.has_saved(),
         }
     }
@@ -2415,20 +2213,10 @@ impl FlatfieldApp {
                 })
             }
             Screen::Review => Some((
-                next(Screen::Refine),
+                next(Screen::Export),
                 self.measured_spots() > 0,
-                Action::Go(Screen::Refine),
+                Action::Go(Screen::Export),
             )),
-            Screen::Refine => {
-                if self.refine_waiting() {
-                    let wait = Action::Refine(RefineAction::MeasureSpot);
-                    return Some(("Measure spot".to_string(), false, wait));
-                }
-                if let Some((label, ok, a)) = self.refine.primary() {
-                    return Some((label, ok, Action::Refine(a)));
-                }
-                Some((next(Screen::Export), true, Action::Go(Screen::Export)))
-            }
             Screen::Export => None,
         }
     }
@@ -2439,14 +2227,6 @@ impl FlatfieldApp {
             Action::LevelNext => self.continue_to_measure(),
             Action::MeasureSpot => self.start_spot(ctx),
             Action::GoSpot(i) => self.go_spot(i),
-            Action::Refine(r) => {
-                let mut refine = std::mem::take(&mut self.refine);
-                let err = refine.act(r, &self.refine_env(), ctx);
-                self.refine = refine;
-                if let Some(e) = err {
-                    self.show_error(e, None);
-                }
-            }
         }
         // The bar and rail were drawn before this click: draw the frame again
         // so everything shows the new state in this same frame.
@@ -2713,7 +2493,6 @@ impl FlatfieldApp {
                 "Save correction files and step-by-step setup instructions for your sound app."
                     .to_string(),
             ),
-            Screen::Refine => ("Refine", crate::refine_step::EXPLAIN.to_string()),
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2783,10 +2562,6 @@ impl FlatfieldApp {
         };
         let status = match self.screen {
             Screen::Export => "Verify isn't built yet.".to_string(),
-            Screen::Refine => {
-                let s = self.refine.status_line();
-                if s.is_empty() { device_status() } else { s }
-            }
             _ => device_status(),
         };
         egui::Panel::bottom("bottom_bar")
@@ -2984,6 +2759,7 @@ impl FlatfieldApp {
                     if scenario_card(ui, tokens, sc, sc == self.scenario, vec2(card_w, card_h)) {
                         self.scenario = sc;
                         self.export.sync_scenario(sc);
+                        self.review.set_scenario(sc.to_session_kind());
                         self.sync_cal_store();
                     }
                 }
@@ -3267,7 +3043,6 @@ impl FlatfieldApp {
                     Screen::Level => self.draw_level_screen(ui, ctx, tokens, compact),
                     Screen::Measure => self.draw_measure_screen(ui, tokens, compact),
                     Screen::Review => self.draw_review_screen(ui, ctx, tokens, compact),
-                    Screen::Refine => self.draw_refine_screen(ui, tokens, compact),
                     Screen::Export => self.draw_export_screen(ui, tokens, compact),
                 },
             );
@@ -3281,8 +3056,15 @@ impl FlatfieldApp {
     }
 
     fn draw_measure_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        let pad = if compact { 12 } else { CARD_PADDING as i8 };
-        let gutter = if compact { 8.0 } else { CARD_GUTTER };
+        let window = ui.ctx().input(|i| i.viewport_rect().size());
+        // Short windows (720 p) tighten the cards so the charts keep their room.
+        let short = window.y < 900.0;
+        let pad = if compact || short {
+            12
+        } else {
+            CARD_PADDING as i8
+        };
+        let gutter = if compact || short { 8.0 } else { CARD_GUTTER };
         let cur = self.current_spot;
         let mut go: Option<usize> = None;
 
@@ -3290,7 +3072,7 @@ impl FlatfieldApp {
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let width = if compact { 260.0 } else { 300.0 };
+                let width = if window.y < 900.0 { 170.0 } else { 240.0 };
                 if let Some(i) = self.draw_spot_diagram(ui, tokens, width) {
                     go = Some(i);
                 }
@@ -3309,9 +3091,10 @@ impl FlatfieldApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Hold the mic at the highlighted spot in the picture, pointing at \
-                                 the screen, at ear height. Keep still and quiet until the spot is \
-                                 done.",
+                                "Hold the mic at the highlighted spot, pointing at the screen, at \
+                                 ear height, and keep still and quiet. Flatfield plays Left, Right \
+                                 and Both in rounds, builds the correction as it goes, and stops \
+                                 when every band is steady (2 to 6 rounds).",
                             )
                             .color(tokens.text_muted),
                         )
@@ -3321,22 +3104,12 @@ impl FlatfieldApp {
                     let done = if self.spots[cur].is_some() {
                         "This spot is measured. Press Next spot, or measure it again."
                     } else {
-                        "Each spot takes about a minute. Click a dot to pick another spot."
+                        "The picture is you seen from above. Click a dot to pick another spot."
                     };
                     ui.label(
                         RichText::new(done)
                             .text_style(TextStyle::Small)
                             .color(tokens.text_muted),
-                    );
-                    ui.add_space(SPACE_SM);
-                    spot_diagram::draw_legend(ui, tokens);
-                    ui.label(
-                        RichText::new(
-                            "The picture is you seen from above, facing the screen, so your left \
-                             ear is on the left of the picture.",
-                        )
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
                     );
                 });
             });
@@ -3344,32 +3117,163 @@ impl FlatfieldApp {
         if let Some(i) = go {
             self.go_spot(i);
         }
-
         ui.add_space(gutter);
 
-        // Live status: fixed-size slots so nothing moves while it runs.
-        let fallback;
-        let status = match &self.spot_status {
-            Some(s) => s,
-            None => {
-                let mut s = SpotStatus::new(&self.spot_labels(), 3, self.countdown_s);
-                match &self.spots[cur] {
-                    Some(m) => {
-                        s.headline = format!("Spot {} measured", cur + 1);
-                        s.targets.clone_from(&m.targets);
-                        s.overall = 1.0;
-                    }
-                    None => s.headline = format!("Ready to measure spot {}", cur + 1),
-                }
-                s.countdown_s = None;
-                fallback = s;
-                &fallback
-            }
-        };
+        // Live status: one line of real work, one of progress, one note. Fixed height.
+        let view = self
+            .loop_views
+            .get(cur)
+            .and_then(|v| v.lock().ok().map(|g| g.clone()))
+            .unwrap_or_default();
+        let measuring = self.is_measuring();
+        let status = self.spot_status.as_ref();
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            draw_spot_status(ui, tokens, status, self.is_measuring());
+            ui.set_height(78.0);
+            let (frac, progress_text, peak) =
+                crate::measure_loop::sweep_progress_row(status, measuring);
+            ui.horizontal(|ui| {
+                let busy = measuring && !matches!(view.work, Work::Idle);
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(tokens.accent));
+                } else {
+                    ui.add_space(18.0);
+                }
+                let sweep = status.and_then(|s| {
+                    (s.countdown_s.is_none() && !s.target.is_empty())
+                        .then(|| (s.target.clone(), s.freq_hz))
+                });
+                let line = match status.and_then(|s| s.countdown_s) {
+                    Some(left) if measuring => {
+                        format!(
+                            "Starting in {}… step away from the mic.",
+                            left.ceil().max(1.0)
+                        )
+                    }
+                    _ if measuring => crate::measure_loop::status_line(
+                        &view,
+                        sweep.as_ref().map(|(t, f)| (t.as_str(), *f)),
+                        &self.spot_wording(),
+                    ),
+                    _ if self.spots[cur].is_some() => format!("Spot {} measured", cur + 1),
+                    _ => format!("Ready to measure spot {}", cur + 1),
+                };
+                // The mic meter sits at the right edge of the headline row; the words
+                // take what is left and are cut short, never pushed under it.
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 20.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        crate::measure_loop::mic_meter(ui, tokens, peak, 170.0);
+                        ui.add_space(SPACE_SM);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(line).strong().color(tokens.text))
+                                    .truncate(),
+                            );
+                        });
+                    },
+                );
+            });
+            // Sweep progress: a thin bar the full width of the card.
+            ui.add(
+                egui::ProgressBar::new(frac as f32)
+                    .desired_width(ui.available_width())
+                    .desired_height(6.0)
+                    .fill(tokens.accent),
+            );
+            // How far the sweep is and how long is left, then how close the spot is.
+            let mut facts = vec![progress_text];
+            if view.rounds > 0 {
+                facts.push(format!(
+                    "{} round{} done",
+                    view.rounds,
+                    if view.rounds == 1 { "" } else { "s" }
+                ));
+            }
+            let steady = view.steady_line();
+            if !steady.is_empty() {
+                facts.push(steady);
+            }
+            if view.filters > 0 {
+                facts.push(format!("correction: {} filters", view.filters));
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(facts.join(" · "))
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                )
+                .truncate(),
+            );
+            let note = view.notes.last().cloned().unwrap_or_default();
+            let note_label = ui.add(
+                egui::Label::new(
+                    RichText::new(&note)
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                )
+                .truncate(),
+            );
+            if view.notes.len() > 1 {
+                note_label.on_hover_text(view.notes.join("\n"));
+            }
         });
+        ui.add_space(gutter);
+
+        // One chart per speaker, filling what is left of the window.
+        // Only lines some chart draws now; the row keeps its height when empty.
+        let lg = crate::measure_loop::legend_shown(tokens, &view);
+        ui.horizontal(|ui| {
+            ui.set_min_height(ui.text_style_height(&TextStyle::Small));
+            for (name, color, width, dashed) in lg {
+                let (sw, _) = ui.allocate_exact_size(vec2(18.0, 10.0), egui::Sense::hover());
+                let a = sw.left_center();
+                let b = sw.right_center();
+                if dashed {
+                    ui.painter().extend(egui::Shape::dashed_line(
+                        &[a, b],
+                        Stroke::new(width, color),
+                        4.0,
+                        3.0,
+                    ));
+                } else {
+                    ui.painter().line_segment([a, b], Stroke::new(width, color));
+                }
+                ui.label(
+                    RichText::new(name)
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text),
+                );
+                ui.add_space(SPACE_SM);
+            }
+            if !view.bands.is_empty() {
+                let (sw, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(sw, 2.0, tokens.accent);
+                ui.label(
+                    RichText::new("Band steady")
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text),
+                );
+            }
+        });
+        ui.add_space(SPACE_XS);
+        let labels = self.spot_labels();
+        let wide = window.x >= RAIL_COLLAPSE_BREAKPOINT;
+        let left = (ui.clip_rect().bottom() - ui.cursor().top() - 24.0).max(0.0);
+        let h = if wide {
+            left.max(120.0)
+        } else {
+            left.max(150.0 * labels.len() as f32)
+        };
+        crate::measure_loop::draw_charts(
+            ui,
+            tokens,
+            &view,
+            &labels,
+            vec2(ui.available_width(), h),
+            wide,
+        );
     }
 
     /// The top-down drawing; returns a clicked spot.
@@ -3405,14 +3309,9 @@ impl FlatfieldApp {
     }
 
     fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        let busy = self.review.is_solving() || self.refine.is_running() || self.refine.is_busy();
-        self.sync_refined_export();
-        let solved = self
-            .refined_export
-            .as_ref()
-            .map(|(_, s)| s)
-            .or_else(|| self.review.solved());
-        self.export.draw(ui, tokens, solved, busy, compact);
+        let busy = self.review.is_solving();
+        self.export
+            .draw(ui, tokens, self.review.solved(), busy, compact);
     }
 
     /// Draws the banner; returns true when "Try again" was pressed.
@@ -3756,9 +3655,6 @@ impl eframe::App for FlatfieldApp {
                                     Screen::Export => {
                                         self.draw_export_screen(ui, &tokens, compact);
                                     }
-                                    Screen::Refine => {
-                                        self.draw_refine_screen(ui, &tokens, compact);
-                                    }
                                 }
                                 if !self.screens_warm {
                                     self.screens_warm = true;
@@ -3925,279 +3821,6 @@ fn paint_scenario_icon(p: &egui::Painter, r: egui::Rect, sc: Scenario, color: Co
     }
 }
 
-/// "45 s", "1 min 05 s".
-fn format_secs(s: f64) -> String {
-    let s = s.max(0.0).ceil() as u64;
-    if s >= 60 {
-        format!("{} min {:02} s", s / 60, s % 60)
-    } else {
-        format!("{s} s")
-    }
-}
-
-fn format_freq(f: f64) -> String {
-    if f >= 1_000.0 {
-        format!("{:.1} kHz", f / 1_000.0)
-    } else {
-        format!("{f:.0} Hz")
-    }
-}
-
-/// Review's solve with Refine's fine-tuned correction in its place, for Export.
-/// The primary output saves `refined` exactly. What Refine changed (per channel, the
-/// difference of the filter curves) moves every other app's ideal and per-spot data
-/// by the same amount, so each is fitted to the same change under its own limits.
-fn refined_solve(
-    solved: &SolvedReview,
-    refined: &Correction,
-    fs: f64,
-    generation: u64,
-) -> SolvedReview {
-    let filters_db = |c: &Correction, ch: usize| -> Vec<f64> {
-        let offset = c.preamp_db + c.channels[ch].gain_db;
-        c.response_db(ch, fs, &solved.freqs)
-            .into_iter()
-            .map(|x| x - offset)
-            .collect()
-    };
-    let mut out = solved.clone();
-    let channels = out.ideal.curves_db.iter_mut().zip(&mut out.regions);
-    for (ch, (ideal, region)) in channels.enumerate().take(refined.channels.len()) {
-        let change: Vec<f64> = filters_db(refined, ch)
-            .iter()
-            .zip(filters_db(&solved.primary.correction, ch))
-            .map(|(new, old)| new - old)
-            .collect();
-        for (v, d) in ideal.iter_mut().zip(&change) {
-            *v += d;
-        }
-        for position in &mut region.deviation_db {
-            for (v, d) in position.iter_mut().zip(&change) {
-                *v -= d;
-            }
-        }
-    }
-    out.primary.correction = refined.clone();
-    out.summary_sentence
-        .push_str(" Then checked with real sound and fine-tuned in Refine.");
-    out.generation = generation;
-    out
-}
-
-/// Live spot status: headline and time left, sweep progress with the
-/// frequency playing, a mic meter, one dot per sweep and a plain note. Every
-/// slot has a fixed size, so the card never changes height.
-pub(crate) fn draw_spot_status(ui: &mut egui::Ui, tokens: &Tokens, s: &SpotStatus, running: bool) {
-    let w = ui.available_width();
-    let mono = egui::FontId::new(14.0, egui::FontFamily::Monospace);
-    let small = egui::FontId::proportional(12.0);
-
-    // Headline + spot time left.
-    ui.allocate_ui_with_layout(vec2(w, 28.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, 28.0));
-        ui.label(
-            RichText::new(&s.headline)
-                .text_style(heading_style())
-                .color(tokens.text),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let t = if running && s.events > 0 {
-                format!("{} left for this spot", format_secs(s.spot_left_s))
-            } else {
-                String::new()
-            };
-            ui.label(RichText::new(t).font(mono.clone()).color(tokens.text_muted));
-        });
-    });
-    ui.add_space(SPACE_XS);
-
-    // Sweep progress bar.
-    let (bar, _) = ui.allocate_exact_size(vec2(w, 10.0), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(bar, CornerRadius::same(RADIUS_CHIP), tokens.surface_input);
-    let frac = s.sweep_progress.clamp(0.0, 1.0) as f32;
-    if frac > 0.0 {
-        let filled = egui::Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
-        p.rect_filled(filled, CornerRadius::same(RADIUS_CHIP), tokens.accent);
-    }
-    let progress_text = format!("Sweep {:.0}% done", s.sweep_progress * 100.0);
-    ui.allocate_ui_with_layout(vec2(w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, 20.0));
-        let left = match (s.countdown_s, s.freq_hz) {
-            (Some(c), _) if running => format!("Sound starts in {}", format_secs(c)),
-            (_, Some(f)) => format!("Now playing {}", format_freq(f)),
-            _ => String::new(),
-        };
-        ui.label(
-            RichText::new(left)
-                .font(small.clone())
-                .color(tokens.text_muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let right = match s.sweep_left_s {
-                Some(t) if running && s.freq_hz.is_some() => {
-                    format!("{} left in this sweep", format_secs(t))
-                }
-                _ => String::new(),
-            };
-            ui.label(
-                RichText::new(right)
-                    .font(mono.clone())
-                    .color(tokens.text_muted),
-            );
-        });
-    })
-    .response
-    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &progress_text));
-    ui.add_space(SPACE_XS);
-
-    // Mic meter: -60..0 dBFS, no number on the main path.
-    ui.allocate_ui_with_layout(vec2(w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, 20.0));
-        ui.label(
-            RichText::new("Mic")
-                .font(small.clone())
-                .color(tokens.text_muted),
-        );
-        let (m, resp) = ui.allocate_exact_size(vec2(220.0, 8.0), egui::Sense::hover());
-        let level = s
-            .mic_peak_dbfs
-            .filter(|_| running)
-            .map_or(0.0, |db| ((db + 60.0) / 60.0).clamp(0.0, 1.0)) as f32;
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Meter,
-                true,
-                format!("Mic level {:.0}%", level * 100.0),
-            )
-        });
-        let p = ui.painter();
-        p.rect_filled(m, CornerRadius::same(4), tokens.surface_input);
-        if level > 0.0 {
-            p.rect_filled(
-                egui::Rect::from_min_size(m.min, vec2(m.width() * level, m.height())),
-                CornerRadius::same(4),
-                tokens.data_measured,
-            );
-        }
-        let loud = running && s.mic_peak_dbfs.is_some_and(|d| d > -1.0);
-        if loud {
-            paint_status_dot(ui, 7.0, tokens.warn);
-            ui.label(
-                RichText::new("Too loud for the mic — turn the volume down")
-                    .font(small.clone())
-                    .color(tokens.warn),
-            );
-        }
-    });
-    ui.add_space(SPACE_XS);
-
-    // One row of dots per speaker.
-    for t in &s.targets {
-        draw_dot_row(ui, tokens, t);
-    }
-    draw_dot_legend(ui, tokens);
-    // Note slot (fixed height).
-    ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, 22.0));
-        if let Some(n) = &s.note {
-            paint_warn_glyph(ui, 14.0, tokens.warn);
-            ui.label(RichText::new(n).color(tokens.text));
-        }
-    });
-}
-
-fn draw_dot_row(ui: &mut egui::Ui, tokens: &Tokens, t: &TargetDots) {
-    let w = ui.available_width();
-    ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, 22.0));
-        let (name_rect, _) = ui.allocate_exact_size(vec2(180.0, 18.0), egui::Sense::hover());
-        ui.painter().text(
-            name_rect.left_center(),
-            egui::Align2::LEFT_CENTER,
-            speaker_name(&t.label),
-            egui::FontId::proportional(13.0),
-            tokens.text,
-        );
-        for (i, d) in t.dots.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-            let word = match d {
-                Dot::Waiting => "waiting",
-                Dot::Playing => "playing",
-                Dot::Recorded => "recorded, checked when this speaker is done",
-                Dot::Kept => "kept",
-                Dot::Retaken => "spoiled, measured again",
-            };
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Image,
-                    true,
-                    format!("{} sweep {}: {word}", speaker_name(&t.label), i + 1),
-                )
-            });
-            paint_dot(ui.painter(), tokens, r.center(), *d);
-        }
-    });
-}
-
-/// One sweep's dot: filled = done, ring with a dot = playing now, crossed =
-/// spoiled and redone, empty ring = still to do.
-fn paint_dot(p: &egui::Painter, tokens: &Tokens, c: egui::Pos2, d: Dot) {
-    match d {
-        Dot::Waiting => {
-            p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.text_muted));
-        }
-        Dot::Playing => {
-            p.circle_stroke(c, 5.0, Stroke::new(1.5, tokens.accent));
-            p.circle_filled(c, 2.5, tokens.accent);
-        }
-        Dot::Recorded => {
-            p.circle_filled(c, 5.0, tokens.text_muted);
-        }
-        Dot::Kept => {
-            p.circle_filled(c, 5.0, tokens.text);
-        }
-        Dot::Retaken => {
-            p.circle_stroke(c, 5.0, Stroke::new(1.0, tokens.warn));
-            let k = 3.0;
-            p.line_segment(
-                [pos2(c.x - k, c.y - k), pos2(c.x + k, c.y + k)],
-                Stroke::new(1.5, tokens.warn),
-            );
-            p.line_segment(
-                [pos2(c.x - k, c.y + k), pos2(c.x + k, c.y - k)],
-                Stroke::new(1.5, tokens.warn),
-            );
-        }
-    }
-}
-
-/// One line saying what each kind of sweep dot means (a fixed-height slot).
-fn draw_dot_legend(ui: &mut egui::Ui, tokens: &Tokens) {
-    let w = ui.available_width();
-    ui.allocate_ui_with_layout(vec2(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, 22.0));
-        for (d, text) in [
-            (Dot::Kept, "done"),
-            (Dot::Playing, "playing now"),
-            (Dot::Retaken, "spoiled, redone"),
-            (Dot::Waiting, "still to do"),
-        ] {
-            let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), egui::Sense::hover());
-            paint_dot(ui.painter(), tokens, r.center(), d);
-            ui.label(
-                RichText::new(text)
-                    .text_style(TextStyle::Small)
-                    .color(tokens.text_muted),
-            );
-            ui.add_space(SPACE_SM);
-        }
-    });
-}
-
-/// The room-noise check in plain words, with the number and the limit:
-/// "Room noise 38 dB — fine (limit 46 dB)". The number is the loudest core
-/// band (250 Hz–4 kHz), the bands the too-loud rule judges.
 fn room_noise_text(view: &LevelUpdate) -> String {
     let (noise, limit) = room_noise(view);
     if !noise.is_finite() {

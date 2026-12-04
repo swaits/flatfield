@@ -332,8 +332,13 @@ fn no_boost_below_lf_cutoff() {
     assert!((100.0..170.0).contains(&f6), "LF cutoff {f6}");
     let boost = max_in(&freqs, &c, 20.0, f6 * 0.99);
     assert!(boost < 0.05, "boost {boost} dB below the {f6} Hz cutoff");
-    // Above the cutoff the roll-off is still boosted, up to the cap.
-    assert!(max_in(&freqs, &c, f6, 200.0) > 3.0);
+    // Above the cutoff the roll-off is still boosted, up to the cap; the target blends
+    // into the curve over half an octave above it, so the boost builds up there.
+    let above = max_in(&freqs, &c, f6, 300.0);
+    assert!(
+        above > 2.5,
+        "roll-off above the cutoff boosted only {above} dB"
+    );
 }
 
 /// §7.2: the combined correction never boosts more than the cap.

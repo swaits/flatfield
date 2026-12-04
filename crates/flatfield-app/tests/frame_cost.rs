@@ -277,12 +277,6 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
         true,
         "Nothing measured yet. Measure a spot first.",
     );
-    one(
-        &mut h,
-        "Back",
-        true,
-        "Nothing measured yet. Measure a spot first.",
-    );
     one(&mut h, "Back", true, "Spot 1 of 3 — Mic at your left ear");
     one(&mut h, "What you're tuning", false, "What are you tuning?");
     one(&mut h, "Home", false, "Measure your speakers");
@@ -296,83 +290,6 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
     );
 }
 
-fn median_frame_ms(h: &mut Harness<'_, FlatfieldApp>, frames: usize) -> f64 {
-    let mut t = Vec::new();
-    for _ in 0..frames {
-        let t0 = Instant::now();
-        h.step();
-        t.push(t0.elapsed().as_secs_f64() * 1e3);
-    }
-    t.sort_by(f64::total_cmp);
-    t[frames / 2]
-}
-
-/// Refine stays cheap to draw: ready, while a corrected sweep plays, and with the
-/// result and both overlays shown. The optimizer and analysis run off the UI thread.
-#[test]
-fn refine_frame_cost() {
-    let (mut h, _) = harness();
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    for _ in 0..2 {
-        let label = format!("Measure spot {}", h.state().current_spot() + 1);
-        click_button(&mut h, &label);
-        h.step();
-        while h.state().is_measuring() {
-            h.step();
-        }
-        h.step();
-        click_button(&mut h, "Next spot");
-        h.step();
-    }
-    h.state_mut().set_screen(Screen::Refine);
-    let mut solving = Vec::new();
-    while h.state().refine().spots_planned() == 0 || h.state().refine().is_busy() {
-        let t0 = Instant::now();
-        h.step();
-        solving.push(t0.elapsed().as_secs_f64() * 1e3);
-    }
-    solving.sort_by(f64::total_cmp);
-    let mut worst = solving[solving.len() / 2];
-    println!("FRAME_COST refine solving: median={worst:.3} ms");
-    let ready = median_frame_ms(&mut h, 100);
-    println!("FRAME_COST refine ready: median={ready:.3} ms");
-    worst = worst.max(ready);
-    for spot in 1..=2 {
-        click_button(&mut h, &format!("Measure spot {spot}"));
-        h.step();
-        let mut t = Vec::new();
-        while h.state().is_measuring() {
-            let t0 = Instant::now();
-            h.step();
-            t.push(t0.elapsed().as_secs_f64() * 1e3);
-        }
-        t.sort_by(f64::total_cmp);
-        let m = t[t.len() / 2];
-        println!("FRAME_COST refine playing spot {spot}: median={m:.3} ms");
-        worst = worst.max(m);
-        h.step();
-        if spot == 1 {
-            click_button(&mut h, "Next spot");
-            h.step();
-        }
-    }
-    while h.state().refine().last_pass().is_none() {
-        h.step();
-    }
-    let result = median_frame_ms(&mut h, 100);
-    println!("FRAME_COST refine result: median={result:.3} ms");
-    worst = worst.max(result);
-    let budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
-    assert!(worst < budget, "median frame {worst:.3} ms >= {budget} ms");
-}
-
-// ---------------------------------------------------------------------------
-// Per-click cost on a full 8-spot session.
-
-/// One UI frame's cost on this thread, in CPU milliseconds: update, layout and
-/// accesskit (via kittest) plus tessellation, which the real app also does on
-/// the UI thread.
 fn frame_ms(h: &mut Harness<'_, FlatfieldApp>) -> f64 {
     let c0 = thread_cpu_ms();
     h.step();
@@ -389,7 +306,6 @@ fn frame_ms(h: &mut Harness<'_, FlatfieldApp>) -> f64 {
 fn background_busy(h: &Harness<'_, FlatfieldApp>) -> bool {
     let a = h.state();
     a.is_solving()
-        || a.refine().is_busy()
         || a.export_state().is_preparing()
         || a.export_state().is_saving()
         || a.is_opening()
@@ -497,14 +413,11 @@ fn tour(h: &mut Harness<'_, FlatfieldApp>) -> Vec<ClickCost> {
     rows.push(click_cost(h, "Each speaker separately"));
     rows.push(click_cost(h, "Reset to defaults"));
     rows.push(click_cost(h, "Advanced settings ▼"));
-    rows.push(click_cost(h, "Next: Refine"));
-    rows.push(idle_cost(h, "Refine"));
-    rows.push(click_cost(h, "Skip"));
     rows.push(click_cost(h, "Next: Export"));
     rows.push(idle_cost(h, "Export"));
     rows.push(click_cost(h, "Save all formats"));
     rows.push(idle_cost(h, "Export saved"));
-    for _ in 0..7 {
+    for _ in 0..6 {
         rows.push(click_cost(h, "Back"));
     }
     assert_eq!(h.state().screen(), Screen::Home);
@@ -516,7 +429,6 @@ fn tour(h: &mut Harness<'_, FlatfieldApp>) -> Vec<ClickCost> {
         "Connect",
         "Level",
         "Export",
-        "Refine",
     ] {
         rows.push(click_cost(h, label));
         rows.push(idle_cost(h, label));
@@ -703,4 +615,48 @@ fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
+}
+
+/// The Measure screen with every speaker's chart drawing stays under one 60 Hz frame:
+/// while the loop measures and solves, and with the finished spot's charts shown.
+#[test]
+fn measure_screen_with_charts_stays_under_16_ms() {
+    let (mut h, _) = harness();
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    click_button(&mut h, "Measure spot 1");
+    // The click lands on the next frame.
+    h.step();
+    assert!(h.state().is_measuring(), "Measure spot 1 starts the loop");
+    let mut live = Vec::new();
+    while h.state().is_measuring() {
+        let t0 = Instant::now();
+        h.step();
+        live.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    h.step();
+    assert!(
+        h.state()
+            .loop_view_of(0)
+            .is_some_and(|v| v.charts.len() == 3 && v.rounds >= 2),
+        "spot 1 measured in rounds with three charts: error {:?}, view {:?}",
+        h.state().error_message(),
+        h.state()
+            .loop_view_of(0)
+            .map(|v| (v.charts.len(), v.rounds, v.work, v.notes))
+    );
+    let mut idle = Vec::new();
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        h.step();
+        idle.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    live.sort_by(f64::total_cmp);
+    idle.sort_by(f64::total_cmp);
+    let (lm, im) = (live[live.len() / 2], idle[50]);
+    println!(
+        "FRAME_COST measure charts: live median={lm:.3} ms ({} frames), done median={im:.3} ms",
+        live.len()
+    );
+    assert!(lm < 16.0 && im < 16.0, "live {lm:.3} ms, done {im:.3} ms");
 }

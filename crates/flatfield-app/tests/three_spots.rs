@@ -449,18 +449,6 @@ fn old_eight_spot_session_opens_shows_its_spots_and_solves() {
         "spot 8 shows its legacy nearby label"
     );
 
-    // Refine also uses the legacy 8-spot table for its diagram and spot wording.
-    click(&mut h, "Refine", false);
-    assert_eq!(h.state().screen(), Screen::Refine);
-    h.step();
-    click(&mut h, "Spot 2", true);
-    h.step();
-    assert!(
-        h.query_by_label("Spot 2 — Mic at your left ear, 10 cm forward")
-            .is_some(),
-        "Refine spot 2 shows its legacy nearby label"
-    );
-
     // Starting a new measurement afterwards restores the current 3-spot table.
     h.state_mut().start_new_measurement();
     h.step();

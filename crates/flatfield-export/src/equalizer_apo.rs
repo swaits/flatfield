@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 
-use crate::format::{effective_channels, fmt_delay_ms, fmt_num, quantize_correction, write_text};
+use crate::format::{
+    effective_channels, fmt_delay_ms, fmt_num, named_file, quantize_correction, write_text,
+};
 use crate::{ExportError, Profile};
 
 fn apo_channel_id(name: &str, index: usize) -> String {
@@ -106,8 +108,9 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
+    name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let path = out_dir.join("flatfield.txt");
+    let path = out_dir.join(named_file("flatfield", name, "txt"));
     let content = render(correction, profile);
     Ok(vec![write_text(&path, &content)?])
 }

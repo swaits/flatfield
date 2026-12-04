@@ -18,8 +18,8 @@ use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 
 use crate::format::{
-    all_channels_identical, effective_channels, fmt_delay_ms, fmt_num, quantize_correction,
-    write_text,
+    all_channels_identical, effective_channels, fmt_delay_ms, fmt_num, named_file,
+    quantize_correction, write_text,
 };
 use crate::{ExportError, Profile};
 
@@ -169,8 +169,9 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
+    name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let path = out_dir.join("camilladsp.yml");
+    let path = out_dir.join(named_file("camilladsp", name, "yml"));
     let content = render(correction, profile);
     Ok(vec![write_text(&path, &content)?])
 }

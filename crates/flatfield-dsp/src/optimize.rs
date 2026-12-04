@@ -1037,10 +1037,114 @@ fn realize_with(
             let (f0, q) = s.f0_q();
             fi.v = [f0, s.gain_db(), q];
         }
+    }
+    enforce_limits(freqs, channels, c, &mut fl);
+    if round {
         // A 0 dB peaking filter is no filter at all.
         fl.retain(|fi| fi.v[1] != 0.0);
     }
     build(freqs, channels, ideal, c, mode, &fl)
+}
+
+/// Points per octave of the grid [`enforce_limits`] checks.
+const LIMIT_CHECK_PPO: f64 = 384.0;
+/// How far past a limit the emitted correction may sit, dB: a filter skirt this small is
+/// inaudible, while chasing smaller ones with gain steps costs the fit (at 1e-6 dB the
+/// laptop fixture lost 0.13 dB RMS; at 0.04 dB it loses 0.017 dB).
+const LIMIT_SLACK_DB: f64 = 0.04;
+
+/// The limit penalty in `solve_gains` keeps the fit inside each frequency's limits only
+/// approximately, and rounding moves it again, so this last step makes the emitted
+/// filters respect them exactly (§7.2): on a dense grid (between two solve-grid points the
+/// tighter of their limits holds), while any channel's combined filters pass a limit, the
+/// filter pushing furthest past it at the worst point is moved toward 0 dB, by at least
+/// one rounding step. Only the filters' gains change, never toward a larger magnitude.
+fn enforce_limits(freqs: &[f64], channels: &[ChannelRegion], c: &Constraints, fl: &mut [Filt]) {
+    if freqs.len() < 2 || fl.is_empty() {
+        return;
+    }
+    let (f_lo, f_hi) = (freqs[0], freqs[freqs.len() - 1]);
+    let n = ((f_hi / f_lo).log2() * LIMIT_CHECK_PPO).ceil() as usize + 1;
+    let dense: Vec<f64> = (0..n)
+        .map(|k| f_lo * (f_hi / f_lo).powf(k as f64 / (n - 1) as f64))
+        .collect();
+    // Each dense point's limits per channel: the tighter of its two neighbours'.
+    let near: Vec<(usize, usize)> = dense
+        .iter()
+        .map(|&f| {
+            let j = freqs.partition_point(|&g| g < f).min(freqs.len() - 1);
+            if freqs[j] == f || j == 0 {
+                (j, j)
+            } else {
+                (j - 1, j)
+            }
+        })
+        .collect();
+    let lim: Vec<(Vec<f64>, Vec<f64>)> = channels
+        .iter()
+        .map(|ch| {
+            near.iter()
+                .map(|&(a, b)| {
+                    (
+                        ch.min_db[a].max(ch.min_db[b]),
+                        ch.max_db[a].min(ch.max_db[b]),
+                    )
+                })
+                .unzip()
+        })
+        .collect();
+    let g = Grid::new(&dense, c.sample_rate);
+    // Steps per dB of the output's gain rounding (as `Constraints::quantize` rounds).
+    let per_db = c.gain_decimals.map(|d| 10f64.powi(d as i32));
+    let mut db: Vec<Vec<f64>> = fl.iter().map(|fi| fi.db(&g)).collect();
+    for _ in 0..4 * fl.len() + 64 {
+        // The worst violation: (amount, channel, point, too high).
+        let mut worst: Option<(f64, usize, usize, bool)> = None;
+        for (ci, (lo, hi)) in lim.iter().enumerate() {
+            let mut total = vec![0.0; n];
+            for (fi, d) in fl.iter().zip(&db) {
+                if fi.applies(ci) {
+                    for (t, x) in total.iter_mut().zip(d) {
+                        *t += x;
+                    }
+                }
+            }
+            for k in 0..n {
+                for (amount, high) in [(total[k] - hi[k], true), (lo[k] - total[k], false)] {
+                    if amount > LIMIT_SLACK_DB && worst.is_none_or(|w| amount > w.0) {
+                        worst = Some((amount, ci, k, high));
+                    }
+                }
+            }
+        }
+        let Some((amount, ci, k, high)) = worst else {
+            return;
+        };
+        // The filter pushing furthest in the offending direction at that point.
+        let sign = if high { 1.0 } else { -1.0 };
+        let Some(i) = (0..fl.len())
+            .filter(|&i| fl[i].applies(ci) && sign * db[i][k] > 0.0)
+            .max_by(|&a, &b| (sign * db[a][k]).total_cmp(&(sign * db[b][k])))
+        else {
+            return;
+        };
+        let gain = fl[i].v[1];
+        // Response in dB scales about linearly with gain: shrink by the share needed,
+        // then round toward 0 dB and always move at least one step.
+        let share = (amount / (sign * db[i][k])).min(1.0);
+        let mut new = gain * (1.0 - share);
+        if let Some(m) = per_db {
+            let (from, to) = ((gain * m).round(), (new * m).trunc());
+            let to = if to.abs() < from.abs() {
+                to
+            } else {
+                from - from.signum()
+            };
+            new = to / m;
+        }
+        fl[i].v[1] = new;
+        db[i] = fl[i].db(&g);
+    }
 }
 
 fn build(

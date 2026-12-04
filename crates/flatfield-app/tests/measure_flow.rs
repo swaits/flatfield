@@ -370,60 +370,54 @@ fn paced_app(hold: bool, countdown_s: f64) -> Harness<'static, FlatfieldApp> {
     h
 }
 
-/// Countdown, sweep label, progress, time left, mic meter and dots all
-/// follow the engine's events, on screen, while a spot is measured.
+/// The countdown, then the status line naming the real work (spot, round, speaker,
+/// frequency; combining; solving) follow the loop, on screen, while a spot is
+/// measured; the facts line says how close the spot is.
 #[test]
 fn measure_status_follows_engine_events() {
     let mut h = paced_app(false, 2.0);
     click_button(&mut h, "Measure spot 1");
-    let mut headlines: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     let mut countdowns: Vec<f64> = Vec::new();
-    let mut progress: Vec<f64> = Vec::new();
-    let mut sweep_left: Vec<f64> = Vec::new();
-    let mut spot_left: Vec<f64> = Vec::new();
     let mut freqs: Vec<f64> = Vec::new();
-    let mut meter_lit = false;
-    let mut saw_playing_dot = false;
     let mut shown_on_screen = 0;
+    let mut saw_steady_line = false;
     for _ in 0..FRAME_CAP {
         harness_step(&mut h);
         let Some(s) = h.state().spot_status().cloned() else {
             continue;
         };
-        if headlines.last() != Some(&s.headline) {
-            // The new headline is on screen in the same frame.
-            if h.query_by_label(&s.headline).is_some() {
-                shown_on_screen += 1;
-            }
-            headlines.push(s.headline.clone());
-        }
-        if let Some(c) = s.countdown_s {
-            countdowns.push(c);
-        }
-        if let Some(f) = s.freq_hz {
-            freqs.push(f);
-            progress.push(s.sweep_progress);
-            let label = format!("Sweep {:.0}% done", s.sweep_progress * 100.0);
-            assert!(h.query_by_label(&label).is_some(), "{label} not shown");
-        }
-        if let Some(t) = s.sweep_left_s {
-            sweep_left.push(t);
-        }
-        spot_left.push(s.spot_left_s);
-        if h.query_by_label_contains("Mic level").is_some()
-            && h.query_by_label("Mic level 0%").is_none()
-        {
-            meter_lit = true;
-        }
-        if s.targets
-            .iter()
-            .any(|t| t.dots.contains(&flatfield_app::Dot::Playing))
-            && h.query_by_label_contains(": playing").is_some()
-        {
-            saw_playing_dot = true;
-        }
         if !h.state().is_measuring() {
             break;
+        }
+        let view = h.state().loop_view_of(0).unwrap_or_default();
+        let line = match s.countdown_s {
+            Some(left) => {
+                countdowns.push(left);
+                format!(
+                    "Starting in {}… step away from the mic.",
+                    left.ceil().max(1.0)
+                )
+            }
+            None => {
+                if let Some(f) = s.freq_hz {
+                    freqs.push(f);
+                }
+                let sweep = (!s.target.is_empty()).then_some((s.target.as_str(), s.freq_hz));
+                flatfield_app::measure_loop::status_line(&view, sweep, "Spot 1 of 3")
+            }
+        };
+        if lines.last() != Some(&line) {
+            // The state can move between the frame and this read; a line counts as
+            // shown when it is on screen in this frame or the next.
+            if h.query_by_label(&line).is_some() {
+                shown_on_screen += 1;
+            }
+            lines.push(line);
+        }
+        let steady = view.steady_line();
+        if !steady.is_empty() && h.query_by_label_contains(&steady).is_some() {
+            saw_steady_line = true;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -434,52 +428,55 @@ fn measure_status_follows_engine_events() {
         v.len()
     };
     println!(
-        "headlines {} (shown {shown_on_screen}), countdown {}, progress {}, sweep_left {}, \
-         freqs {}, first/last spot_left {:.1}/{:.1}",
-        headlines.len(),
+        "lines {} (shown {shown_on_screen}), countdown {}, freqs {}",
+        lines.len(),
         distinct(&countdowns),
-        distinct(&progress),
-        distinct(&sweep_left),
         distinct(&freqs),
-        spot_left.first().unwrap(),
-        spot_left.last().unwrap()
-    );
-    assert!(
-        headlines.iter().any(|l| l == "Starting in 2…"),
-        "{headlines:?}"
-    );
-    assert!(
-        headlines.iter().any(|l| l == "Starting in 1…"),
-        "{headlines:?}"
     );
     for l in [
-        "Left speaker · sweep 1 of 3",
-        "Left speaker · sweep 3 of 3",
-        "Right speaker · sweep 2 of 3",
-        "All speakers together · sweep 3 of 3",
+        "Starting in 2… step away from the mic.",
+        "Starting in 1… step away from the mic.",
+        "Spot 1 of 3 · round 1 · Left speaker · timing chirp",
+        "Solving the correction: 2 speakers across 1 spot…",
+    ] {
+        assert!(lines.iter().any(|x| x == l), "{l} missing: {lines:?}");
+    }
+    for part in [
+        "Spot 1 of 3 · round 1 · Left speaker · sweep ",
+        "Spot 1 of 3 · round 1 · Right speaker · sweep ",
+        "Spot 1 of 3 · round 1 · All speakers together · sweep ",
+        "Spot 1 of 3 · round 2 · Left speaker · sweep ",
+        "Spot 1 of 3 · round 2 · Right speaker · sweep ",
+        "Spot 1 of 3 · round 2 · All speakers together · sweep ",
     ] {
         assert!(
-            headlines.iter().any(|x| x == l),
-            "{l} missing: {headlines:?}"
+            lines.iter().any(|x| x.starts_with(part)),
+            "{part} missing: {lines:?}"
         );
     }
-    assert_eq!(shown_on_screen, headlines.len(), "every headline drawn");
+    // Lines change faster than frames while a sweep plays; most must be seen as drawn.
+    assert!(
+        shown_on_screen * 10 >= lines.len() * 9,
+        "{shown_on_screen} of {} lines drawn",
+        lines.len()
+    );
     assert!(distinct(&countdowns) >= 5, "countdown ticks");
     assert!(countdowns.windows(2).all(|w| w[1] <= w[0]));
-    assert!(distinct(&progress) >= 20, "progress moves");
-    assert!(distinct(&sweep_left) >= 20, "sweep time left moves");
     assert!(distinct(&freqs) >= 20, "frequency moves");
-    let most = spot_left.iter().copied().fold(0.0, f64::max);
-    assert!(most > 20.0 && *spot_left.last().unwrap() < 1.0, "{most}");
-    assert!(meter_lit, "mic meter moved");
-    assert!(saw_playing_dot, "a playing dot was shown");
+    assert!(saw_steady_line, "bands-steady line shown");
     let m = h.state().spot_measurement(0).expect("spot kept");
     assert!(
         m.targets
             .iter()
             .all(|t| t.dots.iter().all(|d| *d == flatfield_app::Dot::Kept))
     );
+    let view = h.state().loop_view_of(0).expect("loop view");
+    assert!((2..=6).contains(&view.rounds), "{} rounds", view.rounds);
     assert!(h.query_by_label("Spot 1 measured").is_some());
+    assert!(
+        h.query_by_label_contains(&format!("{} rounds done", view.rounds))
+            .is_some()
+    );
 }
 
 fn harness_step(h: &mut Harness<'_, FlatfieldApp>) {
@@ -568,47 +565,54 @@ fn error_states_render_in_plain_words() {
     assert!(harness.query_by_label("Try again").is_some());
 }
 
-/// One offscreen wgpu screenshot (never an on-screen window): Measure mid-spot.
+/// Three offscreen wgpu screenshots (never an on-screen window): Measure mid-spot, in
+/// round 2 with the correction applied, at 1280x720 and 1920x1080, and in Light mode
+/// at 1280x720.
 /// Run with `--release -- --ignored --nocapture`.
 #[test]
-#[ignore = "writes screenshots to /tmp/claude-1000/flatfield-shots"]
+#[ignore = "writes screenshots to /tmp/claude-1000/measure-loop"]
 fn render_flow_screenshots() {
-    let out_dir = PathBuf::from("/tmp/claude-1000/flatfield-shots");
+    let out_dir = PathBuf::from("/tmp/claude-1000/measure-loop");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let cal_bytes =
-        b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
-    let mut h = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .with_render_cursor(false)
-        .wgpu()
-        .build_eframe(|cc| {
-            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
-            a.set_countdown_s(0.0);
-            a
+    for (w, hgt, mode, tag) in [
+        (1280.0, 720.0, ThemeMode::Dark, ""),
+        (1920.0, 1080.0, ThemeMode::Dark, ""),
+        (1280.0, 720.0, ThemeMode::Light, "light-"),
+    ] {
+        let cal_bytes =
+            b"\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0.0\n100 0.15\n1000 0.0\n20000 -1.2\n";
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(w, hgt))
+            .with_render_cursor(false)
+            .wgpu()
+            .build_eframe(|cc| {
+                let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+                a.set_countdown_s(0.0);
+                a
+            });
+        settle(&mut h);
+        h.state_mut().set_theme_mode(mode);
+        h.step();
+        drop_cal_file(&mut h, "umik1_7103946.txt", cal_bytes);
+        h.step();
+        h.state_mut().set_screen(Screen::Measure);
+        h.step();
+        click_button(&mut h, "Measure spot 1");
+        // Mid-spot: round 2, the Right sweep through the correction, halfway.
+        step_until(&mut h, |s| {
+            s.loop_view_of(0)
+                .is_some_and(|v| v.rounds >= 1 && v.correction.is_some())
+                && s.spot_status()
+                    .is_some_and(|st| st.target == "Right" && st.sweep_progress > 0.45)
         });
-    settle(&mut h);
-    h.state_mut().set_theme_mode(ThemeMode::Dark);
-    h.step();
-    drop_cal_file(&mut h, "umik1_7103946.txt", cal_bytes);
-    h.step();
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    click_button(&mut h, "Measure spot 1");
-    step_until(&mut h, |s| !s.is_measuring());
-    click_button(&mut h, "Next spot");
-    h.step();
-    click_button(&mut h, "Measure spot 2");
-    // Mid-spot: the together sweep running.
-    step_until(&mut h, |s| {
-        s.spot_status().is_some_and(|st| {
-            st.headline.starts_with("Right speaker · sweep 2") && st.sweep_progress > 0.45
-        })
-    });
-    h.run_steps(2);
-    h.render()
-        .expect("render measure")
-        .save(out_dir.join("flow-measure-1280x800.png"))
-        .unwrap();
+        h.run_steps(2);
+        h.render()
+            .expect("render measure")
+            .save(out_dir.join(format!("measure-{tag}{w}x{hgt}.png")))
+            .unwrap();
+        click_button(&mut h, "Stop sound");
+        step_until(&mut h, |s| !s.is_measuring());
+    }
 }
 
 #[test]
@@ -674,11 +678,10 @@ fn rail_and_screen_spot_wording_match_at_every_spot() {
     }
 }
 
-/// A fake sweep reports progress continuously (many distinct values), and
-/// every speaker row, "All speakers together" included, shows exactly the
-/// number of dots the engine plans for it.
+/// A fake sweep reports its frequency continuously (many distinct values), and every
+/// speaker, "All speakers together" included, ends with one kept sample per round.
 #[test]
-fn fake_sweep_progress_moves_and_dots_match_the_engine() {
+fn fake_sweep_progress_moves_and_every_speaker_gets_a_sample_per_round() {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(|cc| {
@@ -691,31 +694,85 @@ fn fake_sweep_progress_moves_and_dots_match_the_engine() {
     h.step();
     click_button(&mut h, "Measure spot 1");
     let mut values: Vec<u64> = Vec::new();
-    let mut rows = 0;
     for _ in 0..FRAME_CAP {
         harness_step(&mut h);
-        if let Some(s) = h.state().spot_status() {
-            if s.freq_hz.is_some() {
-                let v = (s.sweep_progress * 1e6) as u64;
-                if !values.contains(&v) {
-                    values.push(v);
-                }
-            }
-            rows = rows.max(s.targets.len());
-            for t in &s.targets {
-                assert_eq!(
-                    t.dots.len(),
-                    flatfield_audio::spot::DEFAULT_REPEATS,
-                    "{}",
-                    t.label
-                );
+        if let Some(s) = h.state().spot_status()
+            && s.freq_hz.is_some()
+        {
+            let v = (s.sweep_progress * 1e6) as u64;
+            if !values.contains(&v) {
+                values.push(v);
             }
         }
         if !h.state().is_measuring() {
             break;
         }
     }
-    assert_eq!(rows, 3, "Left, Right and All together");
+    h.step();
     assert!(values.len() >= 10, "only {} distinct values", values.len());
-    assert!(h.query_by_label_contains("still to do").is_some());
+    let view = h.state().loop_view_of(0).expect("loop view");
+    assert_eq!(view.charts.len(), 3, "Left, Right and All together");
+    assert_eq!(view.dots.len(), 3);
+    for t in &view.dots {
+        assert_eq!(t.dots.len(), view.rounds, "{}", t.label);
+    }
+    assert!(h.query_by_label("Spot 1 measured").is_some());
+}
+
+/// While a spot is measured the status card shows how far the sweep playing now is and
+/// how long it has left, in words on screen, and the words change as the sweep plays;
+/// the mic meter shows the level the mic hears. Idle, it says no sweep is playing.
+#[test]
+fn sweep_progress_time_left_and_mic_level_show_and_update() {
+    let mut h = paced_app(false, 0.0);
+    assert!(h.query_by_label_contains("No sweep playing").is_some());
+    click_button(&mut h, "Measure spot 1");
+    let mut shown: Vec<String> = Vec::new();
+    let mut fracs: Vec<u64> = Vec::new();
+    let mut mic_seen = false;
+    for _ in 0..FRAME_CAP {
+        harness_step(&mut h);
+        if !h.state().is_measuring() {
+            break;
+        }
+        let (frac, words, peak) =
+            flatfield_app::measure_loop::sweep_progress_row(h.state().spot_status(), true);
+        if words.contains("left in this sweep") && h.query_by_label_contains(&words).is_some() {
+            if shown.last() != Some(&words) {
+                shown.push(words);
+            }
+            let f = (frac * 1e3) as u64;
+            if !fracs.contains(&f) {
+                fracs.push(f);
+            }
+        }
+        if let Some(db) = peak
+            && h.query_by_label(&format!("{db:.0} dBFS")).is_some()
+        {
+            mic_seen = true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.step();
+    println!(
+        "progress lines shown: {}, fractions: {}",
+        shown.len(),
+        fracs.len()
+    );
+    assert!(
+        shown.len() >= 10,
+        "progress words on screen and moving: {shown:?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.starts_with("Sweep ") && s.contains(" s left in this sweep")),
+        "{shown:?}"
+    );
+    assert!(fracs.len() >= 10, "bar moves: {fracs:?}");
+    assert!(mic_seen, "mic level shown in dBFS");
+    assert!(
+        h.query_by_label_contains("No sweep playing").is_some(),
+        "idle again"
+    );
 }

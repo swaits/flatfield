@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 
-use crate::format::{effective_channels, fmt_num, quantize_correction, write_text};
+use crate::format::{
+    effective_channels, fmt_num, named_file, quantize_correction, safe_channel_stem, write_text,
+};
 use crate::{ExportError, Profile};
 
 /// PipeWire standard channel position token for a plain channel name.
@@ -256,9 +258,21 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
+    name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let path = out_dir.join("flatfield-eq.conf");
-    let content = render(correction, profile);
+    let path = out_dir.join(named_file("flatfield-eq", name, "conf"));
+    let mut content = render(correction, profile);
+    if let Some(n) = name {
+        // Every curve is its own output device, so several can be installed at once.
+        let tag = safe_channel_stem(n).to_lowercase().replace('-', "_");
+        content = content
+            .replace(
+                "\"Flatfield Speaker Correction\"",
+                &format!("\"Flatfield Speaker Correction – {}\"", n.replace('"', "'")),
+            )
+            .replace("flatfield_eq_input", &format!("flatfield_eq_{tag}_input"))
+            .replace("flatfield_eq_output", &format!("flatfield_eq_{tag}_output"));
+    }
     Ok(vec![write_text(&path, &content)?])
 }
 

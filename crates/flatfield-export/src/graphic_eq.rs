@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::correction::{Constraints, Correction};
 
 use crate::format::{
-    all_channels_identical, effective_channels, fmt_num, quantize_correction, round_to,
-    safe_channel_stem, write_text,
+    all_channels_identical, effective_channels, fmt_num, is_file_for, prefixed,
+    quantize_correction, round_to, safe_channel_stem, shared_file_prefix, write_text,
 };
 use crate::{ExportError, Profile};
 
@@ -58,6 +58,7 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
+    name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
@@ -75,7 +76,7 @@ pub(crate) fn write(
     if all_channels_identical(&q) {
         let gains = eval_corr.response_db(0, fs, &freqs);
         let content = render_curve_line(&freqs, &gains, &profile.constraints);
-        let path = out_dir.join("ALL_graphiceq.txt");
+        let path = out_dir.join(prefixed("ALL_graphiceq.txt", name));
         return Ok(vec![write_text(&path, &content)?]);
     }
 
@@ -83,7 +84,10 @@ pub(crate) fn write(
     for (idx, ch) in channels.iter().enumerate() {
         let gains = eval_corr.response_db(idx, fs, &freqs);
         let content = render_curve_line(&freqs, &gains, &profile.constraints);
-        let filename = format!("{}_graphiceq.txt", safe_channel_stem(&ch.name));
+        let filename = prefixed(
+            &format!("{}_graphiceq.txt", safe_channel_stem(&ch.name)),
+            name,
+        );
         written.push(write_text(&out_dir.join(filename), &content)?);
     }
     Ok(written)
@@ -181,7 +185,7 @@ pub(crate) fn parse_channels(
         && paths[0]
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("ALL"))
+            .is_some_and(|n| n == "ALL_graphiceq.txt" || n.ends_with("_ALL_graphiceq.txt"))
     {
         let pts = parse_file(&paths[0])?;
         return Ok(expected_channel_names
@@ -190,15 +194,20 @@ pub(crate) fn parse_channels(
             .collect());
     }
 
+    let expected_files: Vec<String> = expected_channel_names
+        .iter()
+        .map(|ch_name| format!("{}_graphiceq.txt", safe_channel_stem(ch_name)))
+        .collect();
+    let prefix = shared_file_prefix(paths, &expected_files);
+
     let mut out = Vec::with_capacity(expected_channel_names.len());
-    for ch_name in expected_channel_names {
-        let expected_file = format!("{}_graphiceq.txt", safe_channel_stem(ch_name));
+    for (ch_name, expected_file) in expected_channel_names.iter().zip(&expected_files) {
         let path = paths
             .iter()
-            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(expected_file.as_str()))
+            .find(|p| is_file_for(p, prefix, expected_file))
             .ok_or_else(|| ExportError::ParseFailed {
                 format: "GraphicEQ".into(),
-                path: PathBuf::from(&expected_file),
+                path: PathBuf::from(expected_file),
                 reason: format!("missing file '{expected_file}' for channel '{ch_name}'"),
             })?;
         let pts = parse_file(path)?;

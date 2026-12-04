@@ -16,15 +16,19 @@
 use crate::Scenario;
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::{
-    SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_profiles, working_label,
+    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_profiles,
+    working_label,
 };
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
     RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
 };
 use egui::{
-    Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, TextStyle, vec2,
+    Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, TextStyle, UiBuilder,
+    vec2,
 };
+use flatfield_dsp::correction::Correction;
+use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::optimize::Realized;
 use flatfield_export::{ExportError, FormatId, Profile, VerificationReport};
 use std::collections::BTreeMap;
@@ -55,6 +59,10 @@ pub struct SavedProfileSuccess {
     pub written_files: Vec<PathBuf>,
     pub verification: Result<VerificationReport, String>,
     pub instructions_markdown: String,
+    /// Curves that could not be saved for this app: `(curve name, plain reason)`.
+    pub refused_curves: Vec<(String, String)>,
+    /// Name of the curve whose file(s) `instructions_markdown` uses.
+    pub steps_curve: String,
 }
 
 /// Everything the background save needs, copied off the UI thread.
@@ -68,7 +76,8 @@ struct SaveJob {
 struct AppJob {
     profile: Profile,
     folder_name: String,
-    correction: flatfield_dsp::correction::Correction,
+    /// One correction per house curve, the recommended one first.
+    corrections: Vec<(HouseCurve, Correction)>,
     closeness: String,
 }
 
@@ -90,8 +99,10 @@ struct Saved {
     took: Duration,
 }
 
+/// Each curve's realization under every app's limits.
+type CurveRealizations = BTreeMap<HouseCurve, BTreeMap<String, Realized>>;
 /// Where the background realization leaves its result.
-type RealizedSlot = Arc<Mutex<Option<BTreeMap<String, Realized>>>>;
+type RealizedSlot = Arc<Mutex<Option<CurveRealizations>>>;
 
 /// State of the Export step screen.
 pub struct ExportState {
@@ -109,9 +120,25 @@ pub struct ExportState {
     /// Test hook: make the background save take at least this long.
     save_delay: Duration,
     readme: String,
+    /// The README parsed once into blocks, and each block's height at a width, so a
+    /// frame lays out only the blocks in view (a theme switch re-lays out all text).
+    readme_blocks: Vec<MdBlock>,
+    readme_heights: Option<(f32, Vec<f32>)>,
+    /// Heights still being measured, a few blocks per frame, off screen.
+    readme_measuring: Option<(f32, Vec<f32>)>,
     /// Each app's own realization of the solved correction (its limits, §7.5), with the
     /// Review solve it belongs to.
     realized: BTreeMap<String, Realized>,
+    /// Every curve's realizations (the shown curve's are also in `realized`), the
+    /// recommended curve first in `curve_order`.
+    all_realized: CurveRealizations,
+    curve_order: Vec<HouseCurve>,
+    /// The curve set `all_realized` belongs to: switching curves within it reuses them.
+    realized_set: Option<Arc<CurveSet>>,
+    /// The curve whose entry in `all_realized` is Refine's fine-tuned version (and the
+    /// same for the realization in flight).
+    refined_curve: Option<HouseCurve>,
+    pending_refined: Option<HouseCurve>,
     realized_for: Option<u64>,
     /// A background realization in flight, for the Review solve with this generation.
     pending: Option<(u64, RealizedSlot)>,
@@ -142,7 +169,15 @@ impl ExportState {
             saving: None,
             save_delay: Duration::ZERO,
             readme: String::new(),
+            readme_blocks: Vec::new(),
+            readme_heights: None,
+            readme_measuring: None,
             realized: BTreeMap::new(),
+            all_realized: BTreeMap::new(),
+            curve_order: Vec::new(),
+            realized_set: None,
+            refined_curve: None,
+            pending_refined: None,
             realized_for: None,
             pending: None,
             level_difference_db: 0.0,
@@ -190,6 +225,17 @@ impl ExportState {
         &self.results
     }
 
+    /// True once the saved README is on screen: every block's height is measured (a few
+    /// blocks per frame) and the card is drawn at its final height. False before a save.
+    #[must_use]
+    pub fn readme_shown(&self) -> bool {
+        !self.readme.is_empty()
+            && self
+                .readme_heights
+                .as_ref()
+                .is_some_and(|(_, h)| h.len() == self.readme_blocks.len())
+    }
+
     /// The README written (and shown) after saving; empty before.
     #[must_use]
     pub fn readme(&self) -> &str {
@@ -205,6 +251,23 @@ impl ExportState {
     #[must_use]
     pub fn has_saved(&self) -> bool {
         self.results.iter().any(|r| r.outcome.is_ok())
+    }
+
+    /// True when the last save wrote the README and every curve of every app with no
+    /// refusals, check failures, or problems.
+    #[must_use]
+    pub fn all_saved_cleanly(&self) -> bool {
+        let Some(saved) = &self.saved else {
+            return false;
+        };
+        saved.readme_written
+            && self.has_saved()
+            && saved.problems.is_empty()
+            && self.results.iter().all(|r| {
+                r.outcome.as_ref().is_ok_and(|o| {
+                    o.refused_curves.is_empty() && o.verification.as_ref().is_ok_and(|v| v.passed)
+                })
+            })
     }
 
     /// True while the files are being written and checked in the background.
@@ -253,12 +316,17 @@ impl ExportState {
 
     /// Collect a finished background realization and start one when the correction changed.
     /// Runs on the Export screen only, so Review's own solve never competes with it.
+    /// Waits until Review has solved every house curve, then realizes all of them.
     pub fn poll(&mut self, ctx: &egui::Context, solved: &SolvedReview) {
         if let Some((generation, slot)) = &self.pending {
             let done = slot.lock().ok().and_then(|mut g| g.take());
             if let Some(map) = done {
                 if *generation == solved.generation {
-                    self.realized = map;
+                    self.realized = map.get(&solved.curve()).cloned().unwrap_or_default();
+                    self.all_realized = map;
+                    self.curve_order = export_curves(solved);
+                    self.realized_set = Some(Arc::clone(&solved.curves));
+                    self.refined_curve = self.pending_refined;
                     self.realized_for = Some(*generation);
                 }
                 self.pending = None;
@@ -270,7 +338,49 @@ impl ExportState {
         if self.realized_for == Some(solved.generation) {
             return;
         }
-        let solved = solved.clone();
+        if !solved.curves.order.is_empty() && !solved.curves.all_ready() {
+            // Review is still working out the other curves.
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        // Within the same curve set only the shown curve can have changed (a switch, or
+        // Refine's fine-tuning): keep every other curve's realizations, except one that
+        // was Refine's version of a curve no longer shown.
+        let same_set = self
+            .realized_set
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &solved.curves));
+        let mut keep = if same_set {
+            self.all_realized.clone()
+        } else {
+            CurveRealizations::new()
+        };
+        let shown = solved.curve();
+        let refined_now = !solved
+            .curves
+            .get(shown)
+            .is_some_and(|c| c.primary.correction == solved.primary.correction);
+        if refined_now {
+            keep.remove(&shown);
+        }
+        if let Some(c) = self.refined_curve
+            && (c != shown || !refined_now)
+        {
+            keep.remove(&c);
+        }
+        self.pending_refined = refined_now.then_some(shown);
+        if same_set && export_curves(solved).iter().all(|c| keep.contains_key(c)) {
+            self.realized = keep.get(&shown).cloned().unwrap_or_default();
+            self.all_realized = keep;
+            self.refined_curve = None;
+            self.realized_for = Some(solved.generation);
+            return;
+        }
+        let curves: Vec<SolvedReview> = export_curves(solved)
+            .into_iter()
+            .filter(|c| !keep.contains_key(c))
+            .filter_map(|c| solved.for_curve(c))
+            .collect();
         let profiles = self.profiles.clone();
         let generation = solved.generation;
         let slot = Arc::new(Mutex::new(None));
@@ -278,7 +388,21 @@ impl ExportState {
         let ctx_tx = ctx.clone();
         std::thread::spawn(move || {
             lower_thread_priority();
-            let map = realize_profiles(&solved, &profiles);
+            // One thread per curve: each realization is independent.
+            let mut map: CurveRealizations = std::thread::scope(|sc| {
+                let handles: Vec<_> = curves
+                    .iter()
+                    .map(|c| {
+                        let profiles = &profiles;
+                        sc.spawn(move || {
+                            lower_thread_priority();
+                            (c.curve(), realize_profiles(c, profiles))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            map.extend(keep);
             if let Ok(mut g) = slot_tx.lock() {
                 *g = Some(map);
             }
@@ -314,6 +438,9 @@ impl ExportState {
         let job = self.save_job(solved);
         self.results.clear();
         self.readme.clear();
+        self.readme_blocks.clear();
+        self.readme_heights = None;
+        self.readme_measuring = None;
         self.saved = None;
         let ctx_tx = ctx.clone();
         self.saving = Some(std::thread::spawn(move || {
@@ -341,6 +468,9 @@ impl ExportState {
             Ok(done) => {
                 self.results = done.results;
                 self.readme = done.readme;
+                self.readme_blocks = parse_readme(&self.readme);
+                self.readme_heights = None;
+                self.readme_measuring = None;
                 self.saved = Some(Saved {
                     dir: done.root,
                     readme_written: done.readme_written,
@@ -371,20 +501,28 @@ impl ExportState {
                     folder_name = format!("{folder_name} ({})", clean_name(&profile.id));
                 }
                 used.push(folder_name.clone());
-                let mut correction = self
-                    .realized
-                    .get(&profile.id)
-                    .map_or_else(|| &solved.primary.correction, |r| &r.correction)
-                    .clone();
-                if correction.channels.len() > 1
-                    && let Some(last) = correction.channels.last_mut()
-                {
-                    last.gain_db += self.level_difference_db;
-                }
+                let corrections = self
+                    .export_order(solved)
+                    .into_iter()
+                    .filter_map(|curve| {
+                        let mut correction = self
+                            .all_realized
+                            .get(&curve)
+                            .and_then(|m| m.get(&profile.id))
+                            .map(|r| r.correction.clone())
+                            .or_else(|| solved.for_curve(curve).map(|s| s.primary.correction))?;
+                        if correction.channels.len() > 1
+                            && let Some(last) = correction.channels.last_mut()
+                        {
+                            last.gain_db += self.level_difference_db;
+                        }
+                        Some((curve, correction))
+                    })
+                    .collect();
                 AppJob {
                     profile: profile.clone(),
                     folder_name,
-                    correction,
+                    corrections,
                     closeness: self.closeness_text(solved, profile),
                 }
             })
@@ -394,10 +532,28 @@ impl ExportState {
             .iter()
             .map(|p| p.name.as_str())
             .collect();
+        let order = self.export_order(solved);
+        let recommended = order.first().copied().unwrap_or_else(|| solved.curve());
+        let mut curves_md = format!(
+            "## Which sound to pick\n\nEvery app's folder has one file (or preset) per \
+             sound, named after it. Start with **{}**: it is the one recommended for your {}. \
+             Switching later is just loading another of the files the same way, nothing \
+             to measure again.\n\n",
+            recommended.name(),
+            self.scenario_in_name.title().to_lowercase(),
+        );
+        for c in &order {
+            let tag = if *c == recommended {
+                " (recommended)"
+            } else {
+                ""
+            };
+            curves_md.push_str(&format!("- **{}**{tag}: {}.\n", c.name(), c.sounds_like()));
+        }
         let readme_head = format!(
             "# Flatfield correction: {}\n\nMade on {} for your {} ({}), from {}.\n\n{}\n\n\
              Every app below gets the same correction, fitted to what that app can do. \
-             Pick the one you use, open its folder and follow its steps.\n",
+             Pick the one you use, open its folder and follow its steps.\n\n{curves_md}",
             clean_name(&self.name_text),
             today_ymd(),
             self.scenario_in_name.title().to_lowercase(),
@@ -414,6 +570,16 @@ impl ExportState {
             readme_head,
             apps,
             delay: self.save_delay,
+        }
+    }
+
+    /// The curves to save, the recommended one first: those Review solved, or just the
+    /// one shown when Review offered no others.
+    fn export_order(&self, solved: &SolvedReview) -> Vec<HouseCurve> {
+        if self.curve_order.is_empty() {
+            export_curves(solved)
+        } else {
+            self.curve_order.clone()
         }
     }
 
@@ -646,12 +812,28 @@ impl ExportState {
         if let Some(saved) = &self.saved {
             let dir = saved.dir.clone();
             let ok = saved.readme_written && self.has_saved();
+            let clean_ok = self.all_saved_cleanly();
             let refused = self.results.iter().filter(|r| r.outcome.is_err()).count();
+            let partial_curves: usize = self
+                .results
+                .iter()
+                .filter_map(|r| r.outcome.as_ref().ok())
+                .map(|o| o.refused_curves.len())
+                .sum();
+            let partial_apps = self
+                .results
+                .iter()
+                .filter(|r| {
+                    r.outcome
+                        .as_ref()
+                        .is_ok_and(|o| !o.refused_curves.is_empty())
+                })
+                .count();
             ui.add_space(gutter);
             card_frame(tokens, pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if ok {
+                    if clean_ok {
                         paint_status_dot(ui, 8.0, tokens.ok);
                     } else {
                         paint_warn_glyph(ui, 16.0, tokens.warn);
@@ -668,8 +850,10 @@ impl ExportState {
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let name = dir.file_name().unwrap_or_default().to_string_lossy();
-                            let text = if ok {
+                            let text = if clean_ok {
                                 format!("Saved to the folder \"{name}\"")
+                            } else if ok {
+                                format!("Saved to the folder \"{name}\" with warnings")
                             } else {
                                 format!("Saving to \"{name}\" did not finish")
                             };
@@ -706,16 +890,59 @@ impl ExportState {
                         .color(tokens.accent_text),
                     );
                 }
+                if partial_curves > 0 {
+                    ui.label(
+                        RichText::new(if partial_curves == 1 {
+                            "1 sound could not be saved. The reason is in its section below."
+                                .to_string()
+                        } else if partial_apps == 1 {
+                            format!(
+                                "{partial_curves} sounds could not be saved for 1 app. The reasons are in its section below."
+                            )
+                        } else {
+                            format!(
+                                "{partial_curves} sounds could not be saved across {partial_apps} apps. The reasons are in their sections below."
+                            )
+                        })
+                        .color(tokens.accent_text),
+                    );
+                }
                 for problem in &saved.problems {
                     ui.label(RichText::new(problem).color(tokens.accent_text));
                 }
             });
             if !self.readme.is_empty() {
-                ui.add_space(gutter);
-                card_frame(tokens, pad).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw_readable_markdown(ui, tokens, &self.readme);
-                });
+                // The README card shows only once every block's height is known, so the
+                // page never grows as it fills in; until then it is laid out off screen,
+                // a few blocks per frame.
+                let ready = self
+                    .readme_heights
+                    .as_ref()
+                    .is_some_and(|(_, h)| h.len() == self.readme_blocks.len());
+                let mut card = |ui: &mut egui::Ui| {
+                    card_frame(tokens, pad).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        draw_readme(
+                            ui,
+                            tokens,
+                            &self.readme_blocks,
+                            &mut self.readme_heights,
+                            &mut self.readme_measuring,
+                        );
+                    });
+                };
+                if ready {
+                    ui.add_space(gutter);
+                    card(ui);
+                } else {
+                    let mut hidden = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(ui.available_rect_before_wrap())
+                            .id_salt("readme-hidden")
+                            .invisible(),
+                    );
+                    card(&mut hidden);
+                }
             }
             if open_clicked {
                 // The OS file manager (eframe handles the URL natively; the offscreen
@@ -756,6 +983,21 @@ fn status_row(ui: &mut egui::Ui, tokens: &Tokens, working: Option<(&str, &str)>)
         });
 }
 
+/// The curves of a solve, the scenario's recommended one first.
+fn export_curves(solved: &SolvedReview) -> Vec<HouseCurve> {
+    let mut order = solved.curves.order.clone();
+    if order.is_empty() {
+        order.push(solved.curve());
+    }
+    if let Some(rec) = solved.curves.recommended
+        && let Some(i) = order.iter().position(|&c| c == rec)
+    {
+        let c = order.remove(i);
+        order.insert(0, c);
+    }
+    order
+}
+
 /// Write every app's files, check each, and write the README. Runs off the UI thread.
 fn run_save(job: SaveJob) -> SaveOutcome {
     let started = Instant::now();
@@ -768,48 +1010,118 @@ fn run_save(job: SaveJob) -> SaveOutcome {
 
     for app in job.apps {
         let dir = root.join(&app.folder_name);
-        let outcome =
-            flatfield_export::export_without_instructions(&app.correction, &app.profile, &dir)
-                .map(|written_files| {
-                    let verification =
-                        flatfield_export::verify(&app.correction, &app.profile, &written_files)
-                            .map_err(|e| e.to_string());
-                    let instructions_markdown = flatfield_export::instructions(
-                        &app.correction,
-                        &app.profile,
-                        &written_files,
-                    );
-                    SavedProfileSuccess {
-                        written_files,
-                        verification,
-                        instructions_markdown,
-                    }
-                })
-                .map_err(|e| match e {
-                    ExportError::UnsupportedCorrection { reason, .. } => reason,
-                    other => other.to_string(),
-                });
-
         readme.push_str(&format!(
             "\n## {}\n\nWhat it is: {}.\n\n{}.\n\n",
             app.folder_name,
             plain_profile_description(&app.profile),
             app.closeness,
         ));
+        // One file (or preset) per curve; the recommended curve's steps go in the README
+        // (or the first curve that saved if the recommended one failed).
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut reports: Vec<VerificationReport> = Vec::new();
+        let mut check_problem: Option<String> = None;
+        let mut steps: Option<String> = None;
+        let mut steps_curve: Option<(String, bool)> = None;
+        let mut refused_curves: Vec<(String, String)> = Vec::new();
+        let mut curve_lines = String::new();
+        for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
+            let name = curve.name();
+            match flatfield_export::export_named(correction, &app.profile, &dir, Some(name)) {
+                Ok(written) => {
+                    let verification = flatfield_export::verify(correction, &app.profile, &written)
+                        .map_err(|e| e.to_string());
+                    if steps.is_none() {
+                        steps = Some(flatfield_export::instructions_named(
+                            correction,
+                            &app.profile,
+                            &written,
+                            Some(name),
+                        ));
+                        steps_curve = Some((name.to_string(), idx == 0));
+                    }
+                    let rels: Vec<String> = written
+                        .iter()
+                        .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+                        .collect();
+                    curve_lines.push_str(&format!(
+                        "- {name}{}: {} (check: {})\n",
+                        if idx == 0 { " (recommended)" } else { "" },
+                        rels.iter()
+                            .map(|r| format!("`{r}`"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        plain_verification_text(&verification),
+                    ));
+                    for rel in rels {
+                        if !listed.contains(&rel) {
+                            listed.push(rel);
+                        }
+                    }
+                    match verification {
+                        Ok(r) => reports.push(r),
+                        Err(e) => {
+                            check_problem.get_or_insert(e);
+                        }
+                    }
+                    files.extend(written);
+                }
+                Err(e) => {
+                    let reason = match e {
+                        ExportError::UnsupportedCorrection { reason, .. } => reason,
+                        other => other.to_string(),
+                    };
+                    curve_lines.push_str(&format!("- {name}: not saved: {reason}\n"));
+                    refused_curves.push((name.to_string(), reason));
+                }
+            }
+        }
+        let outcome = if files.is_empty() {
+            match refused_curves.first() {
+                Some((_, refusal)) => Err(refusal.clone()),
+                None => Err("No correction to save.".to_string()),
+            }
+        } else {
+            let verification = match check_problem {
+                Some(e) => Err(e),
+                None => Ok(combine_reports(reports)),
+            };
+            Ok(SavedProfileSuccess {
+                written_files: files,
+                verification,
+                instructions_markdown: steps.unwrap_or_default(),
+                refused_curves,
+                steps_curve: steps_curve
+                    .as_ref()
+                    .map(|(c, _)| c.clone())
+                    .unwrap_or_default(),
+            })
+        };
         match &outcome {
             Ok(ok) => {
                 readme.push_str("Files:\n");
-                for f in &ok.written_files {
-                    let rel = f.strip_prefix(&root).unwrap_or(f).display().to_string();
-                    readme.push_str(&format!("- {rel}\n"));
-                    if !listed.contains(&rel) {
-                        listed.push(rel);
-                    }
-                }
-                readme.push_str(&format!(
-                    "\nCheck: {}.\n\n",
+                readme.push_str(&curve_lines);
+                let check_note = if ok.refused_curves.is_empty() {
                     plain_verification_text(&ok.verification)
-                ));
+                } else {
+                    let failed: Vec<&str> =
+                        ok.refused_curves.iter().map(|(c, _)| c.as_str()).collect();
+                    format!(
+                        "{}; could not save: {}",
+                        plain_verification_text(&ok.verification),
+                        failed.join(", ")
+                    )
+                };
+                let steps_note = match &steps_curve {
+                    Some((c, true)) => format!(
+                        "The steps below use **{c}** (recommended); for another sound, use its file instead in the same way."
+                    ),
+                    Some((c, false)) => format!(
+                        "The steps below use **{c}** (the recommended sound could not be saved for this app); for another sound, use its file instead in the same way."
+                    ),
+                    None => String::new(),
+                };
+                readme.push_str(&format!("\nCheck: {check_note}.\n\n{steps_note}\n\n"));
                 readme.push_str(&demote_headings(&ok.instructions_markdown));
                 // Recorded after every app, so an interrupted save can still be cleaned up.
                 if let Err(e) = write_saved_list(&root, &listed) {
@@ -848,6 +1160,27 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         readme_written,
         problems,
         took: started.elapsed(),
+    }
+}
+
+/// One report for all of an app's files: passed only when every file passed, with the
+/// largest error of any of them.
+fn combine_reports(reports: Vec<VerificationReport>) -> VerificationReport {
+    let passed = reports.iter().all(|r| r.passed);
+    let worst = reports
+        .into_iter()
+        .max_by(|a, b| a.max_error_db.total_cmp(&b.max_error_db));
+    match worst {
+        Some(mut r) => {
+            r.passed = passed;
+            r
+        }
+        None => VerificationReport {
+            passed,
+            tolerance_db: flatfield_export::ROUND_TRIP_TOLERANCE_DB,
+            max_error_db: 0.0,
+            channels: Vec::new(),
+        },
     }
 }
 
@@ -939,65 +1272,192 @@ fn default_parent_folder() -> PathBuf {
     base.join("Documents").join("Flatfield")
 }
 
-/// Render the Markdown instruction sheet cleanly into readable headings, bullet points,
-/// numbered steps, and code blocks without raw Markdown clutter.
-fn draw_readable_markdown(ui: &mut egui::Ui, tokens: &Tokens, md: &str) {
-    let mut in_code_block = false;
-    let mut code_lines: Vec<&str> = Vec::new();
+/// One block of the README as the Export screen shows it.
+#[derive(Debug, Clone, PartialEq)]
+enum MdBlock {
+    Space,
+    Code(String),
+    Title(String),
+    Section(String),
+    Subhead(String),
+    Bullet(String),
+    Para(String),
+}
 
+impl MdBlock {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Space => None,
+            Self::Code(t)
+            | Self::Title(t)
+            | Self::Section(t)
+            | Self::Subhead(t)
+            | Self::Bullet(t)
+            | Self::Para(t) => Some(t),
+        }
+    }
+}
+
+/// Parse the Markdown instruction sheet into readable headings, bullet points,
+/// numbered steps and code blocks, without raw Markdown clutter.
+fn parse_readme(md: &str) -> Vec<MdBlock> {
+    let mut blocks = Vec::new();
+    let mut code_lines: Option<Vec<&str>> = None;
     for raw_line in md.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
-            if in_code_block {
-                let code = code_lines.join("\n");
-                code_lines.clear();
-                in_code_block = false;
-                Frame::new()
-                    .fill(tokens.surface_input)
-                    .stroke(Stroke::new(1.0, tokens.border))
-                    .corner_radius(CornerRadius::same(RADIUS_CHIP))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(code)
-                                .monospace()
-                                .size(13.0)
-                                .color(tokens.text),
-                        );
-                    });
-                ui.add_space(4.0);
-            } else {
-                in_code_block = true;
+            match code_lines.take() {
+                Some(lines) => blocks.push(MdBlock::Code(lines.join("\n"))),
+                None => code_lines = Some(Vec::new()),
             }
             continue;
         }
-
-        if in_code_block {
-            code_lines.push(trimmed);
+        if let Some(lines) = &mut code_lines {
+            lines.push(trimmed);
             continue;
         }
-
         if trimmed.is_empty() {
-            ui.add_space(4.0);
+            blocks.push(MdBlock::Space);
             continue;
         }
-
         let clean = strip_inline_markdown(trimmed);
-        if let Some(h1) = clean.strip_prefix("# ") {
+        blocks.push(if let Some(h1) = clean.strip_prefix("# ") {
+            MdBlock::Title(h1.to_string())
+        } else if let Some(h3) = clean
+            .strip_prefix("### ")
+            .or_else(|| clean.strip_prefix("#### "))
+        {
+            MdBlock::Subhead(h3.to_string())
+        } else if let Some(h2) = clean.strip_prefix("## ") {
+            MdBlock::Section(h2.to_string())
+        } else if let Some(bullet) = clean.strip_prefix("- ") {
+            MdBlock::Bullet(bullet.to_string())
+        } else {
+            MdBlock::Para(clean)
+        });
+    }
+    blocks
+}
+
+/// UI-thread time spent measuring README heights in one frame.
+const README_MEASURE_BUDGET: Duration = Duration::from_millis(6);
+
+/// Draw the parsed README. Blocks outside the visible area are skipped as plain
+/// space of their measured height, so the text is laid out only where it shows.
+/// Heights are measured once per width (fonts, not colours, decide them), off screen
+/// and a few blocks per frame, so no frame lays out the whole README; nothing is drawn
+/// until the first full set is known.
+fn draw_readme(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    blocks: &[MdBlock],
+    heights: &mut Option<(f32, Vec<f32>)>,
+    measuring: &mut Option<(f32, Vec<f32>)>,
+) {
+    let width = ui.available_width();
+    let current = heights
+        .as_ref()
+        .is_some_and(|(w, h)| (*w - width).abs() < 0.5 && h.len() == blocks.len());
+    if current {
+        *measuring = None;
+    } else {
+        measure_readme(ui, tokens, blocks, width, heights, measuring);
+    }
+    let Some((_, h)) = heights.as_ref().filter(|(_, h)| h.len() == blocks.len()) else {
+        return;
+    };
+    let clip = ui.clip_rect();
+    for (i, block) in blocks.iter().enumerate() {
+        let top = ui.cursor().top();
+        let h = h[i];
+        if top > clip.bottom() || top + h < clip.top() {
+            // Out of view: no layout, but its words stay readable to assistive
+            // technology (an accesskit label over the space it takes).
+            if let Some(text) = block.text() {
+                let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(width, h));
+                ui.interact(
+                    rect,
+                    ui.scope_id().with(("readme", i)),
+                    egui::Sense::hover(),
+                )
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+            }
+            ui.add_space(h);
+            continue;
+        }
+        draw_block(ui, tokens, block);
+    }
+}
+
+/// Lay out the next README blocks in an invisible child (same width and layout, so the
+/// same heights) until the frame's budget is spent; store the set once complete.
+fn measure_readme(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    blocks: &[MdBlock],
+    width: f32,
+    heights: &mut Option<(f32, Vec<f32>)>,
+    measuring: &mut Option<(f32, Vec<f32>)>,
+) {
+    let m = measuring.get_or_insert_with(|| (width, Vec::new()));
+    if (m.0 - width).abs() >= 0.5 {
+        *m = (width, Vec::new());
+    }
+    let start = Instant::now();
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(ui.available_rect_before_wrap())
+            .layout(*ui.layout())
+            .id_salt("readme-measure")
+            .invisible(),
+    );
+    while let Some(block) = blocks.get(m.1.len()) {
+        let top = child.cursor().top();
+        draw_block(&mut child, tokens, block);
+        m.1.push(child.cursor().top() - top);
+        if start.elapsed() >= README_MEASURE_BUDGET {
+            break;
+        }
+    }
+    if m.1.len() == blocks.len() {
+        *heights = measuring.take();
+    }
+    ui.ctx().request_repaint();
+}
+
+fn draw_block(ui: &mut egui::Ui, tokens: &Tokens, block: &MdBlock) {
+    match block {
+        MdBlock::Space => ui.add_space(4.0),
+        MdBlock::Code(code) => {
+            Frame::new()
+                .fill(tokens.surface_input)
+                .stroke(Stroke::new(1.0, tokens.border))
+                .corner_radius(CornerRadius::same(RADIUS_CHIP))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(code)
+                            .monospace()
+                            .size(13.0)
+                            .color(tokens.text),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+        MdBlock::Title(h1) => {
             ui.label(
                 RichText::new(h1)
                     .text_style(heading_style())
                     .color(tokens.text),
             );
             ui.add_space(4.0);
-        } else if let Some(h3) = clean
-            .strip_prefix("### ")
-            .or_else(|| clean.strip_prefix("#### "))
-        {
+        }
+        MdBlock::Subhead(h3) => {
             ui.add_space(2.0);
             ui.label(RichText::new(h3).strong().color(tokens.text_muted));
-        } else if let Some(h2) = clean.strip_prefix("## ") {
+        }
+        MdBlock::Section(h2) => {
             // One section per app: a rule and an accent heading so it can be found.
             ui.add_space(SPACE_SM);
             ui.separator();
@@ -1008,13 +1468,15 @@ fn draw_readable_markdown(ui: &mut egui::Ui, tokens: &Tokens, md: &str) {
                     .color(tokens.accent_text),
             );
             ui.add_space(2.0);
-        } else if let Some(bullet) = clean.strip_prefix("- ") {
+        }
+        MdBlock::Bullet(bullet) => {
             ui.horizontal_top(|ui| {
                 ui.label(RichText::new("•").color(tokens.accent_text));
                 ui.add(egui::Label::new(RichText::new(bullet).color(tokens.text)).wrap());
             });
-        } else {
-            ui.add(egui::Label::new(RichText::new(clean).color(tokens.text)).wrap());
+        }
+        MdBlock::Para(text) => {
+            ui.add(egui::Label::new(RichText::new(text).color(tokens.text)).wrap());
         }
     }
 }
@@ -1127,4 +1589,156 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(pad))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flatfield_dsp::biquad::FilterSpec;
+    use flatfield_dsp::correction::{ChannelCorrection, ChannelMode};
+
+    fn make_correction(right_gain_db: f64) -> Correction {
+        Correction {
+            mode: ChannelMode::PerChannel,
+            preamp_db: -3.5,
+            shared: vec![],
+            channels: vec![
+                ChannelCorrection {
+                    name: "Left".into(),
+                    gain_db: 0.0,
+                    delay_ms: 0.0,
+                    filters: vec![FilterSpec::Peaking {
+                        f0: 500.0,
+                        q: 2.0,
+                        gain_db: -2.0,
+                    }],
+                },
+                ChannelCorrection {
+                    name: "Right".into(),
+                    gain_db: right_gain_db,
+                    delay_ms: 0.0,
+                    filters: vec![FilterSpec::Peaking {
+                        f0: 500.0,
+                        q: 2.0,
+                        gain_db: -2.0,
+                    }],
+                },
+            ],
+        }
+    }
+
+    /// B7: When one curve fails to save (e.g. recommended Laptop refused by EasyEffects
+    /// while Flat succeeds), saving must report the refusal (not a green success) and the
+    /// README must name which curve its install steps use instead of mislabelling Flat as
+    /// the recommended sound.
+    #[test]
+    fn partial_curve_failure_is_reported_and_readme_names_steps_curve() {
+        let profile = flatfield_export::builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "easyeffects")
+            .expect("easyeffects profile");
+        let root = std::env::temp_dir().join(format!("flatfield-b7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Curve 0 (Laptop, recommended) has a 40 dB L/R level diff so EasyEffects refuses
+        // it; Curve 1 (Flat) has 0 dB diff and saves cleanly.
+        let job = SaveJob {
+            root: root.clone(),
+            readme_head: "# Test\n".to_string(),
+            apps: vec![AppJob {
+                profile,
+                folder_name: "EasyEffects".to_string(),
+                corrections: vec![
+                    (HouseCurve::Laptop, make_correction(40.0)),
+                    (HouseCurve::Flat, make_correction(0.0)),
+                ],
+                closeness: "Within ±0.1 dB of the best possible correction".to_string(),
+            }],
+            delay: Duration::ZERO,
+        };
+
+        let outcome = run_save(job);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // README must name Flat (not claim "the recommended sound") and must flag Laptop.
+        assert!(
+            outcome.readme.contains("The steps below use **Flat**"),
+            "README must name Flat as the curve used for install steps:\n{}",
+            outcome.readme
+        );
+        assert!(
+            !outcome
+                .readme
+                .contains("The steps below use the recommended sound"),
+            "README must not falsely claim Flat is the recommended sound:\n{}",
+            outcome.readme
+        );
+        assert!(
+            outcome.readme.contains("could not save: Laptop"),
+            "README Check line must report the failed Laptop curve:\n{}",
+            outcome.readme
+        );
+
+        let ok = outcome.results[0]
+            .outcome
+            .as_ref()
+            .expect("Flat still saved");
+        assert_eq!(ok.steps_curve, "Flat");
+        assert_eq!(ok.refused_curves.len(), 1);
+        assert_eq!(ok.refused_curves[0].0, "Laptop");
+
+        let mut ex = ExportState::new(Scenario::Laptop);
+        ex.results = outcome.results;
+        ex.readme = outcome.readme;
+        ex.saved = Some(Saved {
+            dir: outcome.root,
+            readme_written: outcome.readme_written,
+            problems: outcome.problems,
+            took: outcome.took,
+        });
+        assert!(
+            !ex.all_saved_cleanly(),
+            "partial curve refusal must not report a clean green success"
+        );
+
+        // Normal case (recommended Laptop succeeds): clean green success, README names Laptop.
+        let profile = flatfield_export::builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "easyeffects")
+            .expect("easyeffects profile");
+        let root_ok = std::env::temp_dir().join(format!("flatfield-b7-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_ok);
+        let outcome_ok = run_save(SaveJob {
+            root: root_ok.clone(),
+            readme_head: "# Test\n".to_string(),
+            apps: vec![AppJob {
+                profile,
+                folder_name: "EasyEffects".to_string(),
+                corrections: vec![
+                    (HouseCurve::Laptop, make_correction(0.0)),
+                    (HouseCurve::Flat, make_correction(0.0)),
+                ],
+                closeness: "Within ±0.1 dB of the best possible correction".to_string(),
+            }],
+            delay: Duration::ZERO,
+        });
+        let _ = std::fs::remove_dir_all(&root_ok);
+        assert!(
+            outcome_ok
+                .readme
+                .contains("The steps below use **Laptop** (recommended)"),
+            "README must name Laptop when recommended succeeds:\n{}",
+            outcome_ok.readme
+        );
+        let mut ex_ok = ExportState::new(Scenario::Laptop);
+        ex_ok.results = outcome_ok.results;
+        ex_ok.readme = outcome_ok.readme;
+        ex_ok.saved = Some(Saved {
+            dir: outcome_ok.root,
+            readme_written: outcome_ok.readme_written,
+            problems: outcome_ok.problems,
+            took: outcome_ok.took,
+        });
+        assert!(ex_ok.all_saved_cleanly());
+    }
 }

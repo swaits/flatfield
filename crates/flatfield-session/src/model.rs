@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flatfield_cal::{Calibration, Orientation, StoredCal, orientation_hint};
+use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::sweep::SweepParams;
 use flatfield_dsp::timing::{GAP_S, LEAD_S, POST_S, RefParams};
 use serde::{Deserialize, Serialize};
@@ -558,6 +559,62 @@ pub struct CaptureEntry {
     /// ISO-8601 UTC timestamp when this capture was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<String>,
+    /// The correction the sweep was played through (`None`: the plain sweep), so
+    /// reopening divides out exactly what was played (SPEC §4 step 5, §5.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played_through: Option<PlayedCorrection>,
+}
+
+/// A correction a sweep was played through: filters in signal order, then a gain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayedCorrection {
+    pub filters: Vec<PlayedFilter>,
+    /// Gain after the filters, dB: preamp, channel trim and any clip-safety scale.
+    pub gain_db: f64,
+}
+
+/// One filter of a [`PlayedCorrection`], as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PlayedFilter {
+    Peaking { f0: f64, q: f64, gain_db: f64 },
+    LowShelf { f0: f64, q: f64, gain_db: f64 },
+    HighShelf { f0: f64, q: f64, gain_db: f64 },
+    Lowpass { f0: f64, q: f64 },
+    Highpass { f0: f64, q: f64 },
+    Allpass { f0: f64, q: f64 },
+    Bandpass { f0: f64, q: f64 },
+    Notch { f0: f64, q: f64 },
+}
+
+impl From<FilterSpec> for PlayedFilter {
+    fn from(s: FilterSpec) -> Self {
+        match s {
+            FilterSpec::Peaking { f0, q, gain_db } => Self::Peaking { f0, q, gain_db },
+            FilterSpec::LowShelf { f0, q, gain_db } => Self::LowShelf { f0, q, gain_db },
+            FilterSpec::HighShelf { f0, q, gain_db } => Self::HighShelf { f0, q, gain_db },
+            FilterSpec::Lowpass { f0, q } => Self::Lowpass { f0, q },
+            FilterSpec::Highpass { f0, q } => Self::Highpass { f0, q },
+            FilterSpec::Allpass { f0, q } => Self::Allpass { f0, q },
+            FilterSpec::Bandpass { f0, q } => Self::Bandpass { f0, q },
+            FilterSpec::Notch { f0, q } => Self::Notch { f0, q },
+        }
+    }
+}
+
+impl From<PlayedFilter> for FilterSpec {
+    fn from(s: PlayedFilter) -> Self {
+        match s {
+            PlayedFilter::Peaking { f0, q, gain_db } => Self::Peaking { f0, q, gain_db },
+            PlayedFilter::LowShelf { f0, q, gain_db } => Self::LowShelf { f0, q, gain_db },
+            PlayedFilter::HighShelf { f0, q, gain_db } => Self::HighShelf { f0, q, gain_db },
+            PlayedFilter::Lowpass { f0, q } => Self::Lowpass { f0, q },
+            PlayedFilter::Highpass { f0, q } => Self::Highpass { f0, q },
+            PlayedFilter::Allpass { f0, q } => Self::Allpass { f0, q },
+            PlayedFilter::Bandpass { f0, q } => Self::Bandpass { f0, q },
+            PlayedFilter::Notch { f0, q } => Self::Notch { f0, q },
+        }
+    }
 }
 
 impl CaptureEntry {
@@ -596,6 +653,7 @@ impl CaptureEntry {
             spoiled: false,
             spoiled_reason: None,
             recorded_at: Some(now_utc_iso8601()),
+            played_through: None,
         }
     }
 
@@ -621,6 +679,7 @@ impl CaptureEntry {
             spoiled: false,
             spoiled_reason: None,
             recorded_at: Some(now_utc_iso8601()),
+            played_through: None,
         }
     }
 }

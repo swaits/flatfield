@@ -275,6 +275,11 @@ pub fn build_visuals(t: &Tokens) -> Visuals {
     };
 
     v.dark_mode = t.dark_mode;
+    // One text-drawing setting for both themes: egui clears every cached text layout
+    // and glyph when it changes, so a theme switch would lay out the whole screen in
+    // one frame (40-80 ms on a loaded laptop) instead of reusing it (about 4 ms).
+    v.text_options.color_transfer_function =
+        egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT;
     v.panel_fill = t.bg;
     v.window_fill = t.surface_card;
     v.faint_bg_color = t.surface_rail;

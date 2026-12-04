@@ -162,15 +162,28 @@ pub fn export_without_instructions(
     profile: &Profile,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    export_named(correction, profile, out_dir, None)
+}
+
+/// Like [`export_without_instructions`], for one of several corrections saved side by
+/// side (one per house curve): `name` (e.g. `"Laptop"`) goes into every file name and,
+/// where the format shows one, the preset or device name ("Flatfield – Laptop"), so all
+/// of them can sit in one folder and be installed together. `None` writes the plain names.
+pub fn export_named(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+) -> Result<Vec<PathBuf>, ExportError> {
     format::validate_correction(correction, profile)?;
 
     match profile.format {
-        FormatId::Pipewire => pipewire::write(correction, profile, out_dir),
-        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir),
-        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir),
-        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir),
-        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir),
-        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir),
+        FormatId::Pipewire => pipewire::write(correction, profile, out_dir, name),
+        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir, name),
+        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir, name),
+        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, name),
+        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, name),
+        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, name),
     }
 }
 
@@ -309,5 +322,15 @@ pub fn instructions(
     profile: &Profile,
     written_files: &[PathBuf],
 ) -> String {
-    instructions::render(correction, profile, written_files)
+    instructions::render(correction, profile, written_files, None)
+}
+
+/// [`instructions`] for files written by [`export_named`] with the same `name`.
+pub fn instructions_named(
+    correction: &Correction,
+    profile: &Profile,
+    written_files: &[PathBuf],
+    name: Option<&str>,
+) -> String {
+    instructions::render(correction, profile, written_files, name)
 }

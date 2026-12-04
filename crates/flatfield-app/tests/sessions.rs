@@ -69,8 +69,8 @@ impl Laptop {
                 let mut y = sys.run(played, 48_000);
                 if bark_on == Some(k) {
                     let mut rng = Rng::new(99);
-                    // A third into the 3-sweep stream, then 2 s: in sweep 2.
-                    let at = 2 * 48_000 + played.len() / 3;
+                    // Halfway through the stream: inside its one sweep.
+                    let at = played.len() / 2;
                     for v in &mut y[at..at + 9_600] {
                         *v += 0.3 * rng.gaussian();
                     }
@@ -233,8 +233,9 @@ fn assert_same_curves(before: &[Vec<(String, Vec<f64>)>], after: &[Vec<(String, 
 #[test]
 fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     let dir = test_dir("roundtrip");
-    // Spot 1 plays 3 streams (9 sweeps); stream 4 is spot 2, Left, and its
-    // take 2 is spoiled.
+    // Each round plays Left, Right and Both; a quiet spot stops after 2 rounds
+    // (6 sweeps). Stream 4 is spot 1's round-2 Left: a noise spoils it, so spot 1
+    // measures a third round (9 sweeps) and spot 2 stops at 2 rounds (6).
     let mut h = app(Laptop::new(Some(4)), &dir);
     to_measure(&mut h);
     measure_current_spot(&mut h);
@@ -261,7 +262,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
         .iter()
         .filter(|c| c.entry.kind == CaptureKind::NoiseFloor)
         .count();
-    assert_eq!(sweeps, 19, "9 + 10 sweeps (one spoiled, retaken)");
+    assert_eq!(sweeps, 15, "9 + 6 sweeps (one spoiled, another round)");
     assert_eq!(noise, 1, "the room-noise recording");
     let spoiled: Vec<_> = caps.iter().filter(|c| c.entry.spoiled).collect();
     assert_eq!(spoiled.len(), 1, "one spoiled take kept");

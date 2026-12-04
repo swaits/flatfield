@@ -46,7 +46,12 @@ pub(crate) fn render(
     correction: &Correction,
     profile: &Profile,
     written_files: &[PathBuf],
+    name: Option<&str>,
 ) -> String {
+    let device = match name {
+        Some(n) => format!("Flatfield Speaker Correction – {n}"),
+        None => "Flatfield Speaker Correction".to_string(),
+    };
     let q = quantize_correction(correction, &profile.constraints);
     let files = config_file_names(written_files);
     let primary = files.first().map(String::as_str).unwrap_or("exported file");
@@ -111,8 +116,9 @@ pub(crate) fn render(
             );
             out.push_str("3. Restart PipeWire so it loads the new virtual speaker:\n");
             out.push_str("   ```sh\n   systemctl --user restart pipewire pipewire-pulse wireplumber\n   ```\n");
-            out.push_str(
-                "4. Open your sound settings and pick **Flatfield Speaker Correction** as your output device.\n",
+            let _ = writeln!(
+                out,
+                "4. Open your sound settings and pick **{device}** as your output device."
             );
             out.push_str(
                 "5. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
@@ -125,8 +131,10 @@ pub(crate) fn render(
                 out,
                 "2. Copy `{primary}` into that folder (for example `~/.local/share/easyeffects/output/{primary}`)."
             );
-            out.push_str(
-                "3. Open **EasyEffects**, click **Presets** (top left) -> **Output**, and click **Load** next to `flatfield`.\n",
+            let preset = primary.strip_suffix(".json").unwrap_or(primary);
+            let _ = writeln!(
+                out,
+                "3. Open **EasyEffects**, click **Presets** (top left) -> **Output**, and click **Load** next to `{preset}`."
             );
             out.push_str(
                 "4. Make sure EasyEffects' global bypass button is **off** (processing active) and no other equalizer plugin is added after it.\n",
@@ -143,8 +151,9 @@ pub(crate) fn render(
                 out,
                 "2. Copy `{primary}` into `C:\\Program Files\\EqualizerAPO\\config\\{primary}`."
             );
-            out.push_str(
-                "3. Open the main `config.txt` in that same folder and add the line `Include: flatfield.txt` at the end of it. This keeps your existing config; to undo, delete that line.\n",
+            let _ = writeln!(
+                out,
+                "3. Open the main `config.txt` in that same folder and add the line `Include: {primary}` at the end of it. This keeps your existing config; to undo, delete that line."
             );
             out.push_str(
                 "4. Equalizer APO reloads `config.txt` automatically as soon as you save it.\n",

@@ -3,8 +3,8 @@
 pub mod app;
 pub mod export_step;
 pub mod icons;
+pub mod measure_loop;
 pub mod plot;
-pub mod refine_step;
 pub mod review;
 pub mod spot_diagram;
 mod spots;

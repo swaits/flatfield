@@ -4,7 +4,9 @@
 use crate::plot::MeasuredCurve;
 use flatfield_audio::spot::{Phase, SpotEvent, SpotResult, TOGETHER_LABEL};
 use flatfield_cal::Calibration;
+use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::deconv::Ir;
+use flatfield_dsp::refine::remove;
 use flatfield_dsp::repeats::{self, CombineConfig, Verdict};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
@@ -127,17 +129,6 @@ pub fn spot_weights(table: &[Spot], count: usize) -> Vec<f64> {
     (0..count).map(|i| spot_weight(table, i)).collect()
 }
 
-/// Solve weights of the measured spots, in order, missing spots left out.
-#[must_use]
-pub fn measured_weights(table: &[Spot], spots: &[Option<SpotMeasurement>]) -> Vec<f64> {
-    spots
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_some())
-        .map(|(i, _)| spot_weight(table, i))
-        .collect()
-}
-
 /// Plain description of spot `index` (0-based): from `table` when it has an
 /// entry, else the session's stored manifest label, else `"spot N"`.
 #[must_use]
@@ -195,6 +186,8 @@ pub struct SpotStatus {
     pub targets: Vec<TargetDots>,
     /// Why a sweep is being measured again, plainly.
     pub note: Option<String>,
+    /// The target playing now ("Left", "All together"; empty before the first sweep).
+    pub target: String,
     /// Events applied so far (tests).
     pub events: usize,
 }
@@ -230,6 +223,7 @@ impl SpotStatus {
                 })
                 .collect(),
             note: None,
+            target: String::new(),
             events: 0,
         }
     }
@@ -245,6 +239,9 @@ impl SpotStatus {
     /// Apply one engine event.
     pub fn apply(&mut self, e: &SpotEvent) {
         self.events += 1;
+        if !e.target.is_empty() {
+            self.target.clone_from(&e.target);
+        }
         self.overall = e.overall;
         self.spot_left_s = e.total_remaining_s;
         if e.input_peak_dbfs.is_some() {
@@ -379,8 +376,8 @@ pub struct SpeakerCurve {
     /// Engine label ("Left", "Right", [`TOGETHER_LABEL`]).
     pub label: String,
     pub curve: MeasuredCurve,
-    /// The combined impulse response the curve was read from (uncalibrated); Refine
-    /// predicts the corrected measurement from it. `None` for derived curves.
+    /// The combined impulse response the curve was read from (uncalibrated). `None`
+    /// for derived curves.
     pub ir: Option<Arc<Ir>>,
 }
 
@@ -488,7 +485,16 @@ impl SpotMeasurement {
                 if let Ok(analysis) =
                     timing::analyze(&trimmed, &plan, &sweep, &reference, &timing_cfg)
                 {
-                    irs.push(analysis.ir);
+                    // A sweep played through a correction: divide out exactly what
+                    // was played, leaving the speaker's own response.
+                    irs.push(match &cap.entry.played_through {
+                        Some(p) => {
+                            let f: Vec<FilterSpec> =
+                                p.filters.iter().map(|&x| FilterSpec::from(x)).collect();
+                            remove(&analysis.ir, &f, p.gain_db)
+                        }
+                        None => analysis.ir,
+                    });
                 }
             }
             if irs.is_empty() {
@@ -679,7 +685,6 @@ mod tests {
             .map(|(_, s)| s.weight)
             .collect();
         assert_eq!(ch[0].weights, want);
-        assert_eq!(measured_weights(&LAPTOP_SPOTS, &spots), want);
     }
 
     #[test]

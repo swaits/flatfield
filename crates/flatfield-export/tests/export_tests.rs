@@ -1010,3 +1010,128 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
         }
     }
 }
+
+/// House curves: several named corrections (one per curve) in one folder per app. Each
+/// name gets its own files, every file passes its own round-trip check, PipeWire gets
+/// one output device per curve, EasyEffects one preset per curve ("Flatfield – Laptop"),
+/// and the steps name the curve's own files.
+#[test]
+fn named_exports_sit_side_by_side_and_each_round_trips() {
+    let names = ["Laptop", "Flat", "Harman room", "B&K", "Gentle tilt"];
+    for corr in [
+        sample_per_channel_correction(),
+        sample_global_correction(),
+        sample_linked_hf_correction(),
+    ] {
+        for profile in builtin_profiles() {
+            let out = temp_dir(&format!("named-{}", profile.id));
+            let mut all: Vec<PathBuf> = Vec::new();
+            for name in names {
+                let paths = flatfield_export::export_named(&corr, &profile, &out, Some(name))
+                    .unwrap_or_else(|e| panic!("{} {name}: {e}", profile.id));
+                for p in &paths {
+                    assert!(
+                        !all.contains(p),
+                        "{}: {name} overwrote {}",
+                        profile.id,
+                        p.display()
+                    );
+                }
+                let report = verify(&corr, &profile, &paths)
+                    .unwrap_or_else(|e| panic!("verify {} {name}: {e}", profile.id));
+                assert!(report.passed, "{} {name}: {report:?}", profile.id);
+                let steps =
+                    flatfield_export::instructions_named(&corr, &profile, &paths, Some(name));
+                let first = paths[0].file_name().unwrap().to_string_lossy().to_string();
+                match profile.format {
+                    FormatId::Pipewire => {
+                        let text = fs::read_to_string(&paths[0]).unwrap();
+                        assert!(text.contains(&format!("Flatfield Speaker Correction – {name}")));
+                        assert!(steps.contains(&format!("Flatfield Speaker Correction – {name}")));
+                        assert!(!text.contains("\"flatfield_eq_input\""), "{name}");
+                    }
+                    FormatId::Easyeffects => {
+                        assert_eq!(first, format!("Flatfield – {name}.json"));
+                        assert!(steps.contains(&format!("`Flatfield – {name}`")));
+                    }
+                    FormatId::EqualizerApo => {
+                        assert!(steps.contains(&format!("`Include: {first}`")), "{steps}");
+                    }
+                    _ => {}
+                }
+                all.extend(paths);
+            }
+            // PipeWire: every curve's sink has its own node names.
+            if profile.format == FormatId::Pipewire {
+                let mut nodes: Vec<String> = all
+                    .iter()
+                    .flat_map(|p| {
+                        fs::read_to_string(p)
+                            .unwrap()
+                            .lines()
+                            .filter(|l| l.contains("node.name = \"flatfield_eq_"))
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let n = nodes.len();
+                nodes.sort();
+                nodes.dedup();
+                assert_eq!(nodes.len(), n, "duplicate PipeWire node names");
+            }
+            cleanup_dir(&out);
+        }
+    }
+}
+
+/// B6: Multi-channel named export where one channel name ("Left") is a suffix of
+/// another ("Rear Left") must match each channel's exact file during verify.
+#[test]
+fn named_export_verifies_when_channel_name_is_suffix_of_another() {
+    let make_corr = |order: [&str; 3]| {
+        let channel = |name: &str| {
+            let (f0, gain_db) = match name {
+                "Rear Left" => (200.0, 3.0),
+                "Left" => (1_000.0, -4.0),
+                "Right" => (4_000.0, 2.0),
+                _ => unreachable!(),
+            };
+            ChannelCorrection {
+                name: name.into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![FilterSpec::Peaking {
+                    f0,
+                    q: 2.0,
+                    gain_db,
+                }],
+            }
+        };
+        Correction {
+            mode: ChannelMode::PerChannel,
+            preamp_db: -3.5,
+            shared: vec![],
+            channels: order.into_iter().map(channel).collect(),
+        }
+    };
+
+    for (tag, order) in [
+        ("rear-first", ["Rear Left", "Left", "Right"]),
+        ("left-first", ["Left", "Rear Left", "Right"]),
+    ] {
+        let corr = make_corr(order);
+        for profile_id in ["generic-peq", "graphic-eq"] {
+            let profile = find_profile(profile_id);
+            let out = temp_dir(&format!("b6-{tag}-{profile_id}"));
+            let paths = flatfield_export::export_named(&corr, &profile, &out, Some("Harman room"))
+                .expect("export_named");
+            let report = verify(&corr, &profile, &paths)
+                .unwrap_or_else(|e| panic!("{tag} {profile_id} verify failed to parse: {e}"));
+            assert!(
+                report.passed && report.max_error_db <= ROUND_TRIP_TOLERANCE_DB,
+                "{tag} {profile_id} round-trip mismatch (suffix collision): {report:?}"
+            );
+            cleanup_dir(&out);
+        }
+    }
+}

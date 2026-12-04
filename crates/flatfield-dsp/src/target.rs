@@ -7,6 +7,7 @@
 //! ([`crate::optimize`]) only minimizes the weighted error inside those limits.
 //! Rationale and references: `docs/dsp-rationale.md`, "Correction optimizer".
 
+use crate::curves::HouseCurve;
 use crate::deconv::Ir;
 use crate::fdw::{FdwParams, fdw_response_with_params};
 use crate::response::log_grid;
@@ -39,9 +40,12 @@ pub fn position_db(ir: &Ir, fdw: &FdwParams) -> Vec<f64> {
     smoothed_db(&freqs, &r)
 }
 
-/// Target curve settings (§7.1). The person adjusts bass level and tilt only.
+/// Target curve settings (§7.1): a house curve, and the person's bass level and tilt
+/// knobs on top of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
+    /// The house curve this target starts from ([`HouseCurve`]).
+    pub curve: HouseCurve,
     /// Shelf below ~[`BASS_SHELF_HZ`], dB (positive = more bass).
     pub bass_db: f64,
     /// Slope above 1 kHz, dB per octave (negative = darker).
@@ -55,6 +59,7 @@ impl Target {
     /// Flat.
     pub fn flat() -> Self {
         Target {
+            curve: HouseCurve::Flat,
             bass_db: 0.0,
             tilt_db_per_octave: 0.0,
         }
@@ -63,16 +68,39 @@ impl Target {
     /// Nearfield (laptop/desktop): flat with a gentle −0.5 dB/octave tilt above 1 kHz.
     pub fn nearfield() -> Self {
         Target {
+            curve: HouseCurve::Flat,
             bass_db: 0.0,
             tilt_db_per_octave: -0.5,
         }
     }
 
-    /// Shape in dB at `f` before anchoring.
+    /// A house curve as it is, with both knobs at zero.
+    pub fn curve(curve: HouseCurve) -> Self {
+        Target {
+            curve,
+            bass_db: 0.0,
+            tilt_db_per_octave: 0.0,
+        }
+    }
+
+    /// Shape in dB at `f` before anchoring: the curve plus the knobs.
     pub fn shape_db(&self, f: f64) -> f64 {
         let shelf = self.bass_db / (1.0 + (f / BASS_SHELF_HZ).powi(2));
         let tilt = self.tilt_db_per_octave * (f / 1_000.0).log2().max(0.0);
-        shelf + tilt
+        self.curve.shape_db(f) + shelf + tilt
+    }
+
+    /// How far below the mid-band level the speaker's response must fall to mark its
+    /// usable low end, below which the target follows the speaker (§7.2): the natural
+    /// −6 dB point, and for the Laptop curve the boost cap, never exceeding the natural
+    /// −6 dB cutoff (SPEC "Laptop curve").
+    pub fn low_end_drop_db(&self, rules: &Rules) -> f64 {
+        match self.curve {
+            HouseCurve::Laptop => rules
+                .boost_cap_db
+                .clamp(LOW_END_MIN_DROP_DB, NATURAL_CUTOFF_DROP_DB),
+            _ => NATURAL_CUTOFF_DROP_DB,
+        }
     }
 }
 
@@ -239,14 +267,29 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
+/// Drop below the mid-band level that marks the natural LF cutoff (§7.2), dB.
+pub const NATURAL_CUTOFF_DROP_DB: f64 = 6.0;
+/// The Laptop curve's low-end drop never goes under this, even with a tiny boost cap.
+pub const LOW_END_MIN_DROP_DB: f64 = 1.0;
+/// Octaves above `lf_cutoff_hz` over which the target blends smoothly from the speaker's
+/// roll-off into the chosen house curve.
+pub const LOW_END_BLEND_OCT: f64 = 0.5;
+
 /// Natural LF −6 dB point: scanning down from the mid band, the first frequency where the
 /// 1/3-octave smoothed power average drops 6 dB below the mid-band level. `freqs[0]` when
 /// it never does.
 pub fn lf_cutoff_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 {
+    low_end_hz(freqs, avg_third_db, anchor_db, NATURAL_CUTOFF_DROP_DB)
+}
+
+/// As [`lf_cutoff_hz`] with a chosen drop: scanning down from the mid band, the first
+/// frequency where the 1/3-octave smoothed average falls more than `drop_db` below the
+/// mid-band level.
+pub fn low_end_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64, drop_db: f64) -> f64 {
     let start = freqs.partition_point(|&f| f < MID_BAND_HZ.0);
     (0..start)
         .rev()
-        .find(|&i| avg_third_db[i] < anchor_db - 6.0)
+        .find(|&i| avg_third_db[i] < anchor_db - drop_db)
         .map_or(freqs[0], |i| freqs[i])
 }
 
@@ -369,7 +412,7 @@ fn prepare_channel(
         .iter()
         .map(|p| 10.0 * p.log10())
         .collect();
-    let lf_cutoff = lf_cutoff_hz(freqs, &third_db, anchor);
+    let lf_cutoff = low_end_hz(freqs, &third_db, anchor, target.low_end_drop_db(rules));
 
     // Weights: spread across positions and depth below the one-octave running median.
     let spread: Vec<f64> = (0..n)
@@ -423,15 +466,22 @@ fn prepare_channel(
         }
     }
 
-    // Target: anchored to the mid band; below the LF cutoff it follows the roll-off.
+    // Target: anchored to the mid band; below the LF cutoff it follows the roll-off,
+    // then blends smoothly into the curve over [`LOW_END_BLEND_OCT`] octaves above it.
     let shape: Vec<f64> = freqs.iter().map(|&f| target.shape_db(f)).collect();
     let shape_mid = mid_band_mean(freqs, &shape);
+    let has_cutoff = lf_cutoff > freqs[0];
     let target_db: Vec<f64> = (0..n)
         .map(|i| {
-            if freqs[i] < lf_cutoff {
+            let curve_db = anchor + shape[i] - shape_mid;
+            if !has_cutoff {
+                curve_db
+            } else if freqs[i] <= lf_cutoff {
                 third_db[i]
             } else {
-                anchor + shape[i] - shape_mid
+                let t = ((freqs[i] / lf_cutoff).log2() / LOW_END_BLEND_OCT).clamp(0.0, 1.0);
+                let w = t * t * (3.0 - 2.0 * t);
+                third_db[i] + w * (curve_db - third_db[i])
             }
         })
         .collect();
@@ -515,6 +565,7 @@ mod tests {
     #[test]
     fn bass_knob_raises_lows_only() {
         let t = Target {
+            curve: HouseCurve::Flat,
             bass_db: 4.0,
             tilt_db_per_octave: 0.0,
         };
@@ -578,5 +629,168 @@ mod tests {
             &Target::flat(),
             &rules,
         );
+    }
+
+    /// A synthetic laptop that rolls off at 12 dB/octave below 250 Hz (−12 dB at 125 Hz),
+    /// two spots. Laptop curve, 6 dB cap: the low end is where the 1/3-octave average
+    /// first falls more than 6 dB under the mid band, about half an octave below 250 Hz
+    /// (≈ 177 Hz, less a little smoothing). Below it the target is the speaker's own
+    /// response, the boost limit is 0, and the ideal correction never boosts.
+    #[test]
+    fn laptop_curve_never_boosts_below_the_low_end() {
+        let freqs = grid();
+        let speaker = |f: f64| {
+            if f < 250.0 {
+                -12.0 * (250.0 / f).log2()
+            } else {
+                0.0
+            }
+        };
+        let ch = ChannelMeasurements {
+            name: "L".into(),
+            positions: vec![
+                freqs.iter().map(|&f| speaker(f) - 7.0).collect(),
+                freqs.iter().map(|&f| speaker(f) - 9.0).collect(),
+            ],
+            weights: vec![1.0, 1.0],
+        };
+        let rules = Rules::nearfield();
+        let r = &prepare(&freqs, &[ch], &Target::curve(HouseCurve::Laptop), &rules)[0];
+        println!(
+            "synthetic laptop: low end found at {:.0} Hz",
+            r.lf_cutoff_hz
+        );
+        assert!(
+            (150.0..=200.0).contains(&r.lf_cutoff_hz),
+            "low end {} Hz",
+            r.lf_cutoff_hz
+        );
+        let id = crate::optimize::ideal(&freqs, std::slice::from_ref(r));
+        let mut worst: f64 = f64::NEG_INFINITY;
+        for (i, &f) in freqs.iter().enumerate() {
+            if f < r.lf_cutoff_hz {
+                assert_eq!(r.max_db[i], 0.0, "{f} Hz");
+                worst = worst.max(id.curves_db[0][i]);
+            }
+        }
+        println!("largest correction below the low end: {worst:+.3} dB");
+        assert!(worst <= 0.05, "boost {worst} dB below the low end");
+        // Above the low end the Laptop curve still asks for its gentle shape: 10 kHz sits
+        // 2.1 dB under 1 kHz.
+        let at = |f: f64| r.target_db[freqs.partition_point(|&g| g < f)];
+        let drop = at(1_000.0) - at(10_000.0);
+        assert!((drop - 2.1).abs() < 0.1, "{drop}");
+    }
+
+    /// The low-end drop follows the boost cap for the Laptop curve only.
+    #[test]
+    fn low_end_drop_follows_the_cap_for_laptop_only() {
+        let rules = Rules {
+            boost_cap_db: 3.0,
+            ..Rules::nearfield()
+        };
+        assert_eq!(
+            Target::curve(HouseCurve::Laptop).low_end_drop_db(&rules),
+            3.0
+        );
+        assert_eq!(
+            Target::curve(HouseCurve::HarmanRoom).low_end_drop_db(&rules),
+            6.0
+        );
+    }
+
+    /// B5: Raising Maximum boost above 6 dB (up to 12 dB) must never let the Laptop
+    /// curve lower its cutoff below the speaker's natural −6 dB roll-off.
+    #[test]
+    fn laptop_low_end_drop_caps_at_natural_cutoff_with_12db_boost() {
+        let freqs = grid();
+        let speaker = |f: f64| {
+            if f < 250.0 {
+                -12.0 * (250.0 / f).log2()
+            } else {
+                0.0
+            }
+        };
+        let ch = ChannelMeasurements {
+            name: "L".into(),
+            positions: vec![
+                freqs.iter().map(|&f| speaker(f) - 7.0).collect(),
+                freqs.iter().map(|&f| speaker(f) - 9.0).collect(),
+            ],
+            weights: vec![1.0, 1.0],
+        };
+        let rules = Rules {
+            boost_cap_db: 12.0,
+            ..Rules::nearfield()
+        };
+        assert_eq!(
+            Target::curve(HouseCurve::Laptop).low_end_drop_db(&rules),
+            NATURAL_CUTOFF_DROP_DB,
+            "Laptop low_end_drop_db must clamp at NATURAL_CUTOFF_DROP_DB even at 12 dB boost cap"
+        );
+        let flat = &prepare(&freqs, std::slice::from_ref(&ch), &Target::flat(), &rules)[0];
+        let laptop = &prepare(
+            &freqs,
+            std::slice::from_ref(&ch),
+            &Target::curve(HouseCurve::Laptop),
+            &rules,
+        )[0];
+        assert_eq!(
+            laptop.lf_cutoff_hz, flat.lf_cutoff_hz,
+            "Laptop cutoff ({:.1} Hz) must not drop below natural −6 dB cutoff ({:.1} Hz)",
+            laptop.lf_cutoff_hz, flat.lf_cutoff_hz
+        );
+        let id = crate::optimize::ideal(&freqs, std::slice::from_ref(laptop));
+        let mut worst = f64::NEG_INFINITY;
+        for (i, &f) in freqs.iter().enumerate() {
+            if f < flat.lf_cutoff_hz {
+                assert_eq!(laptop.max_db[i], 0.0, "{f} Hz");
+                worst = worst.max(id.curves_db[0][i]);
+            }
+        }
+        assert!(
+            worst <= 0.05,
+            "Laptop boosted {worst:+.3} dB below natural −6 dB cutoff at 12 dB cap"
+        );
+    }
+
+    /// B8: Target blends smoothly from the speaker's roll-off into the curve over ~half
+    /// an octave above `lf_cutoff`, with no step over 1 dB between adjacent grid points.
+    #[test]
+    fn synthetic_laptop_target_blends_smoothly_across_low_end_cutoff() {
+        let freqs = grid();
+        let speaker = |f: f64| {
+            if f < 250.0 {
+                -12.0 * (250.0 / f).log2()
+            } else {
+                0.0
+            }
+        };
+        let ch = ChannelMeasurements {
+            name: "L".into(),
+            positions: vec![
+                freqs.iter().map(|&f| speaker(f) - 7.0).collect(),
+                freqs.iter().map(|&f| speaker(f) - 9.0).collect(),
+            ],
+            weights: vec![1.0, 1.0],
+        };
+        let rules = Rules::nearfield();
+        for curve in HouseCurve::ALL {
+            let r = &prepare(
+                &freqs,
+                std::slice::from_ref(&ch),
+                &Target::curve(curve),
+                &rules,
+            )[0];
+            let max_step = r
+                .target_db
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_step <= 1.0,
+                "{curve:?}: largest adjacent target_db step is {max_step:.3} dB (limit 1.0 dB)"
+            );
+        }
     }
 }
