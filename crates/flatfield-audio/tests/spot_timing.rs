@@ -535,7 +535,11 @@ fn a_latency_beyond_the_first_tail_still_measures_every_sweep() {
     // Left: the stream, then its last sweep again; Right and together: one stream each.
     assert_eq!(calls.len(), 4, "tails {tails:?}");
     assert!((tails[0] - 1.0).abs() < 1e-9, "first tail {}", tails[0]);
-    assert!(tails[1] > 2.0, "re-take covers the whole window: {}", tails[1]);
+    assert!(
+        tails[1] > 2.0,
+        "re-take covers the whole window: {}",
+        tails[1]
+    );
     for t in &tails[2..] {
         assert!((t - 1.75).abs() < 0.01, "fitted tail {t}");
     }

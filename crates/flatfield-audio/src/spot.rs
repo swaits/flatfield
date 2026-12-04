@@ -437,9 +437,11 @@ pub fn measure_spot(
                 r.tail_latency_s = if whole_window.replace(false) {
                     None
                 } else {
-                    Some(known_latency.get().map_or(FIRST_TAIL_LATENCY_S, |l| {
-                        l + TAIL_LATENCY_MARGIN_S
-                    }))
+                    Some(
+                        known_latency
+                            .get()
+                            .map_or(FIRST_TAIL_LATENCY_S, |l| l + TAIL_LATENCY_MARGIN_S),
+                    )
                 };
                 let batch = match play_takes(backend, r.clone(), also, n, Some(progress)) {
                     // A dropout spoils the sweep, never the spot: take
@@ -491,7 +493,9 @@ pub fn measure_spot(
                         res => res?,
                     };
                     known_latency.set(Some(
-                        known_latency.get().map_or(res.latency_s, |l| l.max(res.latency_s)),
+                        known_latency
+                            .get()
+                            .map_or(res.latency_s, |l| l.max(res.latency_s)),
                     ));
                     if let Some(obs) = &req.observer {
                         let mut played = Vec::with_capacity(1 + also.len());

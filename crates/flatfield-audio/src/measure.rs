@@ -64,9 +64,9 @@ const BATCH_TAIL_MARGIN_S: f64 = 0.1;
 /// ([`MeasureRequest::tail_latency_s`], or the whole search window) plus a margin.
 #[must_use]
 pub fn batch_tail_samples(req: &MeasureRequest) -> usize {
-    let lat = req
-        .tail_latency_s
-        .map_or(req.timing.max_latency_s, |l| l.min(req.timing.max_latency_s));
+    let lat = req.tail_latency_s.map_or(req.timing.max_latency_s, |l| {
+        l.min(req.timing.max_latency_s)
+    });
     ((lat + BATCH_TAIL_MARGIN_S) * f64::from(req.sample_rate)).round() as usize
 }
 
@@ -597,7 +597,14 @@ pub fn analyze_batch(
         .collect();
     let per_spacing_drift = (b.per.ref_spacing() as f64 * req.timing.max_drift_ppm * 1e-6).ceil();
     for (k, r) in out.iter_mut().enumerate() {
-        if !matches!(r, Err(MeasureError::Timing(TimingError::RefNotFound))) {
+        // A noise that outshines the start reference late in the window can also put
+        // the (wrong) end reference past the capture: CaptureTooShort, same remedy.
+        if !matches!(
+            r,
+            Err(MeasureError::Timing(
+                TimingError::RefNotFound | TimingError::CaptureTooShort
+            ))
+        ) {
             continue;
         }
         if let Some(&(j, a0, peak)) = found.iter().min_by_key(|(j, _, _)| j.abs_diff(k)) {
@@ -823,15 +830,21 @@ mod tests {
             }
             y
         });
-        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
-        let batch = play_takes(&be, req.clone(), &[], 3, None).expect("batch");
-        for (k, r) in analyze_batch(&batch, &req).into_iter().enumerate() {
-            let r = r.unwrap_or_else(|e| panic!("sweep {k}: {e}"));
-            assert!(
-                (r.latency_s - 0.01).abs() < 1.0 / 48_000.0,
-                "sweep {k}: latency {}",
-                r.latency_s
-            );
+        // With the whole-window tail the noise's false end reference is recorded (and
+        // refused: RefNotFound); with a tail fitted to the latency it falls past the
+        // capture (CaptureTooShort). Either way the sweep is found near its siblings.
+        for tail_latency_s in [None, Some(0.25)] {
+            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            req.tail_latency_s = tail_latency_s;
+            let batch = play_takes(&be, req.clone(), &[], 3, None).expect("batch");
+            for (k, r) in analyze_batch(&batch, &req).into_iter().enumerate() {
+                let r = r.unwrap_or_else(|e| panic!("sweep {k} ({tail_latency_s:?}): {e}"));
+                assert!(
+                    (r.latency_s - 0.01).abs() < 1.0 / 48_000.0,
+                    "sweep {k}: latency {}",
+                    r.latency_s
+                );
+            }
         }
     }
 
