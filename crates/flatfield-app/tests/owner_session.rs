@@ -11,13 +11,22 @@
 //! The recording is the owner's and is never committed:
 //! `FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> cargo test -p flatfield-app
 //! --test owner_session -- --ignored --nocapture`.
+//!
+//! `owner_session_export` saves it through the Export screen's "Save all formats" and
+//! reads every file back. With `FLATFIELD_OWNER_EXPORT=<a folder that does not exist>`
+//! the files are kept there; without it they go to a temporary folder and are removed.
 
 use egui::Vec2;
 use egui_kittest::Harness;
-use flatfield_app::{FlatfieldApp, RecentSessions, synthetic_laptop_backend};
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use flatfield_app::review::curves_for;
+use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
 use flatfield_dsp::target::{
     BOOST_RAMP_OCT, ChannelRegion, DIP_AGREE_DB, MID_BAND_HZ, WEIGHT_FLOOR,
 };
+use flatfield_export::{FormatId, export_named, log_grid_48ppo, read_back_response_db};
+use flatfield_session::model::ScenarioKind;
+use std::path::{Path, PathBuf};
 
 const BANDS: [f64; 9] = [
     63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
@@ -407,4 +416,214 @@ fn owner_session_reads_the_real_arrival() {
         "correction gate: {}",
         gate_failures.join("; ")
     );
+}
+
+/// Largest difference allowed between a full format's file and Review's correction, dB.
+const SAVED_TOL_DB: f64 = 0.05;
+
+/// Step the app until `done`, or give up after 15 minutes.
+fn wait(h: &mut Harness<'_, FlatfieldApp>, what: &str, done: impl Fn(&FlatfieldApp) -> bool) {
+    let started = std::time::Instant::now();
+    while !done(h.state()) {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(started.elapsed().as_secs() < 900, "{what} did not finish");
+    }
+    h.step();
+}
+
+/// Click the control named `label`; with `button`, only a button of that name.
+fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
+    h.get_all_by_label(label)
+        .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no {label}"))
+        .click();
+    h.step();
+    h.step();
+}
+
+#[test]
+#[ignore = "needs a copy of the owner's session (FLATFIELD_OWNER_SESSION)"]
+fn owner_session_export() {
+    let path = std::env::var("FLATFIELD_OWNER_SESSION").expect("set FLATFIELD_OWNER_SESSION");
+    let dir = std::env::temp_dir().join(format!("flatfield-owner-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = std::env::var_os("FLATFIELD_OWNER_EXPORT").map(PathBuf::from);
+    let target = kept.clone().unwrap_or_else(|| dir.join("Owner export"));
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "{} already exists: refusing to write into it",
+        target.display()
+    );
+    let (sessions, recents) = (
+        dir.join("sessions"),
+        RecentSessions::at(dir.join("recent.json")),
+    );
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_session_store(Some(sessions), Some(recents));
+            a
+        });
+    while h.state().devices_loading() {
+        h.step();
+    }
+    h.state_mut().open_session(&path);
+    assert_eq!(h.state().error_message(), None);
+    wait(&mut h, "solve", |a| {
+        !a.is_solving() && a.solved_review().is_some()
+    });
+    click(&mut h, "Export", false);
+    assert_eq!(h.state().screen(), Screen::Export);
+    wait(&mut h, "fitting each app", |a| {
+        a.solved_review()
+            .is_some_and(|r| a.export_state().is_ready_for(r))
+    });
+    let ex = h.state_mut().export_state_mut();
+    ex.set_parent_folder(target.parent().expect("parent folder"));
+    ex.set_name(&target.file_name().expect("folder name").to_string_lossy());
+    assert_eq!(h.state().export_state().folder(), target);
+    h.step();
+    click(&mut h, "Save all formats", true);
+    assert!(!h.state().export_state().is_asking_to_overwrite());
+    wait(&mut h, "save", |a| {
+        !a.export_state().is_saving() && a.export_state().last_save_duration().is_some()
+    });
+
+    let app = h.state();
+    let ex = app.export_state();
+    for r in ex.results() {
+        if let Err(e) = &r.outcome {
+            println!("NOT SAVED {}: {e}", r.profile_id);
+        }
+    }
+    assert!(ex.all_saved_cleanly(), "something was not saved cleanly");
+    let solved = app.solved_review().expect("solved");
+    let freqs = log_grid_48ppo(20.0, 20_000.0);
+    let fs = 48_000.0;
+    let curves = curves_for(ScenarioKind::Laptop);
+    println!(
+        "shown curve {}, {} spots in the correction; {}",
+        solved.curve().name(),
+        solved.spot_count,
+        solved.summary_sentence
+    );
+    let names: Vec<String> = solved
+        .primary
+        .correction
+        .channels
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    let review = &solved.primary.correction;
+    for (ci, name) in names.iter().enumerate() {
+        let r = review.response_db(ci, fs, &freqs);
+        // Level change of pink noise (equal power per grid step), 100 Hz-19 kHz.
+        let band: Vec<f64> = r
+            .iter()
+            .zip(&freqs)
+            .filter(|(_, f)| **f >= 100.0 && **f <= 19_000.0)
+            .map(|(v, _)| 10f64.powf(v / 10.0))
+            .collect();
+        println!(
+            "{name}: preamp {:.2} dB, trim {:.2} dB, peak {:.3} dB, pink-noise level change {:.2} dB",
+            review.preamp_db,
+            review.channels[ci].gain_db,
+            r.iter().copied().fold(f64::MIN, f64::max),
+            10.0 * (band.iter().sum::<f64>() / band.len() as f64).log10()
+        );
+    }
+    let mut failures = Vec::new();
+    for res in ex.results() {
+        let saved = res.outcome.as_ref().expect("saved");
+        let profile = ex
+            .profiles()
+            .iter()
+            .find(|p| p.id == res.profile_id)
+            .expect("profile");
+        let full = matches!(
+            profile.format,
+            FormatId::Pipewire
+                | FormatId::Easyeffects
+                | FormatId::EqualizerApo
+                | FormatId::Camilladsp
+        );
+        let mut read = 0;
+        for &curve in &curves {
+            let want = solved
+                .for_curve(curve)
+                .expect("curve solved")
+                .primary
+                .correction;
+            // The file names this app gives this curve.
+            let probe = dir.join("names").join(&profile.id).join(curve.file_stem());
+            let mine: Vec<PathBuf> = export_named(&want, profile, &probe, Some(curve.name()))
+                .map(|w| {
+                    w.iter()
+                        .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                        .collect()
+                })
+                .unwrap_or_else(|_| {
+                    // Fewer filters than Review's bank: the names of an empty one.
+                    let mut empty = want.clone();
+                    empty.shared.clear();
+                    empty.channels.iter_mut().for_each(|c| c.filters.clear());
+                    export_named(&empty, profile, &probe, Some(curve.name()))
+                        .expect("file names")
+                        .iter()
+                        .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                        .collect()
+                });
+            for f in &mine {
+                assert!(saved.written_files.contains(f), "missing {}", f.display());
+            }
+            read += mine.len();
+            let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
+            let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
+            for (ci, g) in got.iter().enumerate() {
+                let w = want.response_db(ci, fs, &freqs);
+                for i in 0..freqs.len() {
+                    let e = (g[i] - w[i]).abs();
+                    if e > worst {
+                        worst = e;
+                        at = format!("{} at {:.0} Hz", names[ci], freqs[i]);
+                    }
+                    if freqs[i] >= 50.0 && freqs[i] <= 10_000.0 {
+                        mid = mid.max(e);
+                    }
+                    peak = peak.max(g[i]);
+                }
+            }
+            println!(
+                "READ BACK {} / {}: worst {worst:.3} dB ({at}), 50 Hz-10 kHz {mid:.3} dB, peak {peak:.3} dB",
+                profile.id,
+                curve.name()
+            );
+            if full && worst > SAVED_TOL_DB {
+                failures.push(format!(
+                    "{} / {}: {worst:.3} dB from Review's correction",
+                    profile.id,
+                    curve.name()
+                ));
+            }
+            if peak > 0.0 {
+                failures.push(format!(
+                    "{} / {}: +{peak:.3} dB, over full scale",
+                    profile.id,
+                    curve.name()
+                ));
+            }
+        }
+        assert_eq!(
+            read,
+            saved.written_files.len(),
+            "{}: unread files",
+            profile.id
+        );
+    }
+    println!("saved to {}", target.display());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }

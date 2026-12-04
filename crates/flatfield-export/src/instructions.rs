@@ -76,6 +76,20 @@ pub(crate) fn render(
         out,
         "- **Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp so boosted frequencies never distort or clip. Your maximum volume will be about {preamp_abs} dB quieter than before — that is normal and safe."
     );
+    if q.preamp_db.abs() > 1e-9 {
+        let _ = writeln!(
+            out,
+            "- **Turn the volume back up:** once the correction is on, raise your system volume (or your speakers' volume dial) by about **{preamp_abs} dB** to make up for that cut, then fine-tune by ear, since the filters change the tone too. Never go above 100% system volume, or loud sounds can clip."
+        );
+    }
+    if matches!(
+        profile.format,
+        FormatId::Easyeffects | FormatId::EqualizerApo
+    ) {
+        out.push_str(
+            "- **Do not import the Equalizer APO file into EasyEffects:** any separate Left and Right filters are lost on the way in, and the result can clip. For EasyEffects, use the preset in the EasyEffects folder.\n",
+        );
+    }
     match profile.format {
         FormatId::Camilladsp => {
             // Buffering from the emitted chunksize (1024) at the profile sample rate.
@@ -194,9 +208,31 @@ pub(crate) fn render(
             out.push_str(
                 "2. Open your equalizer or DSP app and import the REW-compatible filter text file for each channel (or `ALL_peq.txt` for a shared global EQ).\n",
             );
+            // Each file's `Preamp:` line carries that speaker's level trim too.
+            let channels = effective_channels(&q);
+            let preamps: Vec<f64> = files
+                .iter()
+                .zip(&channels)
+                .map(|(_, ch)| q.preamp_db + ch.gain_db)
+                .collect();
+            let each = files
+                .iter()
+                .zip(&preamps)
+                .map(|(f, p)| {
+                    format!(
+                        "`{f}`: {} dB",
+                        fmt_num(*p, profile.constraints.gain_decimals)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let lowest = fmt_num(
+                preamps.iter().copied().fold(q.preamp_db, f64::min),
+                profile.constraints.gain_decimals,
+            );
             let _ = writeln!(
                 out,
-                "3. Check that your app also applied the `Preamp:` line ({preamp_str} dB); if your app ignores `Preamp:` lines, set its input gain/preamp to {preamp_str} dB by hand."
+                "3. Check that your app also applied each file's own `Preamp:` line ({each}). If your app ignores `Preamp:` lines, set that channel's input gain/preamp to the same value by hand; if it has only one preamp for all channels, use {lowest} dB (the speakers' level matching is then lost)."
             );
             out.push_str(
                 "4. Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.\n",
