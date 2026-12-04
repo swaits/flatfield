@@ -31,6 +31,7 @@ use flatfield_dsp::correction::Correction;
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::optimize::Realized;
 use flatfield_export::{ExportError, FormatId, Profile, VerificationReport};
+use flatfield_session::ScenarioKind;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -112,6 +113,8 @@ pub struct ExportState {
     parent_text: String,
     show_folder_edit: bool,
     scenario_in_name: Scenario,
+    /// What the default name and README call that setup (see [`setup_title`]).
+    title: &'static str,
     /// Asked before saving over an existing folder.
     confirm_overwrite: bool,
     results: Vec<SavedProfileResult>,
@@ -159,10 +162,11 @@ impl ExportState {
             .unwrap_or_else(|_| flatfield_export::builtin_profiles());
         Self {
             profiles,
-            name_text: default_name(scenario),
+            name_text: default_name(scenario.title()),
             parent_text: default_parent_folder().to_string_lossy().into_owned(),
             show_folder_edit: false,
             scenario_in_name: scenario,
+            title: scenario.title(),
             confirm_overwrite: false,
             results: Vec::new(),
             saved: None,
@@ -186,12 +190,17 @@ impl ExportState {
 
     /// Follow the scenario in the default name, unless the person already typed their own.
     pub fn sync_scenario(&mut self, scenario: Scenario) {
-        if self.scenario_in_name != scenario
-            && self.name_text == default_name(self.scenario_in_name)
-        {
-            self.name_text = default_name(scenario);
+        if self.scenario_in_name != scenario {
+            self.scenario_in_name = scenario;
+            self.set_title(scenario.title());
         }
-        self.scenario_in_name = scenario;
+    }
+
+    fn set_title(&mut self, title: &'static str) {
+        if self.name_text == default_name(self.title) {
+            self.name_text = default_name(title);
+        }
+        self.title = title;
     }
 
     #[must_use]
@@ -318,6 +327,7 @@ impl ExportState {
     /// Runs on the Export screen only, so Review's own solve never competes with it.
     /// Waits until Review has solved every house curve, then realizes all of them.
     pub fn poll(&mut self, ctx: &egui::Context, solved: &SolvedReview) {
+        self.set_title(setup_title(self.scenario_in_name, solved));
         if let Some((generation, slot)) = &self.pending {
             let done = slot.lock().ok().and_then(|mut g| g.take());
             if let Some(map) = done {
@@ -540,7 +550,7 @@ impl ExportState {
              Switching later is just loading another of the files the same way, nothing \
              to measure again.\n\n",
             recommended.name(),
-            self.scenario_in_name.title().to_lowercase(),
+            self.title.to_lowercase(),
         );
         for c in &order {
             let tag = if *c == recommended {
@@ -556,7 +566,7 @@ impl ExportState {
              Pick the one you use, open its folder and follow its steps.\n\n{curves_md}",
             clean_name(&self.name_text),
             today_ymd(),
-            self.scenario_in_name.title().to_lowercase(),
+            self.title.to_lowercase(),
             speakers.join(" and "),
             if solved.spot_count == 1 {
                 "1 listening spot".to_string()
@@ -1261,8 +1271,19 @@ fn clean_name(name: &str) -> String {
     name
 }
 
-fn default_name(scenario: Scenario) -> String {
-    format!("{} {}", today_ymd(), scenario.title())
+fn default_name(title: &str) -> String {
+    format!("{} {title}", today_ymd())
+}
+
+/// What to call the setup being exported. A Stereo room session opens as
+/// [`Scenario::Desktop`]; of the kinds that do, only it recommends the Harman room
+/// sound, which is how the solve still tells it apart.
+fn setup_title(scenario: Scenario, solved: &SolvedReview) -> &'static str {
+    if scenario == Scenario::Desktop && solved.curves.recommended == Some(HouseCurve::HarmanRoom) {
+        ScenarioKind::StereoRoom.title()
+    } else {
+        scenario.title()
+    }
 }
 
 fn default_parent_folder() -> PathBuf {
@@ -1740,5 +1761,75 @@ mod tests {
             took: outcome_ok.took,
         });
         assert!(ex_ok.all_saved_cleanly());
+    }
+
+    /// A Stereo room session reaches Export as `Scenario::Desktop` (as `show_session`
+    /// does it); its default folder name and README still say "Stereo room".
+    #[test]
+    fn stereo_room_export_is_named_stereo_room() {
+        use crate::review::ReviewState;
+        use crate::spots::{SpeakerCurve, SpotMeasurement};
+
+        let freqs = flatfield_dsp::target::grid();
+        let curve = crate::plot::MeasuredCurve {
+            uncalibrated_db: vec![80.0; freqs.len()],
+            freqs_hz: freqs,
+            points: Vec::new(),
+            y_min: -30.0,
+            y_max: 10.0,
+            calibrated: false,
+            f_lo: crate::plot::NEARFIELD_F1_HZ,
+        };
+        let speaker = |label: &str| SpeakerCurve {
+            label: label.to_string(),
+            curve: curve.clone(),
+            ir: None,
+        };
+        let spots = vec![Some(SpotMeasurement {
+            curves: vec![speaker("Left"), speaker("Right")],
+            targets: Vec::new(),
+        })];
+        let ctx = egui::Context::default();
+        for (kind, want, never) in [
+            (ScenarioKind::StereoRoom, "Stereo room", "Desktop"),
+            (ScenarioKind::Desktop, "Desktop speakers", "Stereo room"),
+            (
+                ScenarioKind::DesktopWorkstation,
+                "Desktop speakers",
+                "Stereo room",
+            ),
+            (ScenarioKind::HomeTheater, "Home theater", "Stereo room"),
+        ] {
+            let mut review = ReviewState::new();
+            review.set_scenario(kind);
+            let mut ex = ExportState::new(Scenario::Laptop);
+            ex.sync_scenario(Scenario::from_session_kind(kind));
+            let start = Instant::now();
+            while review.solved().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(120), "never solved");
+                review.poll(&ctx, &spots, &[1.0], None);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let solved = review.solved().expect("solved");
+            ex.poll(&ctx, solved);
+            let name = ex.name().to_string();
+            assert!(name.contains(want), "{kind:?}: default name {name:?}");
+            assert!(!name.contains(never), "{kind:?}: default name {name:?}");
+            let readme = ex.save_job(solved).readme_head;
+            let word = want.to_lowercase();
+            assert!(
+                readme.contains(&format!("for your {word}")),
+                "{kind:?}: {readme}"
+            );
+            assert!(
+                !readme.contains(&never.to_lowercase()),
+                "{kind:?}: {readme}"
+            );
+            // A name the person typed is theirs.
+            ex.set_name("My den");
+            ex.sync_scenario(Scenario::Car);
+            ex.poll(&ctx, solved);
+            assert_eq!(ex.name(), "My den");
+        }
     }
 }

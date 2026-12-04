@@ -8,8 +8,8 @@
 use crate::spots::{Ear, Spot};
 use crate::theme::Tokens;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
-    vec2,
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    epaint::RectShape, pos2, vec2,
 };
 
 /// Drawing width in design units (px at `k` = 1).
@@ -170,7 +170,7 @@ pub fn draw(
         resp.on_hover_text(format!("Spot {}: {}", i + 1, s.describe()));
         if current {
             p.circle(c, radius, tokens.accent, Stroke::new(2.0, tokens.accent_on));
-            paint_mic(&p, c, radius / 14.0, tokens.accent_on);
+            paint_mic(&p, c, radius, tokens.accent_on);
         } else {
             let (fill, edge) = if done {
                 (tokens.surface_input, tokens.ok)
@@ -218,7 +218,7 @@ pub fn draw_legend(ui: &mut Ui, tokens: &Tokens) {
         match kind {
             Key::Now => {
                 p.circle_filled(c, 9.0, tokens.accent);
-                paint_mic(&p, c, 0.65, tokens.accent_on);
+                paint_mic(&p, c, 9.0, tokens.accent_on);
             }
             Key::Done => {
                 p.circle(c, 9.0, tokens.surface_input, Stroke::new(1.5, tokens.ok));
@@ -273,12 +273,28 @@ fn paint_check(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
     p.line_segment([m, c + vec2(5.0 * k, -4.0 * k)], s);
 }
 
-fn paint_mic(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
-    let body = Rect::from_center_size(c + vec2(0.0, -2.5 * k), vec2(6.0 * k, 10.0 * k));
-    p.rect_filled(body, CornerRadius::same((3.0 * k).round() as u8), color);
-    let s = Stroke::new(1.5, color);
-    p.line_segment([c + vec2(0.0, 4.0 * k), c + vec2(0.0, 8.0 * k)], s);
-    p.line_segment([c + vec2(-3.5 * k, 8.0 * k), c + vec2(3.5 * k, 8.0 * k)], s);
+/// A microphone in a marker of radius `r`: a wide capsule head, the U-shaped holder
+/// around its lower half, a short stem and a flat foot. The holder is what keeps it
+/// from reading as "!" at the smallest size.
+fn paint_mic(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    let s = Stroke::new((0.14 * r).max(1.4), color);
+    let at = |x: f32, y: f32| c + vec2(x * r, y * r);
+    let capsule = Rect::from_min_max(at(-0.27, -0.72), at(0.27, 0.14));
+    p.add(
+        RectShape::filled(capsule, CornerRadius::same((0.27 * r).ceil() as u8), color)
+            .with_round_to_pixels(false),
+    );
+    // Holder: two short arms joined by a half circle under the capsule.
+    let (half, mid, arm) = (0.52, -0.13, -0.27);
+    let mut cradle = vec![at(-half, arm)];
+    cradle.extend((0..=12).map(|i| {
+        let (sin, cos) = (std::f32::consts::PI * (1.0 - i as f32 / 12.0)).sin_cos();
+        at(half * cos, mid + half * sin)
+    }));
+    cradle.push(at(half, arm));
+    p.line(cradle, s);
+    p.line_segment([at(0.0, mid + half), at(0.0, 0.70)], s);
+    p.line_segment([at(-0.36, 0.70), at(0.36, 0.70)], s);
 }
 
 #[cfg(test)]
