@@ -17,9 +17,13 @@ becomes a target).
    curves.)
 3. **Anchoring.** The target is anchored to the measured mid-band level (500 Hz–2 kHz), so
    the correction is mostly cuts.
-4. **Low end.** Below the speaker's usable low end the target follows the speaker's own
-   measured response, then blends smoothly into the house curve over half an octave above
-   it, and no boost is allowed below the low end (§7.2). For every curve the low end is
+4. **Low end.** The target is always the curve as defined; it is never bent to the
+   speaker. Below the speaker's usable low end the solver stops correcting (no boost is
+   allowed there, §7.2), its pull toward the target blends in over half an octave above
+   it, and the charts mark that region as beyond what the speaker can play. The low end is
+   the first stretch below the drop scanning down from 500 Hz; a dip under half an octave
+   wide with the speaker playing again for at least half an octave below it is not the
+   low end. For every curve the low end is
    the natural −6 dB point; for the **Laptop** curve it is where the in-room response falls
    below the mid-band level by more than the boost cap, capped at the natural −6 dB point
    (6 dB by default), so the Laptop curve never asks for bass the speaker cannot make.
@@ -30,7 +34,7 @@ becomes a target).
 
 | Curve | Shape (dB vs 1 kHz) | Sounds like | Source |
 |---|---|---|---|
-| **Laptop** | +3 at 20 Hz, +2.5 at 100 Hz, +1 at 200 Hz, +0.3 at 500 Hz (never above Harman room), 0 at 1 kHz, −1.4 at 5 kHz, −3 at 20 kHz; follows the speaker below its low end | a little warmer and less bright than flat, without asking for bass the speaker can't play | Flatfield's own design (SPEC "Laptop curve"): about half the Harman in-room shape, since a small speaker at arm's length gets little room gain and has little bass to lift |
+| **Laptop** | +3 at 20 Hz, +2.5 at 100 Hz, +1 at 200 Hz, +0.3 at 500 Hz (never above Harman room), 0 at 1 kHz, −1.4 at 5 kHz, −3 at 20 kHz; not corrected below the speaker's low end | a little warmer and less bright than flat, without asking for bass the speaker can't play | Flatfield's own design (SPEC "Laptop curve"): about half the Harman in-room shape, since a small speaker at arm's length gets little room gain and has little bass to lift |
 | **Flat** | 0 everywhere | neutral and exact; can sound a little thin and bright in a room | — |
 | **Harman room** | bass shelf: +6.5 from 20 to 50 Hz, +6.2 at 63 Hz, +4 at 100 Hz, +1 at 200 Hz, +0.3 at 500 Hz, 0 at 1 kHz, −2.2 at 5 kHz, −5 at 20 kHz | full, warm bass and smooth treble; the shape most listeners preferred in Harman's blind tests | S. Olive, T. Welti, E. McMullin, "Listener Preferences for In-Room Loudspeaker and Headphone Target Responses", AES 135th Convention, paper 8994 (2013): preferred in-room target is a smooth downward slope with a bass rise below ~200 Hz. Values approximate the published description; they are not traced from any data file |
 | **B&K** | +1.5 at 20 Hz, +2 at 63 Hz, +1.3 at 250 Hz, 0 at 1 kHz, −1.4 at 5 kHz, −3 at 20 kHz | a touch of extra bass and gently softened treble; a classic from 1974 listening tests | H. Møller, "Relevant loudspeaker tests in studios, in Hi-Fi dealers' demo rooms, in the home etc., using 1/3 octave, pink-weighted, random noise", Brüel & Kjær application note 17-197 (AES 47th Convention, 1974), Fig. 5 "Optimum curve for HiFi equipment measured in the actual listening room": "the curve should boost a little at low frequencies and roll off a little at high frequencies", at half the high-frequency roll-off of an average concert hall. Values read off that figure |
