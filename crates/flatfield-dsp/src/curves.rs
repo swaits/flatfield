@@ -12,7 +12,7 @@
 /// One house curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HouseCurve {
-    /// Gentle Harman-style tilt for small speakers; never asks below their low end.
+    /// Harman room with a smaller bass rise, for laptop speakers; the same from 250 Hz up.
     Laptop,
     /// Flat: no tilt, no bass lift.
     Flat,
@@ -45,20 +45,23 @@ const HARMAN_ROOM: Table = &[
     (20_000.0, -5.0),
 ];
 
-/// Laptop: the Harman shape at about half strength (3 dB of bass lift, 3 dB of treble
-/// fall), since a small speaker close to the ears gets little room gain and has little
-/// bass to lift. Below the speaker's usable low end the correction does not chase it
-/// ([`crate::target::prepare`]).
+/// Laptop: [`HARMAN_ROOM`] made for laptop speakers. A laptop at arm's length gets no
+/// room gain and cannot play deep bass, so Harman's full bass rise would only waste
+/// headroom: the rise is halved up to 100 Hz, and from the 200 Hz point up the points
+/// are Harman room's own, so the two curves are the same there. Below the speaker's
+/// usable low end the correction does not chase it ([`crate::target::prepare`]).
 const LAPTOP: Table = &[
-    (20.0, 3.0),
-    (100.0, 2.5),
+    (20.0, 3.25),
+    (50.0, 3.25),
+    (63.0, 3.1),
+    (100.0, 2.0),
     (200.0, 1.0),
     (500.0, 0.3),
     (1_000.0, 0.0),
-    (2_000.0, -0.5),
-    (5_000.0, -1.4),
-    (10_000.0, -2.1),
-    (20_000.0, -3.0),
+    (2_000.0, -0.8),
+    (5_000.0, -2.2),
+    (10_000.0, -3.5),
+    (20_000.0, -5.0),
 ];
 
 /// B&K 1974 (Møller, application note 17-197, Fig. 5, "Optimum curve for HiFi equipment
@@ -134,8 +137,7 @@ impl HouseCurve {
     pub const fn sounds_like(self) -> &'static str {
         match self {
             Self::Laptop => {
-                "a little warmer and less bright than flat, without asking your speakers \
-                 for bass they cannot play"
+                "Harman's preferred sound with a smaller bass lift, made for laptop speakers"
             }
             Self::Flat => "neutral and exact; can sound a little thin and bright in a room",
             Self::HarmanRoom => {
@@ -248,18 +250,36 @@ mod tests {
         }
     }
 
-    /// Laptop: about half the Harman shape: +3 dB at 20 Hz, −3 dB at 20 kHz, never more
-    /// bass lift than Harman room at any frequency.
+    /// Laptop: Harman room itself from 250 Hz up; below that its bass rise is smaller,
+    /// exactly half of Harman's up to 100 Hz, then falling steadily into Harman's by
+    /// 250 Hz.
     #[test]
-    fn laptop_is_gentler_than_harman() {
-        let c = HouseCurve::Laptop;
-        assert!(close(c.shape_db(20.0), 3.0));
-        assert!(close(c.shape_db(20_000.0), -3.0));
-        for f in [20.0, 50.0, 100.0, 200.0, 500.0, 2_000.0, 5_000.0, 10_000.0] {
+    fn laptop_is_harman_room_with_half_the_bass_rise() {
+        let (laptop, harman) = (HouseCurve::Laptop, HouseCurve::HarmanRoom);
+        // Identical from 250 Hz past the top of the table, in half-hertz steps.
+        for i in 500..=48_000 {
+            let f = f64::from(i) * 0.5;
+            let (l, h) = (laptop.shape_db(f), harman.shape_db(f));
+            assert!(close(l, h), "{f} Hz: Laptop {l}, Harman room {h}");
+        }
+        for (f, db) in [(20.0, 3.25), (50.0, 3.25), (63.0, 3.1), (100.0, 2.0)] {
+            assert!(close(laptop.shape_db(f), db), "{f} Hz");
             assert!(
-                c.shape_db(f).abs() <= HouseCurve::HarmanRoom.shape_db(f).abs() + 1e-9,
+                close(laptop.shape_db(f), 0.5 * harman.shape_db(f)),
                 "{f} Hz"
             );
+        }
+        // The join: always falling, never above Harman room nor under half of it.
+        let mut last = laptop.shape_db(100.0);
+        for i in 201..=500 {
+            let f = f64::from(i) * 0.5;
+            let (l, h) = (laptop.shape_db(f), harman.shape_db(f));
+            assert!(l < last, "{f} Hz: {l} does not fall from {last}");
+            assert!(
+                l <= h + 1e-9 && l >= 0.5 * h - 1e-9,
+                "{f} Hz: {l} against {h}"
+            );
+            last = l;
         }
     }
 

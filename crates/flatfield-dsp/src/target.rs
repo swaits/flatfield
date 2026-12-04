@@ -870,11 +870,11 @@ mod tests {
         }
         println!("largest correction below the low end: {worst:+.3} dB");
         assert!(worst <= 0.05, "boost {worst} dB below the low end");
-        // Above the low end the Laptop curve still asks for its gentle shape: 10 kHz sits
-        // 2.1 dB under 1 kHz.
+        // Above the low end the Laptop curve still asks for its shape (Harman room's
+        // treble): 10 kHz sits 3.5 dB under 1 kHz.
         let at = |f: f64| r.target_db[freqs.partition_point(|&g| g < f)];
         let drop = at(1_000.0) - at(10_000.0);
-        assert!((drop - 2.1).abs() < 0.1, "{drop}");
+        assert!((drop - 3.5).abs() < 0.1, "{drop}");
     }
 
     /// The low-end drop follows the boost cap for the Laptop curve only.
