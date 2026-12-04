@@ -64,21 +64,19 @@ pub(crate) fn raise_volume_note(amount: &str) -> String {
     )
 }
 
-/// The optional last part of the EasyEffects steps: winning back some of the `cut` dB
-/// the preamp takes away, with a limiter behind it. It is a [`Step`] so that the README and
-/// the web page both show it.
-fn volume_back_step(cut: &str) -> Step {
+/// The optional last part of the EasyEffects steps: the "with volume back" preset
+/// (`preset`, its name in EasyEffects) wins back most of the `cut` dB the preamp takes
+/// away, with a limiter behind it. It is a [`Step`] so that the README and the web page
+/// both show it.
+fn volume_back_step(cut: &str, preset: &str) -> Step {
     let mut step = Step::new(format!(
-        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. To win some of that back:"
+        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win most of that back: load `{preset}` instead (copy it into the same folder). It is the same correction, then a gentle high-pass filter well below the lowest bass your speakers play, then a **Limiter** that turns the level back up and only catches the rare loud peak just under 0 dB."
     ));
     step.points = [
-        "Add EasyEffects' **Loudness** effect after the Flatfield equalizer. Its IIR mode is light on CPU; start with **Volume** at 3–5 dB.",
-        "Then add the **Limiter** effect last, as a safety net that holds loud peaks just under 0 dB: Threshold −1 dB, Lookahead about 5 ms, Release 20–50 ms, Stereo link 100%, Oversampling off.",
-        "The Limiter's gain-reduction meter should move only now and then, on loud hits. If it pulls down most of the time, lower Loudness instead. Don't use the **Maximizer** for this.",
-        "Keep the EasyEffects window closed when you're not adjusting it: drawing its meters uses noticeable CPU, while the sound processing itself is light.",
-        "Setting names can differ a little between EasyEffects versions.",
+        "Before you run Verify, switch back to the exact preset (or turn the extra effects off), so Verify measures the correction alone.".to_string(),
+        "If you want more bass and loudness at low volume, you can add EasyEffects' **Loudness** effect, but it moves the sound away from the curve you chose; that is a matter of taste.".to_string(),
+        "Keep the EasyEffects window closed when you're not adjusting it: drawing its meters uses noticeable CPU, while the sound processing itself is light.".to_string(),
     ]
-    .map(String::from)
     .to_vec();
     step
 }
@@ -316,7 +314,13 @@ pub(crate) fn sheet(
     };
     steps.push(Step::new(VERIFY_STEP));
     if profile.format == FormatId::Easyeffects {
-        steps.extend(volume_raise_db.as_deref().map(volume_back_step));
+        let preset = crate::volume_back_file_name(primary);
+        let preset = preset.strip_suffix(".json").unwrap_or(&preset);
+        steps.extend(
+            volume_raise_db
+                .as_deref()
+                .map(|cut| volume_back_step(cut, preset)),
+        );
     }
 
     Sheet {

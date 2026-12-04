@@ -142,8 +142,9 @@ fn generic_filter_text_names_each_files_own_preamp() {
     );
 }
 
-/// Only the EasyEffects sheet ends with the optional way to win back volume (Loudness,
-/// then a Limiter as a safety net), in the README's Markdown and on its web page alike.
+/// Only the EasyEffects sheet ends with the optional way to win back volume (the "with
+/// volume back" preset; Loudness only as a taste option; back to the exact preset before
+/// Verify), in the README's Markdown and on its web page alike.
 #[test]
 fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
     let corr = correction(-1.25);
@@ -195,20 +196,27 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
             for says in [
                 "turns everything down by about",
                 "6.49 dB",
-                "Loudness",
-                "IIR",
-                "3–5 dB",
+                "flatfield (with volume back)",
+                "same correction",
+                "high-pass",
                 "Limiter",
-                "Threshold −1 dB",
-                "Lookahead about 5 ms",
-                "Release 20–50 ms",
-                "Stereo link 100%",
-                "Oversampling off",
-                "Maximizer",
+                "switch back to the exact preset",
+                "before you run Verify",
+                "Loudness",
+                "moves the sound away from the curve you chose",
                 "Keep the EasyEffects window closed",
-                "differ a little between EasyEffects versions",
             ] {
-                assert!(section.contains(says), "{kind}: lacks {says:?}: {section}");
+                assert!(
+                    section.to_lowercase().contains(&says.to_lowercase()),
+                    "{kind}: lacks {says:?}: {section}"
+                );
+            }
+            // Gone: the hand-built Loudness-then-Limiter recipe.
+            for gone in ["3–5 dB", "Maximizer", "Lookahead about 5 ms"] {
+                assert!(
+                    !section.contains(gone),
+                    "{kind}: still says {gone:?}: {section}"
+                );
             }
         }
     }

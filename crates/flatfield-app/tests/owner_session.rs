@@ -589,19 +589,26 @@ fn owner_session_export() {
                 .join("one-eq-names")
                 .join(&profile.id)
                 .join(curve.file_stem());
-            let one_files: Vec<PathBuf> = export_one_eq(&one, profile, &probe, Some(curve.name()))
-                .or_else(|_| {
-                    // As above: only the names matter here.
-                    let mut empty = one.clone();
-                    empty.shared.clear();
-                    export_one_eq(&empty, profile, &probe, Some(curve.name()))
-                })
-                .expect("one-EQ file names")
-                .iter()
-                .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
-                .filter(|f| saved.written_files.contains(f))
-                .collect();
-            if names.len() > 1 && !is_one_eq(&want) {
+            let one_files: Vec<PathBuf> = if !flatfield_export::has_one_eq_file(profile.format) {
+                Vec::new()
+            } else {
+                export_one_eq(&one, profile, &probe, Some(curve.name()))
+                    .or_else(|_| {
+                        // As above: only the names matter here.
+                        let mut empty = one.clone();
+                        empty.shared.clear();
+                        export_one_eq(&empty, profile, &probe, Some(curve.name()))
+                    })
+                    .expect("one-EQ file names")
+                    .iter()
+                    .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                    .filter(|f| saved.written_files.contains(f))
+                    .collect()
+            };
+            if names.len() > 1
+                && !is_one_eq(&want)
+                && flatfield_export::has_one_eq_file(profile.format)
+            {
                 assert!(
                     !one_files.is_empty(),
                     "{} / {}: no one-EQ file",

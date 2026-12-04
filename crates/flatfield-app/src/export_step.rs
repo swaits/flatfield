@@ -85,6 +85,10 @@ struct AppJob {
     /// correction differs between speakers (written beside it, see
     /// [`flatfield_export::export_one_eq`]).
     one_eq: BTreeMap<HouseCurve, Correction>,
+    /// Each speaker's measured low end per house curve (the solver's), for the
+    /// EasyEffects "with volume back" preset's high-pass
+    /// ([`flatfield_export::export_volume_back`]).
+    low_ends: BTreeMap<HouseCurve, Vec<f64>>,
     closeness: String,
 }
 
@@ -604,9 +608,11 @@ impl ExportState {
                         Some((curve, correction))
                     })
                     .collect();
-                // Only where the per-speaker file is not already one EQ for every speaker.
+                // Only where the per-speaker file is not already one EQ for every speaker,
+                // and the app gets one-EQ files at all.
                 let one_eq = corrections
                     .iter()
+                    .filter(|_| flatfield_export::has_one_eq_file(profile.format))
                     .filter(|(_, c)| !flatfield_export::is_one_eq(c))
                     .filter_map(|(curve, _)| {
                         let c = self
@@ -618,11 +624,20 @@ impl ExportState {
                         Some((*curve, c.clone()))
                     })
                     .collect();
+                let low_ends = corrections
+                    .iter()
+                    .filter(|_| profile.format == FormatId::Easyeffects)
+                    .filter_map(|(curve, _)| {
+                        let s = solved.for_curve(*curve)?;
+                        Some((*curve, s.regions.iter().map(|r| r.lf_cutoff_hz).collect()))
+                    })
+                    .collect();
                 AppJob {
                     profile: profile.clone(),
                     folder_name,
                     corrections,
                     one_eq,
+                    low_ends,
                     closeness: self.closeness_text(solved, profile),
                 }
             })
@@ -1177,6 +1192,33 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             }
                         }
                     }
+                    // EasyEffects' "with volume back" preset beside it: its equalizer is
+                    // checked the same way.
+                    let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
+                    let mut volume_files = Vec::new();
+                    let check = flatfield_export::export_volume_back(
+                        correction,
+                        &app.profile,
+                        &dir,
+                        Some(name),
+                        low_ends,
+                    )
+                    .and_then(|files| {
+                        let report = (!files.is_empty())
+                            .then(|| flatfield_export::verify(correction, &app.profile, &files))
+                            .transpose()?;
+                        volume_files = files;
+                        Ok(report)
+                    })
+                    .map_err(|e| e.to_string());
+                    match check {
+                        Ok(r) => reports.extend(r),
+                        Err(e) => {
+                            check_problem.get_or_insert(e);
+                        }
+                    }
+                    both_kinds |= !one_eq_files.is_empty();
+                    one_eq_files.extend(volume_files);
                     page_files.push((
                         name.to_string(),
                         written
@@ -1211,7 +1253,6 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             check_problem.get_or_insert(e);
                         }
                     }
-                    both_kinds |= !one_eq_files.is_empty();
                     files.extend(written);
                     files.extend(one_eq_files);
                 }
@@ -1851,6 +1892,7 @@ mod tests {
                     (HouseCurve::Flat, make_correction(0.0)),
                 ],
                 one_eq: BTreeMap::new(),
+                low_ends: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,
@@ -1919,6 +1961,7 @@ mod tests {
                     (HouseCurve::Flat, make_correction(0.0)),
                 ],
                 one_eq: BTreeMap::new(),
+                low_ends: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,

@@ -188,6 +188,54 @@ pub fn export_named(
     }
 }
 
+/// What goes into the EasyEffects "with volume back" preset's name, right before its
+/// extension: `Flatfield – Laptop.json` → `Flatfield – Laptop (with volume back).json`.
+pub const VOLUME_BACK_SUFFIX: &str = " (with volume back)";
+
+pub use easyeffects::{
+    HIGH_PASS_BELOW_LOW_END, LIMITER_THRESHOLD_DB, NO_HIGH_PASS_AT_OR_BELOW_HZ, VolumeBack,
+    high_pass_for, high_pass_spec, reference_signals, volume_back,
+};
+
+/// `file` with [`VOLUME_BACK_SUFFIX`] inserted right before its extension.
+pub fn volume_back_file_name(file: &str) -> String {
+    match file.rfind('.').filter(|&i| i > 0) {
+        Some(i) => format!("{}{VOLUME_BACK_SUFFIX}{}", &file[..i], &file[i..]),
+        None => format!("{file}{VOLUME_BACK_SUFFIX}"),
+    }
+}
+
+/// Write the EasyEffects "with volume back" preset beside the exact one [`export_named`]
+/// writes for the same `name`: the same equalizer, a high-pass below the speakers'
+/// measured low ends (`low_end_hz`, one per channel; none for a full-range speaker, see
+/// [`high_pass_for`]) and a limiter last that turns the level back up (see
+/// [`volume_back`]). Other formats write nothing (an empty list).
+pub fn export_volume_back(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+    low_end_hz: &[f64],
+) -> Result<Vec<PathBuf>, ExportError> {
+    if profile.format != FormatId::Easyeffects {
+        return Ok(Vec::new());
+    }
+    format::validate_correction(correction, profile)?;
+    easyeffects::write_volume_back(correction, profile, out_dir, name, low_end_hz)
+}
+
+/// What an EasyEffects "with volume back" preset adds after the correction, read from its
+/// file; `None` for any other file.
+pub fn read_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
+    easyeffects::parse_volume_back(path)
+}
+
+/// Whether `format` gets a one-EQ file beside its per-speaker one: not EasyEffects, whose
+/// preset is a full per-speaker EQ wherever it plays.
+pub fn has_one_eq_file(format: FormatId) -> bool {
+    format != FormatId::Easyeffects
+}
+
 /// What goes into a one-EQ file's name, right before its extension:
 /// `Flatfield – Laptop.json` → `Flatfield – Laptop (one EQ for both speakers).json`.
 pub const ONE_EQ_SUFFIX: &str = " (one EQ for both speakers)";
@@ -223,6 +271,12 @@ pub fn export_one_eq(
     out_dir: &Path,
     name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    if !has_one_eq_file(profile.format) {
+        return Err(ExportError::UnsupportedCorrection {
+            profile: profile.name.clone(),
+            reason: "EasyEffects has a full EQ per speaker, so it needs no one-EQ file".into(),
+        });
+    }
     if !is_one_eq(correction) {
         return Err(ExportError::UnsupportedCorrection {
             profile: profile.name.clone(),
@@ -432,7 +486,18 @@ pub fn read_back_response_db(
                 .collect());
         }
         FormatId::Pipewire => pipewire::parse(first, channel_names)?,
-        FormatId::Easyeffects => easyeffects::parse(first, channel_names)?,
+        FormatId::Easyeffects => {
+            // A "with volume back" preset plays its high-pass and makeup too (below the
+            // limiter's threshold).
+            let mut c = easyeffects::parse(first, channel_names)?;
+            if let Some(v) = easyeffects::parse_volume_back(first)? {
+                c.preamp_db += v.makeup_db;
+                for ch in &mut c.channels {
+                    ch.filters.extend(v.high_pass_hz.map(high_pass_spec));
+                }
+            }
+            c
+        }
         FormatId::EqualizerApo => equalizer_apo::parse(first, channel_names)?,
         FormatId::Camilladsp => camilladsp::parse(first, channel_names)?,
         FormatId::GenericPeq => generic_peq::parse(&config_paths, channel_names)?,

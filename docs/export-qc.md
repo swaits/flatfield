@@ -25,7 +25,10 @@ build time, in `cargo test`, never at runtime. The harness is one file:
 - **The one-EQ files** ("one EQ for both speakers", for players with a single EQ), in
   every case with two or more speakers and every mode but "each speaker separately":
   saved through `export_one_eq` beside the per-speaker files, as Save does, from
-  `realize_one_eq`.
+  `realize_one_eq`. EasyEffects gets none: its preset is a full EQ per speaker.
+- **EasyEffects' "with volume back" preset**, beside the exact one for every curve:
+  saved through `export_volume_back` with each speaker's measured low end (the solver's
+  `lf_cutoff_hz`), as Save does.
 
 By default each simulated scenario runs its default curve and the recording runs all of
 its curves (with the car's Car curve, every curve is covered). `FLATFIELD_QC_FULL=1` runs
@@ -42,10 +45,12 @@ every scenario through every curve it offers.
 | `e_each_channel_keeps_its_own_filters` | a speaker's file or section holds another speaker's correction (the class of the per-channel split being lost) |
 | `f_same_limits_keep_the_fine_tuned_correction` | after Refine fine-tunes the correction Review shows, a format with exactly PipeWire's limits (EasyEffects, Equalizer APO, CamillaDSP) gets a fresh correction instead of the fine-tuned one (one export holding two corrections) |
 | `g_full_formats_hold_reviews_correction` | a PipeWire, EasyEffects, Equalizer APO or CamillaDSP file reads back more than 0.05 dB (20 Hz–20 kHz) from the correction Review shows, or two of them for the same case are more than 0.05 dB apart (on `main` before EasyEffects moved its level into `balance`: 292 failures, all EasyEffects, worst 2.056 dB) |
-| `h_one_eq_files` | a case with two or more speakers lacks its one-EQ file, or the file is not named as agreed beside the per-speaker file (the same name with " (one EQ for both speakers)" before the extension; generic PEQ and GraphicEQ: `<Curve>_ALL_…`); it fails its round-trip check or does not read back; a format that holds the whole bank is more than 0.05 dB from Review's "One correction for both speakers" made into one EQ (the others: from their own one-EQ fit; GraphicEQ by its round-trip check); it rises above 0 dB, gives the speakers different EQ, or does not lower every speaker's weighted error against no correction (on the recorded session the unweighted error too) |
+| `h_one_eq_files` | an EasyEffects folder holds a one-EQ file; a case with two or more speakers lacks its one-EQ file (every other format), or the file is not named as agreed beside the per-speaker file (the same name with " (one EQ for both speakers)" before the extension; generic PEQ and GraphicEQ: `<Curve>_ALL_…`); it fails its round-trip check or does not read back; a format that holds the whole bank is more than 0.05 dB from Review's "One correction for both speakers" made into one EQ (the others: from their own one-EQ fit; GraphicEQ by its round-trip check); it rises above 0 dB, gives the speakers different EQ, or does not lower every speaker's weighted error against no correction (on the recorded session the unweighted error too) |
+| `j_easyeffects_volume_back_presets` | an EasyEffects case lacks "Flatfield – <Curve> (with volume back).json" beside its exact preset, or another format writes one; its equalizer (what it plays less the makeup and the high-pass) is more than 0.05 dB (20 Hz–20 kHz) from Review's correction; its high-pass is missing for a speaker whose low end is above 50 Hz, present for one at or below, at or above the lowest low end, or cuts more than 0.1 dB anywhere from the low end up; its makeup is below 0 or above the preamp's cut |
 | `i_generic_list_meets_its_quality_bar` | the generic PEQ list (32 filters per speaker) misses the realization quality bar on the 8-spot laptop where 20 filters did (within 0.3 dB of the ideal correction's error), or on any case, curve and mode of the matrix is more than 0.05 dB further from the target than Review's correction |
 | `pipewire_engine` | a private PipeWire with every curve's exported `.conf` installed at once does not load them, or plays the test signal more than 0.1 dB away from the file |
 | `easyeffects_engine` | EasyEffects (service mode, offscreen, private D-Bus and runtime) refuses the exported preset, plays it more than 0.1 dB away from the file, or more than 0.05 dB away from the correction Review shows |
+| `easyeffects_volume_back` | EasyEffects refuses a "with volume back" preset, or plays it (below the limiter's threshold) more than 0.1 dB away from the file's equalizer, high-pass and makeup, or its limiter turns down more than 2% of the 10 ms blocks of full-scale pink noise or of a music-like beat; it prints, per curve, the level won back against the exact preset and the limiter's share of blocks and largest reduction (`FLATFIELD_QC_FULL=1`: every curve of every case) |
 | `easyeffects_level_trim` | EasyEffects' equalizer `balance` (which carries the left/right level; its law is undocumented) plays a level more than 0.02 dB from what the writer assumes (left × (1 − b/100), right × (1 + b/100)), at 0.5 dB on the left, 6 dB on the right and 12 dB on the left, each in two runs of the engine with a restart between |
 | `camilladsp_engine` | `camilladsp --check` refuses the exported file as is, or a WAV-to-WAV run of it (only the devices swapped) is more than 0.1 dB away |
 
@@ -74,8 +79,8 @@ parametric formats; at 20 it fell short of the quality bar (1.256 dB against 1.0
 allowed on the 8-spot laptop), which test `i` now holds it to.
 
 The engines also play the one-EQ files: PipeWire with a curve's one-EQ `.conf` installed
-beside its per-speaker one (a second output device, named with the suffix), EasyEffects
-loading the one-EQ preset.
+beside its per-speaker one (a second output device, named with the suffix), CamillaDSP
+running the one-EQ file.
 
 `save_time` (ignored; run it on its own) times what the one-EQ files cost the person on
 the recorded session with every curve: Export's fitting and Save's writing and checking,
