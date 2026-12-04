@@ -868,7 +868,7 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     assert!(h.query_by_label_contains("Saved to ").is_some());
     assert!(h.query_by_label("Open folder").is_some());
 
-    // Left and Right levels further apart than EasyEffects' bands hold: it refuses,
+    // Left and Right levels further apart than EasyEffects holds (12 dB): it refuses,
     // everything else saves.
     h.state_mut()
         .export_state_mut()

@@ -2,9 +2,11 @@
 //!
 //! The correction below is a real laptop session (2026-12-02), copied from its
 //! "Generic EQ list" export: different filters per speaker and a −1.03 dB level on the
-//! left only. EasyEffects documents no per-channel level on its Equalizer, so the export
-//! writes it as a low shelf plus a high shelf on that channel. These tests read the saved
-//! preset themselves (not through the crate's parser) and check both speakers.
+//! left only. EasyEffects' only per-channel level on its Equalizer is `balance`, whose law
+//! (left × (1 − b/100), right × (1 + b/100)) was measured in the real engine and is guarded
+//! there by `easyeffects_level_trim` (crates/flatfield-app/tests/export_qc.rs). These tests
+//! read the saved preset themselves (not through the crate's parser) and check both
+//! speakers.
 
 use std::fs;
 use std::path::PathBuf;
@@ -138,12 +140,22 @@ fn max_diff(a: &[f64], b: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// The gain (dB) `balance` gives `side`, by the law measured in the real engine.
+fn balance_db(preset: &Value, side: &str) -> f64 {
+    let b = preset["output"]["equalizer#0"]["balance"]
+        .as_f64()
+        .expect("balance")
+        / 100.0;
+    20.0 * if side == "left" { 1.0 - b } else { 1.0 + b }.log10()
+}
+
 /// Both speakers, as the saved preset plays them, against preamp + level + filters.
 fn assert_preset_plays(preset: &Value, corr: &Correction) {
     let eq = &preset["output"]["equalizer#0"];
     assert_eq!(eq["split-channels"], true);
     let gain = eq["input-gain"].as_f64().expect("input-gain")
         + eq["output-gain"].as_f64().expect("output-gain");
+    let mut level_err: f64 = 0.0;
     let grid = log_grid_48ppo(20.0, 20_000.0);
     for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
         for (ch, side) in ["left", "right"].into_iter().enumerate() {
@@ -153,33 +165,22 @@ fn assert_preset_plays(preset: &Value, corr: &Correction) {
                 fs,
                 &grid,
             );
-            let got = response(&bands(preset, side), gain, fs, &grid);
+            let got = response(
+                &bands(preset, side),
+                gain + balance_db(preset, side),
+                fs,
+                &grid,
+            );
             let err = max_diff(&want, &got);
             assert!(
                 err <= ROUND_TRIP_TOLERANCE_DB,
                 "{side} at {fs} Hz is off by {err} dB"
             );
+            level_err = level_err.max(err);
         }
     }
-}
-
-/// The extra bands a side has beyond its own filters are one low and one high shelf
-/// whose combined response is a flat `want_db`.
-fn assert_flat_level_pair(preset: &Value, side: &str, own: usize, want_db: f64) {
-    let all = bands(preset, side);
-    assert_eq!(all.len(), own + 2, "{side}: {all:?}");
-    let pair = &all[own..];
-    assert!(
-        matches!(pair[0], FilterSpec::LowShelf { .. })
-            && matches!(pair[1], FilterSpec::HighShelf { .. }),
-        "{pair:?}"
-    );
-    let grid = log_grid_48ppo(20.0, 20_000.0);
-    for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
-        let got = response(pair, 0.0, fs, &grid);
-        let err = max_diff(&got, &vec![want_db; grid.len()]);
-        assert!(err < 1e-6, "level pair is not flat at {fs} Hz: {err} dB");
-    }
+    // The level split is exact, not just within the round-trip tolerance.
+    assert!(level_err < 1e-3, "levels off by {level_err} dB");
 }
 
 #[test]
@@ -195,9 +196,10 @@ fn laptop_session_saves_and_round_trips() {
     assert_eq!(report.channels.len(), 2);
 
     assert_preset_plays(&preset, &corr);
-    assert_eq!(preset["output"]["equalizer#0"]["input-gain"], -0.5);
-    assert_flat_level_pair(&preset, "left", left_filters().len(), LEFT_TRIM_DB);
+    // The level costs no band: each side holds exactly its own filters.
+    assert_eq!(bands(&preset, "left"), left_filters());
     assert_eq!(bands(&preset, "right"), right_filters());
+    assert!(preset["output"]["equalizer#0"]["balance"].as_f64().unwrap() > 0.0);
 }
 
 #[test]
@@ -208,22 +210,21 @@ fn level_on_the_right_or_on_both_speakers() {
     assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
     assert_preset_plays(&preset, &corr);
     assert_eq!(bands(&preset, "left"), left_filters());
-    assert_flat_level_pair(&preset, "right", right_filters().len(), -2.4);
+    assert_eq!(bands(&preset, "right"), right_filters());
+    assert!(preset["output"]["equalizer#0"]["balance"].as_f64().unwrap() < 0.0);
 
     // Both trimmed, unequally: the shared part goes into the input gain.
     let corr = stereo((-0.75, left_filters()), (-2.0, right_filters()));
     let (_dir, paths, preset) = save(&corr);
     assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
     assert_preset_plays(&preset, &corr);
-    assert_eq!(preset["output"]["equalizer#0"]["input-gain"], -1.25);
-    assert_flat_level_pair(&preset, "right", right_filters().len(), -1.25);
 
     // A level difference alone, with no filters at all.
     let corr = stereo((LEFT_TRIM_DB, vec![]), (0.0, vec![]));
     let (_dir, paths, preset) = save(&corr);
     assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
     assert_preset_plays(&preset, &corr);
-    assert_flat_level_pair(&preset, "left", 0, LEFT_TRIM_DB);
+    assert!(bands(&preset, "left").is_empty());
 }
 
 #[test]
@@ -233,10 +234,11 @@ fn equal_levels_need_no_extra_bands() {
     assert_eq!(bands(&preset, "left"), left_filters());
     assert_eq!(bands(&preset, "right"), right_filters());
     assert_eq!(preset["output"]["equalizer#0"]["input-gain"], -1.5);
+    assert_eq!(preset["output"]["equalizer#0"]["balance"], 0.0);
 }
 
-/// The optimizer may use every filter the profile allows on both speakers, so the
-/// profile must leave the two bands a level difference needs (owner report 2026-12-03).
+/// The optimizer may use every filter the profile allows on both speakers (all 32 bands)
+/// with the speakers at different levels (owner report 2026-12-03).
 #[test]
 fn a_full_bank_with_a_level_difference_fits_the_profile() {
     let max = easyeffects().constraints.max_filters;
@@ -250,30 +252,25 @@ fn a_full_bank_with_a_level_difference_fits_the_profile() {
 }
 
 #[test]
-fn level_pair_must_fit_in_the_bands() {
+fn more_filters_than_bands_are_refused() {
     let many = |n: usize| -> Vec<FilterSpec> {
         (0..n)
             .map(|i| pk(100.0 + 100.0 * i as f64, -1.0, 2.0))
             .collect()
     };
-
-    // 30 filters plus the pair is exactly the 32 bands EasyEffects has; the profile allows 30
-    // on every channel, trimmed or not.
-    let corr = stereo((LEFT_TRIM_DB, many(30)), (0.0, many(30)));
-    let (_dir, paths, preset) = save(&corr);
-    assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
-    assert_preset_plays(&preset, &corr);
-
-    // 31 leave no room: refuse, never drop a filter or the level.
+    assert_eq!(easyeffects().constraints.max_filters, 32);
+    // 33 leave no room: refuse, never drop a filter.
+    let mut loose = easyeffects();
+    loose.constraints.max_filters = 40;
     let dir = TempDir::new();
-    let corr = stereo((LEFT_TRIM_DB, many(31)), (0.0, many(1)));
-    let err = export(&corr, &easyeffects(), &dir.0).expect_err("no room for the level pair");
+    let corr = stereo((LEFT_TRIM_DB, many(33)), (0.0, many(1)));
+    let err = export(&corr, &loose, &dir.0).expect_err("33 filters");
     assert!(
         matches!(
             err,
             ExportError::TooManyFilters {
-                count: 31,
-                max: 30,
+                count: 33,
+                max: 32,
                 ..
             }
         ),
@@ -283,22 +280,19 @@ fn level_pair_must_fit_in_the_bands() {
 }
 
 #[test]
-fn level_the_bands_cannot_hold_is_refused() {
-    // Beyond the profile's band gain range the level would be clipped to a wrong value.
+fn level_beyond_the_proven_range_is_refused() {
+    // 12 dB apart is the most the real-engine guard proves: it saves.
+    let corr = stereo((-12.0, left_filters()), (0.0, right_filters()));
+    let (_dir, paths, preset) = save(&corr);
+    assert!(verify(&corr, &easyeffects(), &paths).unwrap().passed);
+    assert_preset_plays(&preset, &corr);
+
+    // Beyond it the level is refused, never guessed.
     let dir = TempDir::new();
     let corr = stereo((-40.0, left_filters()), (0.0, right_filters()));
     let err = export(&corr, &easyeffects(), &dir.0).expect_err("40 dB apart");
     let msg = err.to_string();
     assert!(msg.contains("level"), "{msg}");
     assert!(msg.contains("PipeWire"), "{msg}");
-
-    // A profile without shelves cannot write the pair either.
-    let mut no_shelves = easyeffects();
-    no_shelves.constraints.shelves = false;
-    let err = export(&laptop_session(), &no_shelves, &dir.0).expect_err("no shelves");
-    assert!(
-        matches!(err, ExportError::ShelvesUnsupported { .. }),
-        "{err:?}"
-    );
     assert!(!dir.0.join("flatfield.json").exists());
 }

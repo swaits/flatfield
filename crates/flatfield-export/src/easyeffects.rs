@@ -11,12 +11,14 @@
 //! `time-l`/`time-r` keys in ms: https://wwmm.github.io/easyeffects/plugins/delay.html
 //!
 //! Separate left/right levels: the documented gains that take dB (`input-gain`,
-//! `output-gain`) act on both channels, and the equalizer page gives no dB law for its
-//! `balance`. The louder channel's level therefore goes into `input-gain`, and the quieter
-//! channel gets the rest as two extra bands: a low shelf and a high shelf with the same
-//! frequency, Q and gain. The equalizer page says `APO (DR)` bands are the textbook
-//! cookbook biquads, and for those the two shelves multiply to exactly that flat gain at
-//! every frequency and sample rate.
+//! `output-gain`) act on both channels, so the level difference goes into the equalizer's
+//! `balance` (−100…100, "balance between left and right output channels"), which costs no
+//! band: each channel keeps all 32. The docs give no law for `balance`; measured in the
+//! real engine (EasyEffects 8.3.0, LSP x32 LR; `easyeffects_level_trim` in
+//! crates/flatfield-app/tests/export_qc.rs guards it, across a restart), it scales left
+//! by `1 − b/100` and right by `1 + b/100`, linear and exact. So the quieter channel gets
+//! `b` for the level ratio, and `input-gain` takes back the louder channel's `1 + |b|/100`.
+//! A difference beyond the guarded range (12 dB) is refused.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,64 +34,28 @@ use crate::{ExportError, Profile};
 
 /// Bands per channel in the EasyEffects equalizer ("from 1 to 32 bands").
 const EQUALIZER_BANDS: usize = 32;
-/// Frequency and Q shared by the two shelves of a level pair; any values give a flat sum.
-const LEVEL_PAIR_HZ: f64 = 1000.0;
-const LEVEL_PAIR_Q: f64 = 0.707;
+/// Largest left/right level difference written, dB: the range the real-engine guard
+/// (`easyeffects_level_trim`) proves; a bigger one is refused, never guessed.
+const MAX_LEVEL_DIFFERENCE_DB: f64 = 12.0;
+/// Decimals written for `balance` (percent) and `input-gain` (dB): fine enough that the
+/// level split plays within 0.001 dB of the correction.
+const LEVEL_DECIMALS: Option<u32> = Some(4);
 
-/// Give one channel a flat level of `level_db` by appending its low + high shelf pair.
-/// Refuses rather than drop a filter or write a clamped level.
-fn push_level_pair(
-    filters: &mut Vec<FilterSpec>,
-    level_db: f64,
-    channel: &str,
-    profile: &Profile,
-) -> Result<(), ExportError> {
-    let constraints = &profile.constraints;
-    let level_db = round_to(level_db, constraints.gain_decimals);
-    if level_db.abs() < 1e-9 {
-        return Ok(());
-    }
-    if !constraints.shelves {
-        return Err(ExportError::ShelvesUnsupported {
-            profile: profile.name.clone(),
-            filter_kind: "low shelf",
-        });
-    }
-    if filters.len() + 2 > EQUALIZER_BANDS {
-        return Err(ExportError::TooManyFilters {
-            profile: profile.name.clone(),
-            channel: channel.into(),
-            count: filters.len(),
-            max: EQUALIZER_BANDS - 2,
-        });
-    }
-    let pair = [
-        FilterSpec::LowShelf {
-            f0: LEVEL_PAIR_HZ,
-            q: LEVEL_PAIR_Q,
-            gain_db: level_db,
-        },
-        FilterSpec::HighShelf {
-            f0: LEVEL_PAIR_HZ,
-            q: LEVEL_PAIR_Q,
-            gain_db: level_db,
-        },
-    ]
-    .map(|shelf| constraints.quantize(shelf));
-    if pair
-        .iter()
-        .any(|shelf| (shelf.gain_db() - level_db).abs() > 1e-9)
-    {
-        return Err(ExportError::UnsupportedCorrection {
-            profile: profile.name.clone(),
-            reason: format!(
-                "EasyEffects can't hold a left/right level difference of {:.2} dB — pick the PipeWire export instead",
-                -level_db
-            ),
-        });
-    }
-    filters.extend(pair);
-    Ok(())
+/// The equalizer `balance` and the `input-gain` offset (dB) that give left and right the
+/// relative levels `left_db` and `right_db` (each ≤ 0, the louder one 0): balance scales
+/// left by `1 − b/100` and right by `1 + b/100` (measured; see the module doc).
+fn balance_for(left_db: f64, right_db: f64) -> (f64, f64) {
+    let k = 10f64.powf((left_db - right_db) / 20.0);
+    let b = round_to(100.0 * (1.0 - k) / (1.0 + k), LEVEL_DECIMALS);
+    (b, -20.0 * (1.0 + b.abs() / 100.0).log10())
+}
+
+/// The left and right gains (dB) a `balance` of `b` applies.
+fn balance_gains(b: f64) -> (f64, f64) {
+    (
+        20.0 * (1.0 - b / 100.0).log10(),
+        20.0 * (1.0 + b / 100.0).log10(),
+    )
 }
 
 fn band_json(spec: Option<FilterSpec>, constraints: &Constraints) -> Value {
@@ -170,12 +136,12 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     }
 
     let split_channels = !all_channels_identical(&q);
-    let mut left_filters = if q.channels.is_empty() {
+    let left_filters = if q.channels.is_empty() {
         q.shared.clone()
     } else {
         q.filters_for(0)
     };
-    let mut right_filters = if q.channels.len() >= 2 {
+    let right_filters = if q.channels.len() >= 2 {
         q.filters_for(1)
     } else {
         left_filters.clone()
@@ -186,14 +152,30 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     let left_delay = channels.first().map(|c| c.delay_ms).unwrap_or(0.0);
     let right_delay = channels.get(1).map(|c| c.delay_ms).unwrap_or(left_delay);
 
-    // The level both channels share is global; the quieter channel gets the rest as bands.
+    // The level both channels share is global; the difference goes into `balance`.
     let common_trim = left_gain.max(right_gain);
-    for (filters, gain, idx, name) in [
-        (&mut left_filters, left_gain, 0, "Left"),
-        (&mut right_filters, right_gain, 1, "Right"),
-    ] {
-        let name = channels.get(idx).map_or(name, |c| c.name.as_str());
-        push_level_pair(filters, gain - common_trim, name, profile)?;
+    if (left_gain - right_gain).abs() > MAX_LEVEL_DIFFERENCE_DB + 1e-9 {
+        return Err(ExportError::UnsupportedCorrection {
+            profile: profile.name.clone(),
+            reason: format!(
+                "EasyEffects can't hold a left/right level difference of {:.2} dB — pick the PipeWire export instead",
+                (left_gain - right_gain).abs()
+            ),
+        });
+    }
+    let (balance, balance_offset) = balance_for(left_gain - common_trim, right_gain - common_trim);
+    if left_filters.len().max(right_filters.len()) > EQUALIZER_BANDS {
+        return Err(ExportError::TooManyFilters {
+            profile: profile.name.clone(),
+            channel: if left_filters.len() >= right_filters.len() {
+                channels.first().map_or("Left", |c| c.name.as_str())
+            } else {
+                channels.get(1).map_or("Right", |c| c.name.as_str())
+            }
+            .into(),
+            count: left_filters.len().max(right_filters.len()),
+            max: EQUALIZER_BANDS,
+        });
     }
     let num_bands = left_filters.len().max(right_filters.len()).max(1);
 
@@ -204,9 +186,9 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     output_obj.insert("blocklist".into(), json!([]));
 
     let eq_obj = json!({
-        "balance": 0.0,
+        "balance": balance,
         "bypass": false,
-        "input-gain": round_to(q.preamp_db + common_trim, profile.constraints.gain_decimals),
+        "input-gain": round_to(q.preamp_db + common_trim + balance_offset, LEVEL_DECIMALS),
         "left": build_channel_bands(&left_filters, num_bands, &profile.constraints),
         "mode": "IIR",
         "num-bands": num_bands,
@@ -356,16 +338,16 @@ pub(crate) fn parse(
         left_filters.clone()
     };
 
-    // Levels are read back as they play: input-gain plus, on a quieter channel, its two
-    // shelf bands (see render), so channel gains are 0.
-    let (left_gain, right_gain, left_delay, right_delay) =
-        if let Some(delay) = output.get("delay#0") {
-            let tl = delay.get("time-l").and_then(Value::as_f64).unwrap_or(0.0);
-            let tr = delay.get("time-r").and_then(Value::as_f64).unwrap_or(0.0);
-            (0.0, 0.0, tl, tr)
-        } else {
-            (0.0, 0.0, 0.0, 0.0)
-        };
+    // Levels are read back as they play: input-gain for both, `balance` for each.
+    let (left_gain, right_gain) =
+        balance_gains(eq.get("balance").and_then(Value::as_f64).unwrap_or(0.0));
+    let (left_delay, right_delay) = if let Some(delay) = output.get("delay#0") {
+        let tl = delay.get("time-l").and_then(Value::as_f64).unwrap_or(0.0);
+        let tr = delay.get("time-r").and_then(Value::as_f64).unwrap_or(0.0);
+        (tl, tr)
+    } else {
+        (0.0, 0.0)
+    };
 
     let ch_count = expected_channel_names.len().clamp(1, 2);
     let mut channels = Vec::with_capacity(ch_count);

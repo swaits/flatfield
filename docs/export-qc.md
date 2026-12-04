@@ -31,14 +31,16 @@ every scenario through every curve it offers.
 
 | Test | Fails when |
 | --- | --- |
-| `a_every_format_saves` | a format refuses a case it should hold, saves one it cannot (EasyEffects with more than two speakers), goes over its filter limit, or its own round-trip check fails; also every stereo correction padded to its profile's full filter count with the speakers 1.25 dB apart must save (EasyEffects: 30 + its 2 level bands) |
+| `a_every_format_saves` | a format refuses a case it should hold, saves one it cannot (EasyEffects with more than two speakers), goes over its filter limit, or its own round-trip check fails; also every stereo correction padded to its profile's full filter count with the speakers 1.25 dB apart must save (EasyEffects: all 32 bands are filters, the level goes into `balance`) |
 | `b_nothing_above_0_db` | any read-back response rises above 0 dB anywhere from 1 Hz to Nyquist |
 | `c_trims_match_measured_levels` | the level difference the files apply between speakers is more than 0.1 dB from the measured mid-band level difference (500 Hz–2 kHz, position weighted) |
 | `d_every_format_reads_back_the_correction` | a format's files read back more than 0.1 dB from its solved correction (20 Hz–20 kHz), or two formats with the same limits (PipeWire, Equalizer APO, CamillaDSP) hold responses more than 0.1 dB apart; GraphicEQ is held to 0.1 dB at its own points by its round-trip check and to 1.5 dB between them (the players' linear-dB interpolation across a high-Q filter); it also prints how far each format's own fit sits from Review's |
 | `e_each_channel_keeps_its_own_filters` | a speaker's file or section holds another speaker's correction (the class of the per-channel split being lost) |
-| `f_same_limits_keep_the_fine_tuned_correction` | after Refine fine-tunes the correction Review shows, a format with exactly PipeWire's limits (Equalizer APO, CamillaDSP) gets a fresh correction instead of the fine-tuned one (one export holding two corrections) |
+| `f_same_limits_keep_the_fine_tuned_correction` | after Refine fine-tunes the correction Review shows, a format with exactly PipeWire's limits (EasyEffects, Equalizer APO, CamillaDSP) gets a fresh correction instead of the fine-tuned one (one export holding two corrections) |
+| `g_full_formats_hold_reviews_correction` | a PipeWire, EasyEffects, Equalizer APO or CamillaDSP file reads back more than 0.05 dB (20 Hz–20 kHz) from the correction Review shows, or two of them for the same case are more than 0.05 dB apart (on `main` before EasyEffects moved its level into `balance`: 292 failures, all EasyEffects, worst 2.056 dB) |
 | `pipewire_engine` | a private PipeWire with every curve's exported `.conf` installed at once does not load them, or plays the test signal more than 0.1 dB away from the file |
-| `easyeffects_engine` | EasyEffects (service mode, offscreen, private D-Bus and runtime) refuses the exported preset or plays it more than 0.1 dB away from the file |
+| `easyeffects_engine` | EasyEffects (service mode, offscreen, private D-Bus and runtime) refuses the exported preset, plays it more than 0.1 dB away from the file, or more than 0.05 dB away from the correction Review shows |
+| `easyeffects_level_trim` | EasyEffects' equalizer `balance` (which carries the left/right level; its law is undocumented) plays a level more than 0.02 dB from what the writer assumes (left × (1 − b/100), right × (1 + b/100)), at 0.5 dB on the left, 6 dB on the right and 12 dB on the left, each in two runs of the engine with a restart between |
 | `camilladsp_engine` | `camilladsp --check` refuses the exported file as is, or a WAV-to-WAV run of it (only the devices swapped) is more than 0.1 dB away |
 
 The engine tests play a 2–4 s multisine (74 tones on exact bins, 30 Hz–16 kHz) through
@@ -48,20 +50,31 @@ installed beside it. A dropout is caught because two consecutive analysis window
 agree within 0.01 dB (one retry).
 
 Measured on 2026-12-03 (Intel N305, loaded): PipeWire 1.6.9 within 0.023 dB, EasyEffects
-8.3.0 within 0.042 dB, CamillaDSP 4.1.3 within 0.0000 dB of the files; trims within
+8.3.0 within 0.042 dB, CamillaDSP 4.1.3 within 0.0000 dB of the files. On 2026-12-04:
+EasyEffects within 0.024 dB of its file and 0.030 dB of Review's correction; its `balance`
+within 0.0000 dB of the law at every level, both runs (−0.5, −6, −12 dB; earlier probes
+at balance ±10 and ±50 gave 20·log10 of 0.9/1.1 and 0.5/1.5 to 0.0001 dB); trims within
 0.005 dB of the measured level difference; every PEQ format reads back within 0.001 dB;
 GraphicEQ at most 1.22 dB between its points. Each check was shown failing once by a
 deliberate break (EasyEffects at 31 bands, PipeWire preamp +1 dB, CamillaDSP trim ×3,
 generic PEQ dropping a filter, APO copying the left speaker's filters, the reader taking
 gains 5% high against the engines).
 
+PipeWire, EasyEffects, Equalizer APO and CamillaDSP hold the one correction Review shows
+(test `g`: within 0.007 dB on the default matrix; 0.005 dB on the owner's session).
 Formats with fewer filters are fitted on their own, so they can differ from what Review
-shows: test `d` prints how far. On the default matrix (one or two speakers): EasyEffects
-(30 filters) up to 2.0 dB, generic PEQ (20 filters) up to 3.9 dB, GraphicEQ 0.02 dB,
-PipeWire, Equalizer APO and CamillaDSP 0.00 dB.
+shows: test `d` prints how far. On the default matrix (one or two speakers): generic PEQ
+(20 filters) up to 3.9 dB, GraphicEQ 0.02 dB.
+
+EasyEffects carries the left/right level difference in its equalizer's `balance`, which
+costs no band: its `input-gain` and `output-gain` act on both channels. A difference
+beyond the 12 dB `easyeffects_level_trim` proves is refused (pick PipeWire instead). An
+EasyEffects session that loads several presets must not wait for its filters to link
+after the first: it unlinks them whenever nothing plays, so the harness waits for its log
+line "Successfully loaded the preset" instead.
 
 Runtime: the matrix (40 solves, 240 file sets) takes about 60 s on this laptop, the three
-engines about 25 s together; all run in the normal `cargo test`.
+engines about 25 s together, and `easyeffects_level_trim` about 60 s beside them (two engine starts, six presets); all run in the normal `cargo test`.
 
 ## Isolation
 

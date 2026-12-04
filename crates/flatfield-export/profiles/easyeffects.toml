@@ -5,16 +5,17 @@ id = "easyeffects"
 name = "EasyEffects Output Preset (Linux)"
 format = "easyeffects"
 
-# The EasyEffects equalizer has 32 bands per channel. 2 are kept for the low + high
-# shelf pair that carries a channel's level trim (see src/easyeffects.rs).
-max_filters = 30
+# The EasyEffects equalizer has 32 bands per channel; the level trim goes into its
+# balance, not a band (see src/easyeffects.rs).
+max_filters = 32
 shelves = true
 # The LSP manual does not state an accepted Q range; we use a conservative subset.
 q_min = 0.1
 q_max = 20.0
-# The LSP manual does not state a band gain range; we use a conservative subset.
-gain_min_db = -36.0
-gain_max_db = 36.0
+# The LSP manual does not state a band gain range; PipeWire's ±24 dB, so EasyEffects
+# shares the one realization Review shows (same limits as PipeWire, APO, CamillaDSP).
+gain_min_db = -24.0
+gain_max_db = 24.0
 # Capped at 22 kHz for 48 kHz Nyquist safety.
 freq_min_hz = 10.0
 freq_max_hz = 22000.0

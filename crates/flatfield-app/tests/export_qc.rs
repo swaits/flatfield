@@ -3,7 +3,7 @@
 //! for every scenario, house curve and channel mode, saved in every format, then checked:
 //!
 //! - `a_every_format_saves`: every format accepts every case it should (filter counts
-//!   within each profile's limit, level bands included) and its own round-trip check passes;
+//!   within each profile's limit) and its own round-trip check passes;
 //! - `b_nothing_above_0_db`: no exported response rises above 0 dB anywhere;
 //! - `c_trims_match_measured_levels`: the level trims the files apply equal the measured
 //!   level difference between speakers (mid band, from the recordings) within 0.1 dB;
@@ -14,6 +14,10 @@
 //!   own correction, not another speaker's;
 //! - `f_same_limits_keep_the_fine_tuned_correction`: formats with PipeWire's exact limits
 //!   get Review's (possibly fine-tuned) correction, never a fresh one beside it;
+//! - `g_full_formats_hold_reviews_correction`: PipeWire, EasyEffects, Equalizer APO and
+//!   CamillaDSP files all play Review's correction within [`ONE_CORRECTION_TOL_DB`];
+//! - `easyeffects_level_trim`: the real EasyEffects plays its `balance` as the writer
+//!   assumes (0.5–12 dB, either side, across a restart) within [`LEVEL_TRIM_TOL_DB`];
 //! - `pipewire_engine`, `easyeffects_engine`, `camilladsp_engine`: the real programs,
 //!   isolated from the person's own audio, process a test signal through the exported
 //!   files; the measured response must match the correction within [`ENGINE_TOL_DB`]. Each
@@ -48,8 +52,13 @@ const READ_BACK_TOL_DB: f64 = 0.1;
 const GRAPHIC_EQ_BETWEEN_DB: f64 = 1.5;
 /// Largest difference between a real engine's measured response and the correction, dB.
 const ENGINE_TOL_DB: f64 = 0.1;
+/// Largest difference between the full formats' files and Review's correction, dB.
+const ONE_CORRECTION_TOL_DB: f64 = 0.05;
 /// Largest level-trim error against the measured level difference, dB.
 const TRIM_TOL_DB: f64 = 0.1;
+/// Largest error of EasyEffects' left/right level (its equalizer `balance`) in the real
+/// engine, dB.
+const LEVEL_TRIM_TOL_DB: f64 = 0.02;
 
 // ---------------------------------------------------------------- cases
 
@@ -482,8 +491,8 @@ fn a_every_format_saves() {
     }
     println!("{checked} file sets saved and passed their own check");
     // At the limit: the optimizer may use every filter a profile allows on every channel,
-    // with the speakers at different levels (EasyEffects then also needs its two level
-    // bands: 30 + 2). Each format must still save it, as the profile promises.
+    // with the speakers at different levels (EasyEffects puts the level difference in its
+    // balance, so all 32 bands stay filters). Each format must still save it.
     let mut at_limit = 0;
     for s in matrix() {
         if s.files.is_err() || s.names.len() != 2 || s.mode != ChannelModeChoice::PerSpeaker {
@@ -805,6 +814,81 @@ fn f_same_limits_keep_the_fine_tuned_correction() {
 /// Rebuild the committed fixture from the recorded session through the app's own
 /// session opening and analysis:
 /// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
+/// Whether a format writes the whole bank Review shows (PipeWire, EasyEffects, Equalizer
+/// APO, CamillaDSP); generic PEQ text (20 filters) and GraphicEQ are fitted on their own.
+fn holds_whole_bank(f: FormatId) -> bool {
+    matches!(
+        f,
+        FormatId::Pipewire | FormatId::Easyeffects | FormatId::EqualizerApo | FormatId::Camilladsp
+    )
+}
+
+/// The formats that hold the whole correction (PipeWire, EasyEffects, Equalizer APO,
+/// CamillaDSP) write one and the same bank, the one Review shows: what the person hears
+/// through any of them is what Review shows (seen before: EasyEffects fitted on its own,
+/// up to 2.06 dB from Review). Generic PEQ text (20 filters) and GraphicEQ are fitted on
+/// their own and are not held to this.
+#[test]
+fn g_full_formats_hold_reviews_correction() {
+    let full = holds_whole_bank;
+    let dense = dense_grid();
+    let audible = band(20.0, 20_000.0);
+    let mut fails = Vec::new();
+    let mut worst: f64 = 0.0;
+    let mut checked = 0;
+    let dist = |a: &[f64], b: &[f64]| {
+        audible
+            .iter()
+            .map(|&i| (i, (a[i] - b[i]).abs()))
+            .fold((0, 0.0), |x, y| if y.1 > x.1 { y } else { x })
+    };
+    for s in matrix().iter().filter(|s| full(s.profile.format)) {
+        let Some(Ok(rb)) = &s.read_back else { continue };
+        let fs = s.profile.constraints.sample_rate;
+        for (ci, got) in rb.iter().enumerate() {
+            checked += 1;
+            let want = s.primary.response_db(ci, fs, &dense);
+            let (i, err) = dist(got, &want);
+            worst = worst.max(err);
+            if err > ONE_CORRECTION_TOL_DB {
+                fails.push(format!(
+                    "{} {}: {err:.3} dB from Review's correction at {:.0} Hz",
+                    s.what, s.names[ci], dense[i]
+                ));
+            }
+        }
+        for t in matrix() {
+            if t.case != s.case
+                || t.curve != s.curve
+                || t.mode != s.mode
+                || t.profile.id <= s.profile.id
+                || !full(t.profile.format)
+            {
+                continue;
+            }
+            let Some(Ok(rt)) = &t.read_back else { continue };
+            for ci in 0..rb.len() {
+                let (i, err) = dist(&rb[ci], &rt[ci]);
+                worst = worst.max(err);
+                if err > ONE_CORRECTION_TOL_DB {
+                    fails.push(format!(
+                        "{} and {}: {} {err:.3} dB apart at {:.0} Hz",
+                        s.what, t.profile.id, s.names[ci], dense[i]
+                    ));
+                }
+            }
+        }
+    }
+    println!("{checked} full-format speaker files checked; largest difference {worst:.3} dB");
+    assert!(checked > 0, "no full-format file read back");
+    report(&fails);
+}
+
+// ---------------------------------------------------------------- fixtures
+
+/// Rebuild the committed fixture from the recorded session through the app's own
+/// session opening and analysis:
+/// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
 #[test]
 #[ignore = "rewrites tests/fixtures/export_qc/old_session_2spot.channels.txt"]
 fn regenerate_fixture() {
@@ -893,6 +977,9 @@ fn owner_session_export_qc() {
         channels,
     };
     let mut fails = Vec::new();
+    let dense = dense_grid();
+    let audible = band(20.0, 20_000.0);
+    let mut worst_full: f64 = 0.0;
     for curve in curves_for(scenario) {
         for mode in ChannelModeChoice::ALL {
             let dir = out_root().join(format!("owner-{}-{mode:?}", curve.file_stem()));
@@ -903,6 +990,21 @@ fn owner_session_export_qc() {
                             let peak = r.iter().copied().fold(f64::MIN, f64::max);
                             if peak > 0.0 {
                                 fails.push(format!("{} {}: +{peak:.2} dB", s.what, s.names[ci]));
+                            }
+                            if holds_whole_bank(s.profile.format) {
+                                let fs = s.profile.constraints.sample_rate;
+                                let want = s.primary.response_db(ci, fs, &dense);
+                                let err = audible
+                                    .iter()
+                                    .map(|&i| (r[i] - want[i]).abs())
+                                    .fold(0.0, f64::max);
+                                worst_full = worst_full.max(err);
+                                if err > ONE_CORRECTION_TOL_DB {
+                                    fails.push(format!(
+                                        "{} {}: {err:.3} dB from Review's correction",
+                                        s.what, s.names[ci]
+                                    ));
+                                }
                             }
                         }
                     }
@@ -922,6 +1024,7 @@ fn owner_session_export_qc() {
             }
         }
     }
+    println!("full formats: largest difference from Review's correction {worst_full:.3} dB");
     report(&fails);
 }
 
@@ -1382,11 +1485,33 @@ context.modules = [
             if String::from_utf8_lossy(&out.stdout).contains(needle) {
                 return;
             }
-            assert!(
-                t.elapsed().as_secs_f64() < secs,
-                "{needle} never linked:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
+            if t.elapsed().as_secs_f64() >= secs {
+                let alive: Vec<String> = self
+                    .procs
+                    .0
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} {}",
+                            c.id(),
+                            Path::new(&format!("/proc/{}", c.id())).exists()
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "{needle} never linked ({:?}): {}\n{}\nprocs {alive:?}\nee.err:\n{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr),
+                    String::from_utf8_lossy(&out.stdout),
+                    std::fs::read_to_string(self.dir.join("ee.err"))
+                        .unwrap_or_default()
+                        .lines()
+                        .rev()
+                        .take(30)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -1474,91 +1599,235 @@ fn pipewire_engine() {
     assert!(worst <= ENGINE_TOL_DB, "PipeWire off by {worst:.3} dB");
 }
 
+/// EasyEffects in service mode on a private PipeWire, bus and runtime dir (see
+/// docs/export-qc.md, Isolation); presets are played through it one at a time.
+struct PrivateEe {
+    pw: PrivatePw,
+    /// Presets played so far.
+    plays: std::cell::Cell<usize>,
+}
+
+impl PrivateEe {
+    /// `None` (with the reason printed) when EasyEffects or its LSP plugins are missing.
+    fn start(test: &str, dir: &Path) -> Option<Self> {
+        if let Some(m) = missing(&[
+            "easyeffects",
+            "dbus-run-session",
+            "pipewire",
+            "wireplumber",
+            "pw-cat",
+            "pw-link",
+        ]) {
+            println!("SKIP {test}: not installed: {m}");
+            return None;
+        }
+        if !Path::new("/usr/lib/lv2/lsp-plugins.lv2").exists() {
+            println!("SKIP {test}: LSP plugins (lsp-plugins-lv2) not installed");
+            return None;
+        }
+        let mut pw = PrivatePw::start(dir, 4096, &[]);
+        std::fs::create_dir_all(dir.join("data/easyeffects/output")).unwrap();
+        let log = dir.join("ee.log");
+        // A private bus with no services to start: nothing else (portals) comes up on it.
+        let bus = dir.join("bus.conf");
+        std::fs::write(
+            &bus,
+            format!(
+                "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
+                 \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+                 <busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+                 <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
+                dir.join("run").display()
+            ),
+        )
+        .unwrap();
+        let ee = pw
+            .cmd("dbus-run-session")
+            .arg(format!("--config-file={}", bus.display()))
+            .args([
+                "--",
+                "easyeffects",
+                "--service-mode",
+                "--hide-window",
+                "--debug",
+            ])
+            .env("QT_FORCE_STDERR_LOGGING", "1")
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::File::create(dir.join("ee.err")).unwrap())
+            .spawn()
+            .expect("start easyeffects");
+        pw.procs.0.push(ee);
+        // EasyEffects 8 (Qt 6) listens in $XDG_RUNTIME_DIR, private here.
+        let t = Instant::now();
+        while !dir.join("run/EasyEffectsServer").exists() {
+            assert!(
+                t.elapsed().as_secs() < 30,
+                "EasyEffects never started its socket:\n{}\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                std::fs::read_to_string(dir.join("ee.err")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        Some(Self {
+            pw,
+            plays: std::cell::Cell::new(0),
+        })
+    }
+
+    /// Load `preset` (an output preset file) and measure the gain it applies at every tone.
+    fn play(&self, preset: &Path) -> Vec<Vec<f64>> {
+        let dir = &self.pw.dir;
+        let presets = dir.join("data/easyeffects/output");
+        std::fs::copy(preset, presets.join(preset.file_name().unwrap())).unwrap();
+        let name = preset.file_stem().unwrap().to_string_lossy().into_owned();
+        let loaded = format!(
+            "Successfully loaded the preset: {}",
+            presets.join(preset.file_name().unwrap()).display()
+        );
+        let times_loaded = || {
+            std::fs::read_to_string(dir.join("ee.err"))
+                .unwrap_or_default()
+                .matches(&loaded)
+                .count()
+        };
+        let before = times_loaded();
+        let load = self
+            .pw
+            .cmd("easyeffects")
+            .args(["-l", &name])
+            .output()
+            .unwrap();
+        assert!(load.status.success(), "easyeffects -l: {load:?}");
+        let _ = self.pw.cmd("easyeffects").args(["-b", "2"]).output();
+        // EasyEffects links its filters at start, and unlinks them once nothing plays: so
+        // the first load waits for the link, later ones for EasyEffects' own log line.
+        if self.plays.get() == 0 {
+            self.pw.wait_for_link("ee_soe_equalizer", 20.0);
+        }
+        let t = Instant::now();
+        while times_loaded() <= before {
+            assert!(
+                t.elapsed().as_secs() < 20,
+                "EasyEffects never loaded {name}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.plays.set(self.plays.get() + 1);
+        self.pw.wait_for_port("easyeffects_sink:playback_FL", 10.0);
+        // Let a newly loaded chain settle before measuring.
+        std::thread::sleep(Duration::from_millis(1500));
+        let input = dir.join("in.wav");
+        let signal = multisine(4.0);
+        write_wav(&input, &signal);
+        measure_twice(|| measured_gain(&signal, &self.pw.play_record(&input, "easyeffects_sink")))
+    }
+}
+
+impl Drop for PrivateEe {
+    fn drop(&mut self) {
+        let _ = self.pw.cmd("easyeffects").arg("-q").output();
+    }
+}
+
 #[test]
 fn easyeffects_engine() {
-    if let Some(m) = missing(&[
-        "easyeffects",
-        "dbus-run-session",
-        "pipewire",
-        "wireplumber",
-        "pw-cat",
-        "pw-link",
-    ]) {
-        println!("SKIP easyeffects_engine: not installed: {m}");
-        return;
-    }
-    if !Path::new("/usr/lib/lv2/lsp-plugins.lv2").exists() {
-        println!("SKIP easyeffects_engine: LSP plugins (lsp-plugins-lv2) not installed");
-        return;
-    }
     let t0 = Instant::now();
-    let s = engine_case("easyeffects");
     let dir = engine_dir("ee");
-    let mut pw = PrivatePw::start(&dir, 4096, &[]);
-    let presets = dir.join("data/easyeffects/output");
-    std::fs::create_dir_all(&presets).unwrap();
-    let preset = s.files.as_ref().unwrap()[0].clone();
-    std::fs::copy(&preset, presets.join(preset.file_name().unwrap())).unwrap();
-    let name = preset.file_stem().unwrap().to_string_lossy().into_owned();
-    let log = dir.join("ee.log");
-    // A private bus with no services to start: nothing else (portals) comes up on it.
-    let bus = dir.join("bus.conf");
-    std::fs::write(
-        &bus,
-        format!(
-            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
-             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
-             <busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
-             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
-            dir.join("run").display()
-        ),
-    )
-    .unwrap();
-    let ee = pw
-        .cmd("dbus-run-session")
-        .arg(format!("--config-file={}", bus.display()))
-        .args([
-            "--",
-            "easyeffects",
-            "--service-mode",
-            "--hide-window",
-            "--debug",
-        ])
-        .env("QT_FORCE_STDERR_LOGGING", "1")
-        .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::fs::File::create(dir.join("ee.err")).unwrap())
-        .spawn()
-        .expect("start easyeffects");
-    pw.procs.0.push(ee);
-    // EasyEffects 8 (Qt 6) listens in $XDG_RUNTIME_DIR, private here.
-    let t = Instant::now();
-    while !dir.join("run/EasyEffectsServer").exists() {
-        assert!(
-            t.elapsed().as_secs() < 30,
-            "EasyEffects never started its socket:\n{}\n{}",
-            std::fs::read_to_string(&log).unwrap_or_default(),
-            std::fs::read_to_string(dir.join("ee.err")).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    let load = pw.cmd("easyeffects").args(["-l", &name]).output().unwrap();
-    assert!(load.status.success(), "easyeffects -l: {load:?}");
-    let _ = pw.cmd("easyeffects").args(["-b", "2"]).output();
-    pw.wait_for_link("ee_soe_equalizer", 20.0);
-    pw.wait_for_port("easyeffects_sink:playback_FL", 10.0);
-    let input = dir.join("in.wav");
-    let signal = multisine(4.0);
-    write_wav(&input, &signal);
-    let measured =
-        measure_twice(|| measured_gain(&signal, &pw.play_record(&input, "easyeffects_sink")));
-    let _ = pw.cmd("easyeffects").arg("-q").output();
-    drop(pw);
+    let Some(ee) = PrivateEe::start("easyeffects_engine", &dir) else {
+        return;
+    };
+    let s = engine_case("easyeffects");
+    let measured = ee.play(&s.files.as_ref().unwrap()[0]);
+    drop(ee);
     let worst = compare_engine("EasyEffects", s, &measured);
-    let _ = std::fs::remove_dir_all(&dir);
-    println!("easyeffects_engine: {:.1} s", t0.elapsed().as_secs_f64());
+    // What EasyEffects plays is the correction Review shows (the one bank all full
+    // formats write), not only what its own file says.
+    let fs = s.profile.constraints.sample_rate;
+    let mut from_review: f64 = 0.0;
+    for (ci, got) in measured.iter().enumerate() {
+        let want = s.primary.response_db(ci, fs, &tones());
+        for (g, w) in got.iter().zip(&want) {
+            from_review = from_review.max((g - w).abs());
+        }
+    }
+    println!(
+        "easyeffects_engine: {:.1} s; {from_review:.4} dB from Review's correction",
+        t0.elapsed().as_secs_f64()
+    );
     assert!(worst <= ENGINE_TOL_DB, "EasyEffects off by {worst:.3} dB");
+    assert!(
+        from_review <= ONE_CORRECTION_TOL_DB,
+        "EasyEffects plays {from_review:.3} dB away from Review's correction"
+    );
+}
+
+/// EasyEffects' equalizer `balance` carries the left/right level difference (no band):
+/// its law is undocumented, so the real engine proves the one the writer uses, at levels
+/// across the range it writes (0.5 to 12 dB, either side), within [`LEVEL_TRIM_TOL_DB`],
+/// and again after a restart.
+#[test]
+fn easyeffects_level_trim() {
+    use flatfield_dsp::correction::{ChannelCorrection, ChannelMode};
+    let dir = engine_dir("eetrim");
+    let presets = out_root().join("eetrim");
+    let _ = std::fs::remove_dir_all(&presets);
+    std::fs::create_dir_all(&presets).unwrap();
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|p| p.id == "easyeffects")
+        .unwrap();
+    let mut sets = Vec::new();
+    for (i, (left, right)) in [(-0.5, 0.0), (0.0, -6.0), (-12.0, 0.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let channel = |name: &str, gain_db: f64| ChannelCorrection {
+            name: name.into(),
+            gain_db,
+            delay_ms: 0.0,
+            filters: vec![],
+        };
+        let corr = Correction {
+            mode: ChannelMode::PerChannel,
+            preamp_db: -1.0,
+            shared: vec![],
+            channels: vec![channel("Left", left), channel("Right", right)],
+        };
+        let out = presets.join(i.to_string());
+        std::fs::create_dir_all(&out).unwrap();
+        let files = flatfield_export::export(&corr, &profile, &out).expect("export");
+        let file = presets.join(format!("trim-{i}.json"));
+        std::fs::rename(&files[0], &file).unwrap();
+        sets.push((corr, file));
+    }
+    let mut worst: f64 = 0.0;
+    for round in 0..2 {
+        let Some(ee) = PrivateEe::start("easyeffects_level_trim", &dir) else {
+            return;
+        };
+        for (corr, file) in &sets {
+            let measured = ee.play(file);
+            for (ci, tones) in measured.iter().enumerate() {
+                let want = corr.preamp_db + corr.channels[ci].gain_db;
+                for got in tones {
+                    worst = worst.max((got - want).abs());
+                }
+                let mean = tones.iter().sum::<f64>() / tones.len() as f64;
+                println!(
+                    "round {round} {}: want {want:+.3} dB, measured {mean:+.4} dB",
+                    corr.channels[ci].name
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&presets);
+    println!("easyeffects_level_trim: largest error {worst:.4} dB");
+    assert!(
+        worst <= LEVEL_TRIM_TOL_DB,
+        "EasyEffects balance off by {worst:.4} dB"
+    );
 }
 
 fn camilladsp_bin() -> Option<PathBuf> {
