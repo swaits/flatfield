@@ -18,8 +18,8 @@
 use crate::Scenario;
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::{
-    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_profiles,
-    working_label,
+    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_one_eq,
+    realize_profiles, working_label,
 };
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
@@ -81,6 +81,10 @@ struct AppJob {
     folder_name: String,
     /// One correction per house curve, the recommended one first.
     corrections: Vec<(HouseCurve, Correction)>,
+    /// One EQ for every speaker, per house curve, for the curves whose per-speaker
+    /// correction differs between speakers (written beside it, see
+    /// [`flatfield_export::export_one_eq`]).
+    one_eq: BTreeMap<HouseCurve, Correction>,
     closeness: String,
 }
 
@@ -102,8 +106,16 @@ struct Saved {
     took: Duration,
 }
 
-/// Each curve's realization under every app's limits.
-type CurveRealizations = BTreeMap<HouseCurve, BTreeMap<String, Realized>>;
+/// One curve's realizations under every app's limits, keyed by profile id.
+#[derive(Clone, Debug, Default)]
+struct CurveFits {
+    per_app: BTreeMap<String, Realized>,
+    /// One EQ for every speaker under each app's limits (`None` for one speaker).
+    one_eq: Option<BTreeMap<String, Correction>>,
+}
+
+/// Each curve's realizations under every app's limits.
+type CurveRealizations = BTreeMap<HouseCurve, CurveFits>;
 /// Where the background realization leaves its result.
 type RealizedSlot = Arc<Mutex<Option<CurveRealizations>>>;
 
@@ -334,7 +346,10 @@ impl ExportState {
             let done = slot.lock().ok().and_then(|mut g| g.take());
             if let Some(map) = done {
                 if *generation == solved.generation {
-                    self.realized = map.get(&solved.curve()).cloned().unwrap_or_default();
+                    self.realized = map
+                        .get(&solved.curve())
+                        .map(|f| f.per_app.clone())
+                        .unwrap_or_default();
                     self.all_realized = map;
                     self.curve_order = export_curves(solved);
                     self.realized_set = Some(Arc::clone(&solved.curves));
@@ -382,7 +397,10 @@ impl ExportState {
         }
         self.pending_refined = refined_now.then_some(shown);
         if same_set && export_curves(solved).iter().all(|c| keep.contains_key(c)) {
-            self.realized = keep.get(&shown).cloned().unwrap_or_default();
+            self.realized = keep
+                .get(&shown)
+                .map(|f| f.per_app.clone())
+                .unwrap_or_default();
             self.all_realized = keep;
             self.refined_curve = None;
             self.realized_for = Some(solved.generation);
@@ -400,19 +418,32 @@ impl ExportState {
         let ctx_tx = ctx.clone();
         std::thread::spawn(move || {
             lower_thread_priority();
-            // One thread per curve: each realization is independent.
+            // Two threads per curve, the per-app fits and the one-EQ fits side by side:
+            // each realization is independent.
             let mut map: CurveRealizations = std::thread::scope(|sc| {
                 let handles: Vec<_> = curves
                     .iter()
                     .map(|c| {
                         let profiles = &profiles;
-                        sc.spawn(move || {
+                        let one_eq = sc.spawn(move || {
                             lower_thread_priority();
-                            (c.curve(), realize_profiles(c, profiles))
-                        })
+                            realize_one_eq(c, profiles)
+                        });
+                        let per_app = sc.spawn(move || {
+                            lower_thread_priority();
+                            realize_profiles(c, profiles)
+                        });
+                        (c.curve(), per_app, one_eq)
                     })
                     .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                handles
+                    .into_iter()
+                    .filter_map(|(curve, per_app, one_eq)| {
+                        let per_app = per_app.join().ok()?;
+                        let one_eq = one_eq.join().ok()?;
+                        Some((curve, CurveFits { per_app, one_eq }))
+                    })
+                    .collect()
             });
             map.extend(keep);
             if let Ok(mut g) = slot_tx.lock() {
@@ -513,14 +544,14 @@ impl ExportState {
                     folder_name = format!("{folder_name} ({})", clean_name(&profile.id));
                 }
                 used.push(folder_name.clone());
-                let corrections = self
+                let corrections: Vec<(HouseCurve, Correction)> = self
                     .export_order(solved)
                     .into_iter()
                     .filter_map(|curve| {
                         let mut correction = self
                             .all_realized
                             .get(&curve)
-                            .and_then(|m| m.get(&profile.id))
+                            .and_then(|m| m.per_app.get(&profile.id))
                             .map(|r| r.correction.clone())
                             .or_else(|| solved.for_curve(curve).map(|s| s.primary.correction))?;
                         if correction.channels.len() > 1
@@ -531,10 +562,25 @@ impl ExportState {
                         Some((curve, correction))
                     })
                     .collect();
+                // Only where the per-speaker file is not already one EQ for every speaker.
+                let one_eq = corrections
+                    .iter()
+                    .filter(|(_, c)| !flatfield_export::is_one_eq(c))
+                    .filter_map(|(curve, _)| {
+                        let c = self
+                            .all_realized
+                            .get(curve)?
+                            .one_eq
+                            .as_ref()?
+                            .get(&profile.id)?;
+                        Some((*curve, c.clone()))
+                    })
+                    .collect();
                 AppJob {
                     profile: profile.clone(),
                     folder_name,
                     corrections,
+                    one_eq,
                     closeness: self.closeness_text(solved, profile),
                 }
             })
@@ -1060,16 +1106,36 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));
                         steps_curve = Some((name.to_string(), idx == 0));
                     }
+                    // The one-EQ file beside it, checked the same way (its steps are not
+                    // the per-speaker file's: `written` stays the per-speaker files).
+                    let mut one_eq_files = Vec::new();
+                    if let Some(one) = app.one_eq.get(curve) {
+                        let check =
+                            flatfield_export::export_one_eq(one, &app.profile, &dir, Some(name))
+                                .and_then(|files| {
+                                    one_eq_files = files;
+                                    flatfield_export::verify(one, &app.profile, &one_eq_files)
+                                })
+                                .map_err(|e| e.to_string());
+                        match check {
+                            Ok(r) => reports.push(r),
+                            Err(e) => {
+                                check_problem.get_or_insert(e);
+                            }
+                        }
+                    }
                     page_files.push((
                         name.to_string(),
                         written
                             .iter()
+                            .chain(&one_eq_files)
                             .filter_map(|f| f.file_name())
                             .map(|f| f.to_string_lossy().into_owned())
                             .collect(),
                     ));
                     let rels: Vec<String> = written
                         .iter()
+                        .chain(&one_eq_files)
                         .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
                         .collect();
                     curve_lines.push_str(&format!(
@@ -1093,6 +1159,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         }
                     }
                     files.extend(written);
+                    files.extend(one_eq_files);
                 }
                 Err(e) => {
                     let reason = match e {
@@ -1732,6 +1799,7 @@ mod tests {
                     (HouseCurve::Laptop, make_correction(40.0)),
                     (HouseCurve::Flat, make_correction(0.0)),
                 ],
+                one_eq: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,
@@ -1798,6 +1866,7 @@ mod tests {
                     (HouseCurve::Laptop, make_correction(0.0)),
                     (HouseCurve::Flat, make_correction(0.0)),
                 ],
+                one_eq: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,

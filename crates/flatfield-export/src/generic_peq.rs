@@ -166,6 +166,7 @@ pub(crate) fn parse(
         && paths[0]
             .file_name()
             .and_then(|n| n.to_str())
+            .map(|n| n.replace(crate::ONE_EQ_SUFFIX, ""))
             .is_some_and(|n| n == "ALL_peq.txt" || n.ends_with("_ALL_peq.txt"))
     {
         let (preamp_db, filters) = parse_one_file(&paths[0])?;
