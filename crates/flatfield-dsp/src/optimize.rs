@@ -24,6 +24,16 @@ use crate::correction::{ChannelCorrection, ChannelMode, Constraints, Correction}
 use crate::response::log_grid;
 use crate::target::{BankDensity, ChannelRegion, WEIGHT_FLOOR};
 
+/// Asked inside the solver's iteration loops whether to give up: a solve nobody waits
+/// for (Stop, a stale knob change) then ends within milliseconds and returns nothing.
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// The [`Stop`] of a solve that always runs to the end.
+#[must_use]
+pub fn never() -> bool {
+    false
+}
+
 /// Sample rate the ideal is evaluated at: high enough that no bilinear cramping shows
 /// below 20 kHz, so the ideal is not limited by any one output's rate.
 pub const IDEAL_FS: f64 = 192_000.0;
@@ -466,10 +476,11 @@ fn solve_gains(
     chains: &[Vec<usize>],
     rg: f64,
     rd: f64,
-) {
+    stop: Stop<'_>,
+) -> bool {
     let (nf, n) = (fl.len(), g.len());
     if nf == 0 {
-        return;
+        return !stop();
     }
     let applies: Vec<Vec<usize>> = (0..regions.len())
         .map(|r| (0..nf).filter(|&k| fl[k].applies(r)).collect())
@@ -553,6 +564,9 @@ fn solve_gains(
         let mut db = db_of(&x);
         let mut now = cost(&db, &x, pen);
         for _ in 0..BANK_ITERS {
+            if stop() {
+                return false;
+            }
             const H: f64 = 1e-4;
             let up: Vec<f64> = x.iter().map(|v| v + H).collect();
             let db1 = db_of(&up);
@@ -606,6 +620,9 @@ fn solve_gains(
             let mut mdb = db.clone();
             let mut mnow = now;
             for _ in 0..INNER_ITERS {
+                if stop() {
+                    return false;
+                }
                 a.fill(0.0);
                 grad.fill(0.0);
                 let mut add = |idx: &[usize], hv: &[f64], gv: &[f64]| {
@@ -742,6 +759,7 @@ fn solve_gains(
     for (f, v) in fl.iter_mut().zip(&x) {
         f.v[1] = *v;
     }
+    true
 }
 
 /// Each channel's dB curve from a solved bank.
@@ -754,6 +772,11 @@ fn bank_curves(nch: usize, fl: &[Filt], g: &Grid) -> Vec<Vec<f64>> {
 /// plus `REG_GAIN·Σg² + REG_DIFF·Σ(g_{k+1} − g_k)²` (see [`solve_gains`]), from all gains
 /// at 0 dB.
 pub fn ideal(freqs: &[f64], channels: &[ChannelRegion]) -> Ideal {
+    ideal_until(freqs, channels, &never).expect("a solve that never stops ends")
+}
+
+/// [`ideal`] that gives up as soon as `stop` returns true; `None` when it gave up.
+pub fn ideal_until(freqs: &[f64], channels: &[ChannelRegion], stop: Stop<'_>) -> Option<Ideal> {
     let g = Grid::new(freqs, IDEAL_FS);
     let (centres, q) = bank(freqs);
     let one = |ch: &ChannelRegion| {
@@ -772,19 +795,26 @@ pub fn ideal(freqs: &[f64], channels: &[ChannelRegion]) -> Ideal {
             })
             .collect();
         let chain: Vec<usize> = (0..fl.len()).collect();
-        solve_gains(
+        if !solve_gains(
             std::slice::from_ref(&reg),
             &g,
             &mut fl,
             &[chain],
             REG_GAIN,
             REG_DIFF,
-        );
+            stop,
+        ) {
+            return None;
+        }
         let curve = bank_curves(1, &fl, &g).remove(0);
-        (fl.iter().map(Filt::spec).collect::<Vec<_>>(), curve)
+        Some((fl.iter().map(Filt::spec).collect::<Vec<_>>(), curve))
     };
-    let (filters, curves_db) = per_thread(channels, one).into_iter().unzip();
-    Ideal { filters, curves_db }
+    let (filters, curves_db) = per_thread(channels, one)
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    Some(Ideal { filters, curves_db })
 }
 
 /// `f` on every item, each on its own thread, results in order.
@@ -1090,7 +1120,20 @@ pub fn realize(
     c: &Constraints,
     mode: ChannelMode,
 ) -> Realized {
-    realize_with(freqs, channels, ideal, c, mode, true)
+    realize_until(freqs, channels, ideal, c, mode, &never).expect("a solve that never stops ends")
+}
+
+/// [`realize`] that gives up as soon as `stop` returns true; `None` when it gave up.
+#[must_use]
+pub fn realize_until(
+    freqs: &[f64],
+    channels: &[ChannelRegion],
+    ideal: &Ideal,
+    c: &Constraints,
+    mode: ChannelMode,
+    stop: Stop<'_>,
+) -> Option<Realized> {
+    realize_with(freqs, channels, ideal, c, mode, true, stop)
 }
 
 /// [`realize`], rounding to the output's decimals only if `round` (unrounded, the
@@ -1102,7 +1145,8 @@ fn realize_with(
     c: &Constraints,
     mode: ChannelMode,
     round: bool,
-) -> Realized {
+    stop: Stop<'_>,
+) -> Option<Realized> {
     let nch = channels.len();
     assert_eq!(ideal.curves_db.len(), nch, "one ideal per channel");
     assert!(
@@ -1200,7 +1244,9 @@ fn realize_with(
         }
     }
     let g = Grid::new(&f, c.sample_rate);
-    solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF);
+    if !solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF, stop) {
+        return None;
+    }
     if round {
         for fi in &mut fl {
             let s = c.quantize(fi.spec());
@@ -1208,12 +1254,15 @@ fn realize_with(
             fi.v = [f0, s.gain_db(), q];
         }
     }
-    enforce_limits(freqs, channels, c, &mut fl);
+    enforce_limits(freqs, channels, c, &mut fl, stop);
+    if stop() {
+        return None;
+    }
     if round {
         // A 0 dB peaking filter is no filter at all.
         fl.retain(|fi| fi.v[1] != 0.0);
     }
-    build(freqs, channels, ideal, c, mode, &fl)
+    Some(build(freqs, channels, ideal, c, mode, &fl))
 }
 
 /// Points per octave of the grid [`enforce_limits`] checks.
@@ -1229,7 +1278,13 @@ const LIMIT_SLACK_DB: f64 = 0.04;
 /// tighter of their limits holds), while any channel's combined filters pass a limit, the
 /// filter pushing furthest past it at the worst point is moved toward 0 dB, by at least
 /// one rounding step. Only the filters' gains change, never toward a larger magnitude.
-fn enforce_limits(freqs: &[f64], channels: &[ChannelRegion], c: &Constraints, fl: &mut [Filt]) {
+fn enforce_limits(
+    freqs: &[f64],
+    channels: &[ChannelRegion],
+    c: &Constraints,
+    fl: &mut [Filt],
+    stop: Stop<'_>,
+) {
     if freqs.len() < 2 || fl.is_empty() {
         return;
     }
@@ -1268,6 +1323,9 @@ fn enforce_limits(freqs: &[f64], channels: &[ChannelRegion], c: &Constraints, fl
     let per_db = c.gain_decimals.map(|d| 10f64.powi(d as i32));
     let mut db: Vec<Vec<f64>> = fl.iter().map(|fi| fi.db(&g)).collect();
     for _ in 0..4 * fl.len() + 64 {
+        if stop() {
+            return;
+        }
         // The worst violation: (amount, channel, point, too high).
         let mut worst: Option<(f64, usize, usize, bool)> = None;
         for (ci, (lo, hi)) in lim.iter().enumerate() {

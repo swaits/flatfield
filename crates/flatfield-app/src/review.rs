@@ -38,7 +38,9 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
-use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, ideal, realize};
+use flatfield_dsp::optimize::{
+    Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize, realize_until,
+};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
 use flatfield_export::Profile;
 use flatfield_session::model::ScenarioKind;
@@ -753,7 +755,12 @@ impl ReviewState {
                 }
                 let mut d = decisions.clone();
                 d.target = TargetPreset::from_curve(curve);
-                set.put(compute_solve(&d, &channels));
+                let Some(s) =
+                    compute_solve_until(&d, &channels, &|| set.cancel.load(Ordering::Relaxed))
+                else {
+                    break;
+                };
+                set.put(s);
                 ctx_clone.request_repaint();
             }
         });
@@ -1566,11 +1573,26 @@ fn mix_word(h: &mut u64, word: u64) {
 /// (Other apps' limits are realized on demand by [`realize_profiles`].)
 #[must_use]
 pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) -> SolvedReview {
+    compute_solve_until(decisions, channels, &never).expect("a solve that never stops ends")
+}
+
+/// [`compute_solve`] that gives up as soon as `stop` returns true (checked inside the
+/// solver's iteration loops, so a solve nobody waits for ends within milliseconds);
+/// `None` when it gave up.
+#[must_use]
+pub fn compute_solve_until(
+    decisions: &Decisions,
+    channels: &[ChannelMeasurements],
+    stop: Stop<'_>,
+) -> Option<SolvedReview> {
     let freqs = grid();
     let target = decisions.to_target();
     let rules = decisions.to_rules();
     let regions = prepare(&freqs, channels, &target, &rules);
-    let id = ideal(&freqs, &regions);
+    if stop() {
+        return None;
+    }
+    let id = ideal_until(&freqs, &regions, stop)?;
 
     let mode = decisions.channel_mode.to_dsp(regions.len());
     let profiles =
@@ -1581,15 +1603,17 @@ pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) ->
         .or(profiles.first())
         .cloned()
         .unwrap_or_else(|| flatfield_export::builtin_profiles().remove(0));
-    let primary = realize(
+    let bank = &primary_profile.constraints;
+    let primary = realize_until(
         &freqs,
         &regions,
         &id,
-        &primary_profile.constraints,
-        effective_mode(&primary_profile.constraints, mode),
-    );
+        bank,
+        effective_mode(bank, mode),
+        stop,
+    )?;
 
-    let fs = primary_profile.constraints.sample_rate;
+    let fs = bank.sample_rate;
 
     let zero_corr = vec![0.0; freqs.len()];
     let mut speaker_plots = Vec::with_capacity(regions.len());
@@ -1631,7 +1655,7 @@ pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) ->
         before_error_db
     );
 
-    SolvedReview {
+    Some(SolvedReview {
         decisions: decisions.clone(),
         spot_count,
         freqs,
@@ -1646,7 +1670,7 @@ pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) ->
         after_error_db,
         summary_sentence,
         curves: Arc::default(),
-    }
+    })
 }
 
 /// Make the calling thread (and the threads it spawns) yield to the UI thread: the
@@ -2132,6 +2156,55 @@ mod tests {
         assert!(rs.is_solving(), "the new solve is in flight");
         wait_until_solved(&mut rs, &ctx, &spots_b, cal.as_ref());
         assert_eq!(rs.solved().map(|s| s.generation), Some(2));
+    }
+
+    /// Stop ends a solve within 100 ms wherever it is (prepare, the ideal, the
+    /// realization), and the stopped solve returns nothing.
+    #[test]
+    fn a_stopped_solve_ends_within_100_ms() {
+        use std::sync::atomic::AtomicBool;
+        let left = db_curve(80.0, 300.0, 1.5, 6.0);
+        let right = db_curve(80.0, 3_000.0, 1.0, -5.0);
+        let spots = two_spots(left, right);
+        let channels = build_channel_measurements(&spots, &[], Some(&flat_cal()));
+        let d = Decisions::for_scenario(ScenarioKind::Laptop);
+        let started = Instant::now();
+        let full = compute_solve(&d, &channels);
+        let whole = started.elapsed();
+        assert_eq!(full.primary.correction.channels.len(), 2);
+        for share in [0.05, 0.3, 0.6, 0.9] {
+            let flag = AtomicBool::new(false);
+            let after = whole.mul_f64(share);
+            let (out, late) = std::thread::scope(|s| {
+                let h = s
+                    .spawn(|| compute_solve_until(&d, &channels, &|| flag.load(Ordering::Relaxed)));
+                std::thread::sleep(after);
+                flag.store(true, Ordering::Relaxed);
+                let at = Instant::now();
+                let out = h.join().unwrap();
+                (out, at.elapsed())
+            });
+            println!(
+                "stopped {:.0} ms into a {:.0} ms solve: ended {:.1} ms later",
+                after.as_secs_f64() * 1e3,
+                whole.as_secs_f64() * 1e3,
+                late.as_secs_f64() * 1e3
+            );
+            assert!(
+                late <= Duration::from_millis(100),
+                "stopped {:.0} ms into a {:.0} ms solve, it took {:.0} ms more to end",
+                after.as_secs_f64() * 1e3,
+                whole.as_secs_f64() * 1e3,
+                late.as_secs_f64() * 1e3
+            );
+            // Near the end the solve may finish before the flag lands; earlier it must not.
+            assert!(
+                share > 0.75 || out.is_none(),
+                "stopped {:.0} ms into a {:.0} ms solve, it still returned a correction",
+                after.as_secs_f64() * 1e3,
+                whole.as_secs_f64() * 1e3
+            );
+        }
     }
 
     /// Poll until the in-flight background solve has landed.

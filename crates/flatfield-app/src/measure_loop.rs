@@ -12,7 +12,9 @@
 //! band in the correction range is steady ([`flatfield_dsp::stopping`]).
 
 use crate::plot::{MeasuredCurve, auto_y_bounds};
-use crate::review::{Decisions, build_channel_measurements, compute_solve, lower_thread_priority};
+use crate::review::{
+    Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
+};
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, speaker_name};
 use crate::theme::Tokens;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
@@ -576,14 +578,17 @@ pub fn run_spot(
                 spots: n_spots,
             };
         });
+        // Stop ends the solve inside its iterations (within milliseconds), not after it.
         let s = std::thread::scope(|sc| {
             sc.spawn(|| {
                 lower_thread_priority();
-                compute_solve(&req.decisions, &channels)
+                compute_solve_until(&req.decisions, &channels, &|| req.base.stop.is_stopped())
             })
             .join()
         })
-        .map_err(|_| MeasureError::Stopped)?;
+        .ok()
+        .flatten()
+        .ok_or(MeasureError::Stopped)?;
         let corr = s.primary.correction.clone();
         bands = bands_in_range(&s);
         let filters =

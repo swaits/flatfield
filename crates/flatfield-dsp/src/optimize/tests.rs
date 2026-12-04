@@ -558,7 +558,7 @@ fn solve_is_stable_under_jitter() {
         let regs = prepare(&freqs, chans, &Target::nearfield(), &Rules::nearfield());
         let id = ideal(&freqs, &regs);
         let curves = |round: bool| -> Vec<Vec<f64>> {
-            let r = realize_with(&freqs, &regs, &id, &c, mode, round);
+            let r = realize_with(&freqs, &regs, &id, &c, mode, round, &never).unwrap();
             (0..2)
                 .map(|ci| session_analysis::corr_curve(&r, ci, c.sample_rate, &freqs))
                 .collect()
@@ -1951,7 +1951,7 @@ mod session_analysis {
                 let curves: Vec<Vec<f64>> = (0..full.len())
                     .map(|ci| corr_curve(&r, ci, c.sample_rate, &freqs))
                     .collect();
-                let ru = realize_with(&freqs, &regs, &id, &c, mode, false);
+                let ru = realize_with(&freqs, &regs, &id, &c, mode, false, &never).unwrap();
                 let unrounded: Vec<Vec<f64>> = (0..full.len())
                     .map(|ci| corr_curve(&ru, ci, c.sample_rate, &freqs))
                     .collect();
