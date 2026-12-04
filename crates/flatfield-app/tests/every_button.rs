@@ -810,7 +810,11 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     assert!(readme.contains("(Left and Right)"));
     let summary = h.state().solved_review().unwrap().summary_sentence.clone();
     assert!(readme.contains(&summary), "summary result in README");
-    let mut listed = vec![".flatfield-files".to_string(), "README.md".to_string()];
+    let mut listed = vec![
+        ".flatfield-files".to_string(),
+        "README.md".to_string(),
+        "index.html".to_string(),
+    ];
     for res in &results {
         let ok = res
             .outcome
@@ -853,6 +857,7 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
             assert!(section.contains(&rel), "{rel} not named in README");
             listed.push(rel);
         }
+        listed.push(format!("{}/index.html", res.plain_name));
     }
     // The README is the one place to read: no other instruction files.
     listed.sort();
