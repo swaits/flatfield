@@ -64,6 +64,23 @@ pub(crate) fn raise_volume_note(amount: &str) -> String {
     )
 }
 
+/// The optional last part of the EasyEffects steps: the "with volume back" preset
+/// (`preset`, its name in EasyEffects) wins back most of the `cut` dB the preamp takes
+/// away, with a limiter behind it. It is a [`Step`] so that the README and the web page
+/// both show it.
+fn volume_back_step(cut: &str, preset: &str) -> Step {
+    let mut step = Step::new(format!(
+        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win most of that back: load `{preset}` instead (copy it into the same folder). It is the same correction, then a gentle high-pass filter well below the lowest bass your speakers play, then a **Limiter** that turns the level back up and only catches the rare loud peak just under 0 dB."
+    ));
+    step.points = [
+        "Before you run Verify, switch back to the exact preset (or turn the extra effects off), so Verify measures the correction alone.".to_string(),
+        "If you want more bass and loudness at low volume, you can add EasyEffects' **Loudness** effect, but it moves the sound away from the curve you chose; that is a matter of taste.".to_string(),
+        "Keep the EasyEffects window closed when you're not adjusting it: drawing its meters uses noticeable CPU, while the sound processing itself is light.".to_string(),
+    ]
+    .to_vec();
+    step
+}
+
 impl Sheet {
     /// The sheet as Markdown.
     #[must_use]
@@ -296,6 +313,15 @@ pub(crate) fn sheet(
         }
     };
     steps.push(Step::new(VERIFY_STEP));
+    if profile.format == FormatId::Easyeffects {
+        let preset = crate::volume_back_file_name(primary);
+        let preset = preset.strip_suffix(".json").unwrap_or(&preset);
+        steps.extend(
+            volume_raise_db
+                .as_deref()
+                .map(|cut| volume_back_step(cut, preset)),
+        );
+    }
 
     Sheet {
         title: format!("Installing your Flatfield correction: {}", profile.name),

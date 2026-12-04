@@ -455,6 +455,50 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         let dir = root.join(&res.plain_name);
         let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
         let ok = res.outcome.as_ref().expect("saved");
+        if res.plain_name == "EasyEffects" {
+            // No one-EQ preset: its preset is a full EQ per speaker. Instead, per sound,
+            // the exact preset and the "with volume back" one, each labelled.
+            let names: Vec<String> = ok
+                .written_files
+                .iter()
+                .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n.contains("(one EQ for both speakers)")),
+                "{names:?}"
+            );
+            let volume: Vec<&String> = names
+                .iter()
+                .filter(|n| n.ends_with(" (with volume back).json"))
+                .collect();
+            assert_eq!(volume.len(), SOUNDS.len(), "{names:?}");
+            for file in volume {
+                let item =
+                    visible_text(&format!("<body>{}", item_of(&page, &percent_encode(file))));
+                assert!(
+                    item.contains("Same correction with the volume turned back up"),
+                    "{item}"
+                );
+                let exact = file.replace(" (with volume back)", "");
+                assert!(names.contains(&exact), "{exact} beside {file}");
+                let item = visible_text(&format!(
+                    "<body>{}",
+                    item_of(&page, &percent_encode(&exact))
+                ));
+                assert!(
+                    item.contains("Exact correction (use this one when you run Verify)"),
+                    "{item}"
+                );
+            }
+            assert_eq!(
+                visible_text(&page).matches(WHICH_KIND).count(),
+                0,
+                "EasyEffects page"
+            );
+            continue;
+        }
         let mut one_eq: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())

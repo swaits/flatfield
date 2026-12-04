@@ -23,7 +23,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flatfield_dsp::biquad::FilterSpec;
+use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 use serde_json::{Map, Value, json};
 
@@ -123,6 +123,25 @@ fn build_channel_bands(
 }
 
 pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<String, ExportError> {
+    to_text(&render_output(correction, profile)?, profile)
+}
+
+fn to_text(output: &Map<String, Value>, profile: &Profile) -> Result<String, ExportError> {
+    let root = json!({ "output": Value::Object(output.clone()) });
+    let mut rendered =
+        serde_json::to_string_pretty(&root).map_err(|e| ExportError::UnsupportedCorrection {
+            profile: profile.name.clone(),
+            reason: format!("JSON serialization failed: {e}"),
+        })?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// The exact preset's `output` object (equalizer, and delay when needed).
+fn render_output(
+    correction: &Correction,
+    profile: &Profile,
+) -> Result<Map<String, Value>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
     if channels.len() > 2 {
@@ -211,15 +230,7 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<Strin
     }
 
     output_obj.insert("plugins_order".into(), Value::Array(plugins_order));
-
-    let root = json!({ "output": Value::Object(output_obj) });
-    let mut rendered =
-        serde_json::to_string_pretty(&root).map_err(|e| ExportError::UnsupportedCorrection {
-            profile: profile.name.clone(),
-            reason: format!("JSON serialization failed: {e}"),
-        })?;
-    rendered.push('\n');
-    Ok(rendered)
+    Ok(output_obj)
 }
 
 pub(crate) fn write(
@@ -384,4 +395,276 @@ pub(crate) fn parse(
         shared: vec![],
         channels,
     })
+}
+
+// ------------------------------------------------------------ the "with volume back" preset
+//
+// The same equalizer (and delay), then a high-pass below the speaker's measured low end,
+// then a limiter last whose input gain wins back most of the preamp's cut. Plugins:
+// https://wwmm.github.io/easyeffects/plugins/filter.html,
+// https://wwmm.github.io/easyeffects/plugins/limiter.html.
+
+/// The high-pass corner sits this factor below the lowest measured low end: a 2nd-order
+/// Butterworth (12 dB/octave) there is down 0.094 dB at the low end
+/// (`10·log10(1 + 2.6⁻⁴)`), 0.006 dB an octave above it and 16 dB two octaves below it.
+pub const HIGH_PASS_BELOW_LOW_END: f64 = 2.6;
+/// No high-pass when the speaker's measured low end is at or below this: it plays (near)
+/// the bottom of the measured range, and a corner 1.4 octaves lower would do nothing
+/// useful.
+pub const NO_HIGH_PASS_AT_OR_BELOW_HZ: f64 = 50.0;
+/// Limiter ceiling, dBFS.
+pub const LIMITER_THRESHOLD_DB: f64 = -1.0;
+/// Limiter lookahead and attack, ms.
+const LIMITER_LOOKAHEAD_MS: f64 = 5.0;
+/// Limiter release, ms.
+const LIMITER_RELEASE_MS: f64 = 30.0;
+/// The largest share of 10 ms blocks of the reference signals (full-scale pink noise and
+/// a music-like beat) whose peak, with the release after it, may reach the limiter.
+const LIMITED_SHARE: f64 = 0.005;
+
+/// What the "with volume back" preset adds after the correction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeBack {
+    /// High-pass corner, Hz (2nd-order Butterworth); `None` for a full-range speaker.
+    pub high_pass_hz: Option<f64>,
+    /// Limiter input gain, dB (≥ 0, at most the preamp's cut).
+    pub makeup_db: f64,
+}
+
+/// The high-pass corner for speakers whose measured low ends are `low_end_hz`.
+pub fn high_pass_for(low_end_hz: &[f64]) -> Option<f64> {
+    let lowest = low_end_hz.iter().copied().fold(f64::INFINITY, f64::min);
+    (lowest.is_finite() && lowest > NO_HIGH_PASS_AT_OR_BELOW_HZ)
+        .then(|| round_to(lowest / HIGH_PASS_BELOW_LOW_END, Some(1)))
+}
+
+/// The high-pass as a filter spec (EasyEffects' `BWC (BT)` x1 high-pass: a 2nd-order
+/// Butterworth, the same as RBJ's with Q = 1/√2; proven in the real engine by
+/// `easyeffects_volume_back`).
+pub fn high_pass_spec(f0: f64) -> FilterSpec {
+    FilterSpec::Highpass {
+        f0,
+        q: std::f64::consts::FRAC_1_SQRT_2,
+    }
+}
+
+/// A deterministic pink noise (Paul Kellet's refined filter on a xorshift white noise),
+/// `n` samples, peak 1.0.
+fn pink_noise(n: usize) -> Vec<f64> {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut b = [0.0f64; 7];
+    let mut x: Vec<f64> = (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let w = (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0;
+            b[0] = 0.99886 * b[0] + w * 0.0555179;
+            b[1] = 0.99332 * b[1] + w * 0.0750759;
+            b[2] = 0.96900 * b[2] + w * 0.1538520;
+            b[3] = 0.86650 * b[3] + w * 0.3104856;
+            b[4] = 0.55000 * b[4] + w * 0.5329522;
+            b[5] = -0.7616 * b[5] - w * 0.0168980;
+            let v = b.iter().sum::<f64>() + w * 0.5362;
+            b[6] = w * 0.115926;
+            v
+        })
+        .collect();
+    normalize_peak(&mut x);
+    x
+}
+
+fn normalize_peak(x: &mut [f64]) {
+    let peak = x.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    if peak > 0.0 {
+        for v in x.iter_mut() {
+            *v /= peak;
+        }
+    }
+}
+
+/// The reference signals the makeup gain is chosen on, at 48 kHz, each peak 1.0 (full
+/// scale): pink noise, and a music-like signal (the same noise under a beat: a hit every
+/// 0.5 s decaying by 1/e in 120 ms over a floor of 0.15), with a higher crest factor.
+pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
+    let n = (6.0 * fs) as usize;
+    let pink = pink_noise(n);
+    let period = (0.5 * fs) as usize;
+    let mut beat: Vec<f64> = pink
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v * (0.15 + 0.85 * (-((i % period) as f64) / (0.12 * fs)).exp()))
+        .collect();
+    normalize_peak(&mut beat);
+    [pink, beat]
+}
+
+/// Each 10 ms block's peak (both channels, as the limiter is stereo-linked) of `signal`
+/// through the exact preset (preamp, levels, filters) and the high-pass, before makeup.
+fn block_peaks(q: &Correction, high_pass: Option<f64>, fs: f64, signal: &[f64]) -> Vec<f64> {
+    let block = (0.01 * fs) as usize;
+    let mut peaks = vec![0.0f64; signal.len().div_ceil(block)];
+    let channels = effective_channels(q);
+    for (ch, channel) in channels.iter().enumerate() {
+        let mut specs = if q.channels.is_empty() {
+            q.shared.clone()
+        } else {
+            q.filters_for(ch)
+        };
+        specs.extend(high_pass.map(high_pass_spec));
+        let mut y = signal.to_vec();
+        Cascade::from_specs(&specs, fs).process(&mut y);
+        let g = 10f64.powf((q.preamp_db + channel.gain_db) / 20.0);
+        for (i, v) in y.iter().enumerate() {
+            let p = &mut peaks[i / block];
+            *p = p.max((v * g).abs());
+        }
+    }
+    peaks
+}
+
+/// Share of blocks the limiter acts on at `makeup_db`: each block whose peak reaches the
+/// threshold, plus the one before it (lookahead) and the next three (release).
+fn limited_share(peaks: &[f64], makeup_db: f64) -> f64 {
+    let thr = 10f64.powf((LIMITER_THRESHOLD_DB - makeup_db) / 20.0);
+    let mut touched = vec![false; peaks.len()];
+    for (i, p) in peaks.iter().enumerate() {
+        if *p >= thr {
+            for t in touched
+                .iter_mut()
+                .take((i + 4).min(peaks.len()))
+                .skip(i.saturating_sub(1))
+            {
+                *t = true;
+            }
+        }
+    }
+    touched.iter().filter(|t| **t).count() as f64 / peaks.len().max(1) as f64
+}
+
+/// The volume-back settings for `correction` on speakers whose measured low ends are
+/// `low_end_hz`: the high-pass from [`high_pass_for`], and the largest makeup (0.1 dB
+/// steps, at most the preamp's cut) at which the limiter acts on at most 0.5% of the
+/// blocks of either reference signal ([`reference_signals`]).
+pub fn volume_back(correction: &Correction, profile: &Profile, low_end_hz: &[f64]) -> VolumeBack {
+    let q = quantize_correction(correction, &profile.constraints);
+    let fs = profile.constraints.sample_rate;
+    let high_pass_hz = high_pass_for(low_end_hz);
+    let peaks: Vec<Vec<f64>> = reference_signals(fs)
+        .iter()
+        .map(|s| block_peaks(&q, high_pass_hz, fs, s))
+        .collect();
+    let mut steps = (q.preamp_db.abs() * 10.0 + 1e-9).floor() as i64;
+    while steps > 0
+        && peaks
+            .iter()
+            .any(|p| limited_share(p, steps as f64 / 10.0) > LIMITED_SHARE)
+    {
+        steps -= 1;
+    }
+    VolumeBack {
+        high_pass_hz,
+        makeup_db: steps as f64 / 10.0,
+    }
+}
+
+/// The "with volume back" preset: the exact preset, a high-pass, and the limiter.
+pub(crate) fn render_volume_back(
+    correction: &Correction,
+    profile: &Profile,
+    settings: VolumeBack,
+) -> Result<String, ExportError> {
+    let mut output = render_output(correction, profile)?;
+    let Some(Value::Array(order)) = output.get_mut("plugins_order") else {
+        unreachable!("render_output writes plugins_order");
+    };
+    if settings.high_pass_hz.is_some() {
+        order.push(Value::String("filter#0".into()));
+    }
+    order.push(Value::String("limiter#0".into()));
+    if let Some(f) = settings.high_pass_hz {
+        output.insert(
+            "filter#0".into(),
+            json!({
+                "balance": 0.0,
+                "bypass": false,
+                "decramp": "Off",
+                "equal-mode": "IIR",
+                "frequency": f,
+                "gain": 0.0,
+                "input-gain": 0.0,
+                "mode": "BWC (BT)",
+                "output-gain": 0.0,
+                "quality": 0.0,
+                "slope": "x1",
+                "type": "High-pass",
+                "width": 4.0
+            }),
+        );
+    }
+    output.insert(
+        "limiter#0".into(),
+        json!({
+            "alr": false,
+            "attack": LIMITER_LOOKAHEAD_MS,
+            "bypass": false,
+            "dithering": "None",
+            "gain-boost": false,
+            "input-gain": settings.makeup_db,
+            "lookahead": LIMITER_LOOKAHEAD_MS,
+            "mode": "Herm Thin",
+            "output-gain": 0.0,
+            "oversampling": "None",
+            "release": LIMITER_RELEASE_MS,
+            "sidechain-preamp": 0.0,
+            "sidechain-type": "Internal",
+            "stereo-link": 100.0,
+            "threshold": LIMITER_THRESHOLD_DB
+        }),
+    );
+    to_text(&output, profile)
+}
+
+/// Write the "with volume back" preset beside the exact one: "Flatfield – Laptop (with
+/// volume back).json".
+pub(crate) fn write_volume_back(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+    low_end_hz: &[f64],
+) -> Result<Vec<PathBuf>, ExportError> {
+    let settings = volume_back(correction, profile, low_end_hz);
+    let content = render_volume_back(correction, profile, settings)?;
+    let exact = match name {
+        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
+        None => "flatfield.json".to_string(),
+    };
+    let path = out_dir.join(crate::volume_back_file_name(&exact));
+    Ok(vec![write_text(&path, &content)?])
+}
+
+/// What a "with volume back" preset adds, read from its file: `None` for a preset without
+/// a limiter (the exact one).
+pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
+    let text = fs::read_to_string(path).map_err(|e| ExportError::ReadFailed {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    let root: Value = serde_json::from_str(&text).map_err(|e| ExportError::ParseFailed {
+        format: "EasyEffects JSON".into(),
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    let output = &root["output"];
+    let Some(limiter) = output.get("limiter#0") else {
+        return Ok(None);
+    };
+    Ok(Some(VolumeBack {
+        high_pass_hz: output
+            .get("filter#0")
+            .filter(|f| f["type"] == "High-pass" && f["bypass"] != true)
+            .and_then(|f| f["frequency"].as_f64()),
+        makeup_db: limiter["input-gain"].as_f64().unwrap_or(0.0),
+    }))
 }

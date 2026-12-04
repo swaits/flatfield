@@ -1,7 +1,7 @@
 //! What every instruction sheet must tell the person about loudness and about importing:
 //! how far to raise the volume to make up for the correction's preamp, what to use in
 //! EasyEffects instead of the per-speaker Equalizer APO file, and, for per-channel filter text, each file's
-//! own `Preamp:` value.
+//! own `Preamp:` value. The EasyEffects sheet alone also offers a way to win back volume.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Correction};
-use flatfield_export::{FormatId, Profile, builtin_profiles, export};
+use flatfield_export::{FormatId, Profile, builtin_profiles, export, site};
 
 fn correction(right_trim_db: f64) -> Correction {
     let channel = |name: &str, gain_db: f64, f0: f64| ChannelCorrection {
@@ -140,4 +140,98 @@ fn generic_filter_text_names_each_files_own_preamp() {
         md.contains("`Left_peq.txt`: -6.49 dB") && md.contains("`Right_peq.txt`: -6.49 dB"),
         "{md}"
     );
+}
+
+/// Only the EasyEffects sheet ends with the optional way to win back volume (the "with
+/// volume back" preset; Loudness only as a taste option; back to the exact preset before
+/// Verify), in the README's Markdown and on its web page alike.
+#[test]
+fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
+    let corr = correction(-1.25);
+    let root = std::env::temp_dir().join(format!("flatfield-volume-back-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for profile in builtin_profiles() {
+        let dir = root.join(&profile.id);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let written = export(&corr, &profile, &dir).expect("export");
+        let sheet = site::sheet(&corr, &profile, &written, None);
+        let md = sheet.to_markdown();
+        site::write(
+            &root,
+            &site::Site {
+                readme_head: "# Flatfield correction\n",
+                sounds: vec![],
+                apps: vec![site::App {
+                    folder: profile.id.clone(),
+                    format: profile.format,
+                    what_it_is: String::new(),
+                    closeness: String::new(),
+                    saved: Ok(site::Saved {
+                        sheet,
+                        steps_note: String::new(),
+                        check: String::new(),
+                        files: vec![],
+                        not_saved: vec![],
+                    }),
+                }],
+            },
+        )
+        .expect("pages");
+        let page = fs::read_to_string(root.join(site::page_path(&profile.id))).expect("page");
+
+        for (kind, text) in [("README", &md), ("web page", &page)] {
+            let at = text.find("Optional: get the volume back");
+            if profile.format != FormatId::Easyeffects {
+                assert!(
+                    at.is_none() && !text.contains("Limiter") && !text.contains("Loudness"),
+                    "{} {kind}: section out of place: {text}",
+                    profile.id
+                );
+                continue;
+            }
+            let at = at.unwrap_or_else(|| panic!("{} {kind}: no section: {text}", profile.id));
+            let verify = text.find("run Verify").expect("Verify step");
+            assert!(verify < at, "{kind}: comes after the install steps: {text}");
+            let section = &text[at..];
+            for says in [
+                "turns everything down by about",
+                "6.49 dB",
+                "flatfield (with volume back)",
+                "same correction",
+                "high-pass",
+                "Limiter",
+                "switch back to the exact preset",
+                "before you run Verify",
+                "Loudness",
+                "moves the sound away from the curve you chose",
+                "Keep the EasyEffects window closed",
+            ] {
+                assert!(
+                    section.to_lowercase().contains(&says.to_lowercase()),
+                    "{kind}: lacks {says:?}: {section}"
+                );
+            }
+            // Gone: the hand-built Loudness-then-Limiter recipe.
+            for gone in ["3–5 dB", "Maximizer", "Lookahead about 5 ms"] {
+                assert!(
+                    !section.contains(gone),
+                    "{kind}: still says {gone:?}: {section}"
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// With nothing turned down there is no volume to win back.
+#[test]
+fn no_volume_back_section_without_a_preamp() {
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::Easyeffects)
+        .expect("EasyEffects profile");
+    let mut corr = correction(0.0);
+    corr.preamp_db = 0.0;
+    let md = sheet(&profile, &corr);
+    assert!(!md.contains("get the volume back"), "{md}");
 }
