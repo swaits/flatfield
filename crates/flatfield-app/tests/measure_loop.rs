@@ -251,7 +251,9 @@ fn noisy_spot_takes_more_rounds_never_more_than_six() {
 
 /// A session saved by the build before the loop (plain sweeps, 3 per speaker per spot,
 /// two spots) opens and solves as that build solved it (its numbers were written by
-/// that build, main at c1000fe, into `old_session_2spot.expected.txt`). The captures
+/// that build, main at c1000fe, into `old_session_2spot.expected.txt`; re-written on
+/// gate-solver, whose Linked-HF untying and agreed-dip rule change the solve on purpose,
+/// docs/dsp-rationale.md). The captures
 /// keep their 24-bit FLAC format with the samples rounded to 14 bits, which keeps the
 /// file under 3 MB and moves that build's correction by under 0.00001 dB.
 #[test]

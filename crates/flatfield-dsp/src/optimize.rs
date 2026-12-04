@@ -41,6 +41,27 @@ pub const REG_DIFF: f64 = 0.1;
 pub const PREAMP_MARGIN_DB: f64 = 0.5;
 /// Default link frequency for [`ChannelMode::LinkedHf`], Hz (near Schroeder).
 pub const LINK_HZ: f64 = 500.0;
+/// Linked-HF unties the channels where their boost limits differ: fully tied up to
+/// [`UNTIE_FROM_DB`] of difference, fully free from [`UNTIE_TO_DB`], smoothly between.
+pub const UNTIE_FROM_DB: f64 = 2.0;
+pub const UNTIE_TO_DB: f64 = 3.0;
+/// The limits' difference counts this far either side of a point, octaves.
+pub const UNTIE_REACH_OCT: f64 = 0.5;
+
+/// Weight in `[0, 1]` of the Linked-HF tie at a point where the channels' boost limits
+/// span `spread` dB. One shared curve must stay under every channel's boost limit, so where
+/// one channel's spots disagree (a low limit) the tie would cap the other channel's boost
+/// too, though its own spots agree. Where the limits differ by more than
+/// [`UNTIE_TO_DB`] each channel follows its own data under its own limit; the weight
+/// falls smoothly (cubic smoothstep) so the solve moves continuously with the data.
+pub fn tie_weight(spread: f64) -> f64 {
+    if spread.is_nan() || spread >= UNTIE_TO_DB {
+        return 0.0;
+    }
+    let t = ((spread - UNTIE_FROM_DB) / (UNTIE_TO_DB - UNTIE_FROM_DB)).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// Gain bound of the per-channel trims in [`ChannelMode::GlobalResidual`], dB.
 pub const RESIDUAL_GAIN_DB: f64 = 3.0;
 
@@ -196,17 +217,18 @@ fn filt_mag2(spec: FilterSpec, g: &Grid, out: &mut [f64]) {
 
 /// One channel's error as per-frequency moments: cost at `f` for correction `c` is
 /// `a + 2·b·c + v·c²` plus the limit penalty. `v` and `a`, `b` carry the frequency weight.
-/// Where `tied` is set (Linked-HF above the link), this channel's own filters must add up
-/// to the same curve as every other tied channel's own filters, held by the same penalty
-/// as the limits, so the channels' corrections there are identical (§7.5.1).
+/// Where `tie` is non-zero (Linked-HF above the link), this channel's filters must add up
+/// to the same curve as every other tied channel's filters, held by the same penalty as
+/// the limits times the tie weight, so the channels' corrections there are identical
+/// (§7.5.1) except where their boost limits differ (see [`tie_weight`]).
 struct Region {
     a: Vec<f64>,
     b: Vec<f64>,
     v: Vec<f64>,
     lo: Vec<f64>,
     hi: Vec<f64>,
-    /// Empty, or one flag per point.
-    tied: Vec<bool>,
+    /// Empty, or one tie weight in `[0, 1]` per point.
+    tie: Vec<f64>,
 }
 
 impl Region {
@@ -234,7 +256,7 @@ impl Region {
             v,
             lo: ch.min_db.clone(),
             hi: ch.max_db.clone(),
-            tied: Vec::new(),
+            tie: Vec::new(),
         }
     }
 
@@ -244,9 +266,8 @@ impl Region {
     /// grid points (a boost just below the LF cutoff, a narrow peak over the cap). A grid
     /// point takes the tighter limit of its neighbours too: a continuous curve that honours
     /// both adjacent intervals honours their limits at the point (with the LF cutoff
-    /// between two grid points, the upper one may not boost either). Where `tied` is
-    /// given, this channel's own filters are tied there.
-    fn densify(&self, pts: &[Pt], tied: Option<&[bool]>) -> Self {
+    /// between two grid points, the upper one may not boost either).
+    fn densify(&self, pts: &[Pt]) -> Self {
         let n = self.v.len();
         let m = pts.len();
         let mut r = Region {
@@ -255,7 +276,7 @@ impl Region {
             v: vec![0.0; m],
             lo: vec![0.0; m],
             hi: vec![0.0; m],
-            tied: tied.map_or(Vec::new(), <[bool]>::to_vec),
+            tie: Vec::new(),
         };
         for (k, p) in pts.iter().enumerate() {
             let near = match *p {
@@ -453,25 +474,22 @@ fn solve_gains(
     let applies: Vec<Vec<usize>> = (0..regions.len())
         .map(|r| (0..nf).filter(|&k| fl[k].applies(r)).collect())
         .collect();
-    let owns: Vec<Vec<usize>> = (0..regions.len())
-        .map(|r| {
-            (0..nf)
-                .filter(|&k| !regions[r].tied.is_empty() && fl[k].owner == Owner::Channel(r))
-                .collect()
-        })
-        .collect();
     let (lo, hi): (Vec<f64>, Vec<f64>) = fl.iter().map(|f| (f.lo[1], f.hi[1])).unzip();
-    // The tied channels and the points they are tied at.
+    // The tied channels (each owns every filter that applies to it) and the tie weight
+    // `w` at each point (the same for all of them).
     let tied_r: Vec<usize> = (0..regions.len())
-        .filter(|&r| !owns[r].is_empty())
+        .filter(|&r| !regions[r].tie.is_empty())
         .collect();
-    let mask: Vec<f64> = tied_r.first().map_or(vec![0.0; n], |&r| {
-        regions[r]
-            .tied
-            .iter()
-            .map(|&t| f64::from(u8::from(t)))
-            .collect()
-    });
+    for &r in &tied_r {
+        assert!(
+            applies[r].iter().all(|&k| fl[k].owner == Owner::Channel(r)),
+            "a tied channel owns all its filters"
+        );
+    }
+    let nt = tied_r.len() as f64;
+    let w: Vec<f64> = tied_r
+        .first()
+        .map_or(vec![0.0; n], |&r| regions[r].tie.clone());
     let sum = |db: &[Vec<f64>], idx: &[usize]| -> Vec<f64> {
         let mut c = vec![0.0; n];
         for &k in idx {
@@ -481,19 +499,22 @@ fn solve_gains(
         }
         c
     };
-    // The tie: each tied channel's own part minus the tied channels' mean own part, at
-    // the tied points (0 elsewhere). Its square, times the penalty, is the tie's cost.
+    // The tie: each tied channel's curve minus the tied channels' mean curve. Its square,
+    // times the penalty and `w`, is the tie's cost.
     let tie_residuals = |db: &[Vec<f64>]| -> Vec<Vec<f64>> {
-        let os: Vec<Vec<f64>> = tied_r.iter().map(|&r| sum(db, &owns[r])).collect();
-        let nt = os.len() as f64;
+        let os: Vec<Vec<f64>> = tied_r.iter().map(|&r| sum(db, &applies[r])).collect();
         os.iter()
             .map(|o| {
                 (0..n)
-                    .map(|i| mask[i] * (o[i] - os.iter().map(|p| p[i]).sum::<f64>() / nt))
+                    .map(|i| o[i] - os.iter().map(|p| p[i]).sum::<f64>() / nt)
                     .collect()
             })
             .collect()
     };
+    // The first point the tie weighs (the cross terms are summed from there).
+    let w0 = w.iter().position(|&x| x > 0.0).unwrap_or(n);
+    // Position of region `r` among the tied ones.
+    let tied_at = |r: usize| tied_r.iter().position(|&t| t == r);
     // Cost of per-filter dB responses `db` (true or modelled) at gains `x`.
     let cost = |db: &[Vec<f64>], x: &[f64], pen: f64| -> f64 {
         let d: f64 = chains
@@ -508,8 +529,7 @@ fn solve_gains(
         t + pen
             * tie_residuals(db)
                 .iter()
-                .flatten()
-                .map(|e| e * e)
+                .map(|e| e.iter().zip(&w).map(|(e, w)| w * e * e).sum::<f64>())
                 .sum::<f64>()
     };
     let db_of = |x: &[f64]| -> Vec<Vec<f64>> {
@@ -560,8 +580,8 @@ fn solve_gains(
                 }
             }
             for (p, e) in tie_residuals(&db).iter().enumerate() {
-                for &k in &owns[tied_r[p]] {
-                    curv[k] += pen * (0..n).map(|i| e[i] * d2(k, i)).sum::<f64>();
+                for &k in &applies[tied_r[p]] {
+                    curv[k] += pen * (0..n).map(|i| w[i] * e[i] * d2(k, i)).sum::<f64>();
                 }
             }
             for v in &mut curv {
@@ -604,29 +624,36 @@ fn solve_gains(
                         }
                     }
                 };
-                for (r, reg) in regions.iter().enumerate() {
-                    let c = sum(&mdb, &applies[r]);
-                    let (hv, gv): (Vec<f64>, Vec<f64>) =
-                        (0..n).map(|i| reg.normal_at(i, c[i], pen)).unzip();
-                    add(&applies[r], &hv, &gv);
-                }
                 // The tie: residual `e_s` of channel `s` moves with filter `k` of channel
                 // `s` as `(δ_rs − 1/T)·J_k` in every `e_r`, so (as `Σ_r e_r = 0`) the
-                // half-gradient is `pen·J_k·e_s` and the curvature between `k` of `s` and
-                // `m` of `t` is `pen·(δ_st − 1/T)·Σ J_k·J_m` over the tied points.
+                // half-gradient is `pen·Σ w·J_k·e_s` and the curvature between `k` of `s`
+                // and `m` of `t` is `pen·(δ_st − 1/T)·Σ w·J_k·J_m`. A tied channel owns
+                // all its filters, so its own (`s = t`) part joins the channel's error
+                // terms point by point; only the cross terms need their own pass.
                 let es = tie_residuals(&mdb);
-                let nt = tied_r.len() as f64;
-                for (p, &s) in tied_r.iter().enumerate() {
-                    for &k in &owns[s] {
-                        let jk = &jac[k * n..(k + 1) * n];
-                        grad[k] += pen * dot4(jk, &es[p]);
-                        for ((o, j), w) in hj.iter_mut().zip(jk).zip(&mask) {
-                            *o = j * w;
+                for (r, reg) in regions.iter().enumerate() {
+                    let c = sum(&mdb, &applies[r]);
+                    let (mut hv, mut gv): (Vec<f64>, Vec<f64>) =
+                        (0..n).map(|i| reg.normal_at(i, c[i], pen)).unzip();
+                    if let Some(p) = tied_at(r) {
+                        for i in 0..n {
+                            hv[i] += pen * (1.0 - 1.0 / nt) * w[i];
+                            gv[i] += pen * w[i] * es[p][i];
                         }
-                        for (q, &t) in tied_r.iter().enumerate() {
-                            let coef = pen * (f64::from(u8::from(p == q)) - 1.0 / nt);
-                            for &m in &owns[t] {
-                                a[k * nf + m] += coef * dot4(&hj, &jac[m * n..(m + 1) * n]);
+                    }
+                    add(&applies[r], &hv, &gv);
+                }
+                for (p, &s) in tied_r.iter().enumerate() {
+                    for &k in &applies[s] {
+                        let jk = &jac[k * n..(k + 1) * n];
+                        for ((o, j), wi) in hj.iter_mut().zip(jk).zip(&w) {
+                            *o = -pen / nt * j * wi;
+                        }
+                        for &t in &tied_r[p + 1..] {
+                            for &m in &applies[t] {
+                                let v = dot4(&hj[w0..], &jac[m * n + w0..(m + 1) * n]);
+                                a[k * nf + m] += v;
+                                a[m * nf + k] += v;
                             }
                         }
                     }
@@ -994,15 +1021,12 @@ fn realize_with(
             &layout(lo, hi, n, c.shelves, density, c),
             open,
         ),
-        // One bank: its filters from the link up are shared, those below it are each
-        // channel's own (tied to be identical across channels above the link), so every
-        // channel passes exactly `n` filters.
-        ChannelMode::LinkedHf { link_hz } => {
+        // Each channel its own bank, tied to the same curve above the link (see
+        // [`tie_weight`]), so every channel passes exactly `n` filters.
+        ChannelMode::LinkedHf { .. } => {
             let bank = layout(lo, hi, n, c.shelves, density, c);
-            let (below, above) = bank.split_at(bank.partition_point(|&(_, f0, _)| f0 < link_hz));
-            add(Owner::Shared, above, open);
             for ci in 0..nch {
-                add(Owner::Channel(ci), below, open);
+                add(Owner::Channel(ci), &bank, open);
             }
         }
         // A shared bank, and a coarse bank of small trims per channel.
@@ -1024,11 +1048,37 @@ fn realize_with(
         _ => None,
     };
     let (pts, f) = dense_points(freqs, &vec![true; freqs.len().saturating_sub(1)]);
-    let tied: Option<Vec<bool>> = tie_hz.map(|t| f.iter().map(|&x| x > t).collect());
-    let regions: Vec<Region> = channels
+    let mut regions: Vec<Region> = channels
         .iter()
-        .map(|ch| Region::from_channel(ch).densify(&pts, tied.as_deref()))
+        .map(|ch| Region::from_channel(ch).densify(&pts))
         .collect();
+    if let Some(link) = tie_hz {
+        // The boost limits' spread at each point, then its largest value within
+        // `UNTIE_REACH_OCT` either side: a bank filter is about that wide, so a narrower
+        // gap in the tie could not be used (the tie on both sides holds the filters).
+        let spread: Vec<f64> = (0..f.len())
+            .map(|k| {
+                let his = regions.iter().map(|r| r.hi[k]);
+                his.clone().fold(f64::MIN, f64::max) - his.fold(f64::MAX, f64::min)
+            })
+            .collect();
+        let reach = 2f64.powf(UNTIE_REACH_OCT);
+        let tie: Vec<f64> = (0..f.len())
+            .map(|k| {
+                if f[k] <= link {
+                    return 0.0;
+                }
+                let (a, b) = (
+                    f.partition_point(|&x| x < f[k] / reach),
+                    f.partition_point(|&x| x <= f[k] * reach),
+                );
+                tie_weight(spread[a..b].iter().copied().fold(f64::MIN, f64::max))
+            })
+            .collect();
+        for r in &mut regions {
+            r.tie.clone_from(&tie);
+        }
+    }
     let g = Grid::new(&f, c.sample_rate);
     solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF);
     if round {

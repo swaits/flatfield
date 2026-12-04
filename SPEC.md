@@ -175,7 +175,7 @@ EQ cannot remove reflections: a reflection is a delayed copy of the sound, and t
 ### 7.2 Rules (non-negotiable defaults)
 - **Never boost below the speaker's natural LF cutoff** (−6 dB point). The target follows the speaker's roll-off below it.
 - **Boost cap**: default **6 dB nearfield (laptop/desktop), 3 dB rooms**; cuts allowed to ~−15 dB. Adjustable in Review.
-- **No null-filling**: narrow dips and high-variance regions get near-zero weight.
+- **No null-filling**: narrow dips that vary between spots, and high-variance regions, get near-zero weight. Dips every spot shows at about the same depth (spots within 2 dB of each other: full weight; 4 dB or more apart: protected as above; smooth between) are the speaker's own and are corrected within the boost cap.
 - **Distortion guard**: no boost where measured THD at that frequency already exceeds a threshold (laptops!).
 - **Correction range**: full correction below the upper limit; above it only broad (low-Q) tonal balance, if any.
 - **Clip safety**: preamp = −(max positive gain of the combined correction) − 0.5 dB margin. Always emitted.
@@ -222,7 +222,7 @@ Every export can be produced in any of these modes. The user can tick several an
 |---|---|---|
 | **Per-channel** | Independent correction for each channel (EQ + level + delay) | Home theater; any DSP host with per-channel filters |
 | **Global** | One EQ applied to all channels, solved against the level-matched average of all channels (each channel weighted equally) | Devices/apps with a single EQ: phone EQ apps, Bluetooth speakers, most head units and TVs, Wavelet |
-| **Linked-HF** *(default for stereo)* | Independent below a link frequency (~500 Hz, near Schroeder), identical above it | Stereo pairs. Room modes differ per channel, so fix them independently. Above the link point, mismatched L/R EQ shifts the stereo image, and real L/R speaker differences are small there anyway |
+| **Linked-HF** *(default for stereo)* | Independent below a link frequency (~500 Hz, near Schroeder), identical above it | Stereo pairs. Room modes differ per channel, so fix them independently. Above the link point, mismatched L/R EQ shifts the stereo image, and real L/R speaker differences are small there anyway. Where the two channels' boost limits differ (one channel's spots agree, the other's disagree), the channels are untied there: each reaches its own limit, and a dip that varies between one channel's spots stays unfilled on that channel only |
 | **Global + residual** | One shared EQ plus small per-channel trims | Hosts with a master EQ and a limited per-channel filter budget (some AVRs, miniDSP input+output PEQ). Puts most of the filter budget where it's shared |
 
 - Level trims and delays are always per-channel when the target supports them. Otherwise they're dropped and reported ("this device can't apply delay; L/R arrive 0.4 ms apart").

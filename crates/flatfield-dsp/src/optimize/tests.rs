@@ -365,19 +365,56 @@ fn cuts_stop_at_floor() {
     assert!((-15.05..-14.0).contains(&m), "deepest cut {m}");
 }
 
-/// §7.2: a narrow dip, the same at every position, is not filled.
+/// §7.2: a narrow dip whose depth differs between positions (−14 dB at one, −6 dB at the
+/// other: position-dependent) is not filled.
 #[test]
 fn narrow_dip_not_filled() {
     let freqs = grid();
-    let base = curve(&[pk(2_500.0, -12.0, 10.0)], &freqs);
+    let pos: Vec<Vec<f64>> = [-14.0, -6.0]
+        .iter()
+        .map(|&g| curve(&[pk(2_500.0, g, 10.0)], &freqs))
+        .collect();
     let rules = Rules {
         upper_limit_hz: None,
         ..Rules::nearfield()
     };
-    let (freqs, c) = ideal_curve_of(&rules, positions(&freqs, &base, 2));
-    // Where the dip is more than 6 dB deep (2.39–2.63 kHz) nothing is filled.
-    let b = max_in(&freqs, &c, 2_390.0, 2_630.0);
+    let (freqs, c) = ideal_curve_of(&rules, pos);
+    // Where the dip is more than 6 dB deep at the deeper spot (2.4–2.6 kHz) nothing is
+    // filled.
+    let b = max_in(&freqs, &c, 2_400.0, 2_600.0);
     assert!(b < 0.5, "filled the narrow dip by {b} dB");
+}
+
+/// A dip every spot shows to within a few dB is the speaker's, not the position's (owner's
+/// session 2026-12-03: Left −9.8 / −9.7 dB at 2.69 kHz): it keeps its weight and the full
+/// boost cap, edges included, while the same dip with spots 10 dB apart stays protected.
+#[test]
+fn dip_every_spot_shows_is_corrected() {
+    let freqs = grid();
+    let rules = Rules {
+        upper_limit_hz: None,
+        ..Rules::nearfield()
+    };
+    let spots = |depths: [f64; 2]| -> Vec<Vec<f64>> {
+        depths
+            .iter()
+            .map(|&g| curve(&[pk(2_700.0, g, 4.0)], &freqs))
+            .collect()
+    };
+    let (_, agreed) = ideal_curve_of(&rules, spots([-10.0, -9.5]));
+    let (_, moving) = ideal_curve_of(&rules, spots([-15.0, -5.0]));
+    let (a, edge, m) = (
+        at(&freqs, &agreed, 2_700.0),
+        at(&freqs, &agreed, 2_400.0),
+        at(&freqs, &moving, 2_700.0),
+    );
+    eprintln!(
+        "boost at 2.7 kHz: agreed {a:.2} dB (2.4 kHz edge {edge:.2}), position-dependent {m:.2} dB"
+    );
+    assert!(a > 5.0, "dip every spot shows boosted only {a:.2} dB");
+    assert!(a <= rules.boost_cap_db + 0.05, "over the cap: {a:.2} dB");
+    assert!(edge > 2.0, "edge of the dip boosted only {edge:.2} dB");
+    assert!(m < 1.0, "position-dependent dip boosted {m:.2} dB");
 }
 
 /// §7.2: above the upper limit only broad tonal balance is corrected, or nothing.
@@ -692,15 +729,8 @@ fn channel_modes() {
             .iter()
             .all(|c| c.filters.is_empty())
     );
-    assert!(
-        link.correction.shared.iter().all(|s| s.f0_q().0 >= LINK_HZ)
-            && link
-                .correction
-                .channels
-                .iter()
-                .flat_map(|c| &c.filters)
-                .all(|s| s.f0_q().0 <= LINK_HZ)
-    );
+    // Linked-HF: each channel its own bank, tied above the link.
+    assert!(link.correction.shared.is_empty());
     assert!(
         resid
             .correction
@@ -755,7 +785,7 @@ fn laptop_speed() {
 }
 
 /// §7.5.1: in Linked-HF the emitted correction is identical for both channels above the
-/// link frequency (trims removed), including the tails of the per-channel filters.
+/// link frequency (trims removed) wherever the channels' boost limits agree.
 #[test]
 fn linked_hf_identical_above_link() {
     let (freqs, regions) = laptop();
@@ -781,12 +811,32 @@ fn linked_hf_identical_above_link() {
             .collect()
     };
     let (l, rr) = (without_trim(0), without_trim(1));
-    let worst = l
+    // Only where the tie holds fully: the channels' boost limits within `UNTIE_FROM_DB`
+    // over the tie's reach (and a grid point more, as the solve takes neighbours' limits).
+    let reach = 2f64.powf(UNTIE_REACH_OCT);
+    let tied = |f: f64| -> bool {
+        let a = freqs.partition_point(|&g| g < f / reach).saturating_sub(1);
+        let b = freqs
+            .partition_point(|&g| g <= f * reach)
+            .min(freqs.len() - 1);
+        (a..=b).all(|i| (regions[0].max_db[i] - regions[1].max_db[i]).abs() <= UNTIE_FROM_DB)
+    };
+    let pairs: Vec<(f64, f64)> = dense
         .iter()
-        .zip(&rr)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f64::max);
-    eprintln!("worst |L − R| above {LINK_HZ} Hz: {worst:.4} dB");
+        .zip(l.iter().zip(&rr))
+        .filter(|(f, _)| tied(**f))
+        .map(|(_, (a, b))| (*a, *b))
+        .collect();
+    assert!(
+        pairs.len() * 10 >= dense.len(),
+        "fixture lost its point: almost all untied"
+    );
+    let worst = pairs.iter().map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    eprintln!(
+        "worst |L − R| above {LINK_HZ} Hz where tied ({} of {} points): {worst:.4} dB",
+        pairs.len(),
+        dense.len()
+    );
     assert!(worst < 0.05, "L and R differ by {worst} dB above the link");
 }
 
@@ -901,6 +951,102 @@ fn emitted_correction_respects_limits_all_modes() {
         worst.0, worst.1
     );
     assert!(worst.0 <= 0.05 && worst.1 <= 0.05, "{worst:?}");
+}
+
+/// Owner's session 2026-12-03 (docs/findings/2026-12-03-gate-2k8k.md): both channels are
+/// 8 dB short above 7 kHz; Left's two spots agree there, Right's disagree (±3 dB at
+/// 8 kHz), so Right's boost limit is small and Left's is the full cap. In Linked-HF one
+/// shared curve had to stay under both limits, so Right's limit capped Left too. Each
+/// channel must reach its own limit, Right must stay under its own, and where the limits
+/// agree the two channels' corrections must still be the same curve.
+#[test]
+fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
+    let freqs = grid();
+    let shortfall = curve(
+        &[FilterSpec::HighShelf {
+            f0: 7_000.0,
+            q: 0.7,
+            gain_db: -8.0,
+        }],
+        &freqs,
+    );
+    let spots = |disagree: f64| -> Vec<Vec<f64>> {
+        [1.0, -1.0]
+            .iter()
+            .map(|s| {
+                let d = curve(&[pk(8_000.0, s * disagree, 1.5)], &freqs);
+                shortfall
+                    .iter()
+                    .zip(&d)
+                    .map(|(b, d)| b + d - 30.0)
+                    .collect()
+            })
+            .collect()
+    };
+    let chans: Vec<ChannelMeasurements> = [("Left", 0.0), ("Right", 3.0)]
+        .iter()
+        .map(|&(name, disagree)| ChannelMeasurements {
+            name: name.into(),
+            positions: spots(disagree),
+            weights: vec![1.0; 2],
+        })
+        .collect();
+    let regions = prepare(&freqs, &chans, &Target::flat(), &Rules::nearfield());
+    let id = ideal(&freqs, &regions);
+    let c = Constraints {
+        max_filters: 32,
+        ..typical()
+    };
+    let r = realize(
+        &freqs,
+        &regions,
+        &id,
+        &c,
+        ChannelMode::LinkedHf { link_hz: LINK_HZ },
+    );
+    let corr = |ch: usize| -> Vec<f64> {
+        let off = r.correction.preamp_db + r.correction.channels[ch].gain_db;
+        r.correction
+            .response_db(ch, c.sample_rate, &freqs)
+            .iter()
+            .map(|x| x - off)
+            .collect()
+    };
+    let (l, rr) = (corr(0), corr(1));
+    let (l_hi, r_hi) = (
+        at(&freqs, &regions[0].max_db, 8_000.0),
+        at(&freqs, &regions[1].max_db, 8_000.0),
+    );
+    let (l8, r8) = (at(&freqs, &l, 8_000.0), at(&freqs, &rr, 8_000.0));
+    eprintln!(
+        "8 kHz: Left correction {l8:.2} dB (own limit {l_hi:.2}), Right {r8:.2} dB (own limit {r_hi:.2})"
+    );
+    assert!(
+        l_hi - r_hi > 3.0,
+        "fixture lost its point: limits {l_hi} / {r_hi}"
+    );
+    assert!(
+        l8 > r_hi + 2.5,
+        "Left held to Right's limit: {l8:.2} dB against Right's {r_hi:.2}"
+    );
+    assert!(
+        r8 <= r_hi + 0.05,
+        "Right over its own limit: {r8:.2} > {r_hi:.2}"
+    );
+    let mid = |v: &[f64]| -> Vec<f64> {
+        freqs
+            .iter()
+            .zip(v)
+            .filter(|(f, _)| **f >= 1_000.0 && **f <= 2_000.0)
+            .map(|(_, x)| *x)
+            .collect()
+    };
+    let worst = mid(&l)
+        .iter()
+        .zip(mid(&rr))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(worst < 0.05, "channels differ by {worst:.3} dB at 1-2 kHz");
 }
 
 /// A laptop measured around both ears: every spot differs from the others by ~5 dB at

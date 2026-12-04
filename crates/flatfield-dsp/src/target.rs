@@ -180,6 +180,28 @@ pub const SPREAD_DB: f64 = 1.5;
 pub const SPREAD_REL: f64 = 2.0;
 /// Depth below the one-octave running median at which a dip keeps half its weight.
 pub const DIP_DB: f64 = 2.0;
+/// Range of the spots' levels (dB, highest minus lowest) up to which a dip counts as one
+/// every spot shows, and from which it counts as position-dependent; smooth between.
+pub const DIP_AGREE_DB: (f64, f64) = (2.0, 4.0);
+
+/// How far the spots' levels `at` one frequency agree, in `[0, 1]`: 1 where their range is
+/// within [`DIP_AGREE_DB`]`.0`, 0 from `.1` on, a cubic smoothstep between (continuous in
+/// the data). Fewer than two spots show nothing about position, so they never agree.
+pub fn dip_agreement(at: impl Iterator<Item = f64>) -> f64 {
+    let (mut lo, mut hi, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0);
+    for x in at {
+        lo = lo.min(x);
+        hi = hi.max(x);
+        n += 1;
+    }
+    if n < 2 {
+        return 0.0;
+    }
+    let (a, b) = DIP_AGREE_DB;
+    let t = ((hi - lo - a) / (b - a)).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// Weight floor: no frequency inside the correction range counts for less than this in
 /// the solve (the missing weight holds the correction at 0 dB there,
 /// [`crate::optimize`]), and the boost limit `cap × weight` of "no null-filling" never
@@ -449,7 +471,14 @@ fn prepare_channel(
             let depth = (median(avg_db[lo..hi].to_vec()) - avg_db[i]).max(0.0);
             let spread_w = 1.0 / (1.0 + (spread[i] / spread_scale).powi(4));
             let dip_w = 1.0 / (1.0 + (depth / DIP_DB).powi(4));
-            spread_w * dip_w
+            // A dip every spot shows is the speaker's, not the position's.
+            let agree = dip_agreement(
+                x.iter()
+                    .zip(&v)
+                    .filter(|(_, w)| **w > 0.0)
+                    .map(|(p, _)| p[i]),
+            );
+            spread_w * (dip_w + agree * (1.0 - dip_w))
         })
         .collect();
 

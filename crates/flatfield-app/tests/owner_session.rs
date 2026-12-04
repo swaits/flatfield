@@ -15,7 +15,9 @@
 use egui::Vec2;
 use egui_kittest::Harness;
 use flatfield_app::{FlatfieldApp, RecentSessions, synthetic_laptop_backend};
-use flatfield_dsp::target::{ChannelRegion, MID_BAND_HZ};
+use flatfield_dsp::target::{
+    BOOST_RAMP_OCT, ChannelRegion, DIP_AGREE_DB, MID_BAND_HZ, WEIGHT_FLOOR,
+};
 
 const BANDS: [f64; 9] = [
     63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
@@ -64,6 +66,117 @@ fn band_means(freqs: &[f64], r: &ChannelRegion, x: &[f64]) -> Vec<f64> {
         .zip(&n)
         .map(|(s, n)| if *n > 0.0 { s / n } else { f64::NAN })
         .collect()
+}
+
+/// Weight from which a grid point counts in the gate: its spots agree and it is no
+/// deliberate null (see `target::prepare`).
+const GATE_WEIGHT: f64 = 0.5;
+/// The gate's thresholds, dB: a point this far off target...
+const GATE_OFF_DB: f64 = 3.0;
+/// ...must be moved at least this far toward it, where its own limit allows that much.
+const GATE_MOVE_DB: f64 = 1.0;
+
+/// Spots' level range (dB) from which a de-weighted dip counts as position-dependent:
+/// the far end of [`DIP_AGREE_DB`], where a dip gets no agreement credit at all.
+const POSITION_DIP_RANGE_DB: f64 = DIP_AGREE_DB.1;
+
+/// The correction gate's findings for one channel.
+#[derive(Default)]
+struct Gate {
+    /// Points that fail the gate.
+    failures: Vec<String>,
+    /// Flagged points on the shoulder of a position-dependent dip: their boost limit is
+    /// ramped down toward the protected dip (see `target::prepare`) and even the ideal
+    /// correction under the same limits falls short of the gate's required move there.
+    /// Listed with their numbers, not counted as failures.
+    held_back: Vec<String>,
+}
+
+/// The correction gate, per grid point (an octave-band mean lets a cut peak cancel an
+/// unfilled dip, and lets a deliberately unfilled null drag a band; findings 2026-12-03):
+/// every in-range point above the LF cutoff whose weight is at least [`GATE_WEIGHT`] and
+/// whose position-weighted deviation is more than [`GATE_OFF_DB`] off target must be
+/// moved toward the target by at least [`GATE_MOVE_DB`], or as far as its own limit
+/// allows if that is less. A flagged boost point whose limit was lowered by the ramp
+/// from a neighbouring protected, position-dependent dip (weight below [`GATE_WEIGHT`],
+/// spots at least [`POSITION_DIP_RANGE_DB`] apart, within [`BOOST_RAMP_OCT`]), and where
+/// `ideal` (the channel's ideal correction: fine bank, same limits) cannot make the
+/// required move either, goes to [`Gate::held_back`]; every other flagged point fails.
+fn gate(freqs: &[f64], r: &ChannelRegion, corr: &[f64], ideal: &[f64]) -> Gate {
+    let cap = r
+        .max_db
+        .iter()
+        .zip(&r.in_range)
+        .filter(|(_, ir)| **ir)
+        .fold(0.0f64, |m, (x, _)| m.max(*x));
+    let slope = cap / BOOST_RAMP_OCT;
+    let range = |j: usize| {
+        let (lo, hi) = r
+            .deviation_db
+            .iter()
+            .zip(&r.position_weights)
+            .filter(|(_, w)| **w > 0.0)
+            .fold((f64::MAX, f64::MIN), |(lo, hi), (d, _)| {
+                (lo.min(d[j]), hi.max(d[j]))
+            });
+        hi - lo
+    };
+    // The protected, position-dependent dip whose ramp sets point `i`'s boost limit.
+    let ramp_source = |i: usize| {
+        let own = cap.min(cap * r.weight[i].max(WEIGHT_FLOOR));
+        if r.max_db[i] >= own - 0.05 {
+            return None;
+        }
+        (0..freqs.len()).find(|&j| {
+            let doct = (freqs[i] / freqs[j]).log2().abs();
+            r.in_range[j]
+                && doct <= BOOST_RAMP_OCT
+                && r.weight[j] < GATE_WEIGHT
+                && range(j) >= POSITION_DIP_RANGE_DB
+                && r.max_db[i] <= r.max_db[j] + slope * doct + 0.05
+        })
+    };
+    let mut out = Gate::default();
+    for i in 0..freqs.len() {
+        if !r.in_range[i] || freqs[i] < r.lf_cutoff_hz || r.weight[i] < GATE_WEIGHT {
+            continue;
+        }
+        let d: f64 = r
+            .deviation_db
+            .iter()
+            .zip(&r.position_weights)
+            .map(|(d, v)| v * d[i])
+            .sum();
+        // Movement toward the target, and the most the limits allow in that direction.
+        let (moved, allowed) = if d < -GATE_OFF_DB {
+            (corr[i], r.max_db[i])
+        } else if d > GATE_OFF_DB {
+            (-corr[i], -r.min_db[i])
+        } else {
+            continue;
+        };
+        let need = GATE_MOVE_DB.min(allowed) - 0.05;
+        if moved < need {
+            let line = format!(
+                "{:.0} Hz: {d:.2} dB off target, correction {:.2} dB, ideal {:.2} dB, own limit allows {allowed:.2} dB, weight {:.2}",
+                freqs[i], corr[i], ideal[i], r.weight[i]
+            );
+            // Held back only where the ideal (many narrow filters, same limits) cannot
+            // make the move either: a shortfall the ideal avoids is the realization's.
+            let ideal_short = d < 0.0 && ideal[i] < need;
+            match ideal_short.then(|| ramp_source(i)).flatten() {
+                Some(j) => out.held_back.push(format!(
+                    "{line}; limit ramped from the dip at {:.0} Hz (spots {:.1} dB apart, weight {:.2}, limit {:.2} dB)",
+                    freqs[j],
+                    range(j),
+                    r.weight[j],
+                    r.max_db[j]
+                )),
+                None => out.failures.push(line),
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -146,6 +259,8 @@ fn owner_session_reads_the_real_arrival() {
         "band Hz",
         BANDS.map(|b| format!("{b:6.0}")).join(" ")
     );
+    let mut gate_failures = Vec::new();
+    let mut held_back = 0;
     for (ci, reg) in solved.regions.iter().enumerate() {
         let trim = corr.channels[ci].gain_db;
         let off = corr.preamp_db + trim;
@@ -206,7 +321,7 @@ fn owner_session_reads_the_real_arrival() {
         if let Ok(prefix) = std::env::var("FLATFIELD_OWNER_DUMP") {
             use std::fmt::Write as _;
             let mut out =
-                String::from("hz\tspots_dev...\tmean_dev\tweight\tmin_db\tmax_db\tcorr\n");
+                String::from("hz\tspots_dev...\tmean_dev\tweight\tmin_db\tmax_db\tcorr\tideal\n");
             for i in 0..freqs.len() {
                 if !reg.in_range[i] {
                     continue;
@@ -218,27 +333,54 @@ fn owner_session_reads_the_real_arrival() {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{:.1}\t{}\t{:.2}\t{:.3}\t{:.2}\t{:.2}\t{:.2}",
+                    "{:.1}\t{}\t{:.2}\t{:.3}\t{:.2}\t{:.2}\t{:.2}\t{:.2}",
                     freqs[i],
                     spots.join("\t"),
                     mean_dev[i],
                     reg.weight[i],
                     reg.min_db[i],
                     reg.max_db[i],
-                    curve[i]
+                    curve[i],
+                    solved.ideal.curves_db[ci][i]
                 );
             }
             std::fs::write(format!("{prefix}-{}.tsv", reg.name), out).unwrap();
         }
-        for (b, (d, c)) in dev.iter().zip(&cor).enumerate() {
-            if d.abs() > 3.0 && c.abs() < 1.0 {
-                println!(
-                    "FLAG {} {:.0} Hz band: {d:.2} dB off target, correction {c:.2} dB",
-                    reg.name, BANDS[b]
-                );
-            }
+        for &f in &[7_500.0, 8_000.0, 9_000.0, 10_000.0] {
+            let i = freqs.partition_point(|&g| g < f);
+            println!(
+                "  {:>6.0} Hz: off target {:6.2} dB (spots {}), correction {:5.2} dB, own limit {:5.2} dB, weight {:.2}",
+                freqs[i],
+                mean_dev[i],
+                reg.deviation_db
+                    .iter()
+                    .map(|d| format!("{:.2}", d[i]))
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+                curve[i],
+                reg.max_db[i],
+                reg.weight[i]
+            );
         }
+        let found = gate(freqs, reg, &curve, &solved.ideal.curves_db[ci]);
+        for g in &found.failures {
+            println!("FLAG {} {g}", reg.name);
+        }
+        for g in &found.held_back {
+            println!("HELD BACK BY A POSITION-DEPENDENT DIP {} {g}", reg.name);
+        }
+        gate_failures.extend(
+            found
+                .failures
+                .into_iter()
+                .map(|g| format!("{} {g}", reg.name)),
+        );
+        held_back += found.held_back.len();
     }
+    println!(
+        "gate: {} point(s) flagged; {held_back} point(s) held back by a position-dependent dip (listed, not failures)",
+        gate_failures.len()
+    );
 
     let right = solved
         .regions
@@ -251,4 +393,9 @@ fn owner_session_reads_the_real_arrival() {
         "Right trim {trim:.2} dB, expected about -1.21"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        gate_failures.is_empty(),
+        "correction gate: {}",
+        gate_failures.join("; ")
+    );
 }

@@ -16,7 +16,8 @@ pub enum ChannelMode {
     PerChannel,
     /// One EQ for every channel; all filters are in `shared`, channel filters are empty.
     Global,
-    /// Per-channel filters below `link_hz`, identical (`shared`) filters above it.
+    /// Each channel its own filters (`shared` is empty), whose curves are the same above
+    /// `link_hz` except where the channels' boost limits differ (see `optimize::tie_weight`).
     LinkedHf { link_hz: f64 },
     /// One shared EQ plus small per-channel trims.
     GlobalResidual,
