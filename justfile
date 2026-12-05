@@ -12,9 +12,9 @@ check:
     {{idle}} sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && "{{just_executable()}}" test && cargo deny check'
 
 # Cargo runs test programs one after another, and many slow ones keep only 1-3 cores
-# busy, so they run side by side here. Programs that assert time limits or look at this
-# machine's sound server run alone afterwards; the two that start real audio engines
-# run one after the other.
+# busy, so they run side by side here. Afterwards, one at a time: programs that assert
+# time limits or look at this machine's sound server, and the two that record from real
+# audio engines (under a loaded machine their recordings drop out and they fail).
 # Every test `cargo test --workspace` runs, test programs side by side.
 test jobs="4":
     #!/usr/bin/env bash
@@ -27,8 +27,7 @@ test jobs="4":
         | "\(.target.name) \(.manifest_path | rtrimstr("/Cargo.toml")) \(.executable)"' \
         "$out/build.json" > "$out/programs"
     test -s "$out/programs" || { echo "no test programs found"; exit 1; }
-    alone=" flatfield_app flatfield flatfield_audio pipewire_real pw_orphan rtkit_limit spot_timing frame_cost pipewire_devices real_device "
-    engines=" export_qc export_conv "
+    alone=" flatfield_app flatfield flatfield_audio pipewire_real pw_orphan rtkit_limit spot_timing frame_cost pipewire_devices real_device export_qc export_conv "
     # Run the named programs one after another, each as cargo would (in its package folder).
     run() {
         local name dir exe began log
@@ -48,11 +47,11 @@ test jobs="4":
     names=$(cut -d' ' -f1 "$out/programs" | sort -u)
     rest=""
     for n in $names; do
-        [[ "$alone$engines $first " == *" $n "* ]] || rest+=" $n"
+        [[ "$alone $first " == *" $n "* ]] || rest+=" $n"
     done
     export out
     export -f run
-    { echo "$engines"; printf '%s\n' $first $rest; } \
+    printf '%s\n' $first $rest \
         | xargs -d '\n' -P {{jobs}} -I NAMES bash -c 'run NAMES'
     run $alone
     if [ -e "$out/failed" ]; then
