@@ -3011,9 +3011,15 @@ impl FlatfieldApp {
                     if scenario_card(ui, tokens, sc, chosen, vec2(card_w, card_h)) {
                         // Clicking the card already chosen keeps the session's own kind.
                         if !chosen {
+                            // Spots already measured keep what was true of them;
+                            // with none, another system gets its own question.
+                            self.sub_answer = self
+                                .spots
+                                .iter()
+                                .any(Option::is_some)
+                                .then(|| self.stored_sub_answer())
+                                .flatten();
                             self.kind = sc.to_session_kind();
-                            // Another system: its own subwoofer answer.
-                            self.sub_answer = None;
                             self.export.sync_scenario(self.kind);
                             self.review.set_scenario(self.kind);
                         }

@@ -404,7 +404,10 @@ fn an_old_session_opens_unchanged_and_asks_only_to_measure_again() {
         assert!(!shows(&h, "deep bass") && !shows(&h, REMINDER), "{step}");
     }
     h.state_mut().finish_autosave();
-    assert!(std::fs::read(&old).expect("read") == before, "file untouched");
+    assert!(
+        std::fs::read(&old).expect("read") == before,
+        "file untouched"
+    );
 
     // Measuring a spot again: the question first.
     h.state_mut().open_session(&old);
@@ -445,6 +448,12 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     h.step();
     h.step();
     assert!(shows(&h, "Spot 1 has no deep bass"));
+    // Picking another card does not forget the subwoofer of what was measured.
+    for card in ["Car", "Home theater", "Desktop speakers"] {
+        click(&mut h, "What you're tuning");
+        click(&mut h, card);
+        assert!(h.state().has_subwoofer(), "{card}: the answer is kept");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
