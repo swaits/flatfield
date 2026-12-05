@@ -171,7 +171,11 @@ pub struct TimingConfig {
     pub drift_threshold_ppm: f64,
     /// Largest OS latency searched for the start reference, seconds.
     pub max_latency_s: f64,
-    /// Largest drift searched for the end reference, ppm.
+    /// Largest drift searched for the end reference, ppm. 1000: two consumer clocks
+    /// are rated ±100 ppm each, and a USB mic that adapts its rate can run further
+    /// off (sweeps logged at up to +544 ppm in the owner's session); the window
+    /// is ±0.33 s × 1000 ppm = ±335 samples, still far narrower than the gap
+    /// before anything else the stimulus plays.
     pub max_drift_ppm: f64,
     /// Linear IR window: samples before time zero and total length.
     pub ir_pre: usize,
@@ -202,7 +206,7 @@ impl Default for TimingConfig {
         TimingConfig {
             drift_threshold_ppm: 10.0,
             max_latency_s: MAX_LATENCY_S,
-            max_drift_ppm: 500.0,
+            max_drift_ppm: 1000.0,
             ir_pre: 12_000,
             ir_len: 1 << 16,
             method: deconv::Method::default(),
@@ -321,7 +325,35 @@ pub fn analyze(
     let start = ref_peak(capture, reference, plan.ref_pos, plan.ref_pos + max_lat)
         .filter(|p| p.prominence_db >= MIN_REF_PROMINENCE_DB)
         .ok_or(TimingError::RefNotFound)?;
-    analyze_from(capture, plan, sweep, reference, cfg, start)
+    analyze_from(capture, plan, sweep, reference, cfg, start, None)
+}
+
+/// As [`analyze`], for a stored capture whose end reference was cut off (the latency
+/// grew past the tail kept after the plan): the drift cannot be measured, so `ppm`
+/// (measured on the other takes of the same stream or session, which share both
+/// clocks) is used instead. A capture holding its end reference is analysed exactly
+/// as [`analyze`] does.
+///
+/// # Errors
+///
+/// As [`analyze`].
+pub fn analyze_assuming_drift(
+    capture: &[f64],
+    plan: &StimulusPlan,
+    sweep: &Sweep,
+    reference: &[f64],
+    cfg: &TimingConfig,
+    ppm: f64,
+) -> Result<ChannelMeasurement, TimingError> {
+    let fs = sweep.params.fs;
+    if capture.len() < plan.len {
+        return Err(TimingError::CaptureTooShort);
+    }
+    let max_lat = (cfg.max_latency_s * fs).ceil() as usize;
+    let start = ref_peak(capture, reference, plan.ref_pos, plan.ref_pos + max_lat)
+        .filter(|p| p.prominence_db >= MIN_REF_PROMINENCE_DB)
+        .ok_or(TimingError::RefNotFound)?;
+    analyze_from(capture, plan, sweep, reference, cfg, start, Some(ppm))
 }
 
 /// As [`analyze`], but with `near = (around, slack, known_peak)` the start reference is
@@ -345,10 +377,11 @@ pub fn analyze_near(
     let start = ref_peak(capture, reference, at.saturating_sub(slack), at + slack + 1)
         .filter(|p| p.peak >= known_peak * MIN_END_REF_RATIO)
         .ok_or(TimingError::RefNotFound)?;
-    analyze_from(capture, plan, sweep, reference, cfg, start)
+    analyze_from(capture, plan, sweep, reference, cfg, start, None)
 }
 
-/// The rest of [`analyze`] once the start reference is found.
+/// The rest of [`analyze`] once the start reference is found. `known_ppm`: the drift to
+/// assume when the end reference lies past the capture's end ([`analyze_assuming_drift`]).
 fn analyze_from(
     capture: &[f64],
     plan: &StimulusPlan,
@@ -356,27 +389,35 @@ fn analyze_from(
     reference: &[f64],
     cfg: &TimingConfig,
     start: RefPeak,
+    known_ppm: Option<f64>,
 ) -> Result<ChannelMeasurement, TimingError> {
     let fs = sweep.params.fs;
     let a0 = start.at;
     let spacing = plan.ref_spacing() as f64;
-    // The end reference must be inside the capture, or the drift cannot be measured.
-    if a0 + spacing + reference.len() as f64 > capture.len() as f64 {
-        return Err(TimingError::CaptureTooShort);
-    }
     let slack = (spacing * cfg.max_drift_ppm * 1e-6).ceil() as usize + 16;
-    let expect1 = (a0 + spacing).round() as usize;
-    // Same chirp over the same path: anything much weaker is not the reference.
-    let a1 = ref_peak(
-        capture,
-        reference,
-        expect1.saturating_sub(slack),
-        expect1 + slack,
-    )
-    .filter(|p| p.peak >= start.peak * MIN_END_REF_RATIO)
-    .ok_or(TimingError::RefNotFound)?
-    .at;
-    let ppm = drift_ppm(a0, a1, plan.ref_spacing());
+    // The end reference must be inside the capture (at the most drift the search
+    // allows), or the drift cannot be measured.
+    let whole = a0 + spacing + (slack + reference.len()) as f64 <= capture.len() as f64;
+    let (a1, ppm) = match known_ppm {
+        Some(ppm) if !whole => (a0 + spacing * (1.0 + ppm * 1e-6), ppm),
+        _ => {
+            if a0 + spacing + reference.len() as f64 > capture.len() as f64 {
+                return Err(TimingError::CaptureTooShort);
+            }
+            let expect1 = (a0 + spacing).round() as usize;
+            // Same chirp over the same path: anything much weaker is not the reference.
+            let a1 = ref_peak(
+                capture,
+                reference,
+                expect1.saturating_sub(slack),
+                expect1 + slack,
+            )
+            .filter(|p| p.peak >= start.peak * MIN_END_REF_RATIO)
+            .ok_or(TimingError::RefNotFound)?
+            .at;
+            (a1, drift_ppm(a0, a1, plan.ref_spacing()))
+        }
+    };
 
     let corrected = ppm.abs() > cfg.drift_threshold_ppm;
     let (mut y, b0, b1) = if corrected {

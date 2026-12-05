@@ -9,7 +9,9 @@ use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::refine::remove;
 use flatfield_dsp::repeats::{self, CombineConfig, Verdict};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
-use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+use flatfield_dsp::timing::{
+    self, ChannelMeasurement, RefParams, StimulusPlan, TimingConfig, TimingError,
+};
 use flatfield_session::{CaptureKind, SessionCapture};
 use std::sync::Arc;
 
@@ -454,9 +456,19 @@ impl SpotMeasurement {
         }
 
         let timing_cfg = TimingConfig::default();
-        let mut curves = Vec::new();
-        let mut targets = Vec::new();
-
+        // One take's stimulus, as stored.
+        let setup = |cap: &SessionCapture| {
+            let stim = cap.entry.stimulus?;
+            let sweep_params = SweepParams::from(stim.sweep);
+            let sweep = Sweep::new(sweep_params);
+            let ref_params = RefParams::from(stim.timing_ref);
+            let reference = ref_params.signal();
+            let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
+            let start = cap.entry.playback_start_sample.min(cap.samples.len());
+            let trimmed: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
+            Some((sweep_params.f1, sweep, reference, plan, trimmed))
+        };
+        let mut by_label: Vec<(String, Vec<&SessionCapture>)> = Vec::new();
         for label in target_order {
             let mut takes: Vec<&SessionCapture> = captures
                 .iter()
@@ -470,26 +482,63 @@ impl SpotMeasurement {
                 })
                 .collect();
             takes.sort_by_key(|c| c.entry.take);
+            by_label.push((label, takes));
+        }
+        let mut analysed: Vec<Vec<Option<(f64, Result<ChannelMeasurement, TimingError>)>>> =
+            by_label
+                .iter()
+                .map(|(_, takes)| {
+                    takes
+                        .iter()
+                        .map(|cap| {
+                            let (f1, sweep, reference, plan, x) = setup(cap)?;
+                            Some((
+                                f1,
+                                timing::analyze(&x, &plan, &sweep, &reference, &timing_cfg),
+                            ))
+                        })
+                        .collect()
+                })
+                .collect();
+        // A take whose end reference was not kept (the latency grew past the tail
+        // stored after the plan): its drift is the median of this spot's other takes,
+        // which share both clocks.
+        let mut drifts: Vec<f64> = analysed
+            .iter()
+            .flatten()
+            .filter_map(|a| a.as_ref()?.1.as_ref().ok().map(|m| m.drift_ppm))
+            .collect();
+        drifts.sort_by(f64::total_cmp);
+        let ppm = drifts.get(drifts.len() / 2).copied().unwrap_or(0.0);
+        for ((_, takes), row) in by_label.iter().zip(&mut analysed) {
+            for (cap, a) in takes.iter().zip(row.iter_mut()) {
+                if let Some((_, r @ Err(TimingError::CaptureTooShort))) = a
+                    && let Some((_, sweep, reference, plan, x)) = setup(cap)
+                {
+                    *r = timing::analyze_assuming_drift(
+                        &x,
+                        &plan,
+                        &sweep,
+                        &reference,
+                        &timing_cfg,
+                        ppm,
+                    );
+                }
+            }
+        }
 
+        let mut curves = Vec::new();
+        let mut targets = Vec::new();
+        for ((label, takes), row) in by_label.into_iter().zip(analysed) {
             let mut irs = Vec::new();
             let mut levels = Vec::new();
             let mut f_lo = crate::plot::NEARFIELD_F1_HZ;
-            for cap in &takes {
-                let Some(stim) = cap.entry.stimulus else {
+            for (cap, a) in takes.iter().zip(row) {
+                let Some((f1, res)) = a else {
                     continue;
                 };
-                let sweep_params = SweepParams::from(stim.sweep);
-                f_lo = sweep_params.f1;
-                let sweep = Sweep::new(sweep_params);
-                let ref_params = RefParams::from(stim.timing_ref);
-                let reference = ref_params.signal();
-                let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
-                let start = cap.entry.playback_start_sample.min(cap.samples.len());
-                let trimmed: Vec<f64> =
-                    cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
-                if let Ok(analysis) =
-                    timing::analyze(&trimmed, &plan, &sweep, &reference, &timing_cfg)
-                {
+                f_lo = f1;
+                if let Ok(analysis) = res {
                     // A sweep played through a correction: divide out exactly what
                     // was played, leaving the speaker's own response.
                     let cfg = CombineConfig::default();
