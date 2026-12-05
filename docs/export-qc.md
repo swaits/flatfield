@@ -104,6 +104,21 @@ the limiter; true peak at most −0.24 dBTP (pink noise plus a 1 kHz sine; the l
 without oversampling, hence the 0.8 dB allowance). EasyEffects holds at most 20 ms of
 release (30 ms was written before), and 5, 10, 20 and 30 ms played the same.
 
+## Convolver files
+
+The correction filters for convolvers (formats, sizes, sources and measured errors in
+`docs/export-formats.md`) have their own harness, `crates/flatfield-app/tests/export_conv.rs`:
+every filter file per sound, size and rate must read back within 0.05 dB of Review's
+correction from each speaker's low end to 20 kHz; every app file must name a filter file
+beside it; and EasyEffects (Convolver, exact and "with volume back"), PipeWire's
+filter-chain convolver and CamillaDSP's `Conv` must play the files within 0.1 dB of
+Review's correction. The convolver profile also runs through this matrix like every
+other format.
+
+```sh
+CAMILLADSP_BIN=<path> cargo test -p flatfield-app --test export_conv -- --nocapture
+```
+
 ## Isolation
 
 The engine tests never touch the person's running audio: PipeWire and WirePlumber run

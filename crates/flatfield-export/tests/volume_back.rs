@@ -124,16 +124,19 @@ fn preset_holds_eq_high_pass_then_limiter() {
     // The exact preset is no volume-back preset.
     let exact = flatfield_export::export_named(&corr, &profile, &dir, Some("Laptop")).unwrap();
     assert_eq!(read_volume_back(&exact[0]).unwrap(), None);
-    // Other apps get no such preset.
+    // Other apps get no such preset, but for the convolver files' EasyEffects preset,
+    // which carries the very same high-pass and makeup.
     for p in builtin_profiles()
         .iter()
         .filter(|p| p.format != FormatId::Easyeffects)
     {
-        assert!(
-            export_volume_back(&corr, p, &dir, Some("Laptop"), &[180.0])
-                .unwrap()
-                .is_empty()
-        );
+        let files = export_volume_back(&corr, p, &dir, Some("Laptop"), &[180.0]).unwrap();
+        if p.format == FormatId::Convolver {
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(read_volume_back(&files[0]).unwrap(), Some(settings));
+        } else {
+            assert!(files.is_empty(), "{}: {files:?}", p.id);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

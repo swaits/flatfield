@@ -30,6 +30,7 @@ const BUILTIN_TOMLS: &[(&str, &str)] = &[
         "graphic-eq.toml",
         include_str!("../profiles/graphic-eq.toml"),
     ),
+    ("convolver.toml", include_str!("../profiles/convolver.toml")),
 ];
 
 #[derive(Debug, Deserialize)]

@@ -634,6 +634,17 @@ fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
             FormatId::Easyeffects => assert!(md.contains("~/.local/share/easyeffects/output/")),
             FormatId::EqualizerApo => assert!(md.contains("EqualizerAPO")),
             FormatId::Camilladsp => assert!(md.contains("camilladsp")),
+            FormatId::Convolver => {
+                for place in [
+                    "~/.local/share/easyeffects/irs",
+                    "~/.config/pipewire/pipewire.conf.d/",
+                    "EqualizerAPO",
+                    "CamillaDSP",
+                    "never on the master bus",
+                ] {
+                    assert!(md.contains(place), "convolver steps lack {place}: {md}");
+                }
+            }
             FormatId::GenericPeq | FormatId::GraphicEq => {
                 assert!(
                     md.to_lowercase().contains("delay"),
@@ -999,8 +1010,15 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
             );
             if profile.constraints.delay {
                 for ch in &report.channels {
+                    // Convolver files hold delays in whole samples: within half a
+                    // sample at their lowest rate (44.1 kHz).
+                    let tol = if profile.format == FormatId::Convolver {
+                        0.5 / 44.1
+                    } else {
+                        0.001
+                    };
                     assert!(
-                        ch.delay_error_ms.expect("delay checked") <= 0.001,
+                        ch.delay_error_ms.expect("delay checked") <= tol,
                         "{label} delay mismatch for {}: {ch:?}",
                         profile.id
                     );
