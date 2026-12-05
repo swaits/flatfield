@@ -417,7 +417,7 @@ pub const LIMITER_THRESHOLD_DB: f64 = -1.0;
 /// Limiter lookahead and attack, ms.
 const LIMITER_LOOKAHEAD_MS: f64 = 5.0;
 /// Limiter release, ms.
-const LIMITER_RELEASE_MS: f64 = 30.0;
+const LIMITER_RELEASE_MS: f64 = 20.0;
 /// The largest share of 10 ms blocks of the reference signals (full-scale pink noise and
 /// a music-like beat) whose peak, with the release after it, may reach the limiter.
 const LIMITED_SHARE: f64 = 0.005;
