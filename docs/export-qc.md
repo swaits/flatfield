@@ -51,6 +51,8 @@ every scenario through every curve it offers.
 | `pipewire_engine` | a private PipeWire with every curve's exported `.conf` installed at once does not load them, or plays the test signal more than 0.1 dB away from the file |
 | `easyeffects_engine` | EasyEffects (service mode, offscreen, private D-Bus and runtime) refuses the exported preset, plays it more than 0.1 dB away from the file, or more than 0.05 dB away from the correction Review shows |
 | `easyeffects_volume_back` | EasyEffects refuses a "with volume back" preset, or plays it (below the limiter's threshold) more than 0.1 dB away from the file's equalizer, high-pass and makeup, or its limiter turns down more than 2% of the 10 ms blocks of full-scale pink noise or of a music-like beat; it prints, per curve, the level won back against the exact preset and the limiter's share of blocks and largest reduction (`FLATFIELD_QC_FULL=1`: every curve of every case) |
+| `easyeffects_volume_back_limiter` | a key the "with volume back" preset writes is not read back from the engine's own saved settings (three runs: the preset; another value for every key; that, then the preset), a saved number differs from the written one, a full-scale or +6 dBFS signal leaves the engine with a sample above −1 dBFS (+0.02) or a true peak above −0.2 dBTP, or the same preset with its limiter bypassed shows fewer than two of those signals reaching over |
+| `easyeffects_limiter_keys` (ignored; about 7 minutes) | a limiter key changed alone does not change the engine's output as that key should (release from 5 ms up is only printed: it makes no difference to the probe) |
 | `easyeffects_level_trim` | EasyEffects' equalizer `balance` (which carries the left/right level; its law is undocumented) plays a level more than 0.02 dB from what the writer assumes (left × (1 − b/100), right × (1 + b/100)), at 0.5 dB on the left, 6 dB on the right and 12 dB on the left, each in two runs of the engine with a restart between |
 | `camilladsp_engine` | `camilladsp --check` refuses the exported file as is, or a WAV-to-WAV run of it (only the devices swapped) is more than 0.1 dB away |
 
@@ -96,6 +98,12 @@ line "Successfully loaded the preset" instead.
 Runtime: the matrix (40 solves, 240 file sets) takes about 60 s on this laptop, the three
 engines about 25 s together, and `easyeffects_level_trim` about 60 s beside them (two engine starts, six presets); all run in the normal `cargo test`.
 
+Measured on 2026-12-04 (EasyEffects 8.3.0, lsp-plugins 1.2.35): all 595 keys of the
+volume-back preset read back; sample peak −1.0000 dBFS on signals reaching +10 dBFS without
+the limiter; true peak at most −0.24 dBTP (pink noise plus a 1 kHz sine; the limiter runs
+without oversampling, hence the 0.8 dB allowance). EasyEffects holds at most 20 ms of
+release (30 ms was written before), and 5, 10, 20 and 30 ms played the same.
+
 ## Isolation
 
 The engine tests never touch the person's running audio: PipeWire and WirePlumber run
@@ -120,6 +128,9 @@ FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> \
   cargo test -p flatfield-app --test export_qc -- --ignored owner_session_export_qc --nocapture
 cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture
 cargo test -p flatfield-app --test export_qc -- --ignored save_time --nocapture
+cargo test -p flatfield-app --test export_qc -- --ignored easyeffects_limiter_keys --nocapture
+FLATFIELD_QC_FULL=1 FLATFIELD_QC_ENGINES=3 \
+  cargo test -p flatfield-app --test export_qc easyeffects_volume_back -- --exact --nocapture
 FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> \
   cargo test -p flatfield-app --test owner_session -- --ignored owner_session_export --nocapture
 ```

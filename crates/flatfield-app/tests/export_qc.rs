@@ -2129,12 +2129,48 @@ impl PrivateEe {
         measure_twice(|| measured_gain(&signal, &self.pw.play_record(&input, "easyeffects_sink")))
     }
 
-    /// Load `preset`, play `signal` through it and return the recording.
+    /// Load `preset`, play `signal` (no stretch of exact digital silence in it) through
+    /// it and return a recording without a dropout: a busy machine loses whole quanta,
+    /// which would read as the limiter turning down.
     fn record(&self, preset: &Path, signal: &[[f32; 2]]) -> Vec<[f32; 2]> {
         self.load(preset);
         let input = self.pw.dir.join("in.wav");
         write_wav(&input, signal);
-        self.pw.play_record(&input, "easyeffects_sink")
+        for attempt in 1..=8 {
+            let out = self.pw.play_record(&input, "easyeffects_sink");
+            if whole(&out, signal.len()) {
+                return out;
+            }
+            println!("dropout in the recording (attempt {attempt}); once more");
+        }
+        panic!("no recording without a dropout in 8 attempts");
+    }
+
+    /// Quit the engine (it saves its settings on the way out) and return them as it held
+    /// them: (group, key) → value from its settings database in the private config dir.
+    /// A key at the engine's default is not in the database.
+    fn quit_and_read_settings(mut self) -> Settings {
+        let _ = self.pw.cmd("easyeffects").arg("-q").output();
+        let ee = self.pw.procs.0.last_mut().unwrap();
+        let t = Instant::now();
+        while ee.try_wait().unwrap().is_none() {
+            assert!(t.elapsed().as_secs() < 20, "EasyEffects never quit");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut all = Settings::new();
+        for file in ["equalizerrc", "filterrc", "limiterrc"] {
+            let path = self.pw.dir.join("config/easyeffects/db").join(file);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let mut group = String::new();
+            for line in text.lines() {
+                if line.starts_with('[') {
+                    group = line.to_string();
+                } else if let Some((k, v)) = line.split_once('=') {
+                    all.insert((group.clone(), k.to_string()), v.to_string());
+                }
+            }
+        }
+        all
     }
 
     /// Load `preset` (an output preset file) and wait until it plays.
@@ -2171,7 +2207,15 @@ impl PrivateEe {
         while times_loaded() <= before {
             assert!(
                 t.elapsed().as_secs() < 20,
-                "EasyEffects never loaded {name}"
+                "EasyEffects never loaded {name}:\n{}",
+                std::fs::read_to_string(dir.join("ee.err"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| !l.contains("local_server"))
+                    .rev()
+                    .take(15)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -2783,77 +2827,828 @@ fn easyeffects_volume_back() {
             .filter(|s| s.profile.id == "easyeffects")
             .collect()
     };
-    let dir = engine_dir("eevol");
-    let Some(ee) = PrivateEe::start("easyeffects_volume_back", &dir) else {
-        return;
-    };
+    // Each engine is private, so the full matrix runs several side by side.
+    let engines = std::env::var("FLATFIELD_QC_ENGINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1usize)
+        .clamp(1, sets.len().max(1));
     let signals: Vec<Vec<[f32; 2]>> = flatfield_export::reference_signals(FS)
         .iter()
         .map(|x| x.iter().map(|&v| [v as f32, v as f32]).collect())
         .collect();
-    let mut fails = Vec::new();
-    for s in &sets {
-        let (file, v) = volume_back_of(s).unwrap();
-        let measured = ee.play(file);
-        let worst = compare_engine_files(
-            &format!("EasyEffects volume back {} / {}", s.case, s.curve.name()),
-            s,
-            &[file.to_path_buf()],
-            &measured,
-        );
-        if worst > ENGINE_TOL_DB {
-            fails.push(format!(
-                "{} / {}: plays {worst:.3} dB from its file",
-                s.case,
-                s.curve.name()
-            ));
-        }
-        let reference = out_root().join(format!("eevol-ref-{}.json", s.curve.file_stem()));
-        without_limiter(file, &reference);
-        let exact = &s.files.as_ref().unwrap()[0];
-        for (signal, what) in signals.iter().zip(["pink noise", "music-like beat"]) {
-            let e = ee.record(exact, signal);
-            let r = ee.record(&reference, signal);
-            let o = ee.record(file, signal);
-            if let Some(keep) = std::env::var_os("FLATFIELD_QC_KEEP") {
-                let keep = PathBuf::from(keep);
-                std::fs::create_dir_all(&keep).unwrap();
-                for (tag, x) in [("exact", &e), ("ref", &r), ("vol", &o)] {
-                    write_wav(
-                        &keep.join(format!("{}-{}-{tag}.wav", s.curve.file_stem(), &what[..4])),
-                        x,
-                    );
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let fails = std::sync::Mutex::new(Vec::new());
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for n in 0..engines {
+            let (sets, signals, next, fails, done) = (&sets, &signals, &next, &fails, &done);
+            scope.spawn(move || {
+                let dir = engine_dir(&format!("eevol{n}"));
+                let Some(ee) = PrivateEe::start("easyeffects_volume_back", &dir) else {
+                    return;
+                };
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(s) = sets.get(i) else { break };
+                    let f = volume_back_in_engine(&ee, i, s, signals);
+                    fails.lock().unwrap().extend(f);
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-            }
-            let run = limiter_run(&e, &r, &o);
-            println!(
-                "REACH {} / {} {what}: makeup {:.1} of {:.2} dB, high-pass {:?} Hz; plays {:+.2} dB vs exact ({:.0}% of the cut); limiter on {:.2}% of blocks, at most {:.2} dB",
-                s.case,
-                s.curve.name(),
-                v.makeup_db,
-                s.correction.preamp_db.abs(),
-                v.high_pass_hz,
-                run.gained_db,
-                100.0 * run.gained_db / s.correction.preamp_db.abs(),
-                100.0 * run.share,
-                run.max_reduction_db
-            );
-            if run.share > 0.02 {
-                fails.push(format!(
-                    "{} / {} {what}: limiter on {:.2}% of blocks",
-                    s.case,
-                    s.curve.name(),
-                    100.0 * run.share
-                ));
-            }
+            });
         }
-        let _ = std::fs::remove_file(&reference);
-    }
-    drop(ee);
+    });
+    let done = done.into_inner();
     println!(
-        "easyeffects_volume_back: {} presets, {:.1} s",
+        "easyeffects_volume_back: {done} of {} presets, {engines} engine(s), {:.1} s",
         sets.len(),
         t0.elapsed().as_secs_f64()
     );
+    if missing(&["easyeffects"]).is_none() {
+        assert_eq!(done, sets.len(), "not every preset was played");
+    }
+    report(&fails.into_inner().unwrap());
+}
+
+/// One volume-back preset through a running private engine; returns what failed.
+fn volume_back_in_engine(
+    ee: &PrivateEe,
+    i: usize,
+    s: &Saved,
+    signals: &[Vec<[f32; 2]>],
+) -> Vec<String> {
+    let mut fails = Vec::new();
+    let (file, v) = volume_back_of(s).unwrap();
+    let measured = ee.play(file);
+    let worst = compare_engine_files(
+        &format!("EasyEffects volume back {} / {}", s.case, s.curve.name()),
+        s,
+        &[file.to_path_buf()],
+        &measured,
+    );
+    if worst > ENGINE_TOL_DB {
+        fails.push(format!(
+            "{} / {}: plays {worst:.3} dB from its file",
+            s.case,
+            s.curve.name()
+        ));
+    }
+    let reference = out_root().join(format!("eevol-ref-{i}-{}.json", s.curve.file_stem()));
+    without_limiter(file, &reference);
+    let exact = &s.files.as_ref().unwrap()[0];
+    for (signal, what) in signals.iter().zip(["pink noise", "music-like beat"]) {
+        let e = ee.record(exact, signal);
+        let r = ee.record(&reference, signal);
+        let o = ee.record(file, signal);
+        if let Some(keep) = std::env::var_os("FLATFIELD_QC_KEEP") {
+            let keep = PathBuf::from(keep);
+            std::fs::create_dir_all(&keep).unwrap();
+            for (tag, x) in [("exact", &e), ("ref", &r), ("vol", &o)] {
+                write_wav(
+                    &keep.join(format!("{}-{}-{tag}.wav", s.curve.file_stem(), &what[..4])),
+                    x,
+                );
+            }
+        }
+        let run = limiter_run(&e, &r, &o);
+        println!(
+            "REACH {} / {} {what}: makeup {:.1} of {:.2} dB, high-pass {:?} Hz; plays {:+.2} dB vs exact ({:.0}% of the cut); limiter on {:.2}% of blocks, at most {:.2} dB",
+            s.case,
+            s.curve.name(),
+            v.makeup_db,
+            s.correction.preamp_db.abs(),
+            v.high_pass_hz,
+            run.gained_db,
+            100.0 * run.gained_db / s.correction.preamp_db.abs(),
+            100.0 * run.share,
+            run.max_reduction_db
+        );
+        if run.share > 0.02 {
+            fails.push(format!(
+                "{} / {} {what}: limiter on {:.2}% of blocks",
+                s.case,
+                s.curve.name(),
+                100.0 * run.share
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(&reference);
+    fails
+}
+
+// ------------------------------------------- the volume-back preset's limiter and keys
+
+/// An engine's saved settings: (group, key) → value.
+type Settings = std::collections::BTreeMap<(String, String), String>;
+
+/// Whether a recording of an `n`-frame signal holds nearly all of it (its start may be
+/// cut by up to a second) with no run of 64 or more frames of exact silence inside.
+fn whole(x: &[[f32; 2]], n: usize) -> bool {
+    let on = |f: &[f32; 2]| f[0].abs() > 0.01 || f[1].abs() > 0.01;
+    let (Some(a), Some(b)) = (x.iter().position(on), x.iter().rposition(on)) else {
+        return false;
+    };
+    let mut run = 0;
+    for f in &x[a..b] {
+        run = if f[0] == 0.0 && f[1] == 0.0 {
+            run + 1
+        } else {
+            0
+        };
+        if run >= 64 {
+            return false;
+        }
+    }
+    b - a + 48_000 >= n
+}
+
+fn db(x: f64) -> f64 {
+    20.0 * x.log10()
+}
+
+/// Largest sample magnitude over both channels, dBFS.
+fn sample_peak_db(x: &[[f32; 2]]) -> f64 {
+    db(x.iter().fold(0.0f64, |a, f| {
+        a.max(f[0].abs() as f64).max(f[1].abs() as f64)
+    }))
+}
+
+/// Largest magnitude between the samples too: 4× oversampled with a 64-tap
+/// Blackman-windowed sinc, dBTP. 10 ms at each end of the signal is left out (the
+/// recording's own cut edges would ring).
+fn true_peak_db(x: &[[f32; 2]]) -> f64 {
+    const HALF: usize = 32;
+    let (a, b) = active(x);
+    let (a, b) = ((a + 480).max(HALF), (b - 480).min(x.len() - HALF - 1));
+    let phases: Vec<Vec<f64>> = (1..4)
+        .map(|p| {
+            (0..2 * HALF)
+                .map(|k| {
+                    let t = k as f64 - (HALF - 1) as f64 - p as f64 / 4.0;
+                    let u = std::f64::consts::PI * t;
+                    let w =
+                        0.42 + 0.5 * (u / HALF as f64).cos() + 0.08 * (2.0 * u / HALF as f64).cos();
+                    w * u.sin() / u
+                })
+                .collect()
+        })
+        .collect();
+    let mut peak = 0.0f64;
+    for ch in 0..2 {
+        for i in a..b {
+            peak = peak.max(x[i][ch].abs() as f64);
+            for h in &phases {
+                let v: f64 = h
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| c * x[i + k + 1 - HALF][ch] as f64)
+                    .sum();
+                peak = peak.max(v.abs());
+            }
+        }
+    }
+    db(peak)
+}
+
+/// A 1 kHz or other sine on both channels, `amp` peak, with 20 ms fades.
+fn sine(f: f64, amp: f64, seconds: f64) -> Vec<[f32; 2]> {
+    let n = (seconds * FS) as usize;
+    (0..n)
+        .map(|i| {
+            let fade = (i.min(n - 1 - i) as f64 / 960.0).min(1.0);
+            let v =
+                (amp * fade * (2.0 * std::f64::consts::PI * f * i as f64 / FS + 0.1).sin()) as f32;
+            [v, v]
+        })
+        .collect()
+}
+
+/// The ceiling's sample-peak allowance over the threshold, dB (f32 rounding).
+const CEILING_TOL_DB: f64 = 0.02;
+/// True-peak allowance over the threshold, dB. The limiter runs without oversampling (as
+/// written), so it holds samples, not the waveform between them; broadband material
+/// overshoots between samples. 0.8 dB keeps the waveform at least 0.2 dB under full
+/// scale.
+const TRUE_PEAK_MARGIN_DB: f64 = 0.8;
+
+/// Full-scale (and louder) signals through the real volume-back preset: no sample of
+/// the output goes above the threshold (and the true peak stays within
+/// [`TRUE_PEAK_MARGIN_DB`]), while the same preset with its limiter bypassed shows the
+/// signals do reach above it; below the threshold the limiter changes nothing.
+fn limiter_ceiling(ee: &PrivateEe, s: &Saved) -> Vec<String> {
+    let mut fails = Vec::new();
+    let (file, v) = volume_back_of(s).unwrap();
+    let name = format!("{} / {}", s.case, s.curve.name());
+    let reference = out_root().join(format!("eelim-ref-{}.json", s.curve.file_stem()));
+    without_limiter(file, &reference);
+    // Where the preset (below the threshold) plays loudest.
+    let freqs = flatfield_export::log_grid_48ppo(40.0, 16_000.0);
+    let back = read_back_response_db(&s.profile, &[file.to_path_buf()], &s.names, &freqs)
+        .expect("read back");
+    let (top_f, top_db) = freqs
+        .iter()
+        .enumerate()
+        .map(|(k, &f)| (f, back[0][k].max(back[1][k])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    println!(
+        "LIMITER {name}: makeup {} dB; loudest at {top_f:.0} Hz, {top_db:+.2} dB",
+        v.makeup_db
+    );
+    let pink: Vec<[f32; 2]> = flatfield_export::reference_signals(FS)[0][..144_000]
+        .iter()
+        .map(|&v| [v as f32, v as f32])
+        .collect();
+    let k1 = sine(1000.0, 1.0, 3.0);
+    let sum: Vec<[f32; 2]> = pink
+        .iter()
+        .zip(&k1)
+        .map(|(p, q)| [p[0] + q[0], p[1] + q[1]])
+        .collect();
+    let top = sine(top_f, 1.0, 3.0);
+    let top_over: Vec<[f32; 2]> = top.iter().map(|f| [f[0] * 2.0, f[1] * 2.0]).collect();
+    let mut engaged = 0;
+    for (what, signal) in [
+        ("0 dBFS sine 1 kHz", &k1),
+        ("0 dBFS sine at the loudest frequency", &top),
+        ("full-scale pink noise", &pink),
+        ("full-scale pink noise + 0 dBFS 1 kHz sine", &sum),
+        ("+6 dBFS sine at the loudest frequency", &top_over),
+    ] {
+        let r = ee.record(&reference, signal);
+        let o = ee.record(file, signal);
+        let (rp, sp, tp) = (sample_peak_db(&r), sample_peak_db(&o), true_peak_db(&o));
+        println!(
+            "LIMITER {name} {what}: without limiter {rp:+.3} dBFS; with it sample peak {sp:+.4} dBFS, true peak {tp:+.3} dBTP"
+        );
+        let thr = flatfield_export::LIMITER_THRESHOLD_DB;
+        if sp > thr + CEILING_TOL_DB {
+            fails.push(format!("{name} {what}: sample peak {sp:+.3} dBFS"));
+        }
+        if tp > thr + TRUE_PEAK_MARGIN_DB {
+            fails.push(format!("{name} {what}: true peak {tp:+.3} dBTP"));
+        }
+        if rp > thr + 0.5 {
+            engaged += 1;
+            if sp < thr - 0.5 {
+                fails.push(format!(
+                    "{name} {what}: held at {sp:+.3} dBFS, under the threshold"
+                ));
+            }
+        }
+    }
+    if engaged < 2 {
+        fails.push(format!("{name}: only {engaged} signals drove the limiter"));
+    }
+    let _ = std::fs::remove_file(&reference);
+    fails
+}
+
+/// Probe timing, samples: quiet 1 kHz on both channels with a noise marker (for
+/// alignment, past the second a recording may lose at its start),
+/// then a second in which the left channel is loud, then quiet again.
+const PROBE_LOUD: std::ops::Range<usize> = 96_000..144_000;
+const PROBE_LEN: usize = 216_000;
+const PROBE_MARK: std::ops::Range<usize> = 57_600..67_200;
+
+/// The probe, shaped so that behind the preset (response `at_1k` per channel, makeup
+/// included) the quiet parts reach the limiter at −20 dBFS and the loud one at +5 dBFS.
+fn probe(at_1k: [f64; 2]) -> Vec<[f32; 2]> {
+    let noise = flatfield_export::reference_signals(FS)[0][..PROBE_MARK.len()].to_vec();
+    (0..PROBE_LEN)
+        .map(|i| {
+            let s = (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / FS + 0.1).sin();
+            let mut f = [0.0f32; 2];
+            for ch in 0..2 {
+                let level = if ch == 0 && PROBE_LOUD.contains(&i) {
+                    5.0
+                } else {
+                    -20.0
+                };
+                let mut v = s * 10f64.powf((level - at_1k[ch]) / 20.0);
+                if PROBE_MARK.contains(&i) {
+                    v += 0.08 * noise[i - PROBE_MARK.start];
+                }
+                let fade = (i.min(PROBE_LEN - 1 - i) as f64 / 960.0).min(1.0);
+                f[ch] = (v * fade) as f32;
+            }
+            f
+        })
+        .collect()
+}
+
+/// What a limiter setting does to the probe, against the same preset without its limiter.
+#[derive(Debug)]
+struct Behaviour {
+    /// Output sample peak in the loud second, dBFS (left).
+    ceiling: f64,
+    /// Gain in the quiet second before it, dB.
+    quiet: f64,
+    /// Gain late in the loud second, dB: left (loud) and right (quiet).
+    hold: [f64; 2],
+    /// How long before the loud onset the gain is already down by 0.5 dB, ms.
+    pre_ms: usize,
+    /// After the loud second, how long until the gain is back within 1 dB, ms.
+    recover_ms: usize,
+    /// Left gain per 1 ms from 50 ms before the onset to the end, dB.
+    trace: Vec<f64>,
+    /// RMS of (output − output without limiter) over the quiet second before, dBFS.
+    residual: f64,
+    /// How far the signal late in the loud second reaches over the threshold without
+    /// the limiter, dB (left).
+    over: f64,
+}
+
+/// `x[at..]` as an offset into the probe's own time line: the marker noise, searched.
+fn probe_offset(x: &[[f32; 2]], reference_in: &[[f32; 2]]) -> i64 {
+    // Right channel (never loud), the marker minus nothing else: correlate its samples.
+    let n = PROBE_MARK.len();
+    let mut best = (f64::MIN, 0i64);
+    for off in -48_000i64..=48_000 {
+        let s = PROBE_MARK.start as i64 + off;
+        if s < 0 || s as usize + n > x.len() {
+            continue;
+        }
+        let s = s as usize;
+        let mut c = 0.0;
+        // First difference: takes the strong 1 kHz tone down against the wide noise.
+        for i in 1..n {
+            let a =
+                reference_in[PROBE_MARK.start + i][1] - reference_in[PROBE_MARK.start + i - 1][1];
+            c += a as f64 * (x[s + i][1] - x[s + i - 1][1]) as f64;
+        }
+        if c > best.0 {
+            best = (c, off);
+        }
+    }
+    best.1
+}
+
+fn behaviour(vol: &[[f32; 2]], reference: &[[f32; 2]], input: &[[f32; 2]]) -> Behaviour {
+    let rr = probe_offset(reference, input);
+    // Align the output to the reference sample for sample (same marker).
+    let ov = probe_offset(vol, reference_shifted(reference, rr).as_slice());
+    let r = |i: usize, ch: usize| reference[(i as i64 + rr) as usize][ch] as f64;
+    let o = |i: usize, ch: usize| vol[(i as i64 + ov) as usize][ch] as f64;
+    let gain = |a: usize, b: usize, ch: usize| {
+        let p: f64 = (a..b).map(|i| o(i, ch).powi(2)).sum();
+        let q: f64 = (a..b).map(|i| r(i, ch).powi(2)).sum();
+        10.0 * (p / q).log10()
+    };
+    let (on, off) = (PROBE_LOUD.start, PROBE_LOUD.end);
+    let quiet = gain(76_800, 91_200, 0);
+    let pre_ms = (1..=40)
+        .rev()
+        .find(|&m| gain(on - m * 48, on - (m - 1) * 48, 0) < quiet - 0.5)
+        .unwrap_or(0);
+    let recover_ms = (0..1000)
+        .find(|&m| gain(off + 48 * (m + 1), off + 48 * (m + 2), 0) > quiet - 1.0)
+        .unwrap_or(1000);
+    let end = 198_000;
+    Behaviour {
+        ceiling: db((on..off).fold(0.0f64, |a, i| a.max(o(i, 0).abs()))),
+        quiet,
+        hold: [
+            gain(off - 24_000, off - 4_800, 0),
+            gain(off - 24_000, off - 4_800, 1),
+        ],
+        pre_ms,
+        recover_ms,
+        trace: (on - 2_400..end)
+            .step_by(48)
+            .map(|i| gain(i, i + 48, 0))
+            .collect(),
+        residual: 10.0
+            * ((76_800..91_200)
+                .map(|i| (o(i, 1) - r(i, 1)).powi(2))
+                .sum::<f64>()
+                / 14_400.0
+                + 1e-30)
+                .log10(),
+        over: db((off - 24_000..off - 4_800).fold(0.0f64, |a, i| a.max(r(i, 0).abs())))
+            - flatfield_export::LIMITER_THRESHOLD_DB,
+    }
+}
+
+/// `x` moved so that its index `i` is the probe's time `i`.
+fn reference_shifted(x: &[[f32; 2]], off: i64) -> Vec<[f32; 2]> {
+    (0..PROBE_LEN as i64)
+        .map(|i| {
+            usize::try_from(i + off)
+                .ok()
+                .and_then(|j| x.get(j).copied())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn trace_diff(a: &Behaviour, b: &Behaviour) -> f64 {
+    a.trace
+        .iter()
+        .zip(&b.trace)
+        .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()))
+}
+
+/// 1 ms windows in which two runs' gains differ by more than `tol` dB.
+fn windows_apart(a: &Behaviour, b: &Behaviour, tol: f64) -> usize {
+    a.trace
+        .iter()
+        .zip(&b.trace)
+        .filter(|(x, y)| (*x - *y).abs() > tol)
+        .count()
+}
+
+/// Largest gain difference in the 30 ms after the loud second (the release), dB.
+fn release_diff(a: &Behaviour, b: &Behaviour) -> f64 {
+    let from = 50 + (PROBE_LOUD.end - PROBE_LOUD.start) / 48;
+    (from..from + 30).fold(0.0f64, |m, i| m.max((a.trace[i] - b.trace[i]).abs()))
+}
+
+/// Whether two runs play the same levels and timing. (Their 1 ms traces are not compared:
+/// two loads of one preset can differ by up to 2 dB in single windows.)
+fn same_levels(a: &Behaviour, b: &Behaviour) -> bool {
+    (a.ceiling - b.ceiling).abs() < 0.01
+        && (a.quiet - b.quiet).abs() < 0.01
+        && (a.hold[0] - b.hold[0]).abs() < 0.05
+        && a.pre_ms == b.pre_ms
+        && a.recover_ms.abs_diff(b.recover_ms) <= 1
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// `preset` with `plugin`'s `key` set to `value`, written as `tag`.json.
+fn variant(preset: &Path, plugin: &str, key: &str, value: serde_json::Value, tag: &str) -> PathBuf {
+    let mut v = read_json(preset);
+    assert!(v["output"][plugin].get(key).is_some(), "{plugin} {key}");
+    v["output"][plugin][key] = value;
+    let out = out_root().join(format!("{tag}.json"));
+    std::fs::write(&out, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    out
+}
+
+/// Every limiter key that changes sound is changed alone, and the engine's output must
+/// change as that key says it should: so each is really in the sound path.
+fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
+    use serde_json::json;
+    let (file, v) = volume_back_of(s).unwrap();
+    let reference = out_root().join("eeab-ref.json");
+    without_limiter(file, &reference);
+    let back = read_back_response_db(&s.profile, &[file.to_path_buf()], &s.names, &[1000.0])
+        .expect("read back");
+    let input = probe([back[0][0], back[1][0]]);
+    let r = ee.record(&reference, &input);
+    let run = |preset: &Path| behaviour(&ee.record(preset, &input), &r, &input);
+    let base = run(file);
+    let again = run(file);
+    let thr = flatfield_export::LIMITER_THRESHOLD_DB;
+    let show = |tag: &str, b: &Behaviour| {
+        let at = (0..b.trace.len())
+            .max_by(|&i, &j| {
+                (b.trace[i] - base.trace[i])
+                    .abs()
+                    .total_cmp(&(b.trace[j] - base.trace[j]).abs())
+            })
+            .unwrap() as i64
+            - 50;
+        println!(
+            "KEY {tag} (largest difference {at} ms after the onset): ceiling {:+.3} dBFS, quiet {:+.4} dB, hold L {:+.3} / R {:+.3} dB, ahead {} ms, recovery {} ms, residual {:.1} dBFS, trace differs {:.3} dB in {} windows over 0.05 dB, {:.3} dB in the release",
+            b.ceiling,
+            b.quiet,
+            b.hold[0],
+            b.hold[1],
+            b.pre_ms,
+            b.recover_ms,
+            b.residual,
+            trace_diff(&base, b),
+            windows_apart(&base, b, 0.05),
+            release_diff(&base, b)
+        );
+    };
+    show("as written", &base);
+    show("as written, again", &again);
+    let mut fails = Vec::new();
+    let mut check = |ok: bool, what: &str| {
+        if !ok {
+            fails.push(format!("limiter behaviour: {what}"));
+        }
+    };
+    check(
+        same_levels(&base, &again),
+        "two runs of the same preset differ",
+    );
+    check(
+        (base.ceiling - thr).abs() < 0.05,
+        "threshold: the loud tone is not held at it",
+    );
+    check(
+        base.quiet.abs() < 0.01,
+        "below the threshold the limiter changes the level",
+    );
+    // The limiter turns a steady tone down by its overshoot or up to 1 dB more (its
+    // reductions for neighbouring peaks add up), never less.
+    check(
+        (-0.05..1.0).contains(&(-base.hold[0] - base.over)),
+        "reduction does not match the overshoot",
+    );
+    check(
+        (base.hold[1] - base.hold[0]).abs() < 0.05,
+        "stereo link 100%: channels differ",
+    );
+    check(
+        (2..=6).contains(&base.pre_ms),
+        "5 ms attack: gain not down just ahead of the onset",
+    );
+    let ab = |key: &str, value: serde_json::Value, tag: &str| {
+        let b = run(&variant(
+            file,
+            "limiter#0",
+            key,
+            value,
+            &format!("eeab-{tag}"),
+        ));
+        show(tag, &b);
+        b
+    };
+    let b = ab("bypass", json!(true), "bypass");
+    check(
+        b.ceiling > thr + 2.0 && (b.quiet + v.makeup_db).abs() < 0.02,
+        "bypass",
+    );
+    let b = ab("threshold", json!(-7.0), "threshold -7");
+    check((b.ceiling + 7.0).abs() < 0.05, "threshold -7");
+    let b = ab("input-gain", json!(v.makeup_db - 3.0), "input-gain -3");
+    check((b.quiet + 3.0).abs() < 0.02, "input-gain");
+    let b = ab("output-gain", json!(-3.0), "output-gain -3");
+    check(
+        (b.quiet + 3.0).abs() < 0.02 && (b.ceiling - thr + 3.0).abs() < 0.05,
+        "output-gain",
+    );
+    let b = ab("gain-boost", json!(true), "gain-boost on");
+    check((b.quiet + thr).abs() < 0.05, "gain-boost");
+    let b = ab("sidechain-preamp", json!(3.0), "sidechain-preamp +3");
+    check(
+        (b.hold[0] - base.hold[0] + 3.0).abs() < 0.5,
+        "sidechain-preamp",
+    );
+    let b = ab("stereo-link", json!(0.0), "stereo-link 0");
+    check(b.hold[1].abs() < 0.05 && base.hold[1] < -5.0, "stereo-link");
+    let b = ab("attack", json!(0.25), "attack 0.25");
+    check(b.pre_ms + 2 <= base.pre_ms, "attack");
+    let b = ab("lookahead", json!(1.0), "lookahead 1");
+    check(b.pre_ms + 2 <= base.pre_ms, "lookahead");
+    // From 5 ms up the release makes no difference to this probe: the engine holds the
+    // written value (read back above), and these only show what it plays.
+    for (ms, tag) in [(5.0, "release 5"), (10.0, "release 10")] {
+        ab("release", json!(ms), tag);
+    }
+    let b = ab("release", json!(30.0), "release 30");
+    check(
+        same_levels(&base, &b),
+        "release 30 ms plays differently from 20 ms (the engine's longest)",
+    );
+    let b = ab(
+        "sidechain-type",
+        json!("External"),
+        "sidechain-type External",
+    );
+    check(b.ceiling > thr + 3.0, "sidechain-type");
+    let b = ab("alr", json!(true), "alr on");
+    check((b.hold[0] - base.hold[0]).abs() > 1.0, "alr");
+    let b = ab("mode", json!("Exp Wide"), "mode Exp Wide");
+    check((b.hold[0] - base.hold[0]).abs() > 0.3, "mode");
+    let b = ab("oversampling", json!(OVERSAMPLED), "oversampling x4");
+    check(b.residual > base.residual + 10.0, "oversampling");
+    let b = ab("dithering", json!(DITHERED), "dithering on");
+    check(b.residual > base.residual + 10.0, "dithering");
+    fails
+}
+
+/// Other values of the limiter's choices, as the engine names them.
+const OVERSAMPLED: &str = "Full x4/24 bit";
+const DITHERED: &str = "8bit";
+
+/// `plugin` key → the database's name for it: `input-gain` → `inputGain`.
+fn camel(key: &str) -> String {
+    let mut out = String::new();
+    let mut up = false;
+    for c in key.chars() {
+        if c == '-' {
+            up = true;
+        } else if up {
+            out.extend(c.to_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Every setting a preset writes: (database group, key) and its JSON value.
+fn preset_keys(preset: &serde_json::Value) -> Vec<((String, String), serde_json::Value)> {
+    let mut out = Vec::new();
+    for (plugin, group) in [
+        ("equalizer#0", "[soe][Equalizer#0"),
+        ("filter#0", "[soe][Filter#0"),
+        ("limiter#0", "[soe][Limiter#0"),
+    ] {
+        for (k, v) in preset["output"][plugin].as_object().expect(plugin) {
+            if k == "left" || k == "right" {
+                for (band, fields) in v.as_object().unwrap() {
+                    for (f, value) in fields.as_object().unwrap() {
+                        let f = camel(f);
+                        let name = format!("{band}{}{}", f[..1].to_uppercase(), &f[1..]);
+                        out.push(((format!("{group}#{k}]"), name), value.clone()));
+                    }
+                }
+            } else {
+                out.push(((format!("{group}]"), camel(k)), v.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Another valid value for every setting of a preset.
+fn perturbed(preset: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+    fn walk(plugin: &str, key: &str, v: &mut Value) {
+        let band = v.get("frequency").is_some() && key.starts_with("band");
+        if let Value::Object(m) = v {
+            for (k, x) in m.iter_mut() {
+                if band {
+                    walk("band", k, x);
+                } else {
+                    walk(plugin, k, x);
+                }
+            }
+            return;
+        }
+        let n = v.as_f64();
+        *v = match (plugin, key) {
+            (_, _) if v.is_boolean() => json!(!v.as_bool().unwrap()),
+            ("band", "frequency") => json!(n.unwrap() * 1.07 + 3.0),
+            ("band", "gain") => json!(n.unwrap() + 1.25),
+            ("band", "q") => json!(n.unwrap() * 1.3 + 0.1),
+            ("band", "width") => json!(2.5),
+            ("band", "mode") => json!("RLC (BT)"),
+            ("band", "slope") => json!("x2"),
+            ("band", "type") if v == "Hi-shelf" => json!("Lo-shelf"),
+            ("band", "type") => json!("Hi-shelf"),
+            ("equalizer#0", "mode") => json!("FIR"),
+            ("equalizer#0", "num-bands") => json!(32),
+            ("filter#0", "decramp") => json!(DECRAMPED),
+            ("filter#0", "equal-mode") => json!("FIR"),
+            ("filter#0", "mode") => json!("RLC (MT)"),
+            ("filter#0", "slope") => json!("x3"),
+            ("filter#0", "type") => json!("Low-pass"),
+            ("filter#0", "frequency") => json!(120.0),
+            ("filter#0", "width") => json!(2.0),
+            ("filter#0", "quality") => json!(0.5),
+            ("limiter#0", "mode") => json!("Exp Wide"),
+            ("limiter#0", "oversampling") => json!(OVERSAMPLED),
+            ("limiter#0", "dithering") => json!(DITHERED),
+            ("limiter#0", "sidechain-type") => json!("External"),
+            ("limiter#0", "attack") => json!(7.25),
+            ("limiter#0", "lookahead") => json!(7.5),
+            ("limiter#0", "release") => json!(12.5),
+            ("limiter#0", "stereo-link") => json!(63.0),
+            ("limiter#0", "threshold") => json!(-7.5),
+            _ if n.is_some() => json!(n.unwrap() * 0.5 - 2.25),
+            _ => panic!("no other value for {plugin} {key}"),
+        };
+    }
+    let mut p = preset.clone();
+    // One band more (the other value of `num-bands`) needs that band in both channels.
+    let n = p["output"]["equalizer#0"]["num-bands"].as_u64().unwrap();
+    for side in ["left", "right"] {
+        let bands = &mut p["output"]["equalizer#0"][side];
+        let last = bands[format!("band{}", n - 1)].clone();
+        bands[format!("band{n}")] = last;
+    }
+    for plugin in ["equalizer#0", "filter#0", "limiter#0"] {
+        for (k, v) in p["output"][plugin].as_object_mut().unwrap() {
+            if k == "left" || k == "right" {
+                for (band, fields) in v.as_object_mut().unwrap() {
+                    walk(plugin, band, fields);
+                }
+            } else {
+                walk(plugin, k, v);
+            }
+        }
+    }
+    p
+}
+
+const DECRAMPED: &str = "x2";
+
+/// Reads every key the volume-back preset writes back from the running engine's own
+/// saved settings, in three runs: the preset alone, another value for every key alone
+/// (the engine must hold something else for each: it knows the key), and the other
+/// values followed by the preset (it must hold what the preset alone gave: the preset
+/// sets the key). Numbers the engine saves must be the ones written (not clamped).
+fn settings_read_back(s: &Saved) -> Option<Vec<String>> {
+    let (file, _) = volume_back_of(s).unwrap();
+    let preset = read_json(file);
+    let other = out_root().join("eekeys-other.json");
+    std::fs::write(
+        &other,
+        serde_json::to_string_pretty(&perturbed(&preset)).unwrap(),
+    )
+    .unwrap();
+    let run = |loads: &[&Path]| {
+        let dir = engine_dir("eekeys");
+        let ee = PrivateEe::start("easyeffects_volume_back_limiter", &dir)?;
+        for p in loads {
+            ee.load(p);
+        }
+        Some(ee.quit_and_read_settings())
+    };
+    let ours = run(&[file])?;
+    let theirs = run(&[&other])?;
+    let restored = run(&[&other, file])?;
+    let keys = preset_keys(&preset);
+    let mut fails = Vec::new();
+    let (mut saved, mut at_default) = (0, 0);
+    for (k, want) in &keys {
+        let (a, b, c) = (ours.get(k), theirs.get(k), restored.get(k));
+        let id = format!("{} {} = {want}", k.0, k.1);
+        if !k.0.contains("Equalizer") {
+            println!("SETTING {id}: engine holds {a:?}; with another value {b:?}; restored {c:?}");
+        }
+        if a == b {
+            fails.push(format!("{id}: another value leaves the engine at {a:?}"));
+        }
+        if a != c {
+            fails.push(format!(
+                "{id}: the preset leaves {c:?}, alone it gives {a:?}"
+            ));
+        }
+        match a {
+            None => at_default += 1,
+            Some(v) => {
+                saved += 1;
+                let same = match want {
+                    serde_json::Value::Number(n) => v
+                        .parse::<f64>()
+                        .is_ok_and(|v| (v - n.as_f64().unwrap()).abs() < 1e-6),
+                    serde_json::Value::Bool(x) => v == &x.to_string(),
+                    // Choices are saved as their index: held to the two runs above.
+                    _ => true,
+                };
+                if !same {
+                    fails.push(format!("{id}: the engine holds {v}"));
+                }
+            }
+        }
+    }
+    println!(
+        "SETTINGS: {} keys written; {saved} saved by the engine, {at_default} at its default; {} unconfirmed",
+        keys.len(),
+        fails.len()
+    );
+    Some(fails)
+}
+
+/// The "with volume back" preset's limiter in the real EasyEffects: every key read back
+/// from the engine, and the ceiling held on full-scale signals.
+#[test]
+fn easyeffects_volume_back_limiter() {
+    let t0 = Instant::now();
+    let sets: Vec<&Saved> = engine_sets()
+        .iter()
+        .filter(|s| s.profile.id == "easyeffects")
+        .collect();
+    let Some(mut fails) = settings_read_back(sets[0]) else {
+        return;
+    };
+    let dir = engine_dir("eelim");
+    let Some(ee) = PrivateEe::start("easyeffects_volume_back_limiter", &dir) else {
+        return;
+    };
+    for s in &sets {
+        fails.extend(limiter_ceiling(&ee, s));
+    }
+    drop(ee);
+    println!(
+        "easyeffects_volume_back_limiter: {:.1} s",
+        t0.elapsed().as_secs_f64()
+    );
+    report(&fails);
+}
+
+/// Each limiter key that changes sound, changed alone in the real engine.
+#[test]
+#[ignore = "about 7 minutes, and not yet seen passing end to end: run on its own"]
+fn easyeffects_limiter_keys() {
+    let s = engine_case("easyeffects");
+    let dir = engine_dir("eekey");
+    let Some(ee) = PrivateEe::start("easyeffects_limiter_keys", &dir) else {
+        return;
+    };
+    let fails = limiter_behaviour(&ee, s);
+    drop(ee);
     report(&fails);
 }
