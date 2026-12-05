@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Correction};
-use flatfield_export::{FormatId, Profile, builtin_profiles, export, site};
+use flatfield_export::{FormatId, Profile, builtin_profiles, export, export_volume_back, site};
 
 fn correction(right_trim_db: f64) -> Correction {
     let channel = |name: &str, gain_db: f64, f0: f64| ChannelCorrection {
@@ -145,16 +145,28 @@ fn generic_filter_text_names_each_files_own_preamp() {
 /// Only the EasyEffects sheets (its equalizer preset, and the convolver files' EasyEffects
 /// preset) end with the optional way to win back volume (the "with
 /// volume back" preset; Loudness only as a taste option; back to the exact preset before
-/// Verify), in the README's Markdown and on its web page alike.
+/// Verify), in the README's Markdown and on its web page alike. They name a high-pass
+/// only where the preset beside them has one: not with no low end to protect (a
+/// subwoofer) and not on speakers that play near full range.
 #[test]
 fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
     let corr = correction(-1.25);
     let root = std::env::temp_dir().join(format!("flatfield-volume-back-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    for profile in builtin_profiles() {
+    let cases: [(&[f64], bool); 3] = [
+        (&[120.0, 125.0], true),
+        (&[], false),
+        (&[40.0, 45.0], false),
+    ];
+    for ((low_ends, high_pass), profile) in cases
+        .iter()
+        .flat_map(|c| builtin_profiles().into_iter().map(move |p| (*c, p)))
+    {
         let dir = root.join(&profile.id);
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let written = export(&corr, &profile, &dir).expect("export");
+        export_volume_back(&corr, &profile, &dir, None, low_ends).expect("volume back");
         let sheet = site::sheet(&corr, &profile, &written, None);
         let md = sheet.to_markdown();
         site::write(
@@ -204,7 +216,6 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
                     "flatfield (with volume back)"
                 },
                 "same correction",
-                "high-pass",
                 "Limiter",
                 "switch back to the exact preset",
                 "before you run Verify",
@@ -217,6 +228,12 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
                     "{kind}: lacks {says:?}: {section}"
                 );
             }
+            assert_eq!(
+                text.contains("high-pass"),
+                high_pass,
+                "{} {kind}, low ends {low_ends:?}: {text}",
+                profile.id
+            );
             // Gone: the hand-built Loudness-then-Limiter recipe.
             for gone in ["3–5 dB", "Maximizer", "Lookahead about 5 ms"] {
                 assert!(

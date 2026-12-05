@@ -2994,9 +2994,9 @@ fn true_peak_db(x: &[[f32; 2]]) -> f64 {
         })
         .collect();
     let mut peak = 0.0f64;
-    for ch in 0..2 {
-        for i in a..b {
-            peak = peak.max(x[i][ch].abs() as f64);
+    for (i, frame) in x.iter().enumerate().take(b).skip(a) {
+        for (ch, sample) in frame.iter().enumerate() {
+            peak = peak.max(sample.abs() as f64);
             for h in &phases {
                 let v: f64 = h
                     .iter()

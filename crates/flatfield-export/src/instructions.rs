@@ -6,7 +6,7 @@
 //! and never modifies system audio settings itself.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use flatfield_dsp::correction::Correction;
 
@@ -64,13 +64,25 @@ pub(crate) fn raise_volume_note(amount: &str) -> String {
     )
 }
 
+/// Whether the "with volume back" preset at `path` holds a high-pass. It holds none with a
+/// subwoofer or on speakers that play near full range, and the text must not claim one;
+/// nor where there is no preset to read.
+pub(crate) fn has_high_pass(path: &Path) -> bool {
+    matches!(crate::read_volume_back(path), Ok(Some(v)) if v.high_pass_hz.is_some())
+}
+
 /// The optional last part of the EasyEffects steps: the "with volume back" preset
 /// (`preset`, its name in EasyEffects) wins back most of the `cut` dB the preamp takes
-/// away, with a limiter behind it. It is a [`Step`] so that the README and the web page
-/// both show it.
-fn volume_back_step(cut: &str, preset: &str) -> Step {
+/// away, with a limiter behind it (and a high-pass before the limiter when the preset
+/// has one). It is a [`Step`] so that the README and the web page both show it.
+fn volume_back_step(cut: &str, preset: &str, high_pass: bool) -> Step {
+    let high_pass = if high_pass {
+        "a gentle high-pass filter well below the lowest bass your speakers play, then "
+    } else {
+        ""
+    };
     let mut step = Step::new(format!(
-        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win most of that back: load `{preset}` instead (copy it into the same folder). It is the same correction, then a gentle high-pass filter well below the lowest bass your speakers play, then a **Limiter** that turns the level back up and only catches the rare loud peak just under 0 dB."
+        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win most of that back: load `{preset}` instead (copy it into the same folder). It is the same correction, then {high_pass}a **Limiter** that turns the level back up and only catches the rare loud peak just under 0 dB."
     ));
     step.points = [
         "Before you run Verify, switch back to the exact preset (or turn the extra effects off), so Verify measures the correction alone.".to_string(),
@@ -384,25 +396,23 @@ pub(crate) fn sheet(
         }
     };
     steps.push(Step::new(VERIFY_STEP));
-    if profile.format == FormatId::Convolver
-        && let Some(json) = files.iter().find(|f| f.ends_with(".json"))
-    {
-        let preset = crate::volume_back_file_name(json);
-        let preset = preset.strip_suffix(".json").unwrap_or(&preset);
-        steps.extend(
-            volume_raise_db
-                .as_deref()
-                .map(|cut| volume_back_step(cut, preset)),
-        );
-    }
-    if profile.format == FormatId::Easyeffects {
-        let preset = crate::volume_back_file_name(primary);
-        let preset = preset.strip_suffix(".json").unwrap_or(&preset);
-        steps.extend(
-            volume_raise_db
-                .as_deref()
-                .map(|cut| volume_back_step(cut, preset)),
-        );
+    // The EasyEffects preset that has a "with volume back" one beside it.
+    let exact = match profile.format {
+        FormatId::Convolver => files
+            .iter()
+            .find(|f| f.ends_with(".json"))
+            .map(String::as_str),
+        FormatId::Easyeffects => Some(primary),
+        _ => None,
+    };
+    if let (Some(exact), Some(cut)) = (exact, volume_raise_db.as_deref()) {
+        let file = crate::volume_back_file_name(exact);
+        let high_pass = written_files
+            .first()
+            .and_then(|p| p.parent())
+            .is_some_and(|dir| has_high_pass(&dir.join(&file)));
+        let preset = file.strip_suffix(".json").unwrap_or(&file);
+        steps.push(volume_back_step(cut, preset, high_pass));
     }
 
     Sheet {

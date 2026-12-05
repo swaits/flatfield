@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::correction::Correction;
 
 use crate::format::safe_channel_stem;
-use crate::instructions::{NOTES_HEADING, STEPS_HEADING, raise_volume_note};
+use crate::instructions::{NOTES_HEADING, STEPS_HEADING, has_high_pass, raise_volume_note};
 pub use crate::instructions::{Sheet, Step};
 use crate::{FormatId, ONE_EQ_SUFFIX, Profile, VOLUME_BACK_SUFFIX, WHICH_KIND};
 
@@ -36,14 +36,18 @@ fn is_volume_back(name: &str) -> bool {
         .ends_with(VOLUME_BACK_SUFFIX)
 }
 const EXACT_LABEL: &str = "Exact correction (use this one when you run Verify)";
-const VOLUME_BACK_LABEL: &str =
+const VOLUME_BACK_LABEL: &str = "Same correction with the volume turned back up (a limiter added)";
+/// [`VOLUME_BACK_LABEL`] for a preset that holds a high-pass too.
+const VOLUME_BACK_HIGH_PASS_LABEL: &str =
     "Same correction with the volume turned back up (a high-pass and a limiter added)";
 const SEPARATE_LABEL: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED_LABEL: &str =
     "One EQ for both speakers (for apps that only have one EQ; loses the left/right level match)";
 
 /// The instruction sheet for installing `written_files`, written by
-/// [`crate::export_named`] with the same `name`.
+/// [`crate::export_named`] with the same `name`. Write the "with volume back" preset
+/// ([`crate::export_volume_back`]) into the same folder first: the steps read it to say
+/// whether it has a high-pass.
 #[must_use]
 pub fn sheet(
     correction: &Correction,
@@ -114,7 +118,7 @@ pub fn write(root: &Path, site: &Site<'_>) -> io::Result<()> {
         if let Ok(saved) = &app.saved {
             let dir = root.join(&app.folder);
             let files = files_in(&dir)?;
-            let html = app_page(title, site, app, saved, &files);
+            let html = app_page(title, site, app, saved, &dir, &files);
             fs::write(dir.join(PAGE), html)?;
         }
     }
@@ -249,7 +253,14 @@ fn volume_note(site: &Site<'_>) -> Option<String> {
     })
 }
 
-fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsString]) -> String {
+fn app_page(
+    title: &str,
+    site: &Site<'_>,
+    app: &App,
+    saved: &Saved,
+    dir: &Path,
+    files: &[OsString],
+) -> String {
     let back = "<nav><a href=\"../index.html\">← All apps</a></nav>\n";
     let mut body = String::from(back);
     let _ = writeln!(body, "<h1>{}</h1>", escape(&app.folder));
@@ -290,12 +301,12 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
         if let Some((_, reason)) = reason {
             let _ = writeln!(body, "<p class=\"warn\">Not saved: {}</p>", escape(reason));
         }
-        file_list(&mut body, &groups.by_sound[i]);
+        file_list(&mut body, dir, &groups.by_sound[i]);
         body.push_str("</section>\n");
     }
     if !groups.rest.is_empty() {
         body.push_str("<h2>Other files in this folder</h2>\n<section class=\"sound\">\n");
-        file_list(&mut body, &groups.rest);
+        file_list(&mut body, dir, &groups.rest);
         body.push_str("</section>\n");
     }
 
@@ -416,7 +427,7 @@ fn sound_named_in(sounds: &[Sound], stem: &str) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-fn file_list(body: &mut String, files: &[Listed<'_>]) {
+fn file_list(body: &mut String, dir: &Path, files: &[Listed<'_>]) {
     if files.is_empty() {
         return;
     }
@@ -432,10 +443,12 @@ fn file_list(body: &mut String, files: &[Listed<'_>]) {
             escape(&f.file.to_string_lossy())
         );
         if volume_back {
-            let label = if f.volume_back {
-                VOLUME_BACK_LABEL
-            } else {
+            let label = if !f.volume_back {
                 EXACT_LABEL
+            } else if has_high_pass(&dir.join(f.file)) {
+                VOLUME_BACK_HIGH_PASS_LABEL
+            } else {
+                VOLUME_BACK_LABEL
             };
             let _ = write!(body, " <span class=\"kind\">{label}</span>");
         } else if both_kinds {

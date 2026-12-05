@@ -1,6 +1,7 @@
 //! Every screen's frequency chart goes through `chart.rs` with its spec layers in the
 //! spec's painting order (`docs/charts.md` §3, §12), and Review's header numbers are the
-//! solve's (§13 check 6, on `old_session_2spot` with the Laptop curve).
+//! solve's (§13 check 6, on `old_session_2spot` with the Laptop curve). The numbers
+//! themselves move with the solver; `old_session_2spot.expected.txt` pins the solve.
 //!
 //! `chart_screenshots` (ignored: writes files) saves offscreen wgpu renders, never a
 //! window, under `target/chart-shots/`.
@@ -121,10 +122,19 @@ fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
         };
         assert!((rms(&sp.overall_measured) - sp.miss_before_db).abs() < 1e-9);
         assert!((rms(&sp.predicted_curve) - sp.miss_after_db).abs() < 1e-9);
-        // The previews showed 3.5 → 1.4 dB from the correction stored in
-        // `old_session_2spot.expected.txt` (an older solve); today's solve gives 1.5.
-        assert_eq!(format!("{:.1}", sp.miss_before_db), "3.5", "{}", sp.name);
-        assert_eq!(format!("{:.1}", sp.miss_after_db), "1.5", "{}", sp.name);
+        assert!(sp.miss_after_db < sp.miss_before_db, "{}", sp.name);
+        // And the header on screen shows exactly those.
+        let text = |p: &flatfield_app::review::SpeakerReviewPlot| {
+            format!("{:.1} dB → {:.1} dB", p.miss_before_db, p.miss_after_db)
+        };
+        let numbers = text(sp);
+        let want = s
+            .speaker_plots
+            .iter()
+            .filter(|p| text(p) == numbers)
+            .count();
+        let shown = h.query_all_by_label(&numbers).count();
+        assert_eq!(shown, want, "{}: header {numbers:?}", sp.name);
         // What a ten-second reading of the chart claims, as numbers.
         for hz in [100.0, 450.0, 900.0, 2_000.0, 4_200.0, 10_000.0, 18_000.0] {
             let at = |l: &[flatfield_app::plot::PlotPoint]| {

@@ -457,13 +457,22 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Save every format of the session open in `h` and return the EasyEffects "with
-/// volume back" presets' high-passes and the README.
+/// What the export says about one app's "with volume back" preset: the high-pass in the
+/// preset itself, and every text that offers it (the app's steps and its web page).
+struct VolumeBackExport {
+    app: &'static str,
+    high_pass: Option<f64>,
+    steps: String,
+    page: String,
+}
+
+/// Save every format of the session open in `h` and return what EasyEffects and the
+/// convolver files say about their "with volume back" presets, and the README.
 fn export_volume_back(
     h: &mut Harness<'_, FlatfieldApp>,
     dir: &Path,
     name: &str,
-) -> (Vec<Option<f64>>, String) {
+) -> (Vec<VolumeBackExport>, String) {
     wait(h, |s| !s.is_solving() && s.solved_review().is_some());
     click(h, "Export");
     wait(h, |s| {
@@ -475,28 +484,40 @@ fn export_volume_back(
     h.step();
     press(h, "Save all formats");
     wait(h, |s| !s.export_state().is_saving());
-    let files: Vec<PathBuf> = h
-        .state()
-        .export_state()
-        .results()
-        .iter()
-        .filter_map(|r| r.outcome.as_ref().ok())
-        .flat_map(|s| s.written_files.iter().cloned())
-        .filter(|f| f.to_string_lossy().contains("(with volume back)"))
-        .collect();
-    assert!(!files.is_empty(), "volume-back presets saved");
-    let high_passes = files
-        .iter()
-        .map(|f| {
-            flatfield_export::read_volume_back(f)
+    let state = h.state().export_state();
+    let mut apps = Vec::new();
+    for app in ["easyeffects", "convolver"] {
+        let result = state
+            .results()
+            .iter()
+            .find(|r| r.profile_id == app)
+            .unwrap_or_else(|| panic!("{app}: no result"));
+        let saved = result.outcome.as_ref().expect("saved");
+        let presets: Vec<PathBuf> = std::fs::read_dir(&result.dir)
+            .expect("app folder")
+            .map(|e| e.expect("entry").path())
+            .filter(|f| f.to_string_lossy().ends_with("(with volume back).json"))
+            .collect();
+        assert!(!presets.is_empty(), "{app}: volume-back presets saved");
+        let page = std::fs::read_to_string(result.dir.join("index.html")).expect("page");
+        for preset in presets {
+            let high_pass = flatfield_export::read_volume_back(&preset)
                 .expect("read")
                 .expect("a volume-back preset")
-                .high_pass_hz
-        })
-        .collect();
-    (high_passes, h.state().export_state().readme().to_string())
+                .high_pass_hz;
+            apps.push(VolumeBackExport {
+                app,
+                high_pass,
+                steps: saved.instructions_markdown.clone(),
+                page: page.clone(),
+            });
+        }
+    }
+    (apps, state.readme().to_string())
 }
 
+/// With a subwoofer neither app's "with volume back" preset has a high-pass, and no text
+/// offers one; without it both have one and say so.
 #[test]
 fn the_volume_back_preset_never_high_passes_a_subwoofer() {
     let dir = temp("export");
@@ -509,11 +530,40 @@ fn the_volume_back_preset_never_high_passes_a_subwoofer() {
         h.state_mut().open_session(file);
         h.step();
         assert_eq!(h.state().has_subwoofer(), sub);
-        let (high_passes, readme) = export_volume_back(&mut h, &dir.join("out"), &format!("{sub}"));
-        for hp in &high_passes {
-            assert_eq!(hp.is_none(), sub, "sub {sub}: high-pass {hp:?}");
+        let (apps, readme) = export_volume_back(&mut h, &dir.join("out"), &format!("{sub}"));
+        for a in &apps {
+            let app = a.app;
+            assert_eq!(
+                a.high_pass.is_none(),
+                sub,
+                "sub {sub}, {app}: high-pass {:?}",
+                a.high_pass
+            );
+            for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
+                assert!(text.contains("get the volume back"), "{app} {kind}");
+                assert_eq!(
+                    text.contains("high-pass"),
+                    !sub,
+                    "sub {sub}, {app} {kind}: {text}"
+                );
+            }
+            assert_eq!(
+                a.page.contains("(a high-pass and a limiter added)"),
+                !sub,
+                "sub {sub}, {app}: page label"
+            );
+            assert_eq!(
+                a.page.contains("(a limiter added)"),
+                sub,
+                "sub {sub}, {app}: page label"
+            );
         }
-        assert_eq!(readme.contains("**no high-pass filter**"), sub);
+        let note = "The \"with volume back\" presets have **no high-pass filter** here";
+        assert_eq!(readme.contains(note), sub, "sub {sub}: {readme}");
+        // With a subwoofer the note saying there is none is the only mention.
+        if sub {
+            assert_eq!(readme.matches("high-pass").count(), 1, "{readme}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -165,11 +165,11 @@ order, header and interaction stay as written.
 ## 8. Header (Review, Verify)
 
 - Title `Left speaker` (heading 18 px semibold); under it, muted 12 px:
-  `Target: Laptop curve · average miss from 450 Hz to 10 kHz`.
-- Right (wide) or under the title (phone): `3.5 dB → 1.4 dB`, mono 26 px (22 phone), before in
+  `Target: Laptop curve · average miss from 95 Hz to 10 kHz`.
+- Right (wide) or under the title (phone): `4.0 dB → 1.6 dB`, mono 26 px (22 phone), before in
   `text.muted`, after in `accent.text` semibold, units at 70% size.
-- Chips (12 px, wrap by whole chip): `Cuts −5.9 dB at 910 Hz`, `Lifts +5.8 dB at 4.1k Hz`
-  (tinted `accent.tint`), `Can't help  bass below 450 Hz` (outlined, `border`). Omit Lifts when
+- Chips (12 px, wrap by whole chip): `Cuts −5.9 dB at 900 Hz`, `Lifts +6.0 dB at 420 Hz`
+  (tinted `accent.tint`), `Can't help  bass below 95 Hz` (outlined, `border`). Omit Lifts when
   there is no boost.
 - Numbers: the solve's per-speaker unweighted RMS distance from the target, after vs before,
   over the corrected range (low end to Correct up to), on the 48/oct grid. Hz shown to two
@@ -209,7 +209,7 @@ The chart's height depends on the width alone, so nothing below moves as data ar
 | Screen | Form | Layers | Header | Lane |
 |---|---|---|---|---|
 | Review, one card per speaker | Review | CantLift, BroadOnly, Spread, Before, Target, After | yes | yes (A, C) |
-| Measure, three live charts (Left, Right, All together) | Mini | CantLift, BroadOnly, LatestSweep, Before (the estimate so far), Target, After (predicted), Verified (measured through the correction) | one right-aligned mono line `3.5 → 1.4 dB off` once a solve exists | no |
+| Measure, three live charts (Left, Right, All together) | Mini | CantLift, BroadOnly, LatestSweep, Before (the estimate so far), Target, After (predicted), Verified (measured through the correction) | one right-aligned mono line `4.0 → 1.6 dB off` once a solve exists | no |
 | Verify (when built) | Verify | CantLift, BroadOnly, Before, Target, After (demoted), Verified (hero) | `Predicted 1.4 · measured 1.6 dB` | no |
 | Connect, calibration preview (if added) | Mini | Before (the cal curve) | none | no |
 
@@ -227,8 +227,9 @@ on the chart's x mapping (`FrequencyChart::x_of`).
 3. Hero not drawn below `CantLift.below_hz`; Before is.
 4. Y range contains every drawn value from `f_lo` up; no label within 6 px of an edge.
 5. Lane and response panel share left/right edges to the pixel.
-6. Header numbers equal the solve's values for the recorded session (3.5 → 1.4 dB on
-   `old_session_2spot` with the Laptop curve, measured this way).
+6. Header numbers equal the solve's values for the recorded session (on
+   `old_session_2spot` with the Laptop curve today: 4.0 → 1.6 dB; the test reads them from
+   the solve, so a better solver or curve does not break it).
 7. Offscreen kittest renders of Review at 1280×720 and 420×860, dark and light, Measure at
    1280: no text rect overlaps another or leaves its card; one look by a reviewer.
 8. `draw_speaker_plot`, `draw_response_plot*` and `measure_loop::draw_chart`'s painting are
@@ -253,18 +254,19 @@ on the chart's x mapping (`FrequencyChart::x_of`).
   lands on stays well inside its budget.
 - Header chips wrap by whole chip; no chip or card passes the window's edge at 360 px.
 - `chart.rs` is still over the 700-line budget.
-- Header numbers on `old_session_2spot`, Laptop, today's solve: 3.5 dB → 1.5 dB (both
-  speakers). The previews' 1.4 dB came from the correction stored in
-  `old_session_2spot.expected.txt`, an older solve.
+- Header numbers on `old_session_2spot`, Laptop, today's solve: 4.0 dB → 1.6 dB (both
+  speakers; 3.95 → 1.61 unrounded, over 95 Hz to 10 kHz), as printed by
+  `cargo test -p flatfield-app --test chart_screens review_chart -- --nocapture`. The
+  previews' 3.5 → 1.4 dB is older: the low end was then 450 Hz and the Laptop curve
+  differed.
 - Measure's targets are the curve as defined over the whole axis, at the spot's level (the
   offset averaged over the in-range 500 Hz–2 kHz points).
 
 ## 15. Notes from the previews
 
-- On `old_session_2spot` the low end comes out at 450 Hz because of a dip at ~400 Hz, though
-  the speaker plays 120–300 Hz within 1–5 dB of the target: the scan in
-  `target::low_end_hz` stops at the first dip. The chart shows it honestly; whether the scan
-  is right is a DSP question, not a chart one.
+- The previews show `old_session_2spot`'s low end at 450 Hz, where the scan then stopped at
+  a narrow dip near 400 Hz; `target::low_end_hz` no longer takes a narrow dip for the
+  speaker's limit, and the low end is now 95 Hz.
 - The fixture's two spots (and its Left and Right) are identical to 0.01 dB, so the Spread
   band draws nothing in the previews; it is specified, not yet seen with real spread.
 - Preview correction values are the realized correction sampled every 1/6 octave

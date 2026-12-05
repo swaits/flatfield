@@ -680,8 +680,8 @@ impl ExportState {
         }
         let sub_md = if self.has_subwoofer {
             "You have a subwoofer: keep it on, at the volume it was measured at. The \
-             EasyEffects \"with volume back\" preset has **no high-pass filter** here, so the \
-             subwoofer's bass is never cut, even where the steps mention one.\n\n"
+             \"with volume back\" presets have **no high-pass filter** here, so the \
+             subwoofer's bass is never cut.\n\n"
         } else {
             ""
         };
@@ -1190,10 +1190,6 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                 Ok(written) => {
                     let verification = flatfield_export::verify(correction, &app.profile, &written)
                         .map_err(|e| e.to_string());
-                    if steps.is_none() {
-                        steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));
-                        steps_curve = Some((name.to_string(), idx == 0));
-                    }
                     // The one-EQ file beside it, checked the same way (its steps are not
                     // the per-speaker file's: `written` stays the per-speaker files).
                     let mut one_eq_files = Vec::new();
@@ -1236,6 +1232,11 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         Err(e) => {
                             check_problem.get_or_insert(e);
                         }
+                    }
+                    // After the "with volume back" preset: the steps read it.
+                    if steps.is_none() {
+                        steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));
+                        steps_curve = Some((name.to_string(), idx == 0));
                     }
                     both_kinds |= !one_eq_files.is_empty();
                     one_eq_files.extend(volume_files);
