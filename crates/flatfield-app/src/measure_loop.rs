@@ -48,9 +48,10 @@ use flatfield_dsp::push::{self, Limits as BandLimits};
 use flatfield_dsp::refine::{remove, through};
 use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine_played, played_level_db};
 use flatfield_dsp::stopping::{self, Next, STEADY_DB};
-use flatfield_dsp::sweep::Sweep;
+use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{RefParams, StimulusPlan, TimingError};
 use flatfield_session::{PlayedCorrection, PlayedFilter};
+use std::cell::OnceCell;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -210,20 +211,44 @@ pub fn together_filter(corr: &Correction) -> SweepFilter {
 pub fn clip_scale(base: &MeasureRequest, f: &SweepFilter) -> f64 {
     let fs = f64::from(base.sample_rate);
     let amp = 10f64.powf(base.level_dbfs.min(base.ceiling_dbfs) / 20.0);
-    let sweep = Sweep::new(base.preset.params(fs, amp));
-    let mut rp = RefParams::default_at(fs);
-    rp.amplitude = amp;
-    let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, base.tail_s);
-    let mut seg = vec![0.0; plan.end_ref_pos - plan.sweep_pos];
-    let n = sweep.signal.len().min(seg.len());
-    seg[..n].copy_from_slice(&sweep.signal[..n]);
-    f.apply(fs, &mut seg);
-    let peak = seg.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    if peak > amp && peak > 0.0 {
-        amp / peak * (1.0 - 1e-9)
+    // Playback is linear, so the sweep at amplitude 1 answers for every level.
+    let peak = unit_peak(base.preset.params(fs, 1.0), base.tail_s, f);
+    if peak > 1.0 && amp > 0.0 {
+        1.0 / peak * (1.0 - 1e-9)
     } else {
         1.0
     }
+}
+
+/// Peaks [`unit_peak`] keeps: a round and a probe step ask about a handful of filters.
+const KEPT_PEAKS: usize = 32;
+
+/// The peak of the sweep `p` and its decay gap of `tail_s` (as `StimulusPlan` lays them
+/// out) through `f`. The loop asks about the same filter several times over, so the last
+/// answers are kept.
+fn unit_peak(p: SweepParams, tail_s: f64, f: &SweepFilter) -> f64 {
+    type Kept = (SweepParams, f64, SweepFilter, f64);
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+    let lock = || {
+        KEPT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let same = |k: &&Kept| {
+        k.0 == p && k.1 == tail_s && k.2.gain_db == f.gain_db && k.2.filters == f.filters
+    };
+    if let Some(k) = lock().iter().find(same) {
+        return k.3;
+    }
+    let mut seg = Sweep::signal_of(p);
+    seg.resize(seg.len() + (tail_s * p.fs).round() as usize, 0.0);
+    f.apply(p.fs, &mut seg);
+    let peak = seg.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let mut kept = lock();
+    if kept.len() >= KEPT_PEAKS {
+        kept.remove(0);
+    }
+    kept.push((p, tail_s, f.clone(), peak));
+    peak
 }
 
 /// What a capture played through, as stored in the session (gain includes the
@@ -256,6 +281,37 @@ struct Take {
     raw: Ir,
     level_db: f64,
     through: Option<(Ir, SweepFilter)>,
+    /// The curves of `raw` and of `through` (its gain taken out), uncalibrated, computed
+    /// once: every round reads every earlier round's again.
+    raw_curve: OnceCell<MeasuredCurve>,
+    through_curve: OnceCell<MeasuredCurve>,
+}
+
+impl Take {
+    /// [`MeasuredCurve::from_ir`] of the raw sample.
+    fn raw_curve(&self, cal: Option<&Calibration>) -> MeasuredCurve {
+        calibrated(
+            self.raw_curve
+                .get_or_init(|| MeasuredCurve::from_ir(&self.raw, None)),
+            cal,
+        )
+    }
+
+    /// The curve of the capture through the correction, the correction's gain taken out;
+    /// `None` for a plain sweep.
+    fn through_curve(&self, cal: Option<&Calibration>) -> Option<MeasuredCurve> {
+        let (ir, f) = self.through.as_ref()?;
+        let curve = self
+            .through_curve
+            .get_or_init(|| MeasuredCurve::from_ir(&through(ir, &[], -f.gain_db), None));
+        Some(calibrated(curve, cal))
+    }
+}
+
+fn calibrated(curve: &MeasuredCurve, cal: Option<&Calibration>) -> MeasuredCurve {
+    let mut c = curve.clone();
+    c.apply_calibration(cal);
+    c
 }
 
 /// One sweep recorded, kept until its round is complete: (label, outputs, result,
@@ -768,10 +824,7 @@ pub fn run_spot(
                     })
                     .collect(),
             });
-            let per_round: Vec<MeasuredCurve> = irs
-                .iter()
-                .map(|ir| MeasuredCurve::from_ir(ir, None))
-                .collect();
+            let per_round: Vec<MeasuredCurve> = t.iter().map(|k| k.raw_curve(None)).collect();
             band_rounds.push(
                 per_round
                     .iter()
@@ -785,7 +838,7 @@ pub fn run_spot(
                 label: label.clone(),
                 // With one round the latest sweep is the estimate: drawn once, not twice.
                 latest: (irs.len() > 1)
-                    .then(|| irs.last().map(|ir| MeasuredCurve::from_ir(ir, cal)))
+                    .then(|| t.last().map(|k| k.raw_curve(cal)))
                     .flatten(),
                 steady: Some(steady.clone()),
                 target: targets[li].0.clone(),
@@ -798,17 +851,16 @@ pub fn run_spot(
                 .zip(&comb.takes)
                 .rev()
                 .find(|(k, r)| r.verdict == Verdict::Kept && k.through.is_some())
-                .and_then(|(k, _)| k.through.as_ref());
+                .and_then(|(k, _)| Some((&k.through.as_ref()?.1, k.through_curve(cal)?)));
             // A together sweep whose correction has no part shared by every speaker
             // played uncorrected: its "predicted" and "measured with correction" lines
             // would lie on the estimate and hide it.
             let corrected = |f: &SweepFilter| label != TOGETHER_LABEL || !f.filters.is_empty();
-            if let Some((th, f)) = latest_good {
+            if let Some((f, meas)) = latest_good {
                 // Shapes, not levels: the correction's overall level (preamp and trim)
                 // is left out of both lines, as Review's plot does, so they compare
                 // with the target.
                 let pred = MeasuredCurve::from_ir(&through(&comb.ir, &f.filters, 0.0), cal);
-                let meas = MeasuredCurve::from_ir(&through(th, &[], -f.gain_db), cal);
                 let mb = stopping::band_levels(&meas.freqs_hz, &meas.uncalibrated_db, &bands);
                 let pb = stopping::band_levels(&pred.freqs_hz, &pred.uncalibrated_db, &bands);
                 if let Some((hz, d)) = bands
@@ -850,16 +902,16 @@ pub fn run_spot(
                 thd_plain[li].clone_from(thd);
                 continue;
             }
-            let (Some(sv), Some(first), Some((th, f)), Some(played_b)) = (
+            let (Some(sv), Some(first), Some((f, meas)), Some(played_b)) = (
                 &solved,
                 t.first(),
-                t.last().and_then(|k| k.through.as_ref()),
+                t.last()
+                    .and_then(|k| Some((&k.through.as_ref()?.1, k.through_curve(cal)?))),
                 played_b,
             ) else {
                 continue;
             };
-            let meas = MeasuredCurve::from_ir(&through(th, &[], -f.gain_db), cal);
-            let plain = MeasuredCurve::from_ir(&first.raw, cal);
+            let plain = first.raw_curve(cal);
             let short = short_db(&plain, &meas, &f.filters, fs, &centres);
             let before = proven[li].1.clone();
             proven[li].1.learn(played_b, &short, thd, &thd_plain[li]);
@@ -1220,11 +1272,15 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, li
                     CombineConfig::default().band_hz,
                 ),
             through: Some((m.ir.clone(), f.clone())),
+            raw_curve: OnceCell::new(),
+            through_curve: OnceCell::new(),
         },
         None => Take {
             raw: m.ir.clone(),
             level_db: 0.0,
             through: None,
+            raw_curve: OnceCell::new(),
+            through_curve: OnceCell::new(),
         },
     }
 }
@@ -1924,6 +1980,54 @@ pub fn draw_charts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clip-safety scale as it was computed before the sweep was shared: the sweep
+    /// built at its level, laid out by the stimulus plan, filtered.
+    fn clip_scale_at_level(base: &MeasureRequest, f: &SweepFilter) -> f64 {
+        let fs = f64::from(base.sample_rate);
+        let amp = 10f64.powf(base.level_dbfs.min(base.ceiling_dbfs) / 20.0);
+        let sweep = Sweep::new(base.preset.params(fs, amp));
+        let mut rp = RefParams::default_at(fs);
+        rp.amplitude = amp;
+        let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, base.tail_s);
+        let mut seg = vec![0.0; plan.end_ref_pos - plan.sweep_pos];
+        seg[..sweep.signal.len()].copy_from_slice(&sweep.signal);
+        f.apply(fs, &mut seg);
+        let peak = seg.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if peak > amp {
+            amp / peak * (1.0 - 1e-9)
+        } else {
+            1.0
+        }
+    }
+
+    #[test]
+    fn clip_scale_is_the_same_at_every_level() {
+        let boost = SweepFilter {
+            filters: vec![flatfield_dsp::biquad::FilterSpec::Peaking {
+                f0: 200.0,
+                q: 1.0,
+                gain_db: 6.0,
+            }],
+            gain_db: -2.0,
+        };
+        let cut = SweepFilter {
+            gain_db: -9.0,
+            ..boost.clone()
+        };
+        for level in [-6.0, -17.3, -38.2] {
+            let mut base = MeasureRequest::new("o", "i");
+            base.level_dbfs = level;
+            for (f, scaled) in [(&boost, true), (&cut, false)] {
+                // Twice: computing the answer, then reading the kept one.
+                for _ in 0..2 {
+                    let (old, new) = (clip_scale_at_level(&base, f), clip_scale(&base, f));
+                    assert_eq!(old < 1.0, scaled, "{level}: {old}");
+                    assert!((old - new).abs() < 1e-12, "{level}: {old} != {new}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn legend_lists_only_lines_some_chart_draws() {

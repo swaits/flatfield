@@ -5,7 +5,10 @@
 
 use crate::fft;
 use crate::response;
-use crate::sweep::Sweep;
+use crate::sweep::{self, Sweep, SweepParams};
+use num_complex::Complex64;
+use realfft::RealFftPlanner;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// The full deconvolution output (`capture ⊛ inverse`).
 #[derive(Clone, Debug)]
@@ -63,10 +66,93 @@ pub fn deconvolve_with(capture: &[f64], sweep: &Sweep, method: Method) -> FullIr
         Method::Farina => (&sweep.inverse, sweep.zero_index()),
     };
     FullIr {
-        data: fft::convolve(capture, inv),
+        data: convolve_inverse(capture, inv.len(), &sweep.params, method),
         zero_index: zero,
         fs: sweep.params.fs,
     }
+}
+
+/// Plans (with their twiddle factors) are built once per length.
+static PLANNER: LazyLock<Mutex<RealFftPlanner<f64>>> =
+    LazyLock::new(|| Mutex::new(RealFftPlanner::new()));
+
+fn planner() -> std::sync::MutexGuard<'static, RealFftPlanner<f64>> {
+    PLANNER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Forward FFT of `x` zero-padded to `n` points.
+fn forward(x: &[f64], n: usize) -> Vec<Complex64> {
+    let r2c = planner().plan_fft_forward(n);
+    let mut input = vec![0.0; n];
+    input[..x.len()].copy_from_slice(x);
+    let mut out = r2c.make_output_vec();
+    r2c.process(&mut input, &mut out)
+        .expect("forward: buffer sizes are set by the planner");
+    out
+}
+
+/// Spectra kept (one is 16 MB at the app's sizes).
+const KEPT_SPECTRA: usize = 4;
+
+/// The `n`-point spectrum of the inverse filter of `p`'s shape at amplitude 1, computed
+/// once per shape, filter and length.
+fn unit_spectrum(p: &SweepParams, method: Method, n: usize) -> Arc<Vec<Complex64>> {
+    type Kept = (SweepParams, Method, usize, Arc<Vec<Complex64>>);
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+    let unit = sweep::unit(p);
+    let find = |kept: &[Kept]| {
+        kept.iter()
+            .position(|k| k.0 == unit.params && k.1 == method && k.2 == n)
+    };
+    let lock = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut kept = lock();
+        if let Some(i) = find(&kept) {
+            // Most recently used last.
+            let k = kept.remove(i);
+            let spec = k.3.clone();
+            kept.push(k);
+            return spec;
+        }
+    }
+    let inv = match method {
+        Method::Regularized => &unit.regularized,
+        Method::Farina => &unit.inverse,
+    };
+    let spec = Arc::new(forward(inv, n));
+    let mut kept = lock();
+    if find(&kept).is_none() {
+        if kept.len() >= KEPT_SPECTRA {
+            kept.remove(0);
+        }
+        kept.push((unit.params, method, n, spec.clone()));
+    }
+    spec
+}
+
+/// `capture ⊛ inverse` as [`fft::convolve`] computes it, with the inverse filter's
+/// spectrum taken from its shape at amplitude 1 and scaled by `1 / amplitude`.
+fn convolve_inverse(capture: &[f64], inv_len: usize, p: &SweepParams, method: Method) -> Vec<f64> {
+    if capture.is_empty() {
+        return Vec::new();
+    }
+    let len = capture.len() + inv_len - 1;
+    let n = fft::next_pow2(len);
+    let unit = unit_spectrum(p, method, n);
+    let mut spec = forward(capture, n);
+    for (x, y) in spec.iter_mut().zip(unit.iter()) {
+        *x *= y;
+    }
+    spec[0].im = 0.0;
+    spec[n / 2].im = 0.0;
+    let c2r = planner().plan_fft_inverse(n);
+    let mut out = c2r.make_output_vec();
+    c2r.process(&mut spec, &mut out)
+        .expect("inverse: buffer sizes are set by the planner");
+    out.truncate(len);
+    let scale = 1.0 / (n as f64 * p.amplitude);
+    out.iter_mut().for_each(|v| *v *= scale);
+    out
 }
 
 /// Rectangular window of `len` samples starting `pre` samples before the (fractional)
@@ -212,7 +298,6 @@ pub fn thd_vs_freq(linear: &Ir, harmonics: &[Ir], sweep: &Sweep, freqs: &[f64]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sweep::SweepParams;
 
     fn short_sweep() -> Sweep {
         Sweep::new(SweepParams {
@@ -225,6 +310,40 @@ mod tests {
             fade_out: 256,
             amplitude: 0.5,
         })
+    }
+
+    #[test]
+    fn shared_spectrum_matches_plain_convolution_at_every_level() {
+        for amplitude in [0.5, 0.0123, 0.891_250_938] {
+            let sw = Sweep::new(SweepParams {
+                amplitude,
+                ..short_sweep().params
+            });
+            let capture: Vec<f64> = (0..20_000)
+                .map(|i| (i as f64 * 0.37).sin() * 0.3 + (i as f64 * 0.011).cos() * 0.1)
+                .collect();
+            for (method, inv) in [
+                (Method::Regularized, &sw.regularized),
+                (Method::Farina, &sw.inverse),
+            ] {
+                let old = fft::convolve(&capture, inv);
+                // Twice: building the shared spectrum, then reading it.
+                for _ in 0..2 {
+                    let new = deconvolve_with(&capture, &sw, method).data;
+                    assert_eq!(old.len(), new.len());
+                    let peak = old.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                    let worst = old
+                        .iter()
+                        .zip(&new)
+                        .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+                    println!("{amplitude} {method:?}: differs by {:e}", worst / peak);
+                    assert!(
+                        worst <= 1e-12 * peak,
+                        "{method:?} at {amplitude}: {worst:e}"
+                    );
+                }
+            }
+        }
     }
 
     /// A deconvolution containing only a linear impulse `latency` samples after time zero.
