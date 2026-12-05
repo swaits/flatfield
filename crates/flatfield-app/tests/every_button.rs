@@ -16,6 +16,7 @@ use flatfield_audio::{
 use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
@@ -140,13 +141,23 @@ impl Backend for Laptop {
 
 const FRAME_CAP: usize = 2_000_000;
 
+/// The pause between frames while waiting for background work. A frame costs
+/// CPU, and a test that draws them back to back takes as much of it as the
+/// solver it is waiting for (measured per thread, 8 tests on 8 cores).
+const WAIT_PAUSE: Duration = Duration::from_millis(40);
+/// How long a wait may take before the test fails.
+const WAIT_LIMIT: Duration = Duration::from_secs(900);
+
+/// Draw frames until `cond` holds. For states that stay once reached: a state
+/// that only passes through needs its own frame-by-frame loop.
 fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
-    for _ in 0..FRAME_CAP {
+    let started = Instant::now();
+    while started.elapsed() < WAIT_LIMIT {
         h.step();
         if cond(h.state()) {
             return;
         }
-        std::thread::yield_now();
+        std::thread::sleep(WAIT_PAUSE);
     }
     panic!("condition never held");
 }
