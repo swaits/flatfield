@@ -102,6 +102,42 @@ impl ScenarioKind {
     }
 }
 
+/// What setup does about a subwoofer for a [`ScenarioKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubwooferQuestion {
+    /// "Is there a subwoofer?" is asked (desk, stereo room, car, van).
+    Ask,
+    /// A subwoofer is assumed and stated, not asked (home theater).
+    Assumed,
+    /// Nothing to ask (laptop).
+    Skip,
+}
+
+impl ScenarioKind {
+    /// What setup does about a subwoofer for this kind.
+    #[must_use]
+    pub const fn subwoofer_question(self) -> SubwooferQuestion {
+        match self {
+            Self::Laptop => SubwooferQuestion::Skip,
+            Self::HomeTheater => SubwooferQuestion::Assumed,
+            Self::Desktop | Self::DesktopWorkstation | Self::StereoRoom | Self::Car | Self::Van => {
+                SubwooferQuestion::Ask
+            }
+        }
+    }
+
+    /// Whether the system has a subwoofer, given the stored `answer`. An unanswered
+    /// question (an older session file) counts as no subwoofer.
+    #[must_use]
+    pub fn has_subwoofer(self, answer: Option<bool>) -> bool {
+        match self.subwoofer_question() {
+            SubwooferQuestion::Skip => false,
+            SubwooferQuestion::Assumed => true,
+            SubwooferQuestion::Ask => answer == Some(true),
+        }
+    }
+}
+
 /// One speaker output channel in the session's channel layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSpec {
@@ -778,6 +814,10 @@ pub struct Manifest {
     pub created_at: String,
     pub updated_at: String,
     pub scenario: ScenarioKind,
+    /// The answer to "Is there a subwoofer?" (`true` for home theater, which assumes
+    /// one). `None`: never asked (laptop, or a file saved before the question existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_subwoofer: Option<bool>,
     pub channel_layout: ChannelLayout,
     #[serde(default)]
     pub devices: SessionDevices,
@@ -804,6 +844,7 @@ impl Manifest {
             created_at: now.clone(),
             updated_at: now,
             scenario,
+            has_subwoofer: None,
             channel_layout,
             devices: SessionDevices::default(),
             level: None,
@@ -954,4 +995,43 @@ pub fn format_utc_iso8601(unix_secs: u64) -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subwoofer_answer_is_optional_and_old_manifests_read_as_unasked() {
+        let m = Manifest::new(ScenarioKind::Desktop, ChannelLayout::stereo());
+        let json = serde_json::to_string(&m).expect("serialize");
+        assert!(!json.contains("has_subwoofer"), "unanswered is not written");
+        let old: Manifest = serde_json::from_str(&json).expect("a manifest without it");
+        assert_eq!(old.has_subwoofer, None);
+        assert!(!old.scenario.has_subwoofer(old.has_subwoofer));
+        let mut yes = old;
+        yes.has_subwoofer = Some(true);
+        let back: Manifest =
+            serde_json::from_str(&serde_json::to_string(&yes).expect("serialize")).expect("read");
+        assert_eq!(back.has_subwoofer, Some(true));
+    }
+
+    #[test]
+    fn which_setups_ask_about_a_subwoofer() {
+        use ScenarioKind as K;
+        use SubwooferQuestion as Q;
+        for (kind, q) in [
+            (K::Laptop, Q::Skip),
+            (K::Desktop, Q::Ask),
+            (K::DesktopWorkstation, Q::Ask),
+            (K::StereoRoom, Q::Ask),
+            (K::Car, Q::Ask),
+            (K::Van, Q::Ask),
+            (K::HomeTheater, Q::Assumed),
+        ] {
+            assert_eq!(kind.subwoofer_question(), q, "{kind:?}");
+        }
+        assert!(K::HomeTheater.has_subwoofer(None));
+        assert!(!K::Laptop.has_subwoofer(Some(true)));
+    }
 }

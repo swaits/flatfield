@@ -17,6 +17,7 @@ use crate::spots::{
     LAPTOP_SPOTS, SpeakerCurve, Spot, SpotMeasurement, SpotStatus, average_curve, spot_label,
     spot_table_for, spot_weights,
 };
+use crate::sub::{self, MissingSub};
 use crate::theme::{
     BOTTOM_BAR_HEIGHT, CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT,
     PRIMARY_BTN_MIN_WIDTH, RADIUS_CARD, RADIUS_CHIP, RAIL_COLLAPSE_BREAKPOINT,
@@ -41,8 +42,8 @@ use flatfield_dsp::timing::RefParams;
 use flatfield_session::{
     AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
     DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
-    SessionCapture, SessionDevices, SpotSpec, StimulusParams, TimingObservation, now_utc_iso8601,
-    work_dir_for,
+    SessionCapture, SessionDevices, SpotSpec, StimulusParams, SubwooferQuestion, TimingObservation,
+    now_utc_iso8601, work_dir_for,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -308,6 +309,10 @@ enum Action {
     LevelNext,
     MeasureSpot,
     GoSpot(usize),
+    /// Open Measure at a spot (offered from Review and Export).
+    ShowSpot(usize),
+    /// Measure a spot (again).
+    RemeasureSpot(usize),
 }
 
 /// Default `$XDG_DATA_HOME/flatfield/sessions` folder for autosaved measurements.
@@ -501,6 +506,11 @@ pub struct FlatfieldApp {
     screen: Screen,
     /// The session's setup, exactly as saved (several kinds share a picker card).
     kind: ScenarioKind,
+    /// The answer to "Is there a subwoofer?" (`None`: not answered).
+    sub_answer: Option<bool>,
+    /// Each spot's measured low end, Hz, for the missing-subwoofer check
+    /// (precomputed with `overall`).
+    spot_low_ends: Vec<Option<f64>>,
     scenario_confirmed: bool,
     active_level: Option<ActiveLevel>,
     level_view: Option<LevelUpdate>,
@@ -603,6 +613,8 @@ impl FlatfieldApp {
             pending_file_pick: None,
             screen: Screen::Home,
             kind: ScenarioKind::Laptop,
+            sub_answer: None,
+            spot_low_ends: Vec::new(),
             scenario_confirmed: false,
             active_level: None,
             level_view: None,
@@ -784,6 +796,79 @@ impl FlatfieldApp {
         self.spot_run.is_some()
     }
 
+    /// Whether the system being measured has a subwoofer (unanswered counts as no).
+    #[must_use]
+    pub fn has_subwoofer(&self) -> bool {
+        self.kind.has_subwoofer(self.sub_answer)
+    }
+
+    /// Whether this setup's subwoofer question is still unanswered. Nothing is
+    /// measured until it is.
+    #[must_use]
+    pub fn needs_sub_answer(&self) -> bool {
+        self.kind.subwoofer_question() == SubwooferQuestion::Ask && self.sub_answer.is_none()
+    }
+
+    /// Measured spots where a declared subwoofer does not seem to have played.
+    #[must_use]
+    pub fn missing_sub(&self) -> Option<MissingSub> {
+        self.has_subwoofer()
+            .then(|| sub::missing_sub(&self.spot_low_ends))
+            .flatten()
+    }
+
+    /// Each spot's measured low end, Hz (`None`: not measured).
+    #[must_use]
+    pub fn spot_low_ends(&self) -> &[Option<f64>] {
+        &self.spot_low_ends
+    }
+
+    /// What a session file stores for the subwoofer.
+    fn stored_sub_answer(&self) -> Option<bool> {
+        match self.kind.subwoofer_question() {
+            SubwooferQuestion::Ask => self.sub_answer,
+            SubwooferQuestion::Assumed => Some(true),
+            SubwooferQuestion::Skip => None,
+        }
+    }
+
+    /// Note the answer to "Is there a subwoofer?" and save it with the measurement,
+    /// if there is one on disk yet.
+    fn set_sub_answer(&mut self, answer: bool) {
+        if self.sub_answer == Some(answer) {
+            return;
+        }
+        self.sub_answer = Some(answer);
+        let stored = self.stored_sub_answer();
+        if let Some(auto) = &self.autosave {
+            if let Ok(mut g) = auto.lock() {
+                store_sub_answer(&mut g, stored);
+            }
+            return;
+        }
+        let Some(path) = self.active_session_path.clone() else {
+            return;
+        };
+        if !path.is_file() && !work_dir_for(&path).is_dir() && self.packing.is_none() {
+            return;
+        }
+        // A finished file: rewritten in the background (unpacking and encoding the
+        // recordings takes seconds).
+        let earlier = self.packing.take();
+        let ctx = self.repaint_ctx.clone();
+        self.packing = Some(std::thread::spawn(move || {
+            let earlier = earlier.and_then(|h| h.join().ok().flatten());
+            let packed = AutosaveSession::resume(&path)
+                .ok()
+                .and_then(|(mut auto, _)| {
+                    store_sub_answer(&mut auto, stored);
+                    pack_autosave(auto)
+                });
+            ctx.request_repaint();
+            packed.or(earlier)
+        }));
+    }
+
     /// Current screen.
     #[must_use]
     pub fn screen(&self) -> Screen {
@@ -847,6 +932,8 @@ impl FlatfieldApp {
         ));
         self.spot_status = None;
         self.overall.clear();
+        self.spot_low_ends.clear();
+        self.sub_answer = None;
         self.review.notify_measurements_changed();
         self.loop_views.clear();
         // A new measurement is the setup its card on the picker says.
@@ -948,6 +1035,7 @@ impl FlatfieldApp {
         self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
         self.opened_from_disk = true;
         self.kind = session.manifest.scenario;
+        self.sub_answer = session.manifest.has_subwoofer;
         self.review.set_scenario(self.kind);
         self.export.sync_scenario(self.kind);
         self.scenario_confirmed = true;
@@ -1106,6 +1194,7 @@ impl FlatfieldApp {
                 .collect(),
         };
         let mut m = Manifest::new(self.kind, layout);
+        m.has_subwoofer = self.stored_sub_answer();
         let out_dev = self.selected_output.as_ref().map(|name| {
             let dev = self.devices.iter().find(|d| d.is_output && &d.name == name);
             let rate = dev
@@ -1167,6 +1256,7 @@ impl FlatfieldApp {
         if let Some(auto) = &self.autosave {
             if let Ok(mut g) = auto.lock() {
                 let _ = g.set_calibration(self.build_calibration_copy());
+                store_sub_answer(&mut g, self.stored_sub_answer());
             }
             return Some(Arc::clone(auto));
         }
@@ -1175,8 +1265,9 @@ impl FlatfieldApp {
         // same file instead of starting a second, half-empty one.
         if let Some(path) = self.active_session_path.clone()
             && (path.is_file() || work_dir_for(&path).is_dir())
-            && let Ok((auto, _)) = AutosaveSession::resume(&path)
+            && let Ok((mut auto, _)) = AutosaveSession::resume(&path)
         {
+            store_sub_answer(&mut auto, self.stored_sub_answer());
             let shared = Arc::new(Mutex::new(auto));
             self.autosave = Some(Arc::clone(&shared));
             return Some(shared);
@@ -1681,6 +1772,11 @@ impl FlatfieldApp {
                 })
             })
             .collect();
+        self.spot_low_ends = self
+            .spots
+            .iter()
+            .map(|m| m.as_ref().and_then(sub::spot_low_end_hz))
+            .collect();
         self.review.notify_measurements_changed();
     }
 
@@ -1716,7 +1812,7 @@ impl FlatfieldApp {
 
     /// Measure the current spot: countdown, each speaker ×3, all together.
     fn start_spot(&mut self, ctx: &egui::Context) {
-        if self.is_playing() {
+        if self.is_playing() || self.needs_sub_answer() {
             return;
         }
         let Some(output_device) = self.selected_output.clone() else {
@@ -2254,7 +2350,12 @@ impl FlatfieldApp {
         match self.screen {
             // Home's one primary action is its own "New measurement" button.
             Screen::Home => None,
-            Screen::Scenario => Some((next(Screen::Connect), true, Action::Go(Screen::Connect))),
+            Screen::Scenario => Some((
+                next(Screen::Connect),
+                // A saved measurement is never made to answer just to look around.
+                !self.needs_sub_answer() || self.opened_from_disk,
+                Action::Go(Screen::Connect),
+            )),
             Screen::Connect => Some((
                 next(Screen::Level),
                 self.selected_output.is_some() && self.selected_input.is_some(),
@@ -2266,7 +2367,9 @@ impl FlatfieldApp {
                     return Some(("Measuring…".to_string(), false, Action::MeasureSpot));
                 }
                 if self.spots[self.current_spot].is_none() {
-                    let ok = self.selected_output.is_some() && self.selected_input.is_some();
+                    let ok = self.selected_output.is_some()
+                        && self.selected_input.is_some()
+                        && !self.needs_sub_answer();
                     return Some((
                         format!("Measure spot {}", self.current_spot + 1),
                         ok,
@@ -2293,6 +2396,14 @@ impl FlatfieldApp {
             Action::LevelNext => self.continue_to_measure(),
             Action::MeasureSpot => self.start_spot(ctx),
             Action::GoSpot(i) => self.go_spot(i),
+            Action::ShowSpot(i) => {
+                self.set_screen(Screen::Measure);
+                self.go_spot(i);
+            }
+            Action::RemeasureSpot(i) => {
+                self.go_spot(i);
+                self.start_spot(ctx);
+            }
         }
         // The bar and rail were drawn before this click: draw the frame again
         // so everything shows the new state in this same frame.
@@ -2669,8 +2780,8 @@ impl FlatfieldApp {
         };
         // On a narrow window the Measure screen's three buttons only fit with less
         // padding, and "Measure this spot again" on two lines. The bar's height stays.
-        let tight =
-            self.screen == Screen::Measure && ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        let tight = self.screen == Screen::Measure && narrow;
         let (back_w, primary_w) = if tight {
             (64.0, 0.0)
         } else {
@@ -2722,19 +2833,24 @@ impl FlatfieldApp {
                         {
                             let again = egui::Button::new("Measure this spot again")
                                 .min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                            let ready = !self.needs_sub_answer();
                             let again = if tight {
                                 let w = ui.available_width().min(200.0);
-                                ui.add_sized(vec2(w, PRIMARY_BTN_HEIGHT), again.wrap())
+                                ui.add_enabled_ui(ready, |ui| {
+                                    ui.add_sized(vec2(w, PRIMARY_BTN_HEIGHT), again.wrap())
+                                })
+                                .inner
                             } else {
                                 ui.add_space(SPACE_XS);
-                                ui.add(again)
+                                ui.add_enabled(ready, again)
                             };
                             if again.clicked() {
                                 action = Some(Action::MeasureSpot);
                             }
                         }
-                        // The device names on a narrow window only if they fit whole.
-                        if tight {
+                        // The device names on a narrow window only if they fit whole
+                        // (cut to nothing they leave a stray "…" against the button).
+                        if narrow {
                             let font = TextStyle::Small.resolve(ui.style());
                             let names =
                                 ui.painter()
@@ -2883,9 +2999,11 @@ impl FlatfieldApp {
     fn draw_scenario_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let gap = if compact { 12.0 } else { CARD_GUTTER };
         let w = ui.available_width();
-        let card_w = ((w - gap) / 2.0).floor();
+        // One column on a phone: two leave no room for the words.
+        let columns = if w < 480.0 { 1 } else { 2 };
+        let card_w = ((w - gap * (columns - 1) as f32) / columns as f32).floor();
         let card_h = if compact { 112.0 } else { 128.0 };
-        for row in Scenario::ALL.chunks(2) {
+        for row in Scenario::ALL.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &sc in row {
@@ -2894,6 +3012,8 @@ impl FlatfieldApp {
                         // Clicking the card already chosen keeps the session's own kind.
                         if !chosen {
                             self.kind = sc.to_session_kind();
+                            // Another system: its own subwoofer answer.
+                            self.sub_answer = None;
                             self.export.sync_scenario(self.kind);
                             self.review.set_scenario(self.kind);
                         }
@@ -2902,6 +3022,32 @@ impl FlatfieldApp {
                 }
             });
             ui.add_space(gap);
+        }
+        // The subwoofer: a fixed slot, empty for a laptop.
+        let w = ui.available_width();
+        let mut answer = None;
+        ui.allocate_ui_with_layout(vec2(w, 56.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_min_size(vec2(w, 56.0));
+            match self.kind.subwoofer_question() {
+                SubwooferQuestion::Ask => {
+                    answer = sub::question(ui, tokens, self.sub_answer);
+                    if self.needs_sub_answer() && !self.opened_from_disk {
+                        ui.label(
+                            RichText::new("Choose Yes or No to go on.")
+                                .text_style(TextStyle::Small)
+                                .color(tokens.text_muted),
+                        );
+                    }
+                }
+                SubwooferQuestion::Assumed => {
+                    ui.add(egui::Label::new(RichText::new(sub::ASSUMED).color(tokens.text)).wrap());
+                }
+                SubwooferQuestion::Skip => {}
+            }
+        });
+        if let Some(yes) = answer {
+            self.set_sub_answer(yes);
+            ui.ctx().request_discard("subwoofer answered");
         }
         // Fixed two-line slot: the page never changes height with the choice.
         let w = ui.available_width();
@@ -3204,6 +3350,7 @@ impl FlatfieldApp {
         let gutter = if compact || short { 8.0 } else { CARD_GUTTER };
         let cur = self.current_spot;
         let mut go: Option<usize> = None;
+        let mut asked: Option<SubClick> = None;
 
         // Where the mic goes: the picture beside the words, or above them when narrow
         // (so the charts below keep room on a phone-width window).
@@ -3224,19 +3371,32 @@ impl FlatfieldApp {
                     }
                 });
                 ui.add_space(SPACE_XS);
-                self.spot_card_words(ui, tokens, cur);
+                asked = self.spot_card_words(ui, tokens, cur);
             } else {
                 ui.horizontal(|ui| {
                     if let Some(i) = self.draw_spot_diagram(ui, tokens, width) {
                         go = Some(i);
                     }
                     ui.add_space(SPACE_MD);
-                    ui.vertical(|ui| self.spot_card_words(ui, tokens, cur));
+                    asked = ui
+                        .vertical(|ui| self.spot_card_words(ui, tokens, cur))
+                        .inner;
                 });
             }
         });
         if let Some(i) = go {
             self.go_spot(i);
+        }
+        match asked {
+            Some(SubClick::Answer(yes)) => {
+                self.set_sub_answer(yes);
+                ui.ctx().request_discard("subwoofer answered");
+            }
+            Some(SubClick::Remeasure(i)) => {
+                let ctx = ui.ctx().clone();
+                self.run_action(Action::RemeasureSpot(i), &ctx);
+            }
+            None => {}
         }
         ui.add_space(gutter);
 
@@ -3403,8 +3563,9 @@ impl FlatfieldApp {
         );
     }
 
-    /// The spot card's words: which spot, how to hold the mic, what happens.
-    fn spot_card_words(&self, ui: &mut egui::Ui, tokens: &Tokens, cur: usize) {
+    /// The spot card's words: which spot, how to hold the mic, what happens, and
+    /// with a subwoofer the reminder or what the check found.
+    fn spot_card_words(&self, ui: &mut egui::Ui, tokens: &Tokens, cur: usize) -> Option<SubClick> {
         let mut words = spot_label(self.spot_table, &self.spot_labels, cur);
         if let Some(f) = words.get_mut(0..1) {
             f.make_ascii_uppercase();
@@ -3418,15 +3579,24 @@ impl FlatfieldApp {
         // Fewer, smaller words on a narrow window, so every spot's page fits
         // without scrolling.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
-        let how = if narrow {
-            "Hold the mic at the highlighted spot, pointing at the screen, at ear height; \
-             keep still and quiet. Flatfield sweeps in rounds and stops when every band is \
-             steady (2 to 6 rounds)."
-        } else {
-            "Hold the mic at the highlighted spot, pointing at the screen, at ear height, \
-             and keep still and quiet. Flatfield plays each speaker and all speakers \
-             together in rounds, builds the correction as it goes, and stops when every \
-             band is steady (2 to 6 rounds)."
+        let sub = self.has_subwoofer() || self.needs_sub_answer();
+        let how = match (narrow, sub) {
+            (true, false) => {
+                "Hold the mic at the highlighted spot, pointing at the screen, at ear height; \
+                 keep still and quiet. Flatfield sweeps in rounds and stops when every band is \
+                 steady (2 to 6 rounds)."
+            }
+            (false, false) => {
+                "Hold the mic at the highlighted spot, pointing at the screen, at ear height, \
+                 and keep still and quiet. Flatfield plays each speaker and all speakers \
+                 together in rounds, builds the correction as it goes, and stops when every \
+                 band is steady (2 to 6 rounds)."
+            }
+            (true, true) => "Hold the mic at the highlighted spot, at ear height; keep still.",
+            (false, true) => {
+                "Hold the mic at the highlighted spot, pointing at the screen, at ear height, \
+                 and keep still and quiet. Flatfield sweeps in rounds (2 to 6)."
+            }
         };
         ui.add(
             egui::Label::new(
@@ -3449,11 +3619,80 @@ impl FlatfieldApp {
             }
             (false, true) => "You, from above. Click a dot to switch.",
         };
-        ui.label(
-            RichText::new(done)
-                .text_style(TextStyle::Small)
-                .color(tokens.text_muted),
-        );
+        let small = |ui: &mut egui::Ui, text: &str| {
+            ui.label(
+                RichText::new(text)
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
+        };
+        if !sub {
+            small(ui, done);
+            return None;
+        }
+        // Fixed slots, so nothing below moves as the check's finding comes and goes.
+        let mut clicked = None;
+        let found = self.missing_sub().filter(|_| !self.is_measuring());
+        let rows = if narrow { 4 } else { 3 };
+        let w = ui.available_width();
+        let h = rows as f32 * ui.text_style_height(&TextStyle::Small);
+        if self.needs_sub_answer() {
+            ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_size(vec2(w, h));
+                clicked = sub::question(ui, tokens, self.sub_answer).map(SubClick::Answer);
+            });
+        } else {
+            let (slot, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let (text, color) = match &found {
+                Some(m) => (m.words(), tokens.accent_text),
+                None => (sub::REMINDER.to_string(), tokens.text),
+            };
+            // Its own id: the status card below paints a small status text too.
+            ui.push_id("subwoofer-words", |ui| {
+                crate::measure_loop::status_text(ui, slot, &[text], &TextStyle::Small, color, rows);
+            });
+        }
+        ui.allocate_ui_with_layout(vec2(w, 28.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_size(vec2(w, 28.0));
+            match &found {
+                Some(m) => {
+                    let label = format!("Measure spot {} again", m.spot() + 1);
+                    if ui
+                        .add_enabled(!self.is_playing(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        clicked = Some(SubClick::Remeasure(m.spot()));
+                    }
+                }
+                None if self.needs_sub_answer() => small(ui, "Answer this, then measure."),
+                None => small(ui, done),
+            }
+        });
+        clicked
+    }
+
+    /// What the subwoofer check found, above Review and Export, with the way back to
+    /// that spot. It never blocks going on.
+    fn draw_missing_sub(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let Some(found) = self.missing_sub() else {
+            return;
+        };
+        let mut go = false;
+        card_frame(tokens, 12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                paint_warn_glyph(ui, 16.0, tokens.warn);
+                ui.add(egui::Label::new(RichText::new(found.words()).color(tokens.text)).wrap());
+            });
+            go = ui
+                .button(format!("Go to spot {}", found.spot() + 1))
+                .clicked();
+        });
+        ui.add_space(SPACE_SM);
+        if go {
+            let ctx = ui.ctx().clone();
+            self.run_action(Action::ShowSpot(found.spot()), &ctx);
+        }
     }
 
     /// The top-down drawing; returns a clicked spot.
@@ -3484,12 +3723,15 @@ impl FlatfieldApp {
             ui.add(egui::Label::new(RichText::new(notice).color(tokens.text)).wrap());
             ui.add_space(SPACE_SM);
         }
+        self.draw_missing_sub(ui, tokens);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
         self.review.draw(ui, ctx, tokens, &self.spots, cal, compact);
     }
 
     fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
+        self.draw_missing_sub(ui, tokens);
         let busy = self.review.is_solving();
+        self.export.set_subwoofer(self.has_subwoofer());
         self.export
             .draw(ui, tokens, self.review.solved(), busy, compact);
     }
@@ -3575,6 +3817,26 @@ impl FlatfieldApp {
         let reading = assessment.as_ref().and_then(|a| a.reading_spl);
         let (win_lo, win_hi) = level_window();
         let instruction = self.level_instruction_text();
+
+        // With a subwoofer (or still to be answered): said first.
+        if self.has_subwoofer() || self.needs_sub_answer() {
+            let mut answer = None;
+            card_frame(tokens, 12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.needs_sub_answer() {
+                    answer = sub::question(ui, tokens, self.sub_answer);
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(sub::REMINDER).color(tokens.text)).wrap(),
+                    );
+                }
+            });
+            ui.add_space(gutter);
+            if let Some(yes) = answer {
+                self.set_sub_answer(yes);
+                ui.ctx().request_discard("subwoofer answered");
+            }
+        }
 
         // Meter card: huge readout, segmented meter, one instruction line.
         card_frame(tokens, pad).show(ui, |ui| {
@@ -3854,6 +4116,19 @@ impl eframe::App for FlatfieldApp {
 }
 
 /// Size of the header's "Stop sound" button.
+/// A click on the subwoofer part of the spot card.
+enum SubClick {
+    Answer(bool),
+    Remeasure(usize),
+}
+
+/// Write the subwoofer answer into `auto`'s manifest, when it differs.
+fn store_sub_answer(auto: &mut AutosaveSession, answer: Option<bool>) {
+    if auto.session().manifest.has_subwoofer != answer {
+        let _ = auto.update_manifest(|m| m.has_subwoofer = answer);
+    }
+}
+
 const STOP_SOUND_SIZE: Vec2 = Vec2::new(140.0, 38.0);
 
 /// A row of small label widgets in a fixed-height slot above a picker.

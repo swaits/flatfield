@@ -192,6 +192,8 @@ pub struct ExportState {
     show_folder_edit: bool,
     /// The session's setup, which the default name and README name.
     kind: ScenarioKind,
+    /// The system has a subwoofer: its bass is never cut.
+    has_subwoofer: bool,
     /// Asked before saving over an existing folder.
     confirm_overwrite: bool,
     results: Vec<SavedProfileResult>,
@@ -243,6 +245,7 @@ impl ExportState {
             parent_text: default_parent_folder().to_string_lossy().into_owned(),
             show_folder_edit: false,
             kind,
+            has_subwoofer: false,
             confirm_overwrite: false,
             results: Vec::new(),
             saved: None,
@@ -271,6 +274,11 @@ impl ExportState {
             self.name_text = default_name(kind.title());
         }
         self.kind = kind;
+    }
+
+    /// Whether the system being exported for has a subwoofer.
+    pub fn set_subwoofer(&mut self, has_subwoofer: bool) {
+        self.has_subwoofer = has_subwoofer;
     }
 
     #[must_use]
@@ -624,9 +632,11 @@ impl ExportState {
                         Some((*curve, c.clone()))
                     })
                     .collect();
+                // No low ends, no high-pass: with a subwoofer the low end belongs to
+                // the speaker system and is never cut.
                 let low_ends = corrections
                     .iter()
-                    .filter(|_| profile.format == FormatId::Easyeffects)
+                    .filter(|_| profile.format == FormatId::Easyeffects && !self.has_subwoofer)
                     .filter_map(|(curve, _)| {
                         let s = solved.for_curve(*curve)?;
                         Some((*curve, s.regions.iter().map(|r| r.lf_cutoff_hz).collect()))
@@ -665,10 +675,17 @@ impl ExportState {
             };
             curves_md.push_str(&format!("- **{}**{tag}: {}.\n", c.name(), c.sounds_like()));
         }
+        let sub_md = if self.has_subwoofer {
+            "You have a subwoofer: keep it on, at the volume it was measured at. The \
+             EasyEffects \"with volume back\" preset has **no high-pass filter** here, so the \
+             subwoofer's bass is never cut, even where the steps mention one.\n\n"
+        } else {
+            ""
+        };
         let readme_head = format!(
             "# Flatfield correction: {}\n\nMade on {} for your {} ({}), from {}.\n\n{}\n\n\
              Every app below gets the same correction, fitted to what that app can do. \
-             Pick the one you use, open its folder and follow its steps.\n\n{curves_md}",
+             Pick the one you use, open its folder and follow its steps.\n\n{sub_md}{curves_md}",
             clean_name(&self.name_text),
             today_ymd(),
             self.kind.title().to_lowercase(),

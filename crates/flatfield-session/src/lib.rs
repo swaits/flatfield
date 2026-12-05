@@ -61,8 +61,8 @@ pub use model::{
     CalibrationOrientation, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec, DeviceRecord,
     ExportRecord, LevelRecord, Manifest, OpenedSession, PlayedCorrection, PlayedFilter, RefSpec,
     ScenarioKind, Session, SessionCapture, SessionDevices, SessionError, SpotSpec, StimulusParams,
-    SupportExportOptions, SupportSummary, SweepSpec, TimingObservation, VerifyRun,
-    capture_filename, format_utc_iso8601, now_utc_iso8601,
+    SubwooferQuestion, SupportExportOptions, SupportSummary, SweepSpec, TimingObservation,
+    VerifyRun, capture_filename, format_utc_iso8601, now_utc_iso8601,
 };
 pub use recents::{MAX_RECENT_SESSIONS, RecentEntry, RecentSessions};
 

@@ -667,6 +667,10 @@ pub fn run_spot(
                 .rev()
                 .find(|(k, r)| r.verdict == Verdict::Kept && k.through.is_some())
                 .and_then(|(k, _)| k.through.as_ref());
+            // A together sweep whose correction has no part shared by every speaker
+            // played uncorrected: its "predicted" and "measured with correction" lines
+            // would lie on the estimate and hide it.
+            let corrected = |f: &SweepFilter| label != TOGETHER_LABEL || !f.filters.is_empty();
             if let Some((th, f)) = latest_good {
                 // Shapes, not levels: the correction's overall level (preamp and trim)
                 // is left out of both lines, as Review's plot does, so they compare
@@ -684,8 +688,10 @@ pub fn run_spot(
                 {
                     notes.push(mismatch_note(&speaker_name(label), hz, d));
                 }
-                chart.predicted = Some(pred);
-                chart.through = Some(meas);
+                if corrected(f) {
+                    chart.predicted = Some(pred);
+                    chart.through = Some(meas);
+                }
             }
             curves.push(SpeakerCurve {
                 label: label.clone(),
@@ -808,7 +814,9 @@ pub fn run_spot(
                 let li = labels.iter().position(|l| *l == chart.label).unwrap_or(0);
                 sweep[li.min(sweep.len().saturating_sub(1))].clone()
             };
-            chart.predicted = Some(MeasuredCurve::from_ir(&through(ir, &f.filters, 0.0), cal));
+            let shows = chart.label != TOGETHER_LABEL || !f.filters.is_empty();
+            chart.predicted =
+                shows.then(|| MeasuredCurve::from_ir(&through(ir, &f.filters, 0.0), cal));
             chart.through = None;
         }
         sh.update(|v| {
@@ -923,7 +931,9 @@ pub fn status_line(
     let round = view.rounds + 1;
     let sweep = status.filter(|s| s.countdown_s.is_none() && !s.target.is_empty());
     match &view.work {
-        Work::Idle => String::new(),
+        // Measuring with no sweep or sum going on: just starting, or just done.
+        Work::Idle if view.rounds == 0 => format!("{spot} · getting ready"),
+        Work::Idle => format!("{spot} · finishing"),
         Work::Sweeping => match sweep {
             Some(s) if s.analyzing => format!(
                 "{spot} · round {round} · {} · analysing the sweep",

@@ -1,0 +1,657 @@
+//! The subwoofer (owner 2026-12-04: "Just need to make sure people include their sub
+//! when they measure and don't try to do a sub only and non sub only measurement."):
+//! the setup question, the reminder, the check that a declared subwoofer really played,
+//! old session files, and the EasyEffects "with volume back" preset's high-pass. Every
+//! path drives the real app on a fake speaker whose bass the test switches, over a room
+//! with steady noise.
+
+use egui::Vec2;
+use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
+use flatfield_app::measure_loop::{LoopView, status_line};
+use flatfield_app::sub::{ASSUMED, DEEP_BASS_HZ, QUESTION, REMINDER};
+use flatfield_app::theme::BOTTOM_BAR_HEIGHT;
+use flatfield_app::{FlatfieldApp, RecentSessions, Screen};
+use flatfield_audio::{
+    Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
+    Result, StreamConfigDesc,
+};
+use flatfield_dsp::biquad::{Cascade, FilterSpec};
+use flatfield_dsp::sim::{Rng, SimSystem};
+use flatfield_session::{ChannelLayout, Manifest, ScenarioKind, Session};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+/// The fake speakers' low end with the subwoofer playing, and without it, Hz.
+const WITH_SUB_HZ: f64 = 35.0;
+const WITHOUT_SUB_HZ: f64 = 120.0;
+
+/// Speakers whose bass stops at a corner the test sets, in a room with steady noise.
+struct Speakers {
+    corner: Arc<AtomicU64>,
+    level: FakeBackend,
+    measure: FakeBackend,
+}
+
+fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
+    DeviceInfo {
+        name: name.into(),
+        is_input: input,
+        is_output: output,
+        is_default_input: false,
+        is_default_output: output,
+        is_measurement_mic: input,
+        default_input_config: input.then(|| StreamConfigDesc {
+            channels: 2,
+            sample_rate: 48_000,
+            sample_format: "I32".into(),
+        }),
+        default_output_config: None,
+        supported_sample_rates: vec![48_000],
+        max_channels: 2,
+        card_desc: Some(desc.into()),
+    }
+}
+
+impl Speakers {
+    fn new(corner_hz: f64) -> Arc<Self> {
+        let corner = Arc::new(AtomicU64::new(corner_hz.to_bits()));
+        let now = Arc::clone(&corner);
+        let n = AtomicU64::new(0);
+        let mut level = FakeBackend::delay_gain(240, 0.092);
+        level.ambient = (0..48_000)
+            .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
+            .collect();
+        Arc::new(Self {
+            corner,
+            level,
+            measure: FakeBackend::with_closure(move |played| {
+                let f0 = f64::from_bits(now.load(Ordering::SeqCst));
+                let mut sys = SimSystem::flat(48_000.0);
+                let hp = FilterSpec::Highpass { f0, q: 0.707 };
+                sys.speaker = Cascade::from_specs(&[hp, hp], 48_000.0);
+                sys.gain = 0.3;
+                sys.latency_s = 0.012;
+                let mut y = sys.run(played, 48_000);
+                let mut room = Rng::new(1 + n.fetch_add(1, Ordering::SeqCst));
+                for v in &mut y {
+                    *v += 3e-5 * room.gaussian();
+                }
+                y
+            }),
+        })
+    }
+
+    fn set_corner(&self, hz: f64) {
+        self.corner.store(hz.to_bits(), Ordering::SeqCst);
+    }
+}
+
+impl Backend for Speakers {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(vec![
+            dev("front:CARD=PCH,DEV=0", "HDA Intel PCH", false, true),
+            dev("front:CARD=UMIK2,DEV=0", "UMIK-2", true, false),
+        ])
+    }
+    fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+        self.measure.play_record(o, i, req)
+    }
+    fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+        self.level.record(i, req)
+    }
+    fn play_loop(
+        &self,
+        o: &str,
+        i: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        self.level.play_loop(o, i, req, on_chunk)
+    }
+}
+
+/// A fresh folder for one test.
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("flatfield-sub-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("temp dir");
+    d
+}
+
+fn app_sized(
+    speakers: &Arc<Speakers>,
+    dir: &Path,
+    size: Vec2,
+    wgpu: bool,
+) -> Harness<'static, FlatfieldApp> {
+    let backend: Arc<Speakers> = Arc::clone(speakers);
+    let sessions = dir.join("sessions");
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    let b = Harness::builder().with_size(size).with_render_cursor(false);
+    let b = if wgpu { b.wgpu() } else { b };
+    let mut h = b.build_eframe(move |cc| {
+        let mut a = FlatfieldApp::new(cc, backend, true);
+        a.set_countdown_s(0.0);
+        a.set_session_store(Some(sessions), Some(recents));
+        a.set_theme_mode(flatfield_app::ThemeMode::Dark);
+        a
+    });
+    wait(&mut h, |s| !s.devices_loading());
+    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.step();
+    h
+}
+
+fn app(speakers: &Arc<Speakers>, dir: &Path) -> Harness<'static, FlatfieldApp> {
+    app_sized(speakers, dir, Vec2::new(1280.0, 800.0), false)
+}
+
+fn wait(h: &mut Harness<'_, FlatfieldApp>, done: impl Fn(&FlatfieldApp) -> bool) {
+    let started = std::time::Instant::now();
+    while !done(h.state()) {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(started.elapsed().as_secs() < 600, "condition never held");
+    }
+    h.step();
+    h.step();
+}
+
+/// Click the first control named `label` (the rail, the page or the bottom bar).
+fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .next()
+        .unwrap_or_else(|| panic!("no {label}"))
+        .click();
+    h.step();
+    h.step();
+}
+
+/// As [`click`], for a button (a heading or a rail row may share its words).
+fn press(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no {label} button"))
+        .click();
+    h.step();
+    h.step();
+}
+
+fn enabled(h: &Harness<'_, FlatfieldApp>, label: &str) -> bool {
+    !h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no {label} button"))
+        .accesskit_node()
+        .is_disabled()
+}
+
+fn shows(h: &Harness<'_, FlatfieldApp>, words: &str) -> bool {
+    h.query_all_by_label_contains(words).next().is_some()
+}
+
+/// From Home: a new measurement of the setup on `card`, with the subwoofer question
+/// answered by `answer` when given; left on the setup page.
+fn new_setup(h: &mut Harness<'_, FlatfieldApp>, card: &str, answer: Option<&str>) {
+    h.state_mut().start_new_measurement();
+    h.step();
+    h.step();
+    click(h, card);
+    if let Some(a) = answer {
+        click(h, a);
+    }
+}
+
+/// Measure the spot shown, whichever button offers it.
+fn measure_with(h: &mut Harness<'_, FlatfieldApp>, button: &str) {
+    press(h, button);
+    assert!(h.state().is_measuring(), "{button} starts measuring");
+    wait(h, |s| !s.is_measuring());
+    assert_eq!(h.state().error_message(), None);
+}
+
+/// A saved session of one measured spot on speakers whose bass stops at `corner_hz`,
+/// of a desk with the subwoofer question answered by `answer`.
+fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
+    let speakers = Speakers::new(corner_hz);
+    let mut h = app(&speakers, dir);
+    new_setup(&mut h, "Desktop speakers", Some(answer));
+    click(&mut h, "Measure");
+    measure_with(&mut h, "Measure spot 1");
+    let path = h
+        .state()
+        .active_session_path()
+        .expect("autosaved")
+        .to_path_buf();
+    h.state_mut().finish_autosave();
+    path
+}
+
+/// `file` as saved before the subwoofer question existed: the same, without the answer.
+fn as_old_file(file: &Path, dir: &Path) -> PathBuf {
+    let mut session = Session::open(file).expect("open").session;
+    session.manifest.has_subwoofer = None;
+    let old = dir.join("old.flatfield");
+    session.save(&old).expect("save");
+    let json = serde_json::to_string(&session.manifest).expect("manifest");
+    assert!(!json.contains("has_subwoofer"), "an old file has no answer");
+    old
+}
+
+fn stored_answer(path: &Path) -> Option<bool> {
+    Session::open(path)
+        .expect("open")
+        .session
+        .manifest
+        .has_subwoofer
+}
+
+#[test]
+fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
+    let dir = temp("question");
+    let speakers = Speakers::new(WITH_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+
+    new_setup(&mut h, "Laptop", None);
+    assert!(!shows(&h, QUESTION) && !shows(&h, "Subwoofer"));
+    assert!(enabled(&h, "Next: Connect"));
+
+    for card in ["Desktop speakers", "Car"] {
+        click(&mut h, card);
+        assert!(shows(&h, QUESTION), "{card} asks");
+        assert!(!enabled(&h, "Next: Connect"), "{card}: answer first");
+        assert!(shows(&h, "Choose Yes or No"));
+        click(&mut h, "Yes");
+        assert!(h.state().has_subwoofer(), "{card}");
+        assert!(enabled(&h, "Next: Connect"));
+        click(&mut h, "No");
+        assert!(!h.state().has_subwoofer() && !h.state().needs_sub_answer());
+    }
+
+    click(&mut h, "Home theater");
+    assert!(!shows(&h, QUESTION), "home theater is not asked");
+    assert!(shows(&h, ASSUMED), "and says so");
+    assert!(h.state().has_subwoofer());
+    assert!(enabled(&h, "Next: Connect"));
+
+    // Kinds only a saved file carries: asked on the setup page, never forced.
+    for kind in [
+        ScenarioKind::StereoRoom,
+        ScenarioKind::DesktopWorkstation,
+        ScenarioKind::Van,
+    ] {
+        let file = dir.join(format!("{kind:?}.flatfield"));
+        Session::new(Manifest::new(kind, ChannelLayout::stereo()))
+            .save(&file)
+            .expect("save");
+        h.state_mut().open_session(&file);
+        h.step();
+        h.step();
+        assert_eq!(h.state().screen(), Screen::Review);
+        assert!(!shows(&h, QUESTION), "{kind:?}: nothing asked on opening");
+        click(&mut h, "What you're tuning");
+        assert!(shows(&h, QUESTION), "{kind:?}");
+        assert!(enabled(&h, "Next: Connect"), "{kind:?}: not forced");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
+    let dir = temp("reminder");
+    let speakers = Speakers::new(WITH_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    for (card, answer, sub) in [
+        ("Laptop", None, false),
+        ("Desktop speakers", Some("Yes"), true),
+        ("Desktop speakers", Some("No"), false),
+        ("Car", Some("Yes"), true),
+        ("Home theater", None, true),
+    ] {
+        new_setup(&mut h, card, answer);
+        for step in ["Level", "Measure"] {
+            click(&mut h, step);
+            assert_eq!(shows(&h, REMINDER), sub, "{card} {answer:?} on {step}");
+            assert!(!shows(&h, QUESTION), "{card}: answered");
+        }
+    }
+
+    // Skipping the question by the rail: it is asked again, and nothing is measured
+    // until it is answered.
+    new_setup(&mut h, "Desktop speakers", None);
+    for step in ["Level", "Measure"] {
+        click(&mut h, step);
+        assert!(shows(&h, QUESTION), "asked on {step}");
+    }
+    assert!(!enabled(&h, "Measure spot 1"));
+    click(&mut h, "Yes");
+    assert!(shows(&h, REMINDER) && enabled(&h, "Measure spot 1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
+    let dir = temp("missing");
+    let speakers = Speakers::new(WITH_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    new_setup(&mut h, "Desktop speakers", Some("Yes"));
+    click(&mut h, "Measure");
+
+    // The subwoofer playing (35 Hz): nothing to say.
+    measure_with(&mut h, "Measure spot 1");
+    let low = h.state().spot_low_ends()[0].expect("spot 1 low end");
+    assert!(low <= DEEP_BASS_HZ, "with the sub: {low:.0} Hz");
+    assert_eq!(h.state().missing_sub(), None);
+    assert!(!shows(&h, "deep bass") && shows(&h, REMINDER));
+
+    // Switched off part way (120 Hz at spot 2).
+    speakers.set_corner(WITHOUT_SUB_HZ);
+    press(&mut h, "Next spot");
+    measure_with(&mut h, "Measure spot 2");
+    let low = h.state().spot_low_ends()[1].expect("spot 2 low end");
+    assert!((90.0..180.0).contains(&low), "without the sub: {low:.0} Hz");
+    assert!(shows(&h, "Spot 2 has much less deep bass than spot 1"));
+    assert!(enabled(&h, "Next spot"), "going on is never blocked");
+
+    // Review and Export say it too, and lead back to the spot.
+    for step in ["Review", "Export"] {
+        click(&mut h, step);
+        assert!(shows(&h, "much less deep bass than spot 1"), "on {step}");
+        press(&mut h, "Go to spot 2");
+        assert_eq!(h.state().screen(), Screen::Measure, "from {step}");
+        assert_eq!(h.state().current_spot(), 1);
+        assert!(!h.state().is_measuring(), "no sound before it is asked for");
+    }
+
+    // The sub back on, measured again from the offer: settled.
+    speakers.set_corner(WITH_SUB_HZ);
+    press(&mut h, "Measure spot 2 again");
+    wait(&mut h, |s| !s.is_measuring());
+    assert_eq!(h.state().missing_sub(), None);
+    assert!(!shows(&h, "deep bass"));
+
+    // Never on: no spot has deep bass. Without a declared sub, nothing to say.
+    speakers.set_corner(WITHOUT_SUB_HZ);
+    for (answer, warned) in [("Yes", true), ("No", false)] {
+        new_setup(&mut h, "Desktop speakers", Some(answer));
+        click(&mut h, "Measure");
+        measure_with(&mut h, "Measure spot 1");
+        assert_eq!(shows(&h, "Spot 1 has no deep bass"), warned, "{answer}");
+        assert_eq!(h.state().missing_sub().is_some(), warned);
+        assert!(enabled(&h, "Next spot"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_old_session_opens_unchanged_and_asks_only_to_measure_again() {
+    let dir = temp("old");
+    let old = as_old_file(&measured_file(&dir, WITHOUT_SUB_HZ, "Yes"), &dir);
+    let before = std::fs::read(&old).expect("read");
+
+    let speakers = Speakers::new(WITH_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    h.state_mut().open_session(&old);
+    h.step();
+    h.step();
+    assert_eq!(h.state().error_message(), None);
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert!(!h.state().has_subwoofer(), "unknown counts as none");
+    for step in ["Review", "Export", "Home"] {
+        click(&mut h, step);
+        assert!(!shows(&h, QUESTION), "not asked on {step}");
+        assert!(!shows(&h, "deep bass") && !shows(&h, REMINDER), "{step}");
+    }
+    h.state_mut().finish_autosave();
+    assert_eq!(std::fs::read(&old).expect("read"), before, "file untouched");
+
+    // Measuring a spot again: the question first.
+    h.state_mut().open_session(&old);
+    h.step();
+    click(&mut h, "Measure");
+    h.state_mut().select_spot(0);
+    h.step();
+    h.step();
+    assert!(shows(&h, QUESTION));
+    assert!(!enabled(&h, "Measure this spot again"));
+    click(&mut h, "Yes");
+    // That spot was measured without the sub: said at once.
+    assert!(shows(&h, "Spot 1 has no deep bass"));
+    // The sub is on now: this spot is re-measured with it, and saved with the answer.
+    measure_with(&mut h, "Measure this spot again");
+    h.state_mut().finish_autosave();
+    assert_eq!(stored_answer(&old), Some(true));
+    h.state_mut().open_session(&old);
+    assert!(h.state().has_subwoofer(), "kept across reopening");
+    assert_eq!(h.state().missing_sub(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn answering_on_an_opened_session_is_saved_without_measuring() {
+    let dir = temp("answer");
+    let old = as_old_file(&measured_file(&dir, WITHOUT_SUB_HZ, "No"), &dir);
+    let speakers = Speakers::new(WITHOUT_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    h.state_mut().open_session(&old);
+    h.step();
+    click(&mut h, "What you're tuning");
+    click(&mut h, "Yes");
+    h.state_mut().finish_autosave();
+    assert_eq!(stored_answer(&old), Some(true));
+    // And the check applies to what was measured: this one lacked the sub.
+    h.state_mut().open_session(&old);
+    h.step();
+    h.step();
+    assert!(shows(&h, "Spot 1 has no deep bass"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save every format of the session open in `h` and return the EasyEffects "with
+/// volume back" presets' high-passes and the README.
+fn export_volume_back(
+    h: &mut Harness<'_, FlatfieldApp>,
+    dir: &Path,
+    name: &str,
+) -> (Vec<Option<f64>>, String) {
+    wait(h, |s| !s.is_solving() && s.solved_review().is_some());
+    click(h, "Export");
+    wait(h, |s| {
+        s.solved_review()
+            .is_some_and(|r| s.export_state().is_ready_for(r))
+    });
+    h.state_mut().export_state_mut().set_parent_folder(dir);
+    h.state_mut().export_state_mut().set_name(name);
+    h.step();
+    press(h, "Save all formats");
+    wait(h, |s| !s.export_state().is_saving());
+    let files: Vec<PathBuf> = h
+        .state()
+        .export_state()
+        .results()
+        .iter()
+        .filter_map(|r| r.outcome.as_ref().ok())
+        .flat_map(|s| s.written_files.iter().cloned())
+        .filter(|f| f.to_string_lossy().contains("(with volume back)"))
+        .collect();
+    assert!(!files.is_empty(), "volume-back presets saved");
+    let high_passes = files
+        .iter()
+        .map(|f| {
+            flatfield_export::read_volume_back(f)
+                .expect("read")
+                .expect("a volume-back preset")
+                .high_pass_hz
+        })
+        .collect();
+    (high_passes, h.state().export_state().readme().to_string())
+}
+
+#[test]
+fn the_volume_back_preset_never_high_passes_a_subwoofer() {
+    let dir = temp("export");
+    // Speakers that stop at 120 Hz, so that without a sub there is a high-pass to see.
+    let with = measured_file(&dir, WITHOUT_SUB_HZ, "Yes");
+    let without = as_old_file(&with, &dir);
+    let speakers = Speakers::new(WITHOUT_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    for (file, sub) in [(&without, false), (&with, true)] {
+        h.state_mut().open_session(file);
+        h.step();
+        assert_eq!(h.state().has_subwoofer(), sub);
+        let (high_passes, readme) = export_volume_back(&mut h, &dir.join("out"), &format!("{sub}"));
+        for hp in &high_passes {
+            assert_eq!(hp.is_none(), sub, "sub {sub}: high-pass {hp:?}");
+        }
+        assert_eq!(readme.contains("**no high-pass filter**"), sub);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Texts painted cut short with "…" whose middle lies in `area`.
+fn cut_in(h: &Harness<'_, FlatfieldApp>, area: egui::Rect) -> Vec<String> {
+    fn walk(s: &egui::Shape, area: egui::Rect, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, area, out)),
+            egui::Shape::Text(t)
+                if t.galley.elided
+                    && area.contains(t.galley.rect.translate(t.pos.to_vec2()).center()) =>
+            {
+                out.push(t.galley.text().to_string());
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        walk(&c.shape, area, &mut out);
+    }
+    out
+}
+
+fn assert_measure_fits(h: &Harness<'_, FlatfieldApp>, size: Vec2, state: &str) {
+    let bar_top = size.y - BOTTOM_BAR_HEIGHT;
+    let page = h.state().page_content_rect().expect("page");
+    let charts = h.state().measure_charts_rect().expect("charts");
+    assert!(
+        charts.height() >= 90.0 && charts.bottom() <= bar_top + 0.5,
+        "{state} at {size:?}: charts {charts:?}"
+    );
+    assert!(
+        page.bottom() <= bar_top + 0.5 && page.right() <= size.x + 0.5,
+        "{state} at {size:?}: page {page:?}"
+    );
+    let cut = cut_in(
+        h,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(size.x, charts.top())),
+    );
+    assert!(
+        !cut.iter().any(|t| t.contains("sub")),
+        "{state} at {size:?}: cut short {cut:?}"
+    );
+}
+
+/// With a subwoofer the Measure page still fits a phone and a 720p window, unanswered,
+/// with the reminder and with the finding; and no "…" is left against "Next: Export".
+#[test]
+fn the_subwoofer_words_fit_and_no_stray_dots_sit_by_next_export() {
+    for size in [Vec2::new(420.0, 860.0), Vec2::new(1280.0, 720.0)] {
+        let dir = temp(&format!("fit-{}", size.x));
+        let speakers = Speakers::new(WITHOUT_SUB_HZ);
+        let mut h = app_sized(&speakers, &dir, size, false);
+        h.state_mut().start_new_measurement();
+        h.step();
+        h.state_mut().set_screen(Screen::Measure);
+        // A desk, question unanswered.
+        h.state_mut().set_screen(Screen::Scenario);
+        click(&mut h, "Desktop speakers");
+        h.state_mut().set_screen(Screen::Measure);
+        h.step();
+        h.step();
+        assert_measure_fits(&h, size, "unanswered");
+        click(&mut h, "Yes");
+        assert_measure_fits(&h, size, "reminder");
+        measure_with(&mut h, "Measure spot 1");
+        // The together sweep played uncorrected (no part of the correction is shared):
+        // its chart shows the estimate, not a "prediction" lying on top of it.
+        let view = h.state().loop_view_of(0).expect("view");
+        for c in &view.charts {
+            assert!(c.steady.is_some(), "{}", c.label);
+            assert_eq!(
+                c.predicted.is_some(),
+                c.label != "All together",
+                "{}",
+                c.label
+            );
+            assert_eq!(
+                c.through.is_some(),
+                c.label != "All together",
+                "{}",
+                c.label
+            );
+        }
+        assert!(shows(&h, "Spot 1 has no deep bass"));
+        assert_measure_fits(&h, size, "finding");
+        h.state_mut().set_screen(Screen::Review);
+        wait(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+        let bar =
+            egui::Rect::from_min_max(egui::pos2(0.0, size.y - BOTTOM_BAR_HEIGHT), size.to_pos2());
+        if size.x < 700.0 {
+            assert_eq!(
+                cut_in(&h, bar),
+                Vec::<String>::new(),
+                "stray … by Next: Export"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn the_measure_headline_is_never_blank_while_measuring() {
+    let starting = status_line(&LoopView::default(), None, "Spot 1 of 3");
+    assert_eq!(starting, "Spot 1 of 3 · getting ready");
+    let ending = LoopView {
+        rounds: 2,
+        ..LoopView::default()
+    };
+    assert_eq!(
+        status_line(&ending, None, "Spot 1 of 3"),
+        "Spot 1 of 3 · finishing"
+    );
+}
+
+/// Offscreen wgpu renders (never a window): setup with the question at 420 px, and
+/// Measure with the finding, into `$FLATFIELD_SHOTS`.
+#[test]
+#[ignore = "writes screenshots to $FLATFIELD_SHOTS"]
+fn sub_screenshots() {
+    let out = PathBuf::from(std::env::var("FLATFIELD_SHOTS").expect("FLATFIELD_SHOTS"));
+    std::fs::create_dir_all(&out).unwrap();
+    let dir = temp("shots");
+    let speakers = Speakers::new(WITHOUT_SUB_HZ);
+    let mut h = app_sized(&speakers, &dir, Vec2::new(420.0, 860.0), true);
+    new_setup(&mut h, "Desktop speakers", None);
+    h.run_steps(3);
+    h.render()
+        .expect("render")
+        .save(out.join("sub-setup-420.png"))
+        .unwrap();
+    click(&mut h, "Yes");
+    click(&mut h, "Measure");
+    measure_with(&mut h, "Measure spot 1");
+    h.run_steps(5);
+    h.render()
+        .expect("render")
+        .save(out.join("sub-measure-420.png"))
+        .unwrap();
+    h.state_mut().set_screen(Screen::Review);
+    wait(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.run_steps(5);
+    h.render()
+        .expect("render")
+        .save(out.join("sub-review-420.png"))
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
