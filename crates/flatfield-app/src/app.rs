@@ -467,9 +467,10 @@ fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<Loade
     })
 }
 
-/// How much quieter than the spots the close-mic sweep plays, dB: 2 cm from the speaker
-/// the mic hears it ~28 dB louder (inverse distance from ~50 cm), so its peaks stay clear
-/// of the mic's full scale; the bass still gains ~13 dB over the room's noise.
+/// How much quieter than the spots' plain level the close-mic sweep first plays, dB: 2 cm
+/// from the speaker the mic hears it ~28 dB louder (inverse distance from ~50 cm); the
+/// owner's ear sweeps peaked at −20 to −22 dBFS (2026-12-03 session), so 15 dB quieter
+/// peaks near −7 dBFS. [`measure_close_mic`] corrects it from the take's own peak.
 pub const CLOSE_MIC_QUIETER_DB: f64 = 15.0;
 
 /// A speaker's name for a sentence: "Left", "Right", "Speaker".
@@ -477,12 +478,25 @@ fn speaker_word(label: &str) -> String {
     label.to_string()
 }
 
-/// The close-mic sweep of `ch`: one plain sweep after the countdown; a clipped take is
-/// played again 10 dB quieter, twice at most (never clip). Returns the spot result and
-/// its one take.
+/// The narrowest a Level band tile gets, px: its words ("out of range") fit inside.
+const LEVEL_TILE_MIN_W: f32 = 88.0;
+
+/// The mic peak the close-mic sweep aims for, dBFS: its bass gains over the ears' reading
+/// exactly what its peak gains over theirs (same mic, same room noise), so it plays as
+/// loud as the mic's headroom allows, with 6 dB to spare.
+pub const CLOSE_MIC_PEAK_DBFS: f64 = -6.0;
+/// A close-mic take peaking under this is played again louder, dBFS.
+const CLOSE_MIC_RETAKE_UNDER_DBFS: f64 = -15.0;
+
+/// The close-mic sweep of `ch`: one plain sweep after the countdown, at most three. A
+/// clipped take is played again 10 dB quieter (never clip); one that peaked under
+/// [`CLOSE_MIC_RETAKE_UNDER_DBFS`] again louder, to [`CLOSE_MIC_PEAK_DBFS`], never
+/// louder than `max_level_dbfs` (the spots' plain level: what the speaker already played).
+/// Returns the spot result and its one take.
 fn measure_close_mic(
     backend: &dyn Backend,
     mut base: MeasureRequest,
+    max_level_dbfs: f64,
     ch: &SpotChannel,
     countdown_s: f64,
     events: &std::sync::mpsc::Sender<SpotEvent>,
@@ -498,7 +512,17 @@ fn measure_close_mic(
         let Some(take) = r.channels.first().and_then(|t| t.takes.last()).cloned() else {
             return Err(MeasureError::SolveFailed);
         };
-        if !take.clipping || attempt == 2 {
+        let louder = (CLOSE_MIC_PEAK_DBFS - take.peak_dbfs)
+            .min(max_level_dbfs - base.level_dbfs)
+            .max(0.0);
+        let next = if take.clipping {
+            -10.0
+        } else if take.peak_dbfs < CLOSE_MIC_RETAKE_UNDER_DBFS && louder >= 3.0 {
+            louder
+        } else {
+            return Ok((r, take));
+        };
+        if attempt == 2 {
             if take.clipping {
                 return Err(MeasureError::Audio(AudioError::Backend(
                     "the microphone clipped even 35 dB quieter; hold it a little further away"
@@ -507,7 +531,7 @@ fn measure_close_mic(
             }
             return Ok((r, take));
         }
-        base.level_dbfs = (base.level_dbfs - 10.0).max(MIN_LEVEL_DBFS);
+        base.level_dbfs = (base.level_dbfs + next).max(MIN_LEVEL_DBFS);
     }
     Err(MeasureError::SolveFailed)
 }
@@ -2172,6 +2196,7 @@ impl FlatfieldApp {
         let cal = self.calibration.as_ref().map(|c| c.cal.clone());
         let autosave = self.ensure_autosave();
         let countdown = self.countdown_s;
+        let plain = self.level_dbfs;
         self.spot_status = Some(SpotStatus::new(std::slice::from_ref(&label), 1, countdown));
         let outcome = Arc::new(Mutex::new(None));
         let outcome_tx = Arc::clone(&outcome);
@@ -2180,8 +2205,8 @@ impl FlatfieldApp {
         let (tx, rx) = channel();
         let who = label.clone();
         std::thread::spawn(move || {
-            let res =
-                measure_close_mic(&*backend, base.clone(), &ch, countdown, &tx).map(|(m, r)| {
+            let res = measure_close_mic(&*backend, base.clone(), plain, &ch, countdown, &tx).map(
+                |(m, r)| {
                     if let Some(auto) = &autosave
                         && let Ok(mut g) = auto.lock()
                     {
@@ -2189,7 +2214,8 @@ impl FlatfieldApp {
                         let _ = g.record_capture(q.entry, &q.samples);
                     }
                     SpotMeasurement::from_result(&m, cal.as_ref())
-                });
+                },
+            );
             if let Ok(mut g) = outcome_tx.lock() {
                 *g = Some(res);
             }
@@ -2961,7 +2987,7 @@ impl FlatfieldApp {
                             // A long title is cut short rather than covered.
                             ui.scope(|ui| {
                                 ui.set_max_width(
-                                    ui.available_width() - STOP_SOUND_SIZE.x - SPACE_SM,
+                                    ui.available_width() - STOP_SOUND_NARROW.x - SPACE_SM,
                                 );
                                 ui.add(heading.truncate())
                             })
@@ -2983,7 +3009,7 @@ impl FlatfieldApp {
                     .inner;
                 if playing && !narrow {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.draw_stop_sound(ui, tokens);
+                        self.draw_stop_sound(ui, tokens, false);
                     });
                 }
                 title_rect
@@ -2992,19 +3018,26 @@ impl FlatfieldApp {
         if playing && narrow {
             let at = Rect::from_min_size(
                 egui::pos2(
-                    right - STOP_SOUND_SIZE.x,
-                    title_rect.center().y - STOP_SOUND_SIZE.y / 2.0,
+                    right - STOP_SOUND_NARROW.x,
+                    title_rect.center().y - STOP_SOUND_NARROW.y / 2.0,
                 ),
-                STOP_SOUND_SIZE,
+                STOP_SOUND_NARROW,
             );
             let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at));
-            self.draw_stop_sound(&mut slot, tokens);
+            self.draw_stop_sound(&mut slot, tokens, true);
         }
     }
 
     /// The header's "Stop sound" button, shown while a sound plays.
-    fn draw_stop_sound(&self, ui: &mut egui::Ui, tokens: &Tokens) {
-        let resp = ui.allocate_response(STOP_SOUND_SIZE, egui::Sense::click());
+    /// The "Stop sound" button; `narrow` says just "Stop", so a page title beside it on
+    /// a phone-width window shows whole.
+    fn draw_stop_sound(&self, ui: &mut egui::Ui, tokens: &Tokens, narrow: bool) {
+        let size = if narrow {
+            STOP_SOUND_NARROW
+        } else {
+            STOP_SOUND_SIZE
+        };
+        let resp = ui.allocate_response(size, egui::Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop sound"));
         let fill = if resp.hovered() {
             tokens.danger.gamma_multiply(0.14)
@@ -3027,7 +3060,7 @@ impl FlatfieldApp {
         painter.text(
             resp.rect.left_center() + vec2(38.0, 0.0),
             egui::Align2::LEFT_CENTER,
-            "Stop sound",
+            if narrow { "Stop" } else { "Stop sound" },
             egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into())),
             tokens.danger,
         );
@@ -3910,9 +3943,8 @@ impl FlatfieldApp {
         );
         let how = match (narrow, sub) {
             (true, false) => format!(
-                "Hold the mic at the highlighted spot, {aim}, at ear height; keep still and \
-                 quiet. Flatfield sweeps in rounds and stops when every band is steady and as \
-                 close to the curve as the speakers allow ({rounds})."
+                "Hold the mic here, {aim}, at ear height, still and quiet. Flatfield stops \
+                 when every band is steady and as close to the curve as it can get ({rounds})."
             ),
             (false, false) => format!(
                 "Hold the mic at the highlighted spot, {aim}, at ear height, and keep still \
@@ -4338,17 +4370,26 @@ impl FlatfieldApp {
         let n = bands.len().max(1);
         let gap = SPACE_XS;
         let w = ui.available_width();
-        let tile_w = ((w - gap * (n as f32 - 1.0)) / n as f32).max(40.0);
-        let tile_h = 76.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(w, tile_h), egui::Sense::hover());
+        // Every band shows, whole: one row where the tiles fit at their narrowest (room
+        // for "out of range"), else balanced rows (nine tiles at phone width: 3 × 3).
+        let fit = (((w + gap) / (LEVEL_TILE_MIN_W + gap)).floor() as usize).clamp(1, n);
+        let rows = n.div_ceil(fit);
+        let cols = n.div_ceil(rows);
+        let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let tile_h = if rows == 1 { 76.0 } else { 64.0 };
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(w, rows as f32 * tile_h + (rows - 1) as f32 * gap),
+            egui::Sense::hover(),
+        );
         let painter = ui.painter_at(rect);
         let view = self.level_view.as_ref();
         let assessment = view.and_then(|v| v.assessment.as_ref());
         let mono = egui::FontId::new(18.0, egui::FontFamily::Monospace);
         let small = egui::FontId::proportional(12.0);
         for (i, &fc) in bands.iter().enumerate() {
-            let x = rect.left() + i as f32 * (tile_w + gap);
-            let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(tile_w, tile_h));
+            let x = rect.left() + (i % cols) as f32 * (tile_w + gap);
+            let y = rect.top() + (i / cols) as f32 * (tile_h + gap);
+            let r = egui::Rect::from_min_size(egui::pos2(x, y), vec2(tile_w, tile_h));
             painter.rect(
                 r,
                 CornerRadius::same(RADIUS_CHIP),
@@ -4530,6 +4571,7 @@ fn store_sub_answer(auto: &mut AutosaveSession, answer: Option<bool>) {
 }
 
 const STOP_SOUND_SIZE: Vec2 = Vec2::new(140.0, 38.0);
+const STOP_SOUND_NARROW: Vec2 = Vec2::new(84.0, 38.0);
 
 /// A row of small label widgets in a fixed-height slot above a picker.
 fn small_label_row(

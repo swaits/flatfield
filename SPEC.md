@@ -48,6 +48,8 @@ The first wizard screen picks a scenario. Each scenario is a bundle of defaults 
 - Low-frequency extension is poor and distortion rises fast, so the **distortion guard** (§7.2) and the **never boost below natural roll-off** rule matter most here. The sweep starts at a safe level and frequency.
 - Many laptops ship with a vendor DSP layer (Windows "enhancements", Dolby/Waves etc.), and on Linux often none at all. The system check (§4) detects what it can and tells the user what state they're measuring in.
 - Fan noise: the noise-floor check runs before measuring, with a hint to close heavy apps.
+- **Too quiet to measure**: any point under 10 dB over the room's noise is not drawn (a hatched "Too quiet to measure" band), not corrected, and sets no low end; distortion there is unknown (docs/dsp-rationale.md).
+- **Room-free**: a laptop's curves are time-gated before the first wall reflection (desk kept); every other setup keeps the room. When the ears' bass is too quiet, Measure ends with one close-mic sweep per speaker ("Hold the mic about 2 cm in front of the left speaker", then the right), joined below the gate, level-matched. The mic at each spot points at the middle between the two speakers (usually the front edge or keyboard), at ear height.
 - **Laptop model profiles**: a correction is largely a property of the laptop model. Exports can include the model ID (e.g., DMI product name on Linux) so profiles can be shared later. Nice to have; not in MVP.
 
 ### 3.2 Desktop gaming / audio workstation

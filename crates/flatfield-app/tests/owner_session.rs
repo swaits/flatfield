@@ -266,6 +266,39 @@ fn owner_session_reads_the_real_arrival() {
                 .map(|(_, v)| *v)
                 .collect();
             let mid = mid.iter().sum::<f64>() / mid.len() as f64;
+            // Step 6 (bass-measure): the treble slope read in-room (frequency-dependent
+            // window) and room-free (gated), dB/octave over 1–10 kHz.
+            if let Some(ir) = m
+                .curves
+                .iter()
+                .find(|x| x.label == label)
+                .and_then(|x| x.ir.as_deref())
+            {
+                let slope = |k: &flatfield_app::plot::MeasuredCurve| {
+                    let pts: Vec<(f64, f64)> = k
+                        .freqs_hz
+                        .iter()
+                        .zip(&k.uncalibrated_db)
+                        .filter(|(f, d)| (1_000.0..=10_000.0).contains(*f) && d.is_finite())
+                        .map(|(f, d)| (f.log2(), *d))
+                        .collect();
+                    let n = pts.len() as f64;
+                    let (mx, my) = pts
+                        .iter()
+                        .fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+                    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+                    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+                    sxy / sxx
+                };
+                let in_room = flatfield_app::plot::MeasuredCurve::from_ir_band(ir, None, 20.0);
+                let free = flatfield_app::plot::MeasuredCurve::from_ir_room_free(ir, None, 20.0);
+                println!(
+                    "spot {} {label}: treble slope 1-10 kHz in-room {:+.2} dB/oct, room-free {:+.2} dB/oct",
+                    i + 1,
+                    slope(&in_room),
+                    slope(&free)
+                );
+            }
             let quiet = (0..c.freqs_hz.len()).filter(|&k| c.is_quiet(k)).count();
             let drawn = c.points.iter().filter(|p| p.y.is_finite()).count();
             println!(
