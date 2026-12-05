@@ -93,8 +93,11 @@ const GATE_MOVE_DB: f64 = 1.0;
 const GATE_IDEAL_DB: f64 = 0.5;
 
 /// Spots' level range (dB) from which a de-weighted dip counts as position-dependent:
-/// the far end of [`DIP_AGREE_DB`], where a dip gets no agreement credit at all.
-const POSITION_DIP_RANGE_DB: f64 = DIP_AGREE_DB.1;
+/// the middle of [`DIP_AGREE_DB`], where the solver's agreement credit (a smoothstep
+/// across it) falls under one half. The far end (no credit at all) failed a dip the
+/// solver protects at 9 % credit: the owner's room-free Left at 2854 Hz, spots
+/// −4.4 / −4.8 / −8.1 dB (3.6 dB apart), weight 0.06 (bass-measure, 2026-12-05).
+const POSITION_DIP_RANGE_DB: f64 = 0.5 * (DIP_AGREE_DB.0 + DIP_AGREE_DB.1);
 
 /// The correction gate's findings for one channel.
 #[derive(Default)]
@@ -263,7 +266,50 @@ fn owner_session_reads_the_real_arrival() {
                 .map(|(_, v)| *v)
                 .collect();
             let mid = mid.iter().sum::<f64>() / mid.len() as f64;
-            println!("spot {} {label}: mid-band {mid:.2} dB", i + 1);
+            // Step 6 (bass-measure): the treble slope read in-room (frequency-dependent
+            // window) and room-free (gated), dB/octave over 1–10 kHz.
+            if let Some(ir) = m
+                .curves
+                .iter()
+                .find(|x| x.label == label)
+                .and_then(|x| x.ir.as_deref())
+            {
+                let slope = |k: &flatfield_app::plot::MeasuredCurve| {
+                    let pts: Vec<(f64, f64)> = k
+                        .freqs_hz
+                        .iter()
+                        .zip(&k.uncalibrated_db)
+                        .filter(|(f, d)| (1_000.0..=10_000.0).contains(*f) && d.is_finite())
+                        .map(|(f, d)| (f.log2(), *d))
+                        .collect();
+                    let n = pts.len() as f64;
+                    let (mx, my) = pts
+                        .iter()
+                        .fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+                    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+                    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+                    sxy / sxx
+                };
+                let in_room = flatfield_app::plot::MeasuredCurve::from_ir_band(ir, None, 20.0);
+                let free = flatfield_app::plot::MeasuredCurve::from_ir_room_free(ir, None, 20.0);
+                println!(
+                    "spot {} {label}: treble slope 1-10 kHz in-room {:+.2} dB/oct, room-free {:+.2} dB/oct",
+                    i + 1,
+                    slope(&in_room),
+                    slope(&free)
+                );
+            }
+            let quiet = (0..c.freqs_hz.len()).filter(|&k| c.is_quiet(k)).count();
+            let drawn = c.points.iter().filter(|p| p.y.is_finite()).count();
+            println!(
+                "spot {} {label}: mid-band {mid:.2} dB, {quiet} of {} points too quiet to measure (below {:.0} Hz), {drawn} drawn",
+                i + 1,
+                c.freqs_hz.len(),
+                (0..c.freqs_hz.len())
+                    .filter(|&k| c.is_quiet(k) && c.freqs_hz[k] < 1_000.0)
+                    .map(|k| c.freqs_hz[k])
+                    .fold(0.0f64, f64::max)
+            );
             assert!(
                 (mid - want).abs() <= 1.5,
                 "spot {} {label}: mid-band {mid:.2} dB, expected about {want}",
@@ -290,6 +336,16 @@ fn owner_session_reads_the_real_arrival() {
             .map(|x| x - off)
             .collect();
         let zero = vec![0.0; freqs.len()];
+        // Fault 51's reach: no point too quiet to measure is used as speaker data.
+        let used_quiet = (0..freqs.len())
+            .filter(|&i| reg.quiet[i] && (reg.in_range[i] || reg.weight[i] > 0.0))
+            .count();
+        println!(
+            "{}: {} grid point(s) too quiet to measure, {used_quiet} of them used",
+            reg.name,
+            reg.quiet.iter().filter(|q| **q).count()
+        );
+        assert_eq!(used_quiet, 0, "{}: too-quiet points used", reg.name);
         println!(
             "== {}: anchor {:.2} dB, trim {:.2} dB, preamp {:.2} dB, weighted error {:.2} -> {:.2} dB",
             reg.name,
@@ -640,6 +696,132 @@ fn owner_session_export() {
                 if apart > 1e-9 {
                     failures.push(format!(
                         "{} / {} one EQ: speakers differ by {apart:.3} dB",
+                        profile.id,
+                        curve.name()
+                    ));
+                }
+            }
+            // Beside the exact preset, its "with volume back" one (EasyEffects, and the
+            // convolver's EasyEffects preset): the same correction, a limiter after it.
+            let probe = dir
+                .join("vb-names")
+                .join(&profile.id)
+                .join(curve.file_stem());
+            std::fs::create_dir_all(&probe).unwrap();
+            let vb: Vec<PathBuf> = flatfield_export::export_volume_back(
+                &want,
+                profile,
+                &probe,
+                Some(curve.name()),
+                &[],
+            )
+            .unwrap_or_default()
+            .iter()
+            .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+            .collect();
+            if matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver) {
+                assert!(
+                    !vb.is_empty(),
+                    "{} / {}: no volume-back preset",
+                    profile.id,
+                    curve.name()
+                );
+            }
+            for f in &vb {
+                assert!(saved.written_files.contains(f), "missing {}", f.display());
+                read += 1;
+                let v = flatfield_export::read_volume_back(f)
+                    .expect("read volume back")
+                    .expect("a limiter after the correction");
+                let text = std::fs::read_to_string(f).unwrap();
+                let exact_of = |p: &Path| {
+                    p.file_name().is_some_and(|n| {
+                        flatfield_export::volume_back_file_name(&n.to_string_lossy())
+                            == f.file_name().unwrap().to_string_lossy()
+                    })
+                };
+                let exact = mine.iter().find(|p| exact_of(p)).expect("its exact preset");
+                // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
+                // nothing shows the speaker needs protecting: no high-pass, and the bass is
+                // the exact preset's (less the makeup) within 1 dB below 450 Hz.
+                if profile.format == FormatId::Easyeffects {
+                    let a =
+                        read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
+                            .expect("read back exact");
+                    let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
+                        .expect("read back volume back");
+                    let bass = a
+                        .iter()
+                        .zip(&b)
+                        .flat_map(|(a, b)| {
+                            a.iter()
+                                .zip(b)
+                                .zip(&freqs)
+                                .filter(|(_, fr)| **fr < 450.0)
+                                .map(|((x, y), _)| (y - v.makeup_db - x).abs())
+                        })
+                        .fold(0.0f64, f64::max);
+                    println!(
+                        "{} / {}: volume back high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
+                        profile.id,
+                        curve.name(),
+                        v.high_pass_hz,
+                        v.makeup_db
+                    );
+                    assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
+                    assert!(bass <= 1.0, "bass {bass:.2} dB off the exact preset");
+                }
+                let same = if profile.format == FormatId::Easyeffects {
+                    // The equalizer as read back, less the makeup and high-pass the
+                    // volume-back preset adds, is the exact preset's.
+                    let a =
+                        read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
+                            .expect("read back exact");
+                    let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
+                        .expect("read back volume back");
+                    let hp = flatfield_dsp::biquad::Cascade::from_specs(
+                        &v.high_pass_hz
+                            .map(flatfield_export::high_pass_spec)
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                        fs,
+                    );
+                    a.iter()
+                        .zip(&b)
+                        .flat_map(|(a, b)| {
+                            a.iter().zip(b).zip(&freqs).map(|((x, y), &fr)| {
+                                (y - v.makeup_db
+                                    - 20.0 * hp.response(fr).norm().max(1e-12).log10()
+                                    - x)
+                                    .abs()
+                            })
+                        })
+                        .fold(0.0f64, f64::max)
+                } else {
+                    // The convolver plays the same filter file.
+                    let kernel = |t: &str| {
+                        t.lines()
+                            .find(|l| l.contains("kernel-name"))
+                            .map(str::to_string)
+                    };
+                    let exact_text = std::fs::read_to_string(exact).unwrap();
+                    if kernel(&text).is_some() && kernel(&text) == kernel(&exact_text) {
+                        0.0
+                    } else {
+                        f64::INFINITY
+                    }
+                };
+                println!(
+                    "READ BACK {} / {} with volume back: makeup {:.1} dB, high-pass {:?}, \
+                     equalizer {same:.4} dB from the exact preset's",
+                    profile.id,
+                    curve.name(),
+                    v.makeup_db,
+                    v.high_pass_hz
+                );
+                if same > 1e-6 {
+                    failures.push(format!(
+                        "{} / {} with volume back: {same:.4} dB from the exact preset",
                         profile.id,
                         curve.name()
                     ));

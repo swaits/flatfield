@@ -15,10 +15,11 @@
 //! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
 //! solve may boost each band up to its next try, the next round plays it, and the band
 //! keeps the boost only if the response rose by most of it (over the rest of the sweep)
-//! and its distortion stayed under the limit. Every sweep plays at the plain sweep's
-//! level through a correction whose preamp takes the largest boost off the top, so no
-//! frequency is ever driven harder than the plain sweep drives it (owner's rule): what
-//! a boost proves, it proves at this volume setting, never with the volume turned up.
+//! and its distortion stayed under the limit. Each sweep through a correction plays at
+//! the volume its "with volume back" preset plays it (louder by the preamp's cut), but
+//! no band ever louder than the session's safe ceiling ([`crate::safe_level`]): the
+//! first spot starts with a stepped probe that sets it, and the probe's findings are
+//! each band's starting limits.
 
 use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
@@ -26,6 +27,7 @@ use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
     swept_from_hz,
 };
+use crate::safe_level::{self, Ceiling, LevelReading};
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, speaker_name};
 use crate::theme::{SPACE_SM, Tokens};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
@@ -75,6 +77,11 @@ pub struct LoopRequest {
     pub decisions: Decisions,
     pub cal: Option<Calibration>,
     pub record: Option<(Arc<RecordTake>, Arc<RecordVerdicts>)>,
+    /// What the Level step read at the listening spot (`None`: no reading, the Level
+    /// step's loudest allowed band is assumed).
+    pub reading: Option<LevelReading>,
+    /// Each speaker's safe ceiling, once probed (`None`: this spot probes first).
+    pub ceiling: Option<Vec<Ceiling>>,
 }
 
 /// What the loop is doing right now.
@@ -148,6 +155,8 @@ pub struct LoopView {
     pub proven: Vec<(String, BandLimits)>,
     /// Bands still being pushed toward the curve (0 when none can come closer).
     pub pushing: usize,
+    /// Each speaker's safe ceiling (set by the probe, or passed in).
+    pub ceiling: Vec<Ceiling>,
 }
 
 impl LoopView {
@@ -526,10 +535,58 @@ pub fn run_spot(
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
     let centres = push::centres();
+    // The safe ceiling: probed before the first spot's rounds, or the session's.
+    let probed = req.ceiling.is_none();
+    let ceiling: Vec<Ceiling> = if let Some(c) = &req.ceiling {
+        c.clone()
+    } else {
+        let (pre, pre_by) = safe_level::pre_ceiling(req.reading.as_ref(), &req.base);
+        let mut out = Vec::new();
+        for (i, ch) in req.channels.iter().enumerate() {
+            let mut first = i == 0;
+            let mut play = |r: &MeasureRequest, f: Option<&SweepFilter>| {
+                let beeps = std::mem::take(&mut first);
+                with_timing_retakes(req, &sh, |attempt| {
+                    let lead = beeps && attempt == 0;
+                    let delay = if lead { req.countdown_s } else { 0.0 };
+                    play_channel(backend, r, ch, f, delay, lead, 0.0, events)
+                })
+            };
+            out.push(safe_level::probe(
+                &ch.label, &req.base, &pre, &pre_by, &mut play,
+            )?);
+            if stopped() {
+                return Err(MeasureError::Stopped);
+            }
+        }
+        out
+    };
+    let ceiling_of = |label: &str| -> Vec<f64> {
+        ceiling
+            .iter()
+            .find(|c| c.label == label)
+            .map_or_else(|| vec![0.0; push::centres().len()], |c| c.db.clone())
+    };
+    // The lowest of every speaker's ceilings, for the sweep they all play.
+    let together_ceiling: Vec<f64> = (0..push::centres().len())
+        .map(|b| {
+            req.channels
+                .iter()
+                .map(|c| ceiling_of(&c.label)[b])
+                .fold(f64::INFINITY, f64::min)
+        })
+        .collect();
     let mut proven: Vec<(String, BandLimits)> = req
         .channels
         .iter()
-        .map(|c| (c.label.clone(), req.decisions.limits_for(&c.label)))
+        .map(|c| {
+            let mut l = match ceiling.iter().find(|x| x.label == c.label) {
+                Some(x) if probed => x.probe.clone(),
+                _ => req.decisions.limits_for(&c.label),
+            };
+            l.set_ceiling(&ceiling_of(&c.label));
+            (c.label.clone(), l)
+        })
         .collect();
     let mut thd_plain: Vec<Vec<f64>> = vec![vec![f64::NAN; centres.len()]; req.channels.len()];
     // The solve whose correction the round being measured plays.
@@ -546,6 +603,8 @@ pub fn run_spot(
                 })
                 .collect(),
             work: Work::Sweeping,
+            ceiling: ceiling.clone(),
+            proven: proven.clone(),
             ..LoopView::default()
         };
     });
@@ -571,10 +630,17 @@ pub fn run_spot(
                 let f = filters.as_ref().map(|f| &f[i]);
                 let extra = (n_targets - i - 1) as f64 * sweep_s;
                 let base = &req.base;
+                let lifted = f.map(|f| {
+                    let mut b = base.clone();
+                    b.level_dbfs = base.level_dbfs.min(base.ceiling_dbfs)
+                        + safe_level::lift_db(base, f, &ceiling_of(&ch.label));
+                    b
+                });
+                let played_base = lifted.as_ref().unwrap_or(base);
                 let m = with_timing_retakes(req, &sh, |attempt| {
-                    let first = round == 1 && i == 0 && attempt == 0;
+                    let first = !probed && round == 1 && i == 0 && attempt == 0;
                     let delay = if first { req.countdown_s } else { 0.0 };
-                    play_channel(backend, base, ch, f, delay, first, extra, events)
+                    play_channel(backend, played_base, ch, f, delay, first, extra, events)
                 })?;
                 pending_takes.push((
                     ch.label.clone(),
@@ -582,17 +648,34 @@ pub fn run_spot(
                     m.clone(),
                     f.map(|f| played(base, f)),
                 ));
+                // Each band's boost counts as tried only as loud as it played: when the
+                // ceiling holds the sweep under the volume-back level, that much less.
+                let under = f.map_or(0.0, |f| {
+                    played_base.level_dbfs - base.level_dbfs.min(base.ceiling_dbfs) + f.gain_db
+                });
                 tests.push((
-                    f.map(|f| played_db(base, f, &centres)),
+                    f.map(|f| {
+                        played_db(played_base, f, &centres)
+                            .into_iter()
+                            .map(|d| d + under.min(0.0))
+                            .collect()
+                    }),
                     push::band_thd(&m.ir, &m.full, &thd_sweep, &centres),
                 ));
-                new.push(take_of(base, &m, f));
+                let lift = played_base.level_dbfs - base.level_dbfs;
+                new.push(take_of(played_base, &m, f, lift));
                 if stopped() {
                     return Err(MeasureError::Stopped);
                 }
             }
             if both {
-                let base = &req.base;
+                let lifted = together.as_ref().map(|f| {
+                    let mut b = req.base.clone();
+                    b.level_dbfs = req.base.level_dbfs.min(req.base.ceiling_dbfs)
+                        + safe_level::lift_db(&req.base, f, &together_ceiling);
+                    b
+                });
+                let base = lifted.as_ref().unwrap_or(&req.base);
                 let m = with_timing_retakes(req, &sh, |_| {
                     play_together(backend, req, base, together.as_ref(), round, events)
                 })?;
@@ -602,7 +685,8 @@ pub fn run_spot(
                     m.clone(),
                     together.as_ref().map(|f| played(base, f)),
                 ));
-                new.push(take_of(base, &m, together.as_ref()));
+                let lift = base.level_dbfs - req.base.level_dbfs;
+                new.push(take_of(base, &m, together.as_ref(), lift));
             }
             Ok(())
         };
@@ -969,9 +1053,9 @@ pub fn run_spot(
 }
 
 /// The boost a sweep through `f` gave each band around `centres` over the rest of the
-/// sweep, dB: the filters' gain there (with playback's clip-safety scale). The preamp
-/// takes the largest of these off the top, so against the plain sweep no band plays
-/// louder.
+/// sweep, dB: the filters' gain there (with playback's clip-safety scale). Played louder
+/// by the preamp's cut (the volume-back level), each band plays this much louder than
+/// the plain sweep.
 #[must_use]
 pub fn played_db(base: &MeasureRequest, f: &SweepFilter, centres: &[f64]) -> Vec<f64> {
     let fs = f64::from(base.sample_rate);
@@ -1001,6 +1085,10 @@ pub fn short_db(
         .iter()
         .enumerate()
         .map(|(i, &f)| {
+            // Too quiet in either: the level there is not known.
+            if plain.is_quiet(i) || meas.is_quiet(i) {
+                return f64::NAN;
+            }
             plain.uncalibrated_db[i] + 20.0 * c.response(f).norm().max(1e-12).log10()
                 - meas.uncalibrated_db.get(i).copied().unwrap_or(f64::NAN)
         })
@@ -1119,17 +1207,18 @@ fn limit_notes(speaker: &str, before: &BandLimits, after: &BandLimits) -> Vec<St
         .collect()
 }
 
-/// One round's take of a sweep played through `f` (`None`: plain).
-fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>) -> Take {
+/// One round's take of a sweep played through `f` (`None`: plain), `lift` dB louder.
+fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, lift: f64) -> Take {
     match f {
         Some(f) => Take {
             raw: remove(&m.ir, &f.filters, f.gain_db),
-            level_db: played_level_db(
-                &f.filters,
-                played(base, f).gain_db,
-                m.ir.fs,
-                CombineConfig::default().band_hz,
-            ),
+            level_db: lift
+                + played_level_db(
+                    &f.filters,
+                    played(base, f).gain_db,
+                    m.ir.fs,
+                    CombineConfig::default().band_hz,
+                ),
             through: Some((m.ir.clone(), f.clone())),
         },
         None => Take {
@@ -1700,7 +1789,13 @@ pub fn draw_chart<'a>(
         curve(Line::Verified, &chart.through),
     ];
     let id = format!("measure:{}", chart.label);
+    let quiet = chart
+        .steady
+        .as_ref()
+        .map(|c| crate::chart::quiet_ranges(&c.points))
+        .unwrap_or_default();
     let mini = FrequencyChart {
+        quiet: &quiet,
         id: &id,
         mini: true,
         f_lo: chart.steady.as_ref().map_or(NEARFIELD_F1_HZ, |c| c.f_lo),
@@ -1838,6 +1933,8 @@ mod tests {
             points: Vec::new(),
             calibrated: false,
             f_lo: 50.0,
+            quiet: Vec::new(),
+            room_free_from_hz: None,
         };
         let names = |view: &LoopView| -> Vec<&'static str> {
             legend_shown(view).iter().map(|e| e.0).collect()

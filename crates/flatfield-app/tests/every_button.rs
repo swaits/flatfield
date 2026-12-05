@@ -596,6 +596,13 @@ fn whole_path_every_rail_item_and_primary_button() {
     });
     h.step();
     assert!(h.query_by_label_contains("— fine (limit 46 dB)").is_some());
+    // One plain sentence on how much louder Measure may play.
+    let says = h.state().safe_level_sentence();
+    assert!(
+        says.starts_with("During measuring, some sweeps play up to "),
+        "{says}"
+    );
+    assert!(h.query_by_label(&says).is_some(), "shown: {says}");
     click(&mut h, "Next: Measure", true);
     step_until(&mut h, |s| {
         s.screen() == Screen::Measure && !s.is_level_running()

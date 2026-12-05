@@ -233,7 +233,9 @@ pub const BOOST_RAMP_OCT: f64 = 1.0 / 3.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelMeasurements {
     pub name: String,
-    /// `positions[p][i]`: dB at grid point `i` for position `p`.
+    /// `positions[p][i]`: dB at grid point `i` for position `p`; `NaN` where that point
+    /// is too quiet to measure ([`crate::noise`]): [`prepare`] neither aims at nor
+    /// corrects a point too quiet at any position.
     pub positions: Vec<Vec<f64>>,
     /// Weight of each position (any positive scale).
     pub weights: Vec<f64>,
@@ -260,6 +262,9 @@ pub struct ChannelRegion {
     pub max_db: Vec<f64>,
     /// Inside the correction range (low limit to upper limit): counts in error reports.
     pub in_range: Vec<bool>,
+    /// Too quiet to measure at some position ([`crate::noise`]): not aimed at, not
+    /// corrected, and not evidence for anything built on the response (a high-pass).
+    pub quiet: Vec<bool>,
     /// The scenario's bank layout ([`Rules::bank_density`]).
     pub bank_density: BankDensity,
 }
@@ -286,7 +291,7 @@ impl ChannelRegion {
 fn mid_band_mean(freqs: &[f64], x: &[f64]) -> f64 {
     let (mut s, mut n) = (0.0, 0usize);
     for (f, v) in freqs.iter().zip(x) {
-        if *f >= MID_BAND_HZ.0 && *f <= MID_BAND_HZ.1 {
+        if *f >= MID_BAND_HZ.0 && *f <= MID_BAND_HZ.1 && !v.is_nan() {
             s += v;
             n += 1;
         }
@@ -441,11 +446,33 @@ fn prepare_channel(
             curve.len()
         );
         assert!(
-            curve.iter().all(|x| x.is_finite()),
+            curve.iter().all(|x| x.is_finite() || x.is_nan()),
             "{}: position {p} has a non-finite value",
             ch.name
         );
     }
+    // Too quiet to measure at any position: no aim, no weight, no boost and no cut there.
+    let quiet: Vec<bool> = (0..n)
+        .map(|i| ch.positions.iter().any(|p| p[i].is_nan()))
+        .collect();
+    let mid_clean =
+        (0..n).any(|i| !quiet[i] && freqs[i] >= MID_BAND_HZ.0 && freqs[i] <= MID_BAND_HZ.1);
+    // Stand-in levels for the quiet points (never aimed at): far under anything measured,
+    // so the low-end scan reads the speaker as not playing there.
+    let positions: Vec<Vec<f64>> = ch
+        .positions
+        .iter()
+        .map(|p| {
+            let floor = p
+                .iter()
+                .copied()
+                .filter(|v| !v.is_nan())
+                .fold(f64::INFINITY, f64::min);
+            p.iter()
+                .map(|&v| if v.is_nan() { floor - 40.0 } else { v })
+                .collect()
+        })
+        .collect();
     assert!(
         ch.weights.iter().all(|w| w.is_finite() && *w >= 0.0),
         "{}: position weights must be finite and not negative",
@@ -457,14 +484,24 @@ fn prepare_channel(
     let upper = rules.upper_limit_hz.unwrap_or(f64::INFINITY);
 
     // Level-normalize every position to the channel's mid-band level (§6 item 2).
-    let mids: Vec<f64> = ch
-        .positions
+    let mids: Vec<f64> = positions
         .iter()
-        .map(|p| mid_band_mean(freqs, p))
+        .map(|p| {
+            // (A mid band too quiet everywhere still anchors on its stand-ins.)
+            let clean: Vec<f64> = (0..n)
+                .map(|i| {
+                    if quiet[i] && mid_clean {
+                        f64::NAN
+                    } else {
+                        p[i]
+                    }
+                })
+                .collect();
+            mid_band_mean(freqs, &clean)
+        })
         .collect();
     let anchor: f64 = mids.iter().zip(&v).map(|(m, w)| m * w).sum();
-    let mut x: Vec<Vec<f64>> = ch
-        .positions
+    let mut x: Vec<Vec<f64>> = positions
         .iter()
         .zip(&mids)
         .map(|(p, m)| p.iter().map(|d| d - m + anchor).collect())
@@ -474,7 +511,7 @@ fn prepare_channel(
     // quieter): after the mid-band match, also remove each spot's broadband level offset
     // from the others over the correction range, so a level difference adds no spread.
     let band: Vec<usize> = (0..n)
-        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper)
+        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper && !quiet[i])
         .collect();
     if !band.is_empty() {
         let mean_at =
@@ -526,7 +563,7 @@ fn prepare_channel(
         })
         .collect();
     let in_range: Vec<f64> = (0..n)
-        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper)
+        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper && !quiet[i])
         .map(|i| spread[i])
         .collect();
     let typical = if in_range.is_empty() {
@@ -538,7 +575,7 @@ fn prepare_channel(
     let mut weight: Vec<f64> = (0..n)
         .map(|i| {
             let f = freqs[i];
-            if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) {
+            if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) || quiet[i] {
                 return 0.0;
             }
             if !rules.null_weighting {
@@ -599,8 +636,9 @@ fn prepare_channel(
         if f < lf_cutoff || masked {
             max_db[i] = 0.0;
         }
-        // Below the sweep's low edge nothing was measured: no boost and no cut.
-        if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) {
+        // Below the sweep's low edge nothing was measured, and a point too quiet to
+        // measure is not known: no boost and no cut.
+        if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) || quiet[i] {
             max_db[i] = 0.0;
             min_db[i] = 0.0;
         }
@@ -627,9 +665,16 @@ fn prepare_channel(
         name: ch.name.clone(),
         anchor_db: anchor,
         lf_cutoff_hz: lf_cutoff,
+        // A quiet point's stand-in level is not a deviation anyone measured.
         deviation_db: x
             .iter()
-            .map(|p| p.iter().zip(&target_db).map(|(a, t)| a - t).collect())
+            .map(|p| {
+                p.iter()
+                    .zip(&target_db)
+                    .zip(&quiet)
+                    .map(|((a, t), &q)| if q { 0.0 } else { a - t })
+                    .collect()
+            })
             .collect(),
         target_db,
         position_weights: v,
@@ -638,8 +683,10 @@ fn prepare_channel(
         max_db,
         in_range: freqs
             .iter()
-            .map(|&f| f >= rules.low_limit_hz && f <= upper.min(freqs[n - 1]))
+            .zip(&quiet)
+            .map(|(&f, &q)| f >= rules.low_limit_hz && f <= upper.min(freqs[n - 1]) && !q)
             .collect(),
+        quiet,
         bank_density: rules.bank_density,
     }
 }
@@ -849,7 +896,7 @@ mod tests {
     fn rejects_non_finite_input() {
         let freqs = grid();
         let mut ch = flat_channel(freqs.len());
-        ch.positions[1][100] = f64::NAN;
+        ch.positions[1][100] = f64::INFINITY;
         prepare(&freqs, &[ch], &Target::flat(), &Rules::nearfield());
     }
 

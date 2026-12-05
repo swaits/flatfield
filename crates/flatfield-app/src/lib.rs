@@ -7,6 +7,7 @@ pub mod icons;
 pub mod measure_loop;
 pub mod plot;
 pub mod review;
+pub mod safe_level;
 pub mod spot_diagram;
 mod spots;
 pub mod sub;
@@ -17,7 +18,10 @@ pub use export_step::{ExportState, SavedProfileResult, SavedProfileSuccess};
 pub use flatfield_cal::CalStore;
 pub use flatfield_session::RecentSessions;
 pub use review::{ChannelModeChoice, Decisions, ReviewState, SolvedReview, TargetPreset};
-pub use spots::{Dot, SpeakerCurve, SpotMeasurement, SpotStatus, max_difference_db};
+pub use spots::{
+    CLOSE_MIC_MAX_HZ, Dot, SpeakerCurve, SpotMeasurement, SpotStatus, join_close_mic,
+    max_difference_db,
+};
 pub use theme::ThemeMode;
 
 use flatfield_audio::{Backend, FakeBackend};

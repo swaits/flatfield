@@ -7,6 +7,8 @@
 use flatfield_cal::Calibration;
 use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::fdw::{FdwParams, fdw_response_with_params};
+use flatfield_dsp::gate;
+use flatfield_dsp::noise::{self, NoisePsd};
 use flatfield_dsp::response::log_grid;
 use flatfield_dsp::smoothing;
 
@@ -33,6 +35,14 @@ pub struct MeasuredCurve {
     pub calibrated: bool,
     /// Lowest valid frequency (the sweep's f1). Nothing is drawn below it.
     pub f_lo: f64,
+    /// Per grid point: less than [`flatfield_dsp::noise::MIN_SNR_DB`] over the noise this
+    /// curve's own sweeps measured ("too quiet to measure"): never drawn as response (its
+    /// point's `y` is `NaN`), and never used for the low end, distortion or the
+    /// correction. Empty: no noise reading (every point counts).
+    pub quiet: Vec<bool>,
+    /// Room-free (a laptop: time-gated before the first wall reflection,
+    /// [`flatfield_dsp::gate`]) from this frequency up; `None`: the in-room reading.
+    pub room_free_from_hz: Option<f64>,
 }
 
 /// Lowest frequency measured and corrected (SPEC §5.1: the sweep starts at 10 Hz, quieter
@@ -63,6 +73,11 @@ impl MeasuredCurve {
             &FdwParams::nearfield(),
         );
         let power: Vec<f64> = resp.iter().map(|c| c.norm_sqr()).collect();
+        // The noise the same windows read where the IR has decayed (flatfield_dsp::noise).
+        let quiet = NoisePsd::of_ir_tail(ir).map_or_else(Vec::new, |psd| {
+            let n = psd.through_fdw(&freqs_hz, &FdwParams::nearfield());
+            noise::too_quiet(&freqs_hz, &power, &n)
+        });
         let smoothed = smoothing::variable(&freqs_hz, &power);
         let uncalibrated_db: Vec<f64> = smoothed
             .iter()
@@ -75,9 +90,73 @@ impl MeasuredCurve {
             points: Vec::new(),
             calibrated: false,
             f_lo,
+            quiet,
+            room_free_from_hz: None,
         };
         curve.apply_calibration(cal);
         curve
+    }
+
+    /// As [`Self::from_ir_band`], without the room (a laptop at the ear): from the gate's
+    /// lowest frequency up, the response time-gated before the first wall reflection
+    /// ([`flatfield_dsp::gate`]); below it the in-room reading (a close-mic sweep replaces
+    /// it when there is one, [`crate::spots::join_close_mic`]). The two blend over the 1/3
+    /// octave above the gate's limit. The noise is read through each window the same way.
+    #[must_use]
+    pub fn from_ir_room_free(ir: &Ir, cal: Option<&Calibration>, f_lo: f64) -> Self {
+        let freqs_hz = log_grid(20.0, 20_000.0, 48);
+        let fdw = FdwParams::nearfield();
+        let room = fdw_response_with_params(&ir.samples, ir.fs, ir.t0, &freqs_hz, &fdw);
+        let g = gate::choose(ir);
+        let gated = gate::response(ir, &g, &freqs_hz);
+        let lo = g.lowest_hz();
+        let blend = |f: f64| {
+            let t = ((f / lo).log2() * 3.0).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let power: Vec<f64> = freqs_hz
+            .iter()
+            .zip(room.iter().zip(&gated))
+            .map(|(&f, (r, q))| {
+                let b = blend(f);
+                r.norm_sqr().powf(1.0 - b) * q.norm_sqr().powf(b)
+            })
+            .collect();
+        let quiet = NoisePsd::of_ir_tail(ir).map_or_else(Vec::new, |psd| {
+            let n_room = psd.through_fdw(&freqs_hz, &fdw);
+            let e = gate::energy(ir, &g);
+            let n: Vec<f64> = freqs_hz
+                .iter()
+                .zip(&n_room)
+                .map(|(&f, &nr)| {
+                    let b = blend(f);
+                    nr.powf(1.0 - b) * (psd.at(f) * e).powf(b)
+                })
+                .collect();
+            noise::too_quiet(&freqs_hz, &power, &n)
+        });
+        let smoothed = smoothing::variable(&freqs_hz, &power);
+        let uncalibrated_db: Vec<f64> = smoothed
+            .iter()
+            .map(|&p| 10.0 * p.max(1e-24).log10())
+            .collect();
+        let mut curve = Self {
+            freqs_hz,
+            uncalibrated_db,
+            points: Vec::new(),
+            calibrated: false,
+            f_lo,
+            quiet,
+            room_free_from_hz: Some(lo),
+        };
+        curve.apply_calibration(cal);
+        curve
+    }
+
+    /// Whether grid point `i` is too quiet to measure ([`Self::quiet`]).
+    #[must_use]
+    pub fn is_quiet(&self, i: usize) -> bool {
+        self.quiet.get(i).copied().unwrap_or(false)
     }
 
     /// Re-apply (or clear) microphone calibration on the cached smoothed curve.
@@ -86,8 +165,9 @@ impl MeasuredCurve {
         self.points.clear();
         self.points.reserve(self.freqs_hz.len());
 
-        for (&f, &raw) in self.freqs_hz.iter().zip(&self.uncalibrated_db) {
+        for (i, (&f, &raw)) in self.freqs_hz.iter().zip(&self.uncalibrated_db).enumerate() {
             let db = match cal {
+                _ if self.is_quiet(i) => f64::NAN,
                 Some(c) => c.apply_db(f, raw),
                 None => raw,
             };

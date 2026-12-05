@@ -97,6 +97,9 @@ pub struct FrequencyChart<'a> {
     pub low_end: Option<f64>,
     /// Above this ("Correct up to") only broad changes, Hz.
     pub broad_above: Option<f64>,
+    /// Ranges (Hz) too quiet to measure: hatched, and no line is drawn there (their
+    /// points are `NaN`).
+    pub quiet: &'a [(f64, f64)],
     /// Per-spot lowest and highest curve.
     pub spread: Option<(&'a [PlotPoint], &'a [PlotPoint])>,
     /// The curves, in any order: [`Line`] decides what paints over what.
@@ -239,17 +242,49 @@ fn nearest(pts: &[PlotPoint], x: f64) -> Option<usize> {
 }
 
 fn at(pts: &[PlotPoint], x: f64) -> Option<f64> {
-    nearest(pts, x).map(|i| pts[i].y)
+    nearest(pts, x).map(|i| pts[i].y).filter(|y| y.is_finite())
+}
+
+/// The ranges (Hz, first to last point) where `pts` is `NaN`: too quiet to measure.
+#[must_use]
+pub fn quiet_ranges(pts: &[PlotPoint]) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut open: Option<(f64, f64)> = None;
+    for q in pts {
+        let hz = 10f64.powf(q.x);
+        if q.y.is_nan() {
+            open = Some(open.map_or((hz, hz), |(a, _)| (a, hz)));
+        } else if let Some(r) = open.take() {
+            out.push(r);
+        }
+    }
+    out.extend(open);
+    out
+}
+
+/// The finite stretches of a polyline: a `NaN` point (too quiet to measure) breaks it.
+fn runs(pts: &[Pos2]) -> Vec<Vec<Pos2>> {
+    pts.split(|q| !q.y.is_finite())
+        .filter(|r| r.len() > 1)
+        .map(<[Pos2]>::to_vec)
+        .collect()
 }
 
 /// Filled band between two polylines with the same x positions.
 fn band(upper: &[Pos2], lower: &[Pos2], color: Color32) -> Shape {
     let mut m = Mesh::default();
+    let mut open = false;
     for (u, l) in upper.iter().zip(lower) {
+        // Too quiet to measure: the band breaks there.
+        if !(u.y.is_finite() && l.y.is_finite()) {
+            open = false;
+            continue;
+        }
         let i = m.vertices.len() as u32;
+        let joined = std::mem::replace(&mut open, true);
         m.colored_vertex(*u, color);
         m.colored_vertex(*l, color);
-        if i >= 2 {
+        if i >= 2 && joined {
             m.add_triangle(i - 2, i - 1, i);
             m.add_triangle(i - 1, i, i + 1);
         }
@@ -289,6 +324,12 @@ impl Rec<'_> {
         let g = Arc::clone(g);
         self.add(Shape::galley(r.min, g, c));
         r
+    }
+    /// The size `text` takes in `font`, without drawing it.
+    fn size(&self, text: &str, font: FontId) -> Vec2 {
+        self.p
+            .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+            .size()
     }
 }
 
@@ -378,10 +419,15 @@ impl FrequencyChart<'_> {
             self.low_end.unwrap_or(0.0),
             self.broad_above.unwrap_or(0.0),
         ];
+        let quiet = self
+            .quiet
+            .iter()
+            .flat_map(|&(a, b)| [a.to_bits(), b.to_bits()]);
         let flags = u64::from(tokens.dark_mode) << 1 | u64::from(self.mini);
         let curve = self.header.map_or("", |h| h.curve);
         curves
             .chain(scalars.map(f64::to_bits))
+            .chain(quiet)
             .chain(curve.bytes().map(u64::from))
             .chain([flags])
             .fold(0, |h: u64, v| {
@@ -535,9 +581,11 @@ impl FrequencyChart<'_> {
         }
     }
 
-    /// The context under everything: broad-only shade, then the can't-lift hatch.
+    /// The context under everything: broad-only shade, the can't-lift hatch, then the
+    /// too-quiet hatch (crossed the other way).
     fn regions(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, names: &mut Vec<&'static str>) {
         let panels = || std::iter::once(g.plot).chain(g.lane);
+        self.regions_quiet(r, tokens, g, names);
         if let Some(above) = self.broad_above {
             names.push("BroadOnly");
             for p in panels() {
@@ -565,6 +613,47 @@ impl FrequencyChart<'_> {
         }
     }
 
+    /// The ranges too quiet to measure: shaded and hatched against the can't-lift
+    /// direction, in the response panel only (the lane shows the correction, which is
+    /// zero there).
+    fn regions_quiet(
+        &self,
+        r: &mut Rec<'_>,
+        tokens: &Tokens,
+        g: &Geom,
+        names: &mut Vec<&'static str>,
+    ) {
+        if self.quiet.is_empty() {
+            return;
+        }
+        names.push("TooQuiet");
+        let p = g.plot;
+        for &(a, b) in self.quiet {
+            // Half a grid step either side, so a single quiet point still shows.
+            let step = 2f64.powf(1.0 / 96.0);
+            let (xa, xb) = (
+                g.x_of(a / step).max(p.left()),
+                g.x_of(b * step).min(p.right()),
+            );
+            if xb <= xa {
+                continue;
+            }
+            let reg = Rect::from_min_max(pos2(xa, p.top()), pos2(xb, p.bottom()));
+            r.clip = Some(reg);
+            r.add(Shape::rect_filled(reg, 0.0, tokens.data_region));
+            let mut x = reg.left();
+            while x < reg.right() + reg.height() {
+                r.seg(
+                    pos2(x, reg.bottom()),
+                    pos2(x - reg.height(), reg.top()),
+                    Stroke::new(1.5, tokens.data_hatch),
+                );
+                x += 5.0 * std::f32::consts::SQRT_2;
+            }
+        }
+        r.clip = None;
+    }
+
     /// The spread band, then every line in [`Line`] order, After over a casing.
     fn curves(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, names: &mut Vec<&'static str>) {
         let to = |line, s: &[PlotPoint]| -> Vec<Pos2> {
@@ -585,23 +674,24 @@ impl FrequencyChart<'_> {
             if line == Line::Verified {
                 stroke.width = 1.6;
             }
-            let mut pts = to(line, pts);
-            if dashed {
-                // One dash shape per path segment: points ≥ 4 px apart, so a dash is
-                // never cut into specks.
-                let last = pts.last().copied();
-                pts.dedup_by(|b, a| b.x - a.x < 4.0);
-                pts.extend(last.filter(|l| pts.last() != Some(l)));
-                for s in Shape::dashed_line(&pts, stroke, 7.0, 4.0) {
-                    r.add(s);
+            for mut pts in runs(&to(line, pts)) {
+                if dashed {
+                    // One dash shape per path segment: points ≥ 4 px apart, so a dash
+                    // is never cut into specks.
+                    let last = pts.last().copied();
+                    pts.dedup_by(|b, a| b.x - a.x < 4.0);
+                    pts.extend(last.filter(|l| pts.last() != Some(l)));
+                    for s in Shape::dashed_line(&pts, stroke, 7.0, 4.0) {
+                        r.add(s);
+                    }
+                } else {
+                    pts.dedup();
+                    if line == Line::After {
+                        let casing = Stroke::new(5.6, tokens.surface_card);
+                        r.add(Shape::line(pts.clone(), casing));
+                    }
+                    r.add(Shape::line(pts, stroke));
                 }
-            } else {
-                pts.dedup();
-                if line == Line::After {
-                    let casing = Stroke::new(5.6, tokens.surface_card);
-                    r.add(Shape::line(pts.clone(), casing));
-                }
-                r.add(Shape::line(pts, stroke));
             }
         }
     }
@@ -710,6 +800,24 @@ impl FrequencyChart<'_> {
         let small = FontId::proportional(11.0);
         let muted = tokens.text_muted;
         let plot = g.plot;
+        // The widest quiet range is named in place (others are the same hatch).
+        if let Some(&(a, b)) = self
+            .quiet
+            .iter()
+            .max_by(|x, y| (x.1 / x.0).total_cmp(&(y.1 / y.0)))
+        {
+            let (xa, xb) = (g.x_of(a).max(plot.left()), g.x_of(b).min(plot.right()));
+            let words = match xb - xa {
+                w if w >= 120.0 => "Too quiet to measure",
+                w if w >= 64.0 => "Too quiet\nto measure",
+                w if w >= 40.0 => "Too\nquiet",
+                _ => "",
+            };
+            if !words.is_empty() {
+                let at = pos2(xa + 6.0, plot.bottom() - 5.0);
+                r.text(at, Align2::LEFT_BOTTOM, words, small.clone(), muted);
+            }
+        }
         if let Some(below) = self.low_end {
             let words = match g.x_of(below) - plot.left() {
                 w if w >= 150.0 => {
@@ -747,12 +855,37 @@ impl FrequencyChart<'_> {
             let cut = inside()
                 .min_by(|a, b| a.y.total_cmp(&b.y))
                 .filter(|q| q.y <= -0.5);
+            let mut at = lane.left_top() + vec2(6.0, 3.0);
+            let mut taken = Vec::new();
+            let name = (Align2::LEFT_CENTER, "Correction", tokens.accent_text);
+            if direct {
+                let right = pos2(lane.right() + 8.0, lane.center().y);
+                r.text(right, name.0, name.1, semibold(13.0), name.2);
+            } else {
+                let lr = r.text(at, Align2::LEFT_TOP, name.1, semibold(11.0), name.2);
+                taken.push(lr);
+                at.x = lr.right() + 6.0;
+            }
+            taken.push(r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted));
+            let at = lane.left_bottom() + vec2(6.0, -3.0);
+            taken.push(r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted));
             for q in boost.into_iter().chain(cut) {
                 let yy = g
                     .lane_y(lane, q.y)
                     .clamp(lane.top() + 7.0, lane.bottom() - 7.0);
                 let words = format!("{} dB", signed(q.y, 1));
-                let at = pos2(g.x_log(q.x) + 6.0, yy);
+                let mut at = pos2(g.x_log(q.x) + 6.0, yy);
+                // Never over the lane's own labels: below the top ones, above the
+                // bottom one.
+                let sz = r.size(&words, FontId::monospace(11.0));
+                let rect = Align2::LEFT_CENTER.anchor_size(at, sz);
+                if let Some(t) = taken.iter().find(|t| t.expand(1.0).intersects(rect)) {
+                    at.y = if t.center().y < lane.center().y {
+                        t.bottom() + 2.0 + sz.y / 2.0
+                    } else {
+                        t.top() - 2.0 - sz.y / 2.0
+                    };
+                }
                 r.text(
                     at,
                     Align2::LEFT_CENTER,
@@ -761,20 +894,6 @@ impl FrequencyChart<'_> {
                     tokens.text,
                 );
             }
-            let mut at = lane.left_top() + vec2(6.0, 3.0);
-            let name = (Align2::LEFT_CENTER, "Correction", tokens.accent_text);
-            if direct {
-                let right = pos2(lane.right() + 8.0, lane.center().y);
-                r.text(right, name.0, name.1, semibold(13.0), name.2);
-            } else {
-                at.x = r
-                    .text(at, Align2::LEFT_TOP, name.1, semibold(11.0), name.2)
-                    .right()
-                    + 6.0;
-            }
-            r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted);
-            let at = lane.left_bottom() + vec2(6.0, -3.0);
-            r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted);
         }
         if direct {
             self.end_labels(r, tokens, g);

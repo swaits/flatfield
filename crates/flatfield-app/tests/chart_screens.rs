@@ -269,8 +269,8 @@ fn measure_until_corrected(h: &mut Harness<'_, FlatfieldApp>) {
     });
 }
 
-/// Offscreen wgpu renders (never a window): Review at 420x860 and 1280x720 and Measure at
-/// 420x860, dark, under `target/chart-shots/`.
+/// Offscreen wgpu renders (never a window): Review at 420x860 and 1280x720, Level and
+/// Measure at 420x860, dark, under `target/chart-shots/`.
 #[test]
 #[ignore = "writes screenshots to target/chart-shots"]
 fn chart_screenshots() {
@@ -285,6 +285,28 @@ fn chart_screenshots() {
         println!("saved {}", file.display());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // Level, with a reading in: the sentence on how much louder Measure may play.
+    let dir = temp("shot-level");
+    let mut h = harness(Vec2::new(420.0, 860.0), true, &dir);
+    h.state_mut().set_screen(Screen::Level);
+    h.step();
+    h.get_all_by_label("Start test sound")
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .expect("Start test sound")
+        .click();
+    step_until(&mut h, "a level reading", |s| {
+        s.level_view()
+            .and_then(|v| v.assessment.as_ref())
+            .is_some_and(|a| a.reading_spl.is_some())
+            || s.error_message().is_some()
+    });
+    assert_eq!(h.state().error_message(), None);
+    println!("level sentence: {}", h.state().safe_level_sentence());
+    let file = out.join("level-420x860.png");
+    h.render().expect("render").save(&file).unwrap();
+    println!("saved {}", file.display());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
     let dir = temp("shot-measure");
     let mut h = harness(Vec2::new(420.0, 860.0), true, &dir);
     measure_until_corrected(&mut h);
