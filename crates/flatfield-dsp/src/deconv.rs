@@ -216,6 +216,7 @@ mod tests {
 
     fn short_sweep() -> Sweep {
         Sweep::new(SweepParams {
+            taper_hz: 0.0,
             f1: 20.0,
             f2: 20_000.0,
             len: 1 << 14,
@@ -282,14 +283,14 @@ mod tests {
         let full = impulse_full(&sw, 0);
         let lin = linear_ir(&full, 256, 4096);
         let harms = harmonic_irs(&full, &sw, 5, 256);
-        let pts = thd_vs_freq(&lin, &harms, &sw, &[12_000.0, 30.0, 1_000.0]);
+        let pts = thd_vs_freq(&lin, &harms, &sw, &[12_000.0, 5.0, 1_000.0]);
         for p in &pts {
             println!(
                 "THD @ {} Hz: harmonics {:?}, thd {}",
                 p.f, p.harmonics, p.thd
             );
         }
-        // 12 kHz: 2·f is above f2, so nothing is measured; 30 Hz is below f1.
+        // 12 kHz: 2·f is above f2, so nothing is measured; 5 Hz is below f1.
         assert!(pts[0].thd.is_nan(), "false 0 % at 12 kHz: {}", pts[0].thd);
         assert!(pts[1].thd.is_nan() && pts[1].harmonics.iter().all(|h| h.is_nan()));
         assert!(pts[2].thd.abs() < 1e-6, "a linear system has no distortion");

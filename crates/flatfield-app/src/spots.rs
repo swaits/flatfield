@@ -473,6 +473,12 @@ impl SpotMeasurement {
 
             let mut irs = Vec::new();
             let mut levels = Vec::new();
+            // The plain sweeps' level: a sweep through a correction may have played
+            // louder (the Measure loop plays boosts at the level they will be heard).
+            let plain_level = takes
+                .iter()
+                .filter(|c| c.entry.played_through.is_none())
+                .find_map(|c| c.entry.stimulus.map(|s| s.effective_level_dbfs));
             let mut f_lo = crate::plot::NEARFIELD_F1_HZ;
             for cap in &takes {
                 let Some(stim) = cap.entry.stimulus else {
@@ -503,7 +509,8 @@ impl SpotMeasurement {
                                 analysis.ir.fs,
                                 cfg.band_hz,
                             );
-                            (remove(&analysis.ir, &f, p.gain_db), level)
+                            let lift = plain_level.map_or(0.0, |l| stim.effective_level_dbfs - l);
+                            (remove(&analysis.ir, &f, p.gain_db), level + lift.max(0.0))
                         }
                         None => (analysis.ir, 0.0),
                     };

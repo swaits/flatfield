@@ -125,6 +125,21 @@ pub struct Rules {
     pub null_weighting: bool,
     /// Where an output's fixed filter bank places its filters: see [`BankDensity`].
     pub bank_density: BankDensity,
+    /// Boost limits from measurement, per channel (in `prepare`'s order). When set, they
+    /// replace the fixed cap (each at most `boost_cap_db`), and the low end is where the
+    /// response with the boost the speaker reaches falls under the drop: the
+    /// measurements decide how low the speaker plays.
+    pub boost_db: Option<Vec<BoostLimits>>,
+}
+
+/// One channel's boost limits on the grid ([`crate::push::Limits::grid`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoostLimits {
+    /// Largest boost allowed at each grid point, dB.
+    pub cap_db: Vec<f64>,
+    /// Boost counted toward the low end at each grid point, dB: only what is measured
+    /// (or being measured), never an unmeasured default.
+    pub reach_db: Vec<f64>,
 }
 
 /// Relative filter density of an output's fixed bank by band, `(from_hz, to_hz, density)`:
@@ -156,6 +171,7 @@ impl Rules {
             no_boost: None,
             null_weighting: true,
             bank_density: NEARFIELD_BANK_DENSITY,
+            boost_db: None,
         }
     }
 
@@ -376,9 +392,28 @@ pub fn prepare(
         freqs.iter().all(|f| f.is_finite() && *f > 0.0),
         "grid frequencies must be finite and positive"
     );
+    if let Some(caps) = &rules.boost_db {
+        assert!(
+            caps.iter()
+                .all(|c| c.cap_db.len() == freqs.len() && c.reach_db.len() == freqs.len()),
+            "boost limits must match the grid"
+        );
+    }
     channels
         .iter()
-        .map(|ch| prepare_channel(freqs, ch, target, rules))
+        .enumerate()
+        .map(|(ci, ch)| {
+            let top = rules.boost_cap_db.max(0.0);
+            let lim = rules
+                .boost_db
+                .as_ref()
+                .and_then(|c| c.get(ci))
+                .map(|c| BoostLimits {
+                    cap_db: c.cap_db.iter().map(|v| v.clamp(0.0, top)).collect(),
+                    reach_db: c.reach_db.iter().map(|v| v.clamp(0.0, top)).collect(),
+                });
+            prepare_channel(freqs, ch, target, rules, lim.as_ref())
+        })
         .collect()
 }
 
@@ -387,8 +422,10 @@ fn prepare_channel(
     ch: &ChannelMeasurements,
     target: &Target,
     rules: &Rules,
+    proven: Option<&BoostLimits>,
 ) -> ChannelRegion {
     let n = freqs.len();
+    let cap_at = |i: usize| proven.map_or(rules.boost_cap_db, |c| c.cap_db[i]);
     assert!(!ch.positions.is_empty(), "{}: no positions", ch.name);
     assert_eq!(
         ch.positions.len(),
@@ -470,7 +507,12 @@ fn prepare_channel(
         .iter()
         .map(|p| 10.0 * p.log10())
         .collect();
-    let lf_cutoff = low_end_hz(freqs, &third_db, anchor, target.low_end_drop_db(rules));
+    // With proven limits, the speaker plays as low as its response with the boost it
+    // proved clean reaches.
+    let reach_db: Vec<f64> = (0..n)
+        .map(|i| third_db[i] + proven.map_or(0.0, |c| c.reach_db[i]))
+        .collect();
+    let lf_cutoff = low_end_hz(freqs, &reach_db, anchor, target.low_end_drop_db(rules));
 
     // Weights: spread across positions and depth below the one-octave running median.
     let spread: Vec<f64> = (0..n)
@@ -550,7 +592,7 @@ fn prepare_channel(
     }
 
     let mut min_db = vec![rules.cut_floor_db; n];
-    let mut max_db = vec![rules.boost_cap_db; n];
+    let mut max_db: Vec<f64> = (0..n).map(cap_at).collect();
     for i in 0..n {
         let f = freqs[i];
         let masked = rules.no_boost.as_ref().is_some_and(|m| m[i]);
@@ -565,14 +607,15 @@ fn prepare_channel(
         // No null-filling: weight alone only stops the pull, so a de-weighted frequency
         // may also only be boosted in proportion to its weight.
         if rules.null_weighting {
-            max_db[i] = max_db[i].min(rules.boost_cap_db * weight[i].max(WEIGHT_FLOOR));
+            max_db[i] = max_db[i].min(cap_at(i) * weight[i].max(WEIGHT_FLOOR));
         }
     }
     // A limit a filter can follow: the boost limit may rise no faster than the whole cap
     // over [`BOOST_RAMP_OCT`] (its largest lower envelope with that slope). It only ever
     // tightens: the boost ramps in above the LF cutoff and the cap × weight limit's
     // narrow notches widen into slopes a peaking filter of Q ≤ 6 can follow.
-    let slope = rules.boost_cap_db.max(0.0) / BOOST_RAMP_OCT;
+    let top = (0..n).map(cap_at).fold(0.0f64, f64::max);
+    let slope = top / BOOST_RAMP_OCT;
     let oct: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
     for i in 1..n {
         max_db[i] = max_db[i].min(max_db[i - 1] + slope * (oct[i] - oct[i - 1]));

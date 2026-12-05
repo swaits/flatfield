@@ -1554,6 +1554,10 @@ fn bin(frames: &[[f32; 2]], ch: usize, start: usize, f: f64) -> f64 {
 /// from two windows that must agree (a dropout makes them disagree). `None` when the
 /// recording holds no clean steady stretch.
 fn measured_gain(input: &[[f32; 2]], output: &[[f32; 2]]) -> Option<Vec<Vec<f64>>> {
+    let peak = output
+        .iter()
+        .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+    assert!(peak <= 1.0, "an output sample over full scale: {peak}");
     let t = tones();
     let onset = output
         .iter()

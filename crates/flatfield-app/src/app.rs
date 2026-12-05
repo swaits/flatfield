@@ -384,6 +384,7 @@ fn without_samples(session: &Session) -> Session {
     let mut manifest = session.manifest.clone();
     manifest.captures = session.captures.iter().map(|c| c.entry.clone()).collect();
     let mut slim = Session::new(manifest);
+    slim.decisions = session.decisions.clone();
     slim.captures = session
         .captures
         .iter()
@@ -723,6 +724,7 @@ impl FlatfieldApp {
                                     scenario: opened.session.manifest.scenario,
                                     spots_measured,
                                     last_opened_at: opened.session.manifest.updated_at.clone(),
+                                    error_db: opened.session.manifest.error_db,
                                 },
                             );
                         }
@@ -1052,6 +1054,12 @@ impl FlatfieldApp {
         self.spot_labels = labels;
         discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
+        // The boost limits its measurements proved (none in files saved before them).
+        if let Ok(saved) = serde_json::from_value::<Decisions>(session.decisions.clone()) {
+            let mut d = self.review.decisions().clone();
+            d.proven = saved.proven;
+            self.review.set_decisions(d);
+        }
         self.rebuild_overall();
         // Each measured spot's charts show its stored curves.
         self.loop_views = self
@@ -2061,6 +2069,33 @@ impl FlatfieldApp {
                     s.targets.clone_from(&m.targets);
                 }
                 self.spots[spot] = Some(m);
+                // The boost limits this spot measured: Review solves with them.
+                let proven = self
+                    .loop_view(spot)
+                    .lock()
+                    .map(|v| v.proven.clone())
+                    .unwrap_or_default();
+                if !proven.is_empty() {
+                    let mut d = self.review.decisions().clone();
+                    d.set_proven(&proven, false);
+                    self.review.set_decisions(d);
+                }
+                // The session keeps its limits and how far off the curve it measured.
+                let error_db = self
+                    .loop_view(spot)
+                    .lock()
+                    .ok()
+                    .and_then(|v| crate::measure_loop::session_error_db(&v));
+                if let Some(auto) = &self.autosave
+                    && let Ok(mut g) = auto.lock()
+                {
+                    if let Ok(json) = serde_json::to_value(self.review.decisions()) {
+                        let _ = g.set_decisions(json);
+                    }
+                    if error_db.is_some() {
+                        let _ = g.update_manifest(|m| m.error_db = error_db);
+                    }
+                }
                 self.rebuild_overall();
                 if let (Some(path), Some(auto)) = (&self.active_session_path, &self.autosave)
                     && let Ok(g) = auto.lock()
@@ -2943,11 +2978,14 @@ impl FlatfieldApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&entry.title).color(tokens.text));
-                        let spots = if entry.spots_measured == 1 {
+                        let mut spots = if entry.spots_measured == 1 {
                             "1 spot measured".to_string()
                         } else {
                             format!("{} spots measured", entry.spots_measured)
                         };
+                        if let Some(e) = entry.error_db {
+                            spots.push_str(&format!(" · {e:.1} dB off the curve"));
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "{} · {} · {}",

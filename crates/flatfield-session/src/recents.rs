@@ -14,7 +14,7 @@ use crate::model::{CaptureKind, ScenarioKind, Session, SessionError, now_utc_iso
 pub const MAX_RECENT_SESSIONS: usize = 50;
 
 /// One item in the Home screen's recent sessions list.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecentEntry {
     /// Absolute path to the `.flatfield` file.
     pub path: PathBuf,
@@ -25,6 +25,9 @@ pub struct RecentEntry {
     pub spots_measured: usize,
     /// ISO-8601 UTC timestamp when the session was last saved or opened.
     pub last_opened_at: String,
+    /// Off the house curve when last measured, dB ([`crate::model::Manifest::error_db`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_db: Option<f64>,
 }
 
 /// Persistent store for the Home screen's recent sessions (`recent.json`).
@@ -125,6 +128,7 @@ impl RecentSessions {
                 scenario: session.manifest.scenario,
                 spots_measured,
                 last_opened_at: now_utc_iso8601(),
+                error_db: session.manifest.error_db,
             },
         );
         entries.truncate(MAX_RECENT_SESSIONS);

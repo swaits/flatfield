@@ -244,14 +244,16 @@ fn segment(base: &MeasureRequest, stim: &[f64]) -> (usize, usize) {
 #[test]
 fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
     let (spy, took, view, base) = run(0.0);
+    // Steady after 2 rounds; a noiseless, distortion-free fake then lets every short
+    // band climb 6 → 9 → 12 dB, so the loop goes on until nothing gets closer.
     assert_eq!(
-        view.rounds, 2,
-        "a noiseless linear spot is steady after 2 rounds"
+        view.rounds, 5,
+        "a noiseless linear spot: steady after 2, pushed to the ceiling by 5"
     );
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
     let round = [(0, vec![]), (1, vec![]), (0, vec![1])];
-    assert_eq!(order.len(), 6, "{order:?}");
+    assert_eq!(order.len(), 3 * view.rounds, "{order:?}");
     for (i, o) in order.iter().enumerate() {
         assert_eq!(*o, round[i % 3], "call {i}: L, R, Both in turn");
     }
@@ -273,6 +275,18 @@ fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
             gain_db: p.gain_db,
         }
         .apply(48_000.0, &mut want[a..b]);
+        // A pushing round plays louder by the lift (capped at the ceiling).
+        let lift = flatfield_app::measure_loop::lift_db(
+            &base,
+            &SweepFilter {
+                filters: p.filters.iter().map(|&x| FilterSpec::from(x)).collect(),
+                gain_db: p.gain_db,
+            },
+        );
+        let k = 10f64.powf(lift / 20.0);
+        for x in &mut want {
+            *x *= k;
+        }
         let got = &calls[call].2;
         let worst = want
             .iter()
@@ -295,9 +309,9 @@ fn read(ir: &Ir) -> (Vec<f64>, Vec<f64>) {
 
 #[test]
 fn through_correction_divided_out_matches_the_plain_sweep() {
-    let (_, took, view, _) = run(0.0);
-    assert_eq!(view.rounds, 2);
-    // Two rounds: the last solve (after round 1) is the correction round 2 played.
+    let (_, took, view, base) = run(0.0);
+    assert!(view.rounds >= 2);
+    // The last solve (after the second-to-last round) is the correction the last round played.
     let corr = view.correction.expect("solved after round 1");
     let chans = [
         SpotChannel {
@@ -313,12 +327,17 @@ fn through_correction_divided_out_matches_the_plain_sweep() {
     filters.push(together_filter(&corr));
     for (label, f) in ["Left", "Right", "All together"].into_iter().zip(filters) {
         let plain = &took.iter().find(|t| t.0 == label && t.1 == 1).unwrap().2;
-        let t2 = took.iter().find(|t| t.0 == label && t.1 == 2).unwrap();
+        let t2 = took
+            .iter()
+            .find(|t| t.0 == label && t.1 == view.rounds)
+            .unwrap();
         assert!(
             !f.filters.is_empty() || f.gain_db != 0.0,
             "{label}: a real correction"
         );
-        let raw = remove(&t2.2, &f.filters, f.gain_db);
+        // Played louder by the lift (boosts at the level they will be heard).
+        let lift = flatfield_app::measure_loop::lift_db(&base, &f);
+        let raw = remove(&t2.2, &f.filters, f.gain_db + lift);
         let (f, a) = read(plain);
         let (_, b) = read(&raw);
         let worst = f
@@ -333,10 +352,14 @@ fn through_correction_divided_out_matches_the_plain_sweep() {
 }
 
 #[test]
-fn noisy_spot_takes_more_rounds_never_more_than_six() {
+fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
     let (_, _, view, _) = run(0.01);
     eprintln!("noisy: {} rounds, {}", view.rounds, view.steady_line());
-    assert!((3..=6).contains(&view.rounds), "{} rounds", view.rounds);
+    assert!(
+        (3..=flatfield_dsp::push::MAX_ROUNDS).contains(&view.rounds),
+        "{} rounds",
+        view.rounds
+    );
 }
 
 /// A session saved by the build before the loop (plain sweeps, 3 per speaker per spot,
@@ -383,13 +406,19 @@ fn old_session_opens_and_solves_like_before() {
             .expect("channel");
         let got = s.primary.correction.response_db(ch, 48_000.0, &freqs);
         for (pair, g) in parts.zip(got.iter().step_by(8)) {
-            let v: f64 = pair.split(':').nth(1).unwrap().parse().unwrap();
+            let mut kv = pair.split(':');
+            let f: f64 = kv.next().unwrap().parse().unwrap();
+            let v: f64 = kv.next().unwrap().parse().unwrap();
+            if (v - g).abs() > 0.05 {
+                eprintln!("{name} {f:.1} Hz: was {v:.3}, now {g:.3}");
+            }
             worst = worst.max((v - g).abs());
         }
     }
     eprintln!("old session: worst {worst:.4} dB from the earlier build");
     // FLATFIELD_REWRITE_EXPECTED=1 re-writes the numbers after a deliberate solver change
-    // (review-curves 2026-12-04: the target is the curve as defined, not bent to the
+    // (loop-curve 2026-12-04: the solve corrects down to 20 Hz, not 50 Hz, for every
+    // setup; review-curves 2026-12-04: the target is the curve as defined, not bent to the
     // speaker's roll-off, so the correction just above the low end changes).
     if std::env::var_os("FLATFIELD_REWRITE_EXPECTED").is_some() {
         use std::fmt::Write as _;
@@ -566,7 +595,7 @@ fn steady_noise_through_a_quiet_correction_spoils_nothing() {
         "spoiled: {spoiled:?}; notes {:?}",
         seen.notes
     );
-    assert_eq!(view.rounds, 2, "notes {:?}", seen.notes);
+    assert!(view.rounds >= 2, "notes {:?}", seen.notes);
 }
 
 /// B2: a door slam over the Right speaker's start chirp in round 4, and over the
@@ -664,8 +693,8 @@ fn spoiled_round_notes_read_plainly() {
 /// N1: time left counts every sweep still to come in the round, Both included.
 #[test]
 fn time_left_counts_the_both_sweep() {
-    let (_, _, _, _, seen) = run_spy(Spy::new(0.0)).expect("spot");
-    // The first sweep event of each target in round 2, in order.
+    let (_, _, view, _, seen) = run_spy(Spy::new(0.0)).expect("spot");
+    // The first sweep event of each target in each round, in order.
     let mut firsts: Vec<(String, f64)> = Vec::new();
     let mut last_target = String::new();
     for e in &seen.events {
@@ -676,7 +705,7 @@ fn time_left_counts_the_both_sweep() {
         }
     }
     eprintln!("{firsts:?}");
-    assert_eq!(firsts.len(), 6, "L, R, Both twice");
+    assert_eq!(firsts.len(), 3 * view.rounds, "L, R, Both each round");
     let (left, both) = (firsts[3].1, firsts[5].1);
     assert!(both > 3.0, "the Both sweep has time left: {both:.1} s");
     assert!(
@@ -690,7 +719,7 @@ fn time_left_counts_the_both_sweep() {
 #[test]
 fn target_line_is_the_solves_target() {
     let (_, _, view, _, seen) = run_spy(Spy::new(0.0)).expect("spot");
-    assert_eq!(view.rounds, 2);
+    assert!(view.rounds >= 2);
     let solved = seen.after_first_solve.expect("seen after the first solve");
     for (a, b) in solved.charts.iter().zip(&view.charts) {
         assert_eq!(a.label, b.label);
@@ -699,6 +728,134 @@ fn target_line_is_the_solves_target() {
             "{}",
             a.label
         );
-        assert_eq!(a.target, b.target, "{}: the target moved", a.label);
+        // A pushing round re-solves with what it proved (the low end can move), so the
+        // line may change from one solve to the next (not checked here any more).
+        assert_eq!(a.target.len() > 1, b.target.len() > 1, "{}", a.label);
+    }
+}
+
+/// A laptop with hidden real limits (the done check of the measure-loop fix): loud from
+/// 900 Hz to 3 kHz (+15 dB), so against the curve anchored on 500 Hz–2 kHz it plays about
+/// 11 dB short at 600 Hz and 5.4 dB short at 200 Hz, over wide stretches (no narrow dip
+/// the solve would leave alone); it is clean to +9 dB at 600 Hz and distorts past +4 dB
+/// at 200 Hz. Distortion
+/// comes from the sound at each place, band-passed (Q 1.5) out of what is played: above
+/// the plain sweep's level plus the limit, the excess is added back three times over (a
+/// rattle). Steady room noise 60 dB under the first capture. The loop must find both
+/// limits within 1 dB, from measurements alone.
+fn hidden_limit_laptop() -> Arc<Spy> {
+    use flatfield_dsp::biquad::Cascade;
+    let fs = 48_000.0;
+    let amp = 10f64.powf(MeasureRequest::new("o", "i").level_dbfs / 20.0);
+    let n = AtomicUsize::new(0);
+    let room: Mutex<Option<f64>> = Mutex::new(None);
+    let fake = FakeBackend::with_closure(move |played: &[f64]| {
+        let mut x = played.to_vec();
+        for (hz, limit_db) in [(600.0, 9.0), (200.0, 4.0)] {
+            let mut band = played.to_vec();
+            Cascade::from_specs(&[FilterSpec::Bandpass { f0: hz, q: 1.5 }], fs).process(&mut band);
+            let th = amp * 10f64.powf(limit_db / 20.0);
+            for (v, b) in x.iter_mut().zip(&band) {
+                let excess = b - b.clamp(-th, th);
+                *v += 3.0 * excess;
+            }
+        }
+        Cascade::from_specs(
+            &[
+                FilterSpec::HighShelf {
+                    f0: 900.0,
+                    q: 1.5,
+                    gain_db: 15.0,
+                },
+                FilterSpec::HighShelf {
+                    f0: 3_000.0,
+                    q: 1.0,
+                    gain_db: -15.0,
+                },
+                FilterSpec::Peaking {
+                    f0: 200.0,
+                    q: 1.0,
+                    gain_db: 5.0,
+                },
+            ],
+            fs,
+        )
+        .process(&mut x);
+        let mut sys = SimSystem::flat(fs);
+        sys.snr_db = None;
+        let mut y = sys.run(&x, 48_000);
+        let k = n.fetch_add(1, Ordering::SeqCst) as u64;
+        let sigma = *room.lock().unwrap().get_or_insert_with(|| {
+            let m = played.len().min(y.len());
+            (y[..m].iter().map(|v| v * v).sum::<f64>() / m as f64).sqrt() * 1e-3
+        });
+        let mut floor = Rng::new(5_000 + k);
+        for v in &mut y {
+            *v += sigma * floor.gaussian();
+        }
+        y
+    });
+    Arc::new(Spy {
+        inner: fake,
+        calls: Mutex::new(Vec::new()),
+        hook: None,
+    })
+}
+
+#[test]
+fn loop_finds_hidden_limits_within_1_db() {
+    let decisions = Decisions {
+        target: flatfield_app::review::TargetPreset::Flat,
+        ..Decisions::default()
+    };
+    let (spy, _, view, _, seen) = run_spy_with(hidden_limit_laptop(), decisions).expect("spot");
+    let gains: Vec<f64> = spy
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| 20.0 * c.2.iter().fold(0.0f64, |m, v| m.max(v.abs())).log10())
+        .collect();
+    println!("rounds {}, peaks played (dBFS): {gains:.1?}", view.rounds);
+    for n in &seen.notes {
+        println!("note: {n}");
+    }
+    let mut found = Vec::new();
+    for (label, l) in &view.proven {
+        for (hz, want) in [(600.0, 9.0), (200.0, 4.0)] {
+            let b = &l.bands[l.band_of(hz)];
+            println!(
+                "{label} {hz} Hz (band {:.0} Hz): clean {:+.2} dB, failed {:?}, {:?}",
+                b.hz, b.clean_db, b.bad_db, b.why
+            );
+            found.push((label.clone(), hz, want, *b));
+        }
+    }
+    for c in &view.charts {
+        println!("{}: off the curve by round {:.2?} dB", c.label, c.errors);
+    }
+    assert_eq!(found.len(), 4, "Left and Right, both bands");
+    for (label, hz, want, b) in found {
+        assert!(
+            (b.clean_db - want).abs() <= 1.0,
+            "{label} {hz} Hz: found {:.2} dB, the limit is {want} dB",
+            b.clean_db
+        );
+        assert!(b.bad_db.is_some(), "{label} {hz} Hz: no failed boost");
+        assert_eq!(b.why, flatfield_dsp::push::Why::Distorts, "{label} {hz} Hz");
+    }
+    // The error against the curve is shown per round and comes down.
+    for c in view
+        .charts
+        .iter()
+        .filter(|c| c.label != flatfield_audio::spot::TOGETHER_LABEL)
+    {
+        assert!(c.errors.len() >= 2, "{}: {:?}", c.label, c.errors);
+        assert!(
+            c.errors.last().unwrap() < &(c.errors[0] - 1.0),
+            "{}: {:?}",
+            c.label,
+            c.errors
+        );
     }
 }

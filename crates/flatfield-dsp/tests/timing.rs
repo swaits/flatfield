@@ -162,20 +162,21 @@ fn check_magnitude(name: &str, params: SweepParams, f_lo: f64) {
 
 #[test]
 fn laptop_sweep_magnitude() {
-    check_magnitude("laptop 50 Hz–20 kHz", SweepParams::laptop(FS), 60.0);
+    check_magnitude("laptop 10 Hz–20 kHz", SweepParams::laptop(FS), 20.0);
 }
 
 #[test]
 fn room_sweep_magnitude() {
-    check_magnitude("room 15 Hz–20 kHz", SweepParams::room(FS), 20.0);
+    check_magnitude("room 10 Hz–20 kHz", SweepParams::room(FS), 20.0);
 }
 
-/// The magnitude check can fail: the Farina inverse misses the bar near f1 (and f2).
+/// The magnitude check can fail: the Farina inverse misses the bar near f1 (and f2), and
+/// does not undo the sweep's quieter low end.
 #[test]
 fn farina_inverse_fails_at_band_edge() {
-    let (worst, at, _) = magnitude(SweepParams::laptop(FS), 0.0, Method::Farina, 60.0, 1_000.0);
+    let (worst, at, _) = magnitude(SweepParams::laptop(FS), 0.0, Method::Farina, 12.0, 1_000.0);
     println!(
-        "laptop sweep, Farina inverse: max |error| {worst:.3} dB at {at:.1} Hz over 60 Hz–1 kHz"
+        "laptop sweep, Farina inverse: max |error| {worst:.3} dB at {at:.1} Hz over 12 Hz–1 kHz"
     );
     assert!(worst > 0.1);
 }

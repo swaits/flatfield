@@ -1,0 +1,373 @@
+//! How far each band may be boosted, found by measuring (SPEC decision 14, owner
+//! 2026-12-04: "'Perfect' means matching the house curve as closely as these speakers
+//! physically can, and the app should prove how close that is from measurements, not
+//! from limits we picked").
+//!
+//! Per speaker and 1/3-octave band, [`Limits`] keeps two numbers: the largest boost
+//! measured clean (`clean_db`) and the smallest boost measured to fail (`bad_db`). Each
+//! round the solve may boost a band up to its next try ([`Limits::try_db`]): first
+//! [`FIRST_TRY_DB`] (today's fixed limit), then [`STEP_DB`] more each time a try is clean,
+//! up to [`CEILING_DB`]; once a try fails, halfway between clean and failed, until the two
+//! are within [`RESOLUTION_DB`]. A try is judged from the round played through it
+//! ([`Limits::learn`]): it fails when the response did not rise by most of the boost
+//! played (the speaker compresses or cannot move that much air), or when its distortion
+//! went over [`thd_limit`] and rose over the speaker's own distortion with the plain sweep.
+//! Rationale and sources: docs/dsp-rationale.md, "Measure loop: pushing toward the curve".
+//!
+//! Everything here is plain data; the solve reads the limits through
+//! [`Limits::grid_caps`].
+
+use crate::deconv::{FullIr, Ir, harmonic_irs, thd_vs_freq};
+use crate::stopping::band_centres;
+use crate::sweep::Sweep;
+use crate::target::BoostLimits;
+
+/// The first boost tried in a band: the fixed limit every correction used before.
+pub const FIRST_TRY_DB: f64 = 6.0;
+/// Each clean try is followed by one this much larger, dB.
+pub const STEP_DB: f64 = 3.0;
+/// No band is ever boosted more than this, dB.
+pub const CEILING_DB: f64 = 12.0;
+/// Clean and failed boosts this close together end the search in that band, dB.
+pub const RESOLUTION_DB: f64 = 1.0;
+/// A band still short of the target by more than this can come meaningfully closer, dB.
+pub const CLOSER_DB: f64 = 0.5;
+/// A boost played counts as tried only when it is this much over the last clean one, dB.
+const NEW_DB: f64 = 0.25;
+/// The response fell short of the boost played by more than this (or a third of the
+/// boost, if larger): the boost did not show up, dB. Same as the loop's "not as
+/// predicted" threshold.
+pub const NO_RISE_DB: f64 = 1.5;
+/// Most rounds per spot while bands are still being pushed.
+pub const MAX_ROUNDS: usize = 8;
+
+/// Distortion (THD, ratio) above which a boost counts as distorting: 10 % at and below
+/// 100 Hz, 3 % at and above 400 Hz, log-interpolated between. Low notes tolerate much
+/// more harmonic distortion, since their harmonics land where the ear is less sensitive
+/// to them than to the fundamental's level (Fielder & Benjamin 1988); woofers' maximum
+/// output is conventionally rated at 10 % THD.
+#[must_use]
+pub fn thd_limit(f: f64) -> f64 {
+    let (lo, hi) = (0.10f64, 0.03f64);
+    let t = ((f / 100.0).log2() / 2.0).clamp(0.0, 1.0);
+    (lo.ln() + t * (hi.ln() - lo.ln())).exp()
+}
+
+/// Why a band's boost stops where it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Not stopped by anything measured (yet).
+    Open,
+    /// Reached [`CEILING_DB`] clean.
+    Ceiling,
+    /// Distorted past `bad_db`.
+    Distorts,
+    /// Did not get louder past `bad_db`.
+    NoRise,
+}
+
+/// One band of one speaker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    /// Centre, Hz.
+    pub hz: f64,
+    /// Largest boost measured clean, dB (0: the plain sweep).
+    pub clean_db: f64,
+    /// Smallest boost measured to fail, dB.
+    pub bad_db: Option<f64>,
+    pub why: Why,
+    /// The last round offered a larger boost and the solve did not use it (the target
+    /// needs no more, or the filters cannot follow): pushing it further shows nothing.
+    pub stalled: bool,
+}
+
+/// One speaker's measured boost limits, one [`Band`] per 1/3-octave band 20 Hz–20 kHz.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limits {
+    pub bands: Vec<Band>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Limits {
+    /// Nothing measured yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Limits {
+            bands: centres()
+                .into_iter()
+                .map(|hz| Band {
+                    hz,
+                    clean_db: 0.0,
+                    bad_db: None,
+                    why: Why::Open,
+                    stalled: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// The band centres every [`Limits`] uses.
+    #[must_use]
+    pub fn centres(&self) -> Vec<f64> {
+        self.bands.iter().map(|b| b.hz).collect()
+    }
+
+    /// The boost the next round may play in band `b`.
+    #[must_use]
+    pub fn try_db(&self, b: usize) -> f64 {
+        let x = &self.bands[b];
+        match x.bad_db {
+            None => (x.clean_db + STEP_DB).clamp(FIRST_TRY_DB, CEILING_DB),
+            Some(bad) if bad - x.clean_db > RESOLUTION_DB => 0.5 * (x.clean_db + bad),
+            Some(_) => x.clean_db,
+        }
+    }
+
+    /// Whether band `b` has a larger boost still to try.
+    #[must_use]
+    pub fn open(&self, b: usize) -> bool {
+        self.try_db(b) > self.bands[b].clean_db + NEW_DB
+    }
+
+    /// Learn from one round played through a correction. Per band: `played_db`, the
+    /// boost played over the plain sweep; `short_db`, how much less the response rose
+    /// than that; `thd` and `thd_plain`, distortion (ratio) measured through the
+    /// correction and with the plain sweep (`NaN`: not measurable, shows nothing).
+    pub fn learn(&mut self, played_db: &[f64], short_db: &[f64], thd: &[f64], thd_plain: &[f64]) {
+        for (b, x) in self.bands.iter_mut().enumerate() {
+            let d = played_db[b];
+            x.stalled = !(d > x.clean_db + NEW_DB);
+            if x.stalled {
+                continue;
+            }
+            let no_rise = short_db[b] > NO_RISE_DB.max(d / 3.0);
+            let distorts =
+                thd[b] > thd_limit(x.hz) && thd[b] > thd_plain[b] * std::f64::consts::SQRT_2;
+            if no_rise || distorts {
+                if x.bad_db.is_none_or(|bad| d < bad) {
+                    x.bad_db = Some(d);
+                }
+                x.why = if distorts { Why::Distorts } else { Why::NoRise };
+            } else {
+                x.clean_db = d.min(CEILING_DB);
+                if x.clean_db >= CEILING_DB - NEW_DB {
+                    x.why = Why::Ceiling;
+                }
+            }
+        }
+    }
+
+    /// Whether some band short of the target by more than [`CLOSER_DB`] (`shortfall_db`,
+    /// per band, positive below the target) still has a larger boost to try.
+    #[must_use]
+    pub fn pending(&self, shortfall_db: &[f64]) -> bool {
+        (0..self.bands.len())
+            .any(|b| shortfall_db[b] > CLOSER_DB && self.open(b) && !self.bands[b].stalled)
+    }
+
+    /// The limits on the grid `freqs`. `trying` (the Measure loop): each band's next try,
+    /// counted toward the low end too, since the next round measures it. Otherwise from
+    /// what was measured alone: a band measured through a boost keeps its largest clean
+    /// boost; one never measured keeps [`FIRST_TRY_DB`] (the fixed limit used before
+    /// anything was measured) but adds nothing to the low end.
+    #[must_use]
+    pub fn grid(&self, freqs: &[f64], trying: bool) -> BoostLimits {
+        let (mut cap_db, mut reach_db) = (Vec::new(), Vec::new());
+        for &f in freqs {
+            let b = self.band_of(f);
+            let x = &self.bands[b];
+            let (cap, reach) = if trying {
+                (self.try_db(b), self.try_db(b))
+            } else if x.clean_db > 0.0 || x.bad_db.is_some() {
+                (x.clean_db, x.clean_db)
+            } else {
+                (FIRST_TRY_DB, 0.0)
+            };
+            cap_db.push(cap);
+            reach_db.push(reach);
+        }
+        BoostLimits { cap_db, reach_db }
+    }
+
+    /// Index of the band `f` falls in (nearest centre, in octaves).
+    #[must_use]
+    pub fn band_of(&self, f: f64) -> usize {
+        let mut best = 0;
+        for (b, x) in self.bands.iter().enumerate() {
+            if (x.hz / f).log2().abs() < (self.bands[best].hz / f).log2().abs() {
+                best = b;
+            }
+        }
+        best
+    }
+}
+
+/// 1/3-octave band centres 20 Hz–20 kHz.
+#[must_use]
+pub fn centres() -> Vec<f64> {
+    band_centres(19.0, 20_000.0)
+}
+
+/// Lead-in of the harmonic windows, samples.
+const HARMONIC_PRE: usize = 256;
+
+/// Distortion (THD ratio) per band around `centres`: the median of five points across
+/// each band, from the linear IR `linear` and the full deconvolution `full` of a capture
+/// of `sweep` (`NaN` where no harmonic is measurable).
+#[must_use]
+pub fn band_thd(linear: &Ir, full: &FullIr, sweep: &Sweep, centres: &[f64]) -> Vec<f64> {
+    let harms = harmonic_irs(full, sweep, 5, HARMONIC_PRE);
+    let edge = 2f64.powf(1.0 / 6.0);
+    centres
+        .iter()
+        .map(|&c| {
+            let pts: Vec<f64> = (0..5)
+                .map(|k| c / edge * edge.powf(f64::from(k) / 2.0))
+                .collect();
+            let mut v: Vec<f64> = thd_vs_freq(linear, &harms, sweep, &pts)
+                .into_iter()
+                .map(|p| p.thd)
+                .filter(|t| t.is_finite())
+                .collect();
+            if v.is_empty() {
+                return f64::NAN;
+            }
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        })
+        .collect()
+}
+
+/// A prediction where no sweep can be played (a stored session): per band, the boost
+/// at which distortion would reach [`thd_limit`] if it grows 1 dB per dB of drive (2nd
+/// harmonic, the gentlest growth, so the prediction errs high), from the distortion
+/// `thd` measured at `played_db` over the plain sweep; [`CEILING_DB`] where none was
+/// measurable. Never below 0.
+#[must_use]
+pub fn predicted_clean_db(centres: &[f64], played_db: &[f64], thd: &[f64]) -> Vec<f64> {
+    centres
+        .iter()
+        .zip(played_db.iter().zip(thd))
+        .map(|(&hz, (&d, &t))| {
+            if t.is_finite() && t > 0.0 {
+                (d + 20.0 * (thd_limit(hz) / t).log10()).clamp(0.0, CEILING_DB)
+            } else {
+                CEILING_DB
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A band that is clean to `limit` dB: the loop's search, round by round, playing
+    /// each try exactly.
+    fn search(limit: f64) -> (f64, usize) {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(600.0);
+        let mut rounds = 0;
+        while l.open(b) {
+            rounds += 1;
+            let t = l.try_db(b);
+            let mut played = vec![0.0; n];
+            played[b] = t;
+            let mut thd = vec![0.001; n];
+            if t > limit {
+                thd[b] = 0.2;
+            }
+            l.learn(&played, &vec![0.0; n], &thd, &vec![0.001; n]);
+            assert!(rounds < 10);
+        }
+        (l.bands[b].clean_db, rounds)
+    }
+
+    #[test]
+    fn search_finds_the_limit_within_resolution() {
+        for limit in [0.5, 2.0, 4.0, 6.5, 9.0, 11.0, 15.0] {
+            let (clean, rounds) = search(limit);
+            println!("limit {limit}: clean {clean:.2} dB after {rounds} tries");
+            assert!(clean <= limit.min(CEILING_DB) + 1e-9, "{limit}: {clean}");
+            assert!(
+                clean >= limit.min(CEILING_DB) - RESOLUTION_DB,
+                "{limit}: {clean}"
+            );
+            assert!(rounds <= 6, "{limit}: {rounds}");
+        }
+    }
+
+    #[test]
+    fn a_boost_that_does_not_show_up_fails() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(100.0);
+        let mut played = vec![0.0; n];
+        played[b] = 6.0;
+        let mut short = vec![0.0; n];
+        short[b] = 3.0;
+        l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
+        assert_eq!(l.bands[b].bad_db, Some(6.0));
+        assert_eq!(l.bands[b].why, Why::NoRise);
+        assert_eq!(l.try_db(b), 3.0);
+        // 1.5 dB short of 6 is within the allowance (a third of 6 = 2 dB).
+        let mut l = Limits::new();
+        short[b] = 1.9;
+        l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
+        assert_eq!(l.bands[b].clean_db, 6.0);
+    }
+
+    /// A speaker already over the limit with the plain sweep may keep its own
+    /// distortion, but not get 3 dB worse.
+    #[test]
+    fn own_distortion_is_not_held_against_a_boost() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(200.0);
+        let mut played = vec![0.0; n];
+        played[b] = 6.0;
+        let plain = vec![0.2; n];
+        l.learn(&played, &vec![0.0; n], &vec![0.25; n], &plain);
+        assert_eq!(l.bands[b].clean_db, 6.0);
+        played[b] = 9.0;
+        l.learn(&played, &vec![0.0; n], &vec![0.3; n], &plain);
+        assert_eq!(l.bands[b].why, Why::Distorts);
+    }
+
+    #[test]
+    fn thd_limit_numbers() {
+        assert!((thd_limit(50.0) - 0.10).abs() < 1e-12);
+        assert!((thd_limit(200.0) - (0.10f64 * 0.03).sqrt()).abs() < 1e-12);
+        assert!((thd_limit(2_000.0) - 0.03).abs() < 1e-12);
+    }
+
+    #[test]
+    fn prediction_from_distortion() {
+        // 1 % at the plain sweep, limit 3 %: 9.5 dB more.
+        let p = predicted_clean_db(&[1_000.0], &[0.0], &[0.01]);
+        assert!((p[0] - 20.0 * 3f64.log10()).abs() < 1e-9);
+        // Measured through a 9 dB boost at 6 %: twice the limit, so 6 dB less.
+        let p = predicted_clean_db(&[1_000.0, 1_000.0], &[9.0, 0.0], &[0.06, f64::NAN]);
+        assert!((p[0] - (9.0 - 20.0 * 2f64.log10())).abs() < 1e-9);
+        assert_eq!(p[1], CEILING_DB);
+    }
+
+    #[test]
+    fn pending_only_where_short_and_open() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        assert!(!l.pending(&vec![0.4; n]));
+        assert!(l.pending(&vec![1.0; n]));
+        for x in &mut l.bands {
+            x.clean_db = 5.0;
+            x.bad_db = Some(5.5);
+        }
+        assert!(!l.pending(&vec![3.0; n]));
+    }
+}

@@ -11,6 +11,7 @@ pub mod fft;
 pub mod level;
 pub mod onset;
 pub mod optimize;
+pub mod push;
 pub mod refine;
 pub mod repeats;
 pub mod resample;

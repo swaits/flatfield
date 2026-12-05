@@ -414,6 +414,15 @@ pub struct SweepSpec {
     pub fade_in_samples: usize,
     pub fade_out_samples: usize,
     pub amplitude: f64,
+    /// Corner below which the sweep played quieter, Hz; 0 (and absent in files saved
+    /// before it) = no taper.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub taper_hz: f64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 impl From<SweepParams> for SweepSpec {
@@ -426,6 +435,7 @@ impl From<SweepParams> for SweepSpec {
             fade_in_samples: p.fade_in,
             fade_out_samples: p.fade_out,
             amplitude: p.amplitude,
+            taper_hz: p.taper_hz,
         }
     }
 }
@@ -440,6 +450,7 @@ impl From<SweepSpec> for SweepParams {
             fade_in: s.fade_in_samples,
             fade_out: s.fade_out_samples,
             amplitude: s.amplitude,
+            taper_hz: s.taper_hz,
         }
     }
 }
@@ -831,6 +842,10 @@ pub struct Manifest {
     pub notes: String,
     #[serde(default)]
     pub captures: Vec<CaptureEntry>,
+    /// How far the speakers measured off the house curve when last measured, dB (RMS
+    /// over speakers, through the correction). Absent in files saved before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_db: Option<f64>,
 }
 
 impl Manifest {
@@ -852,6 +867,7 @@ impl Manifest {
             calibration: None,
             notes: String::new(),
             captures: Vec::new(),
+            error_db: None,
         }
     }
 }

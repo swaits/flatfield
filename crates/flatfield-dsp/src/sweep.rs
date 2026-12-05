@@ -27,6 +27,25 @@ pub struct SweepParams {
     pub fade_out: usize,
     /// Peak amplitude (full scale = 1.0).
     pub amplitude: f64,
+    /// Below this frequency the sweep plays quieter, 6 dB per octave ([`taper_gain`]),
+    /// to spare small drivers over-excursion; 0 = none (sweeps saved before it).
+    pub taper_hz: f64,
+}
+
+/// Every setup's sweep starts here (owner 2026-12-04: one range for every setup).
+pub const SWEEP_F1_HZ: f64 = 10.0;
+/// The sweep plays quieter below this (docs/dsp-rationale.md, "One sweep range").
+pub const SWEEP_TAPER_HZ: f64 = 40.0;
+
+/// Amplitude of a sweep with taper corner `taper_hz` at `f`: 1 above the corner, `f /
+/// taper_hz` below it (6 dB per octave, −12 dB at 10 Hz for a 40 Hz corner).
+#[must_use]
+pub fn taper_gain(taper_hz: f64, f: f64) -> f64 {
+    if taper_hz > 0.0 && f < taper_hz {
+        (f / taper_hz).max(0.0)
+    } else {
+        1.0
+    }
 }
 
 impl SweepParams {
@@ -46,20 +65,22 @@ impl SweepParams {
         self.harmonic_offset_s(k) * self.fs
     }
 
-    /// SPEC §5.1 laptop/nearfield sweep: 50 Hz–20 kHz, 2^18 samples (≈5.5 s at 48 kHz),
-    /// 50 ms fade-in, 2 ms fade-out (a longer fade-out starves the last few hundred Hz
-    /// below `f2` and costs ~1 dB at exactly 20 kHz), −6 dBFS peak.
+    /// SPEC §5.1 sweep, the same for every setup: 10 Hz–20 kHz, quieter below 40 Hz
+    /// ([`taper_gain`]), 2^18 samples (≈5.5 s at 48 kHz), 50 ms fade-in, 2 ms fade-out (a
+    /// longer fade-out starves the last few hundred Hz below `f2` and costs ~1 dB at
+    /// exactly 20 kHz), −6 dBFS peak.
     pub fn laptop(fs: f64) -> Self {
-        Self::preset(50.0, fs)
+        Self::preset(SWEEP_F1_HZ, fs)
     }
 
-    /// SPEC §5.1 room sweep: 15 Hz–20 kHz, otherwise as [`Self::laptop`].
+    /// The room sweep: the same sweep as [`Self::laptop`] (one range for every setup).
     pub fn room(fs: f64) -> Self {
-        Self::preset(15.0, fs)
+        Self::preset(SWEEP_F1_HZ, fs)
     }
 
     fn preset(f1: f64, fs: f64) -> Self {
         SweepParams {
+            taper_hz: SWEEP_TAPER_HZ,
             f1,
             f2: 20_000.0,
             len: 1 << 18,
@@ -159,7 +180,9 @@ pub fn regularized_inverse(p: &SweepParams, signal: &[f64]) -> (Vec<f64>, usize)
             if d == 0.0 {
                 return num_complex::Complex64::new(0.0, 0.0);
             }
-            let beta = c / f.clamp(p.f1, p.f2) * (REG_IN_BAND + REG_OUT_OF_BAND * (1.0 - d));
+            let taper = taper_gain(p.taper_hz, f.clamp(p.f1, p.f2)).powi(2);
+            let beta =
+                c * taper / f.clamp(p.f1, p.f2) * (REG_IN_BAND + REG_OUT_OF_BAND * (1.0 - d));
             x.conj()
                 * num_complex::Complex64::from_polar(
                     d * (1.0 + REG_IN_BAND) / (x.norm_sqr() + beta),
@@ -206,6 +229,7 @@ impl Sweep {
             .map(|n| {
                 let t = n as f64 / p.fs;
                 p.amplitude
+                    * taper_gain(p.taper_hz, p.freq_at(n as f64))
                     * fade(n, p.len, p.fade_in, p.fade_out)
                     * (k * ((t / l).exp() - 1.0)).sin()
             })
@@ -261,6 +285,7 @@ mod tests {
 
     fn params() -> SweepParams {
         SweepParams {
+            taper_hz: 0.0,
             f1: 20.0,
             f2: 20_000.0,
             len: 1 << 14,
@@ -300,6 +325,7 @@ mod tests {
 
     fn narrow(f1: f64, f2: f64) -> SweepParams {
         SweepParams {
+            taper_hz: 0.0,
             f1,
             f2,
             len: 65_536,
