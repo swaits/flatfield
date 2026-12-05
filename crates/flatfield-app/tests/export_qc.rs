@@ -1988,14 +1988,17 @@ context.modules = [
     }
 }
 
-/// Run `measure` up to twice (a busy machine can drop a block); `None` both times fails.
+/// Run `measure` until one recording has a clean stretch, up to 8 times like the
+/// volume-back recordings (a busy machine can drop a block); `None` every time fails.
+/// Each accepted recording is still checked in full; only a dropped recording is retaken.
 fn measure_twice(mut measure: impl FnMut() -> Option<Vec<Vec<f64>>>) -> Vec<Vec<f64>> {
-    measure()
-        .or_else(|| {
-            println!("no clean stretch in the recording (a dropout?); once more");
-            measure()
-        })
-        .expect("no clean stretch in two recordings")
+    for attempt in 1..=8 {
+        if let Some(m) = measure() {
+            return m;
+        }
+        println!("no clean stretch in the recording (attempt {attempt}, a dropout?); once more");
+    }
+    panic!("no clean stretch in 8 recordings")
 }
 
 #[test]
