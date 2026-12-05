@@ -27,9 +27,14 @@ const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 const WITH_SUB_HZ: f64 = 35.0;
 const WITHOUT_SUB_HZ: f64 = 120.0;
 
+/// Straining speakers clip what they play below this, Hz.
+const STRAIN_BELOW_HZ: f64 = 120.0;
+
 /// Speakers whose bass stops at a corner the test sets, in a room with steady noise.
 struct Speakers {
     corner: Arc<AtomicU64>,
+    /// The amplitude the bass clips above (infinite: never).
+    clip: Arc<AtomicU64>,
     level: FakeBackend,
     measure: FakeBackend,
 }
@@ -58,6 +63,8 @@ impl Speakers {
     fn new(corner_hz: f64) -> Arc<Self> {
         let corner = Arc::new(AtomicU64::new(corner_hz.to_bits()));
         let now = Arc::clone(&corner);
+        let clip = Arc::new(AtomicU64::new(f64::INFINITY.to_bits()));
+        let limit = Arc::clone(&clip);
         let n = AtomicU64::new(0);
         let mut level = FakeBackend::delay_gain(240, 0.092);
         level.ambient = (0..48_000)
@@ -65,6 +72,7 @@ impl Speakers {
             .collect();
         Arc::new(Self {
             corner,
+            clip,
             level,
             measure: FakeBackend::with_closure(move |played| {
                 let f0 = f64::from_bits(now.load(Ordering::SeqCst));
@@ -73,7 +81,8 @@ impl Speakers {
                 sys.speaker = Cascade::from_specs(&[hp, hp], 48_000.0);
                 sys.gain = 0.3;
                 sys.latency_s = 0.012;
-                let mut y = sys.run(played, 48_000);
+                let driven = strain(played, f64::from_bits(limit.load(Ordering::SeqCst)));
+                let mut y = sys.run(&driven, 48_000);
                 let mut room = Rng::new(1 + n.fetch_add(1, Ordering::SeqCst));
                 for v in &mut y {
                     *v += 3e-5 * room.gaussian();
@@ -83,9 +92,35 @@ impl Speakers {
         })
     }
 
+    /// From now on the bass clips just above a sweep at `dbfs`: clean at that level,
+    /// straining at any louder one.
+    fn strain_above(&self, dbfs: f64) {
+        let limit = 1.05 * 10f64.powf(dbfs / 20.0);
+        self.clip.store(limit.to_bits(), Ordering::SeqCst);
+    }
+
     fn set_corner(&self, hz: f64) {
         self.corner.store(hz.to_bits(), Ordering::SeqCst);
     }
+}
+
+/// `played` with its content below [`STRAIN_BELOW_HZ`] clipped at `limit`: a speaker
+/// that plays low notes cleanly up to there, then distorts and stops getting louder.
+fn strain(played: &[f64], limit: f64) -> Vec<f64> {
+    if limit.is_infinite() {
+        return played.to_vec();
+    }
+    let lp = FilterSpec::Lowpass {
+        f0: STRAIN_BELOW_HZ,
+        q: 0.707,
+    };
+    let mut low = played.to_vec();
+    Cascade::from_specs(&[lp, lp], 48_000.0).process(&mut low);
+    played
+        .iter()
+        .zip(&low)
+        .map(|(&x, &l)| x - l + l.clamp(-limit, limit))
+        .collect()
 }
 
 impl Backend for Speakers {
@@ -219,6 +254,36 @@ fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
     new_setup(&mut h, "Desktop speakers", Some(answer));
     click(&mut h, "Measure");
     measure_with(&mut h, "Measure spot 1");
+    saved_path(h)
+}
+
+/// As [`measured_file`] with a subwoofer, after setting the level (which gives Measure
+/// the headroom to try the speakers louder), on speakers whose bass, if `strains`,
+/// clips above that level.
+fn measured_after_level(dir: &Path, strains: bool) -> PathBuf {
+    let speakers = Speakers::new(WITHOUT_SUB_HZ);
+    let mut h = app(&speakers, dir);
+    new_setup(&mut h, "Desktop speakers", Some("Yes"));
+    click(&mut h, "Level");
+    press(&mut h, "Start test sound");
+    wait(&mut h, |s| {
+        s.level_view()
+            .and_then(|v| v.assessment.as_ref())
+            .is_some_and(|a| a.instruction.is_settled())
+    });
+    press(&mut h, "Next: Measure");
+    wait(&mut h, |s| {
+        s.screen() == Screen::Measure && !s.is_level_running()
+    });
+    if strains {
+        speakers.strain_above(h.state().level_dbfs());
+    }
+    measure_with(&mut h, "Measure spot 1");
+    saved_path(h)
+}
+
+/// The finished session file of the measurement in `h`.
+fn saved_path(mut h: Harness<'static, FlatfieldApp>) -> PathBuf {
     let path = h
         .state()
         .active_session_path()
@@ -516,56 +581,113 @@ fn export_volume_back(
     (apps, state.readme().to_string())
 }
 
-/// With a subwoofer neither app's "with volume back" preset has a high-pass, and no text
-/// offers one; without it both have one and say so.
+/// Open `file` and save every format; check that both apps' "with volume back" presets
+/// have a high-pass exactly when `high_pass`, that every text says so, and that the
+/// README notes the subwoofer's missing high-pass exactly when `sub`. Returns the
+/// high-pass corners and the measured low ends of the speakers.
+fn check_volume_back(
+    h: &mut Harness<'_, FlatfieldApp>,
+    dir: &Path,
+    file: &Path,
+    name: &str,
+    sub: bool,
+    high_pass: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    h.state_mut().open_session(file);
+    h.step();
+    assert_eq!(h.state().has_subwoofer(), sub, "{name}");
+    let (apps, readme) = export_volume_back(h, &dir.join("out"), name);
+    for a in &apps {
+        let app = a.app;
+        assert_eq!(
+            a.high_pass.is_some(),
+            high_pass,
+            "{name}, {app}: high-pass {:?}",
+            a.high_pass
+        );
+        for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
+            assert!(text.contains("get the volume back"), "{name}, {app} {kind}");
+            assert_eq!(
+                text.contains("high-pass"),
+                high_pass,
+                "{name}, {app} {kind}: {text}"
+            );
+        }
+        assert_eq!(
+            a.page.contains("(a high-pass and a limiter added)"),
+            high_pass,
+            "{name}, {app}: page label"
+        );
+        assert_eq!(
+            a.page.contains("(a limiter added)"),
+            !high_pass,
+            "{name}, {app}: page label"
+        );
+    }
+    let note = "The \"with volume back\" presets have **no high-pass filter** here";
+    assert_eq!(readme.contains(note), sub, "{name}: {readme}");
+    // With a subwoofer the note saying there is none is the only mention.
+    if sub {
+        assert_eq!(readme.matches("high-pass").count(), 1, "{readme}");
+    }
+    let corners = apps.iter().filter_map(|a| a.high_pass).collect();
+    let solved = h.state().solved_review().expect("solved");
+    for r in &solved.regions {
+        let strained: Vec<(f64, Option<f64>)> = solved
+            .decisions
+            .limits_for(&r.name)
+            .bands
+            .iter()
+            .filter(|b| b.hz <= r.lf_cutoff_hz && b.bad_db.is_some())
+            .map(|b| (b.hz.round(), b.bad_db))
+            .collect();
+        println!(
+            "{name} {}: low end {:.1} Hz, strained below it (Hz, dB): {strained:?}",
+            r.name, r.lf_cutoff_hz
+        );
+    }
+    let low_ends = solved.regions.iter().map(|r| r.lf_cutoff_hz).collect();
+    (corners, low_ends)
+}
+
+/// The "with volume back" presets' high-pass (owner 2026-12-05: only from clean data,
+/// and only when the speaker needs protecting): never with a subwoofer, even on
+/// speakers that strain; none without one on clean speakers; one on speakers that
+/// strain in the bass, its corner placed from their measured low end.
 #[test]
 fn the_volume_back_preset_never_high_passes_a_subwoofer() {
-    let dir = temp("export");
-    // Speakers that stop at 120 Hz, so that without a sub there is a high-pass to see.
-    let with = measured_file(&dir, WITHOUT_SUB_HZ, "Yes");
-    let without = as_old_file(&with, &dir);
-    let speakers = Speakers::new(WITHOUT_SUB_HZ);
-    let mut h = app(&speakers, &dir);
-    for (file, sub) in [(&without, false), (&with, true)] {
-        h.state_mut().open_session(file);
-        h.step();
-        assert_eq!(h.state().has_subwoofer(), sub);
-        let (apps, readme) = export_volume_back(&mut h, &dir.join("out"), &format!("{sub}"));
-        for a in &apps {
-            let app = a.app;
-            assert_eq!(
-                a.high_pass.is_none(),
-                sub,
-                "sub {sub}, {app}: high-pass {:?}",
-                a.high_pass
-            );
-            for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
-                assert!(text.contains("get the volume back"), "{app} {kind}");
-                assert_eq!(
-                    text.contains("high-pass"),
-                    !sub,
-                    "sub {sub}, {app} {kind}: {text}"
-                );
+    for strains in [true, false] {
+        let tag = if strains { "strain" } else { "clean" };
+        let dir = temp(&format!("export-{tag}"));
+        // Speakers that stop at 120 Hz.
+        let with = measured_after_level(&dir, strains);
+        let without = as_old_file(&with, &dir);
+        let speakers = Speakers::new(WITHOUT_SUB_HZ);
+        let mut h = app(&speakers, &dir);
+
+        // With a subwoofer: never a high-pass.
+        check_volume_back(&mut h, &dir, &with, &format!("{tag}-sub"), true, false);
+
+        // Without one: only when the speaker strains.
+        let (corners, low_ends) = check_volume_back(
+            &mut h,
+            &dir,
+            &without,
+            &format!("{tag}-no-sub"),
+            false,
+            strains,
+        );
+        println!("{tag}: measured low ends {low_ends:.1?} Hz, high-pass {corners:.1?} Hz");
+        if strains {
+            let low = low_ends.iter().copied().fold(f64::INFINITY, f64::min);
+            let want = flatfield_export::high_pass_for(&low_ends).expect("a corner");
+            for c in corners {
+                assert!((c - want).abs() < 0.05, "corner {c} Hz, want {want} Hz");
+                assert!(c < low, "corner {c} Hz under the low end {low} Hz");
             }
-            assert_eq!(
-                a.page.contains("(a high-pass and a limiter added)"),
-                !sub,
-                "sub {sub}, {app}: page label"
-            );
-            assert_eq!(
-                a.page.contains("(a limiter added)"),
-                sub,
-                "sub {sub}, {app}: page label"
-            );
         }
-        let note = "The \"with volume back\" presets have **no high-pass filter** here";
-        assert_eq!(readme.contains(note), sub, "sub {sub}: {readme}");
-        // With a subwoofer the note saying there is none is the only mention.
-        if sub {
-            assert_eq!(readme.matches("high-pass").count(), 1, "{readme}");
-        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Texts painted cut short with "…" whose middle lies in `area`.
