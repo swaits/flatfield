@@ -96,6 +96,12 @@ impl Backend for Laptop {
     }
 }
 
+/// The pause between frames while waiting for background work that stays done once
+/// reached. Frames drawn back to back take as much CPU as the solver being waited
+/// for; the wait is still counted in frames, never wall-clock time, so a loaded
+/// machine cannot make a correct run fail.
+const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
+
 const FRAME_CAP: usize = 2_000_000;
 
 fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
@@ -104,7 +110,7 @@ fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) ->
         if cond(h.state()) {
             return;
         }
-        std::thread::yield_now();
+        std::thread::sleep(WAIT_PAUSE);
     }
     panic!("condition never held");
 }

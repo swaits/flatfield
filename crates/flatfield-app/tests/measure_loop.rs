@@ -63,7 +63,8 @@ fn quiet_reading() -> LevelReading {
 fn excess_db(base: &MeasureRequest, stim: &[f64], limit: &[f64]) -> (f64, f64) {
     let fs = f64::from(base.sample_rate);
     let amp = 10f64.powf(base.level_dbfs.min(base.ceiling_dbfs) / 20.0);
-    let sweep = Sweep::new(base.preset.params(fs, amp));
+    let plain = plain_sweep(base);
+    let sweep = &plain.0;
     let p = sweep.params;
     let (a, _) = segment(base, stim);
     let bands = flatfield_dsp::push::Limits::new();
@@ -355,14 +356,39 @@ fn run_full(
 
 /// The plain sweep segment of a one-sweep stimulus, `[sweep_pos, end_ref_pos)`.
 fn segment(base: &MeasureRequest, stim: &[f64]) -> (usize, usize) {
+    let plain = plain_sweep(base);
+    let plan = &plain.1;
+    assert_eq!(stim.len(), plan.len);
+    (plan.sweep_pos, plan.end_ref_pos)
+}
+
+/// `base`'s plain sweep at its level and that sweep's one-sweep stimulus plan, built
+/// once per request shape: the spy reads every played sweep against it, and building
+/// a sweep (with its inverse filters) costs more than the rest of that reading.
+fn plain_sweep(base: &MeasureRequest) -> Arc<(Sweep, StimulusPlan)> {
+    type Plain = (
+        flatfield_dsp::sweep::SweepParams,
+        f64,
+        Arc<(Sweep, StimulusPlan)>,
+    );
+    static BUILT: Mutex<Vec<Plain>> = Mutex::new(Vec::new());
     let fs = f64::from(base.sample_rate);
     let amp = 10f64.powf(base.level_dbfs.min(base.ceiling_dbfs) / 20.0);
-    let sweep = Sweep::new(base.preset.params(fs, amp));
+    let params = base.preset.params(fs, amp);
+    let mut built = BUILT.lock().unwrap();
+    if let Some((_, _, p)) = built
+        .iter()
+        .find(|(q, t, _)| *q == params && *t == base.tail_s)
+    {
+        return p.clone();
+    }
+    let sweep = Sweep::new(params);
     let mut rp = RefParams::default_at(fs);
     rp.amplitude = amp;
     let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, base.tail_s);
-    assert_eq!(stim.len(), plan.len);
-    (plan.sweep_pos, plan.end_ref_pos)
+    let p = Arc::new((sweep, plan));
+    built.push((params, base.tail_s, p.clone()));
+    p
 }
 
 #[test]
@@ -514,7 +540,8 @@ fn old_session_opens_and_solves_like_before() {
         if h.state().solved_review().is_some() && !h.state().is_solving() {
             break;
         }
-        std::thread::yield_now();
+        // Frames drawn back to back would take as much CPU as the solve waited for.
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }
     let s = h.state().solved_review().expect("solved");
     let freqs = flatfield_dsp::target::grid();

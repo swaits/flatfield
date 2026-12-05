@@ -504,7 +504,9 @@ fn matrix() -> &'static [Saved] {
     static M: OnceLock<Vec<Saved>> = OnceLock::new();
     M.get_or_init(|| {
         let full = std::env::var_os("FLATFIELD_QC_FULL").is_some();
-        let root = out_root();
+        // Its own folder only: other tests (the engine runs) keep files under
+        // `out_root()` side by side with this, and may have written them already.
+        let root = out_root().join("matrix");
         let _ = std::fs::remove_dir_all(&root);
         let started = Instant::now();
         let mut jobs = Vec::new();
@@ -2142,7 +2144,7 @@ impl PrivateEe {
         write_wav(&input, signal);
         for attempt in 1..=8 {
             let out = self.pw.play_record(&input, "easyeffects_sink");
-            if whole(&out, signal.len()) {
+            if whole(&out, signal.len()) && one_offset(signal, &out) {
                 return out;
             }
             println!("dropout in the recording (attempt {attempt}); once more");
@@ -2964,6 +2966,64 @@ fn whole(x: &[[f32; 2]], n: usize) -> bool {
         }
     }
     b - a + 48_000 >= n
+}
+
+/// Whether `rec` follows `signal` at one offset along its whole length. A busy machine
+/// can skip a block instead of zero-filling it (no silence for [`whole`] to find): every
+/// later sample then sits a block early, and a reading lined up by one offset
+/// ([`lag_of`]) compares the wrong samples there. Each 0.1 s stretch, from 1.25 s in (the
+/// start may be cut) to the end, must correlate with the signal at the offset found in
+/// the middle at least half as well as the middle does.
+fn one_offset(signal: &[[f32; 2]], rec: &[[f32; 2]]) -> bool {
+    let lag = lag_of(signal, rec);
+    let n = 4_800usize;
+    let corr = |m: usize| -> f64 {
+        let r = m as i64 + lag;
+        if r < 0 || r as usize + n > rec.len() || m + n > signal.len() {
+            return 0.0;
+        }
+        let r = r as usize;
+        let (mut xy, mut xx, mut yy) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..n {
+            let x = (signal[m + i][0] + signal[m + i][1]) as f64;
+            let y = (rec[r + i][0] + rec[r + i][1]) as f64;
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        xy / (xx * yy).sqrt().max(1e-30)
+    };
+    let (a0, a1) = active(signal);
+    let mid = corr((a0 + a1) / 2);
+    let mut m = a0 + 60_000;
+    while m + n <= a1 {
+        if corr(m) < 0.5 * mid {
+            return false;
+        }
+        m += n;
+    }
+    mid > 0.0
+}
+
+/// [`one_offset`] keeps a whole recording and refuses one that skipped a 4096-frame block
+/// (no silence in it, so [`whole`] keeps it).
+#[test]
+fn one_offset_refuses_a_skipped_block() {
+    let signal: Vec<[f32; 2]> = flatfield_export::reference_signals(FS)[0]
+        .iter()
+        .map(|&v| [v as f32, v as f32])
+        .collect();
+    let mut rec = vec![[0.0f32; 2]; 14_400];
+    rec.extend(signal.iter().map(|f| [0.5 * f[0], 0.5 * f[1]]));
+    rec.extend(vec![[0.0f32; 2]; 14_400]);
+    assert!(one_offset(&signal, &rec), "a whole recording");
+    let mut skipped = rec.clone();
+    skipped.drain(14_400 + 200_000..14_400 + 200_000 + 4_096);
+    assert!(
+        whole(&skipped, signal.len()),
+        "no silence for `whole` to find"
+    );
+    assert!(!one_offset(&signal, &skipped), "a skipped block");
 }
 
 fn db(x: f64) -> f64 {
