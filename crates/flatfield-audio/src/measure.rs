@@ -70,6 +70,19 @@ pub fn batch_tail_samples(req: &MeasureRequest) -> usize {
     ((lat + BATCH_TAIL_MARGIN_S) * f64::from(req.sample_rate)).round() as usize
 }
 
+/// Samples to capture after a stimulus of `stimulus_len` samples:
+/// [`batch_tail_samples`] for the latency, plus what a fast mic clock adds over the whole
+/// stimulus at the most drift the analysis searches
+/// ([`TimingConfig::max_drift_ppm`], 1000 ppm). A mic clock `d` fast records
+/// `stimulus_len · d` more samples while the stimulus plays, so the last end reference
+/// arrives that much later; the tail is sized for it, so drift alone never ends a capture
+/// early, however many sweeps share the stream (1000 ppm of a 40 s stream is 40 ms).
+#[must_use]
+pub fn capture_tail_samples(req: &MeasureRequest, stimulus_len: usize) -> usize {
+    let drift = stimulus_len as f64 * req.timing.max_drift_ppm.max(0.0) * 1e-6;
+    batch_tail_samples(req) + drift.ceil() as usize
+}
+
 /// Default playback level (dBFS) for measurements.
 pub const DEFAULT_LEVEL_DBFS: f64 = -30.0;
 
@@ -369,7 +382,7 @@ pub fn measure_take(
     play_req.stop = req.stop.clone();
     play_req.also_output_channels = also_output_channels.to_vec();
     play_req.progress = progress;
-    play_req.tail_samples = batch_tail_samples(&req);
+    play_req.tail_samples = capture_tail_samples(&req, play_req.stimulus.len());
 
     let cap = backend.play_record(&req.output_device, &req.input_device, play_req)?;
     if cap.stopped {
@@ -556,7 +569,7 @@ pub fn play_takes(
     play_req.stop = req.stop.clone();
     play_req.also_output_channels = also_output_channels.to_vec();
     play_req.progress = progress;
-    play_req.tail_samples = batch_tail_samples(&req);
+    play_req.tail_samples = capture_tail_samples(&req, play_req.stimulus.len());
     let tail_samples = play_req.tail_samples;
 
     let cap = backend.play_record(&req.output_device, &req.input_device, play_req)?;

@@ -4309,6 +4309,44 @@ impl FlatfieldApp {
 
         ui.add_space(gutter);
 
+        // Start or restart the test sound, straight under the reading: below the
+        // tiles it started out of sight (on a phone, and on a desktop window with
+        // the subwoofer card), with only "Next: Measure" to see. Moving on is that
+        // bottom bar button, which notes the setting.
+        let info = match &self.level_view {
+            Some(v) => format!(
+                "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
+                room_noise_text(v)
+            ),
+            None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
+        };
+        let info = RichText::new(info)
+            .text_style(TextStyle::Small)
+            .color(tokens.text_muted);
+        let label = if self.level_view.is_some() {
+            "Start again"
+        } else {
+            "Start test sound"
+        };
+        let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
+        let start = if compact {
+            ui.add_enabled(!running, btn).clicked()
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(info.clone());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled(!running, btn).clicked()
+                })
+                .inner
+            })
+            .inner
+        };
+        if start {
+            self.start_level(ctx);
+        }
+
+        ui.add_space(gutter);
+
         // Per-band tiles.
         card_frame(tokens, if compact { 12 } else { 16 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4325,43 +4363,12 @@ impl FlatfieldApp {
         ui.add(
             egui::Label::new(RichText::new(self.safe_level_sentence()).color(tokens.text)).wrap(),
         );
-        ui.add_space(gutter);
 
-        // Action row: start or restart the test sound. Moving on is the
-        // bottom bar's "Next: Measure", which notes the setting. On a narrow
-        // window the note wraps above the button, so the page never runs wider
-        // than the window.
-        let info = match &self.level_view {
-            Some(v) => format!(
-                "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
-                room_noise_text(v)
-            ),
-            None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
-        };
-        let label = if self.level_view.is_some() {
-            "Start again"
-        } else {
-            "Start test sound"
-        };
-        let info = RichText::new(info)
-            .text_style(TextStyle::Small)
-            .color(tokens.text_muted);
-        let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
+        // On a narrow window the note comes last and wraps: it grows a line when a
+        // reading arrives without moving anything, and never runs past the window.
         if compact {
+            ui.add_space(gutter);
             ui.add(egui::Label::new(info).wrap());
-            ui.add_space(SPACE_XS);
-            if ui.add_enabled(!running, btn).clicked() {
-                self.start_level(ctx);
-            }
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(info);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(!running, btn).clicked() {
-                        self.start_level(ctx);
-                    }
-                });
-            });
         }
     }
 
