@@ -16,7 +16,8 @@ Code at 398770a. Nothing was played or recorded, and no audio setting was change
   flat. Bass (80–300 Hz) relative to presence (1–4 kHz) drops by **1.6 dB on the left and 0.4 dB on the right**, almost
   all from boosts of +3 to +5 dB at 2–3.3 kHz on the left, plus −1.0 dB at 300 Hz and −0.65 dB at 400 Hz.
 - **The v3 "with volume back" preset would remove 5 dB more** (high-pass at 170.8 Hz: −9.8 dB at 100 Hz, −4.2 dB at
-  150 Hz, −1.8 dB at 200 Hz). It is not installed. If it is ever used, it is the largest measured bass cut.
+  150 Hz, −1.8 dB at 200 Hz). The owner's installed chain is temporary; he will switch to the exported preset we bless, so this is the
+  chain that matters, and its high-pass is the largest measured bass cut.
 - **The stored bass below about 160 Hz is noise, and so is the "distortion" there.** Signal-to-noise is 0–3 dB at
   50–125 Hz, 6–8 dB at 160 Hz, 10–13 dB at 200 Hz and 18–20 dB at 250 Hz. The distortion reading below 200 Hz equals
   what pure noise reads. The noise is a narrow hum near 117 Hz in the room (the session's own noise capture). The real
@@ -132,11 +133,16 @@ same time). It gains nothing here.
 
 ## Recommended fix
 
-Fix how we measure the bass before changing how we cut it. Today's chain hardly touches the bass: about 1 dB, mostly
-because the 2–3 kHz boosts make the voice range louder. The measurement shows the laptop's bass sinking into a 117 Hz
-room hum below 160 Hz. Add a short **close-mic bass step**: the mic about 2 cm from each speaker, one sweep, spliced to
-the ear curve below about 400 Hz. Mark anything less than 10 dB over the noise as "below the noise" instead of drawing
-it. Until the bass is measured that way, export no high-pass that comes from a noise-limited low end. Then a second,
-quick check needs no code: ask the owner whether "no correction" means bypassing all of EasyEffects or only the
-equalizer, since his Loudness +4 sits in the same chain. If it means the whole of EasyEffects, his comparison also
-switches Loudness on and off, and that has not been measured.
+The owner will use the exported EasyEffects preset we bless (owner 2026-12-05), so the preset that matters is "with
+volume back", and its high-pass is the measured bass cut: −5.0 dB of bass balance, −9.8 dB at 100 Hz, −4.2 dB at 150 Hz.
+It buys nothing back. The limiter's +6.4 dB returns the level to within 0.1 dB (L) and 1.3 dB (R) of uncorrected, so the
+speaker gets the same bass drive it gets with no correction at all, and the correction itself never boosts below the low
+end. The corner also comes from a low end measured where the signal is noise below 160 Hz.
+
+**Fix: drop the high-pass from the "with volume back" preset** (keep the equalizer, preamp and limiter). The bass then
+matches the uncorrected sound within the equalizer's ±1.3 dB below 450 Hz. Bring a high-pass back only if a clean
+close-mic bass measurement shows the speaker needs protection at the extra drive.
+
+Then fix how we measure the bass: add a short **close-mic bass step** (the mic about 2 cm from each speaker, one sweep,
+spliced to the ear curve below about 400 Hz), and mark anything less than 10 dB over the noise as "below the noise"
+instead of drawing it.
