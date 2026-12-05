@@ -7,6 +7,7 @@ pub mod icons;
 pub mod measure_loop;
 pub mod plot;
 pub mod review;
+pub mod safe_level;
 pub mod spot_diagram;
 mod spots;
 pub mod sub;

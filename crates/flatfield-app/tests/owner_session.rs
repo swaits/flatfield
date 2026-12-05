@@ -645,6 +645,102 @@ fn owner_session_export() {
                     ));
                 }
             }
+            // Beside the exact preset, its "with volume back" one (EasyEffects, and the
+            // convolver's EasyEffects preset): the same correction, a limiter after it.
+            let probe = dir
+                .join("vb-names")
+                .join(&profile.id)
+                .join(curve.file_stem());
+            std::fs::create_dir_all(&probe).unwrap();
+            let vb: Vec<PathBuf> = flatfield_export::export_volume_back(
+                &want,
+                profile,
+                &probe,
+                Some(curve.name()),
+                &[],
+            )
+            .unwrap_or_default()
+            .iter()
+            .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+            .collect();
+            if matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver) {
+                assert!(
+                    !vb.is_empty(),
+                    "{} / {}: no volume-back preset",
+                    profile.id,
+                    curve.name()
+                );
+            }
+            for f in &vb {
+                assert!(saved.written_files.contains(f), "missing {}", f.display());
+                read += 1;
+                let v = flatfield_export::read_volume_back(f)
+                    .expect("read volume back")
+                    .expect("a limiter after the correction");
+                let text = std::fs::read_to_string(f).unwrap();
+                let exact_of = |p: &Path| {
+                    p.file_name().is_some_and(|n| {
+                        flatfield_export::volume_back_file_name(&n.to_string_lossy())
+                            == f.file_name().unwrap().to_string_lossy()
+                    })
+                };
+                let exact = mine.iter().find(|p| exact_of(p)).expect("its exact preset");
+                let same = if profile.format == FormatId::Easyeffects {
+                    // The equalizer as read back, less the makeup and high-pass the
+                    // volume-back preset adds, is the exact preset's.
+                    let a =
+                        read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
+                            .expect("read back exact");
+                    let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
+                        .expect("read back volume back");
+                    let hp = flatfield_dsp::biquad::Cascade::from_specs(
+                        &v.high_pass_hz
+                            .map(flatfield_export::high_pass_spec)
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                        fs,
+                    );
+                    a.iter()
+                        .zip(&b)
+                        .flat_map(|(a, b)| {
+                            a.iter().zip(b).zip(&freqs).map(|((x, y), &fr)| {
+                                (y - v.makeup_db
+                                    - 20.0 * hp.response(fr).norm().max(1e-12).log10()
+                                    - x)
+                                    .abs()
+                            })
+                        })
+                        .fold(0.0f64, f64::max)
+                } else {
+                    // The convolver plays the same filter file.
+                    let kernel = |t: &str| {
+                        t.lines()
+                            .find(|l| l.contains("kernel-name"))
+                            .map(str::to_string)
+                    };
+                    let exact_text = std::fs::read_to_string(exact).unwrap();
+                    if kernel(&text).is_some() && kernel(&text) == kernel(&exact_text) {
+                        0.0
+                    } else {
+                        f64::INFINITY
+                    }
+                };
+                println!(
+                    "READ BACK {} / {} with volume back: makeup {:.1} dB, high-pass {:?}, \
+                     equalizer {same:.4} dB from the exact preset's",
+                    profile.id,
+                    curve.name(),
+                    v.makeup_db,
+                    v.high_pass_hz
+                );
+                if same > 1e-6 {
+                    failures.push(format!(
+                        "{} / {} with volume back: {same:.4} dB from the exact preset",
+                        profile.id,
+                        curve.name()
+                    ));
+                }
+            }
             let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
             let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
             for (ci, g) in got.iter().enumerate() {

@@ -290,6 +290,12 @@ impl Rec<'_> {
         self.add(Shape::galley(r.min, g, c));
         r
     }
+    /// The size `text` takes in `font`, without drawing it.
+    fn size(&self, text: &str, font: FontId) -> Vec2 {
+        self.p
+            .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+            .size()
+    }
 }
 
 /// What a frame replays: the shapes and the mapping, for one data/size/theme key.
@@ -747,12 +753,37 @@ impl FrequencyChart<'_> {
             let cut = inside()
                 .min_by(|a, b| a.y.total_cmp(&b.y))
                 .filter(|q| q.y <= -0.5);
+            let mut at = lane.left_top() + vec2(6.0, 3.0);
+            let mut taken = Vec::new();
+            let name = (Align2::LEFT_CENTER, "Correction", tokens.accent_text);
+            if direct {
+                let right = pos2(lane.right() + 8.0, lane.center().y);
+                r.text(right, name.0, name.1, semibold(13.0), name.2);
+            } else {
+                let lr = r.text(at, Align2::LEFT_TOP, name.1, semibold(11.0), name.2);
+                taken.push(lr);
+                at.x = lr.right() + 6.0;
+            }
+            taken.push(r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted));
+            let at = lane.left_bottom() + vec2(6.0, -3.0);
+            taken.push(r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted));
             for q in boost.into_iter().chain(cut) {
                 let yy = g
                     .lane_y(lane, q.y)
                     .clamp(lane.top() + 7.0, lane.bottom() - 7.0);
                 let words = format!("{} dB", signed(q.y, 1));
-                let at = pos2(g.x_log(q.x) + 6.0, yy);
+                let mut at = pos2(g.x_log(q.x) + 6.0, yy);
+                // Never over the lane's own labels: below the top ones, above the
+                // bottom one.
+                let sz = r.size(&words, FontId::monospace(11.0));
+                let rect = Align2::LEFT_CENTER.anchor_size(at, sz);
+                if let Some(t) = taken.iter().find(|t| t.expand(1.0).intersects(rect)) {
+                    at.y = if t.center().y < lane.center().y {
+                        t.bottom() + 2.0 + sz.y / 2.0
+                    } else {
+                        t.top() - 2.0 - sz.y / 2.0
+                    };
+                }
                 r.text(
                     at,
                     Align2::LEFT_CENTER,
@@ -761,20 +792,6 @@ impl FrequencyChart<'_> {
                     tokens.text,
                 );
             }
-            let mut at = lane.left_top() + vec2(6.0, 3.0);
-            let name = (Align2::LEFT_CENTER, "Correction", tokens.accent_text);
-            if direct {
-                let right = pos2(lane.right() + 8.0, lane.center().y);
-                r.text(right, name.0, name.1, semibold(13.0), name.2);
-            } else {
-                at.x = r
-                    .text(at, Align2::LEFT_TOP, name.1, semibold(11.0), name.2)
-                    .right()
-                    + 6.0;
-            }
-            r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted);
-            let at = lane.left_bottom() + vec2(6.0, -3.0);
-            r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted);
         }
         if direct {
             self.end_labels(r, tokens, g);

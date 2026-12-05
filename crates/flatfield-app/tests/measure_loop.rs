@@ -6,6 +6,7 @@ use flatfield_app::Decisions;
 use flatfield_app::measure_loop::{
     LoopRequest, LoopView, RecordTake, RecordVerdicts, run_spot, sweep_filters, together_filter,
 };
+use flatfield_app::safe_level::{self, Ceiling, HeldBy, LevelReading};
 use flatfield_audio::spot::SpotChannel;
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, MeasureRequest, MeasureResult,
@@ -33,7 +34,65 @@ struct Spy {
     inner: FakeBackend,
     calls: Mutex<Vec<Call>>,
     hook: Option<Box<Hook>>,
+    /// The device's own guard: per push band, the most any sweep may drive it over the
+    /// plain sweep at the default level, dB. Every sweep played is checked against it.
+    limit: Vec<f64>,
 }
+
+/// The hard ceiling everywhere (no Level reading needed to reach it in these fakes).
+fn hard_limit() -> Vec<f64> {
+    vec![flatfield_dsp::push::CEILING_DB; flatfield_dsp::push::centres().len()]
+}
+
+/// A quiet, calibrated Level reading: 60 dB SPL in every band (the ears allow 25 dB more,
+/// so the hard ceiling holds).
+fn quiet_reading() -> LevelReading {
+    LevelReading {
+        bands: flatfield_audio::level::band_centers(50.0, 20_000.0)
+            .into_iter()
+            .map(|f| (f, 60.0))
+            .collect(),
+        calibrated: true,
+    }
+}
+
+/// The worst excess of `stim`'s sweep over `limit` (per push band, dB over the plain
+/// sweep at `base`'s level), read along the sweep: its frequency at each moment is
+/// known, so each short stretch (1.5 cycles, at least 1 ms) is compared, RMS to RMS,
+/// with the same stretch of the plain sweep. Returns (excess dB, Hz there).
+fn excess_db(base: &MeasureRequest, stim: &[f64], limit: &[f64]) -> (f64, f64) {
+    let fs = f64::from(base.sample_rate);
+    let amp = 10f64.powf(base.level_dbfs.min(base.ceiling_dbfs) / 20.0);
+    let sweep = Sweep::new(base.preset.params(fs, amp));
+    let p = sweep.params;
+    let (a, _) = segment(base, stim);
+    let bands = flatfield_dsp::push::Limits::new();
+    let peak = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt();
+    let top = 0.5f64.sqrt() * amp;
+    let mut worst = (f64::NEG_INFINITY, 0.0);
+    let mut i = p.fade_in;
+    let end = p.len - p.fade_out;
+    while i < end {
+        let f = p.freq_at(i as f64);
+        let w = ((1.5 / f * fs) as usize).max(48);
+        let j = (i + w).min(end);
+        let plain = peak(&sweep.signal[i..j]);
+        if plain > 0.1 * top {
+            let played = peak(&stim[a + i..a + j]);
+            let allowed = limit[bands.band_of(f)].max(limit[bands.band_of(p.freq_at(j as f64))]);
+            let x = 20.0 * (played / plain).log10() - allowed;
+            if x > worst.0 {
+                worst = (x, f);
+            }
+        }
+        i += w.div_ceil(2);
+    }
+    worst
+}
+
+/// How far over its ceiling a sweep may read, dB: the stretch read is 1.5 cycles wide
+/// and the correction's filters delay the low end a little.
+const READ_SLACK_DB: f64 = 0.3;
 
 impl Spy {
     /// A linear laptop; `noise` adds room rumble of that rms to every capture: white
@@ -93,6 +152,7 @@ impl Spy {
             }),
             calls: Mutex::new(Vec::new()),
             hook,
+            limit: hard_limit(),
         })
     }
 }
@@ -111,6 +171,11 @@ impl Backend for Spy {
             ));
             c.len() - 1
         };
+        let (worst, hz) = excess_db(&MeasureRequest::new("o", "i"), &req.stimulus, &self.limit);
+        assert!(
+            worst <= READ_SLACK_DB,
+            "call {k}: the device was driven {worst:.2} dB past its safe ceiling at {hz:.0} Hz"
+        );
         let (primary, also) = (req.output_channel, req.also_output_channels.clone());
         let mut cap = self.inner.play_record(o, i, req)?;
         if let Some(h) = &self.hook {
@@ -133,7 +198,8 @@ impl Backend for Spy {
     }
 }
 
-type Took = (String, usize, Ir, Option<PlayedCorrection>);
+/// (label, round, IR, correction played, level played dBFS).
+type Took = (String, usize, Ir, Option<PlayedCorrection>, f64);
 
 /// A chart's label, target line and low end ("can't play this low" below it).
 type Line = (String, Vec<flatfield_app::plot::PlotPoint>, Option<f64>);
@@ -168,6 +234,33 @@ fn run_spy_with(
     spy: Arc<Spy>,
     decisions: Decisions,
 ) -> std::result::Result<Ran, flatfield_audio::MeasureError> {
+    let n = flatfield_dsp::push::centres().len();
+    let hard = ["Left", "Right"]
+        .map(|label| Ceiling {
+            label: label.into(),
+            db: hard_limit(),
+            held_by: vec![HeldBy::Hard; n],
+            probe: flatfield_dsp::push::Limits::new(),
+        })
+        .to_vec();
+    run_full(spy, decisions, Some(quiet_reading()), Some(hard))
+}
+
+/// As [`run_spy_with`], with the Level step's `reading` and the speakers probed first.
+fn run_probed(
+    spy: Arc<Spy>,
+    decisions: Decisions,
+    reading: LevelReading,
+) -> std::result::Result<Ran, flatfield_audio::MeasureError> {
+    run_full(spy, decisions, Some(reading), None)
+}
+
+fn run_full(
+    spy: Arc<Spy>,
+    decisions: Decisions,
+    reading: Option<LevelReading>,
+    ceiling: Option<Vec<Ceiling>>,
+) -> std::result::Result<Ran, flatfield_audio::MeasureError> {
     let base = MeasureRequest::new("out", "in");
     let took: Arc<Mutex<Vec<Took>>> = Arc::new(Mutex::new(Vec::new()));
     let t = Arc::clone(&took);
@@ -177,9 +270,13 @@ fn run_spy_with(
               round: usize,
               res: &MeasureResult,
               p: Option<PlayedCorrection>| {
-            t.lock()
-                .unwrap()
-                .push((label.to_string(), round, res.ir.clone(), p));
+            t.lock().unwrap().push((
+                label.to_string(),
+                round,
+                res.ir.clone(),
+                p,
+                res.effective_level_dbfs,
+            ));
         },
     );
     let on_verdicts: Arc<RecordVerdicts> = Arc::new(|_: &str, _: &[TakeReport]| {});
@@ -202,6 +299,8 @@ fn run_spy_with(
         decisions,
         cal: None,
         record: Some((on_take, on_verdicts)),
+        reading,
+        ceiling,
     };
     let view = Arc::new(Mutex::new(LoopView::default()));
     let (tx, rx) = mpsc::channel();
@@ -293,7 +392,12 @@ fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
             .and_then(|t| t.3.clone())
             .expect("round 2 played through a correction");
         let (a, b) = segment(&base, plain);
-        let mut want = plain.clone();
+        let lift = took
+            .iter()
+            .find(|t| t.0 == label && t.1 == 2)
+            .map(|t| t.4 - base.level_dbfs)
+            .unwrap();
+        let mut want: Vec<f64> = plain.iter().map(|v| v * 10f64.powf(lift / 20.0)).collect();
         let f: Vec<FilterSpec> = p.filters.iter().map(|&x| FilterSpec::from(x)).collect();
         SweepFilter {
             filters: f,
@@ -808,14 +912,13 @@ fn target_line_is_the_solves_target() {
     }
 }
 
-/// A laptop with hidden real limits: loud from 900 Hz to 3 kHz (+15 dB), so against the
-/// curve anchored on 500 Hz–2 kHz it plays about 11 dB short at 600 Hz and 5.4 dB short
-/// at 200 Hz, over wide stretches (no narrow dip the solve would leave alone); it is
-/// clean up to 9 dB *over the plain sweep's level* at 600 Hz and distorts past 4 dB over
-/// it at 200 Hz. Distortion comes from the sound at each place, band-passed (Q 1.5) out
-/// of what is played: above the plain sweep's level plus the limit, the excess is added
-/// back three times over (a rattle). Steady room noise 60 dB under the first capture.
-fn hidden_limit_laptop() -> Arc<Spy> {
+/// A laptop that rattles: above the plain sweep's level plus `limit_db`, in the band
+/// around `hz` (band-passed, Q 1.5; `None`: the whole signal), the excess is added back
+/// three times over. Loud from 900 Hz to 3 kHz (+15 dB) and +5 dB at 200 Hz, so against
+/// the curve anchored on 500 Hz–2 kHz it plays about 11 dB short at 600 Hz and 5.4 dB
+/// short at 200 Hz, over wide stretches. Steady room noise 60 dB under the first capture.
+/// `limit` is the device's own guard ([`Spy::limit`]).
+fn rattling_laptop(rattles: Vec<(Option<f64>, f64)>, limit: Vec<f64>) -> Arc<Spy> {
     use flatfield_dsp::biquad::Cascade;
     let fs = 48_000.0;
     let amp = 10f64.powf(MeasureRequest::new("o", "i").level_dbfs / 20.0);
@@ -823,9 +926,12 @@ fn hidden_limit_laptop() -> Arc<Spy> {
     let room: Mutex<Option<f64>> = Mutex::new(None);
     let fake = FakeBackend::with_closure(move |played: &[f64]| {
         let mut x = played.to_vec();
-        for (hz, limit_db) in [(600.0, 9.0), (200.0, 4.0)] {
+        for &(hz, limit_db) in &rattles {
             let mut band = played.to_vec();
-            Cascade::from_specs(&[FilterSpec::Bandpass { f0: hz, q: 1.5 }], fs).process(&mut band);
+            if let Some(hz) = hz {
+                Cascade::from_specs(&[FilterSpec::Bandpass { f0: hz, q: 1.5 }], fs)
+                    .process(&mut band);
+            }
             let th = amp * 10f64.powf(limit_db / 20.0);
             for (v, b) in x.iter_mut().zip(&band) {
                 let excess = b - b.clamp(-th, th);
@@ -871,16 +977,33 @@ fn hidden_limit_laptop() -> Arc<Spy> {
         inner: fake,
         calls: Mutex::new(Vec::new()),
         hook: None,
+        limit,
     })
 }
 
-/// The loop's run on [`hidden_limit_laptop`] (Flat), with what it found printed.
-fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push::Band)>) {
-    let decisions = Decisions {
+/// Hidden real limits: clean up to 9 dB over the plain sweep's level at 600 Hz,
+/// rattling past 4 dB over it at 200 Hz.
+fn hidden_limit_laptop() -> Arc<Spy> {
+    rattling_laptop(vec![(Some(600.0), 9.0), (Some(200.0), 4.0)], hard_limit())
+}
+
+/// A fragile speaker: the whole signal rattles from 2 dB over the plain sweep's level.
+fn fragile_laptop() -> Arc<Spy> {
+    rattling_laptop(vec![(None, 2.0)], hard_limit())
+}
+
+fn flat() -> Decisions {
+    Decisions {
         target: flatfield_app::review::TargetPreset::Flat,
         ..Decisions::default()
-    };
-    let (spy, _, view, _, seen) = run_spy_with(hidden_limit_laptop(), decisions).expect("spot");
+    }
+}
+
+/// The loop's run on [`hidden_limit_laptop`] (Flat, probed first), with what it found
+/// printed.
+fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push::Band)>) {
+    let (spy, _, view, _, seen) =
+        run_probed(hidden_limit_laptop(), flat(), quiet_reading()).expect("spot");
     let gains: Vec<f64> = spy
         .calls
         .lock()
@@ -896,9 +1019,14 @@ fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push:
     for (label, l) in &view.proven {
         for (hz, want) in [(600.0, 9.0), (200.0, 4.0)] {
             let b = &l.bands[l.band_of(hz)];
+            let c = view.ceiling.iter().find(|c| &c.label == label).unwrap();
             println!(
-                "{label} {hz} Hz (band {:.0} Hz): clean {:+.2} dB, failed {:?}, {:?}",
-                b.hz, b.clean_db, b.bad_db, b.why
+                "{label} {hz} Hz (band {:.0} Hz): clean {:+.2} dB, failed {:?}, {:?}; ceiling {:.2} dB",
+                b.hz,
+                b.clean_db,
+                b.bad_db,
+                b.why,
+                c.at(hz)
             );
             found.push((label.clone(), hz, want, *b));
         }
@@ -910,28 +1038,21 @@ fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push:
     (view, found)
 }
 
-/// With no sweep ever driving a band harder than the plain sweep (owner's rule), this
-/// laptop is never driven to either hidden limit: the loop raises both bands over the
-/// rest of the sweep by more than 4 dB (200 Hz: all the curve needs; 600 Hz: past the
-/// first try), nothing distorts, and the error against the curve comes down. What this
-/// proves is the boost at this volume setting, nothing louder.
+/// The measure-loop-fix check: with sweeps played at the volume-back level under the
+/// safe ceiling, the loop finds both hidden limits to within 1 dB, and the error
+/// against the curve comes down.
 #[test]
-fn pushed_boosts_never_reach_a_limit_above_the_plain_sweep() {
+fn loop_finds_hidden_limits_within_1_db() {
     let (view, found) = run_hidden_limits();
-    for (label, hz, _, b) in found {
-        assert_eq!(b.bad_db, None, "{label} {hz} Hz: {b:?}");
-        let least = if hz > 400.0 {
-            flatfield_dsp::push::FIRST_TRY_DB
-        } else {
-            4.0
-        };
+    for (label, hz, want, b) in found {
         assert!(
-            b.clean_db > least,
-            "{label} {hz} Hz: pushed only to {:.2} dB",
+            (b.clean_db - want).abs() <= 1.0,
+            "{label} {hz} Hz: found {:.2} dB, the limit is {want} dB",
             b.clean_db
         );
+        assert!(b.bad_db.is_some(), "{label} {hz} Hz: no failed boost");
+        assert_eq!(b.why, flatfield_dsp::push::Why::Distorts, "{label} {hz} Hz");
     }
-    // The error against the curve is shown per round and comes down.
     for c in view
         .charts
         .iter()
@@ -947,105 +1068,147 @@ fn pushed_boosts_never_reach_a_limit_above_the_plain_sweep() {
     }
 }
 
-/// The measure-loop-fix check, NOT MET: it conflicts with the owner's rule that no
-/// sweep drives any band harder than the plain sweep does. Both limits lie above the
-/// plain sweep's level (+9 dB, +4 dB), so no allowed sweep can reach them. Needs an
-/// owner decision.
-#[test]
-#[ignore = "conflicts with the owner's no-louder-than-plain rule: both limits lie above the plain sweep's level"]
-fn loop_finds_hidden_limits_within_1_db() {
-    let (_, found) = run_hidden_limits();
-    for (label, hz, want, b) in found {
-        assert!(
-            (b.clean_db - want).abs() <= 1.0,
-            "{label} {hz} Hz: found {:.2} dB, the limit is {want} dB",
-            b.clean_db
-        );
-        assert!(b.bad_db.is_some(), "{label} {hz} Hz: no failed boost");
-        assert_eq!(b.why, flatfield_dsp::push::Why::Distorts, "{label} {hz} Hz");
-    }
-}
-
-/// Round by round and band by band, how many dB harder each sweep through a correction
-/// drives its outputs than round 1's plain sweep on the same outputs: (energy, peak)
-/// of the stimulus through a steep 1/3-octave band-pass, over the sweep and its decay.
-fn over_plain_db(base: &MeasureRequest, calls: &[Call]) -> Vec<(usize, usize, f64, f64, f64)> {
-    let centres = flatfield_dsp::stopping::band_centres(10.0, 20_000.0);
-    let drive = |stim: &[f64]| -> Vec<(f64, f64)> {
-        let (a, b) = segment(base, stim);
-        centres
+/// Every sweep of a run, band by band: how many dB over its speaker's safe ceiling it
+/// drove its outputs (the device's own reading, [`excess_db`]); the sweep on every
+/// speaker at once is held to the lowest of their ceilings.
+fn over_ceiling(
+    base: &MeasureRequest,
+    calls: &[Call],
+    ceiling: &[Ceiling],
+) -> Vec<(usize, f64, f64)> {
+    let of = |i: usize| -> Vec<f64> {
+        let label = ["Left", "Right"][i];
+        ceiling
             .iter()
-            .map(|&f0| {
-                let mut y = stim[a..b].to_vec();
-                let bp = FilterSpec::Bandpass { f0, q: 4.318 };
-                flatfield_dsp::biquad::Cascade::from_specs(&[bp, bp], 48_000.0).process(&mut y);
-                (
-                    y.iter().map(|v| v * v).sum::<f64>(),
-                    y.iter().fold(0.0f64, |m, v| m.max(v.abs())),
-                )
-            })
-            .collect()
+            .find(|c| c.label == label)
+            .unwrap()
+            .db
+            .clone()
     };
-    let plain: Vec<Vec<(f64, f64)>> = calls[..3].iter().map(|c| drive(&c.2)).collect();
-    let mut out = Vec::new();
-    for (k, c) in calls.iter().enumerate().skip(3) {
-        let slot = k % 3;
-        assert_eq!((c.0, &c.1), (calls[slot].0, &calls[slot].1), "call {k}");
-        for (b, (e, p)) in drive(&c.2).into_iter().enumerate() {
-            out.push((
-                k / 3 + 1,
-                slot,
-                centres[b],
-                10.0 * (e / plain[slot][b].0).log10(),
-                20.0 * (p / plain[slot][b].1).log10(),
-            ));
-        }
-    }
-    out
+    calls
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let limit = if c.1.is_empty() {
+                of(c.0)
+            } else {
+                let (a, b) = (of(0), of(1));
+                a.iter().zip(&b).map(|(x, y)| x.min(*y)).collect()
+            };
+            let (x, hz) = excess_db(base, &c.2, &limit);
+            (k, x, hz)
+        })
+        .collect()
 }
 
-/// Owner's rule: the preamp takes the largest boost off the top, so with the
-/// correction no frequency is ever driven harder than the uncorrected sweep drives it.
-/// Holds for every sweep of every round, in every 1/3-octave band 10 Hz-20 kHz, while
-/// the loop pushes boosts (the hidden-limit laptop, and the plain fake).
+/// Owner 2026-12-05: louder, but never past the safe ceiling the Level step's reading
+/// and the probe set. Every sweep of every round (probe included), read sample by sample
+/// against its speaker's ceiling, on the hidden-limit laptop and the plain fake; and the
+/// boosted sweeps do play louder than the plain one (the volume-back level).
 #[test]
-fn no_sweep_drives_harder_than_the_plain_sweep_in_any_band() {
-    let flat = Decisions {
-        target: flatfield_app::review::TargetPreset::Flat,
-        ..Decisions::default()
-    };
+fn no_sweep_drives_past_the_safe_ceiling_in_any_band() {
     for (name, fake, decisions) in [
-        ("hidden limits", hidden_limit_laptop(), flat),
+        ("hidden limits", hidden_limit_laptop(), flat()),
         ("linear laptop", Spy::new(0.0), Decisions::default()),
     ] {
-        let (spy, _, view, base, _) = run_spy_with(fake, decisions).expect("spot");
+        let (spy, took, view, base, _) =
+            run_probed(fake, decisions, quiet_reading()).expect("spot");
         let calls = spy.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3 * view.rounds);
-        let all = over_plain_db(&base, &calls);
-        for round in 2..=view.rounds {
-            let r = || all.iter().filter(|x| x.0 == round);
-            let e = r().max_by(|a, b| a.3.total_cmp(&b.3)).expect("bands");
-            let p = r().max_by(|a, b| a.4.total_cmp(&b.4)).expect("bands");
-            println!(
-                "{name}, round {round}: hardest band energy {:+.3} dB ({:.0} Hz), peak {:+.3} dB \
-                 ({:.0} Hz) over the plain sweep, {} sweep-bands",
-                e.3,
-                e.2,
-                p.4,
-                p.2,
-                r().count()
-            );
-        }
-        let worst: Vec<_> = all.iter().filter(|x| x.3 > 0.0 || x.4 > 0.05).collect();
-        assert!(
-            worst.is_empty(),
-            "{name}: {} of {} sweep-bands driven harder than the plain sweep, e.g. \
-             (round, sweep, Hz, energy dB, peak dB) {:?}",
-            worst.len(),
+        let all = over_ceiling(&base, &calls, &view.ceiling);
+        let worst = all.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        println!(
+            "{name}: {} sweeps, closest to the ceiling {:+.2} dB (call {}, {:.0} Hz)",
             all.len(),
-            &worst[..worst.len().min(5)]
+            worst.1,
+            worst.0,
+            worst.2
+        );
+        let over: Vec<_> = all.iter().filter(|x| x.1 > READ_SLACK_DB).collect();
+        assert!(over.is_empty(), "{name}: past the ceiling: {over:?}");
+        let louder = took.iter().filter(|t| t.4 > base.level_dbfs + 1.0).count();
+        assert!(louder > 0, "{name}: no boosted sweep played louder");
+    }
+}
+
+/// A fragile speaker (rattling from 2 dB over the plain sweep's level): the probe holds
+/// most bands at its first step (3 dB) and the rest by the second (bass tolerates more
+/// distortion before it counts), the loop never plays above that, and every boost stays
+/// within it.
+#[test]
+fn fragile_speaker_gets_a_low_ceiling() {
+    let (spy, _, view, base, _) =
+        run_probed(fragile_laptop(), flat(), quiet_reading()).expect("spot");
+    for c in &view.ceiling {
+        let most = c.most_db();
+        let speaker = c.held_by.iter().filter(|h| **h == HeldBy::Speaker).count();
+        println!(
+            "{}: ceiling up to {most:.2} dB, {speaker} bands held by the speaker",
+            c.label
+        );
+        let step = safe_level::PROBE_STEP_DB;
+        let low = c.db.iter().filter(|d| **d <= step + 0.05).count();
+        assert!(most <= 2.0 * step + 0.05, "{}: {most}", c.label);
+        assert!(
+            low * 2 > c.db.len(),
+            "{}: {low} bands at the first step",
+            c.label
+        );
+        assert!(
+            speaker * 2 > c.held_by.len(),
+            "{}: {speaker} held by the speaker",
+            c.label
         );
     }
+    let calls = spy.calls.lock().unwrap();
+    let over: Vec<_> = over_ceiling(&base, &calls, &view.ceiling)
+        .into_iter()
+        .filter(|x| x.1 > READ_SLACK_DB)
+        .collect();
+    assert!(over.is_empty(), "past the ceiling: {over:?}");
+    for (label, l) in &view.proven {
+        let c = view.ceiling.iter().find(|c| &c.label == label).unwrap();
+        for (b, x) in l.bands.iter().enumerate() {
+            assert!(
+                x.clean_db <= c.db[b] + 1e-9,
+                "{label} {:.0} Hz: {x:?}",
+                x.hz
+            );
+        }
+    }
+}
+
+/// A loud system read through a calibrated mic (82 dB SPL in every band): the ears'
+/// limit holds every band's ceiling at 3 dB, and no sweep goes past it.
+#[test]
+fn loud_system_is_held_by_the_ear_limit() {
+    let loud = LevelReading {
+        bands: flatfield_audio::level::band_centers(50.0, 20_000.0)
+            .into_iter()
+            .map(|f| (f, 82.0))
+            .collect(),
+        calibrated: true,
+    };
+    let (limit, _) = safe_level::pre_ceiling(Some(&loud), &MeasureRequest::new("o", "i"));
+    let spy = Arc::new(Spy {
+        limit,
+        ..Arc::try_unwrap(Spy::new(0.0)).ok().unwrap()
+    });
+    let (spy, _, view, base, _) = run_probed(spy, Decisions::default(), loud).expect("spot");
+    for c in &view.ceiling {
+        println!("{}: ceiling up to {:.2} dB", c.label, c.most_db());
+        assert!(
+            c.held_by.iter().all(|h| *h == HeldBy::Ear),
+            "{:?}",
+            c.held_by
+        );
+        assert!(c.db.iter().all(|d| *d <= 3.0 + 0.05), "{:?}", c.db);
+    }
+    let calls = spy.calls.lock().unwrap();
+    let over: Vec<_> = over_ceiling(&base, &calls, &view.ceiling)
+        .into_iter()
+        .filter(|x| x.1 > READ_SLACK_DB)
+        .collect();
+    assert!(over.is_empty(), "past the ceiling: {over:?}");
 }
 
 /// The solve of what a view shows: its estimates as spot 1 and the limits it holds.

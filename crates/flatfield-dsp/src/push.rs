@@ -6,11 +6,11 @@
 //! Per speaker and 1/3-octave band, [`Limits`] keeps two numbers: the largest boost
 //! measured clean (`clean_db`) and the smallest boost measured to fail (`bad_db`). Each
 //! round the solve may boost a band up to its next try ([`Limits::try_db`]; a boost is
-//! the band raised over the rest of the sweep, the preamp having taken it off the top,
-//! so no sweep drives any band harder than the plain sweep does): first
-//! [`FIRST_TRY_DB`] (today's fixed limit), then [`STEP_DB`] more each time a try is clean,
-//! up to [`CEILING_DB`]; once a try fails, halfway between clean and failed, until the two
-//! are within [`RESOLUTION_DB`]. A try is judged from the round played through it
+//! the band raised over the rest of the sweep, played at the volume the "with volume
+//! back" preset plays it): first [`FIRST_TRY_DB`] (today's fixed limit), then
+//! [`STEP_DB`] more each time a try is clean, up to [`CEILING_DB`] or the band's safe
+//! ceiling ([`Limits::set_ceiling`]), whichever is lower; once a try fails, halfway
+//! between clean and failed, until the two are within [`RESOLUTION_DB`]. A try is judged from the round played through it
 //! ([`Limits::learn`]): it fails when the response did not rise by most of the boost
 //! played (the speaker compresses or cannot move that much air), or when its distortion
 //! went over [`thd_limit`] and rose over the speaker's own distortion with the plain sweep.
@@ -81,6 +81,9 @@ pub struct Band {
     /// The last round offered a larger boost and the solve did not use it (the target
     /// needs no more, or the filters cannot follow): pushing it further shows nothing.
     pub stalled: bool,
+    /// The most any try may be, dB: [`CEILING_DB`], or the session's safe ceiling for
+    /// this band ([`Limits::set_ceiling`]), whichever is lower.
+    pub max_db: f64,
 }
 
 /// One speaker's measured boost limits, one [`Band`] per 1/3-octave band 20 Hz–20 kHz.
@@ -108,6 +111,7 @@ impl Limits {
                     bad_db: None,
                     why: Why::Open,
                     stalled: false,
+                    max_db: CEILING_DB,
                 })
                 .collect(),
         }
@@ -123,10 +127,19 @@ impl Limits {
     #[must_use]
     pub fn try_db(&self, b: usize) -> f64 {
         let x = &self.bands[b];
-        match x.bad_db {
+        let t = match x.bad_db {
             None => (x.clean_db + STEP_DB).clamp(FIRST_TRY_DB, CEILING_DB),
             Some(bad) if bad - x.clean_db > RESOLUTION_DB => 0.5 * (x.clean_db + bad),
             Some(_) => x.clean_db,
+        };
+        t.min(x.max_db)
+    }
+
+    /// Hold every try at or under the safe ceiling `db` (one value per band, dB over
+    /// the plain sweep's level): no round may play a band louder than that.
+    pub fn set_ceiling(&mut self, db: &[f64]) {
+        for (x, &c) in self.bands.iter_mut().zip(db) {
+            x.max_db = c.clamp(0.0, CEILING_DB);
         }
     }
 
@@ -358,6 +371,24 @@ mod tests {
         played[b] = 9.0;
         l.learn(&played, &vec![0.0; n], &vec![0.3; n], &plain);
         assert_eq!(l.bands[b].why, Why::Distorts);
+    }
+
+    /// A band whose safe ceiling is 4 dB is never tried past it, and stops there.
+    #[test]
+    fn tries_stay_under_the_safe_ceiling() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(200.0);
+        let mut ceiling = vec![CEILING_DB; n];
+        ceiling[b] = 4.0;
+        l.set_ceiling(&ceiling);
+        assert_eq!(l.try_db(b), 4.0);
+        let mut played = vec![0.0; n];
+        played[b] = l.try_db(b);
+        l.learn(&played, &vec![0.0; n], &vec![0.001; n], &vec![0.001; n]);
+        assert_eq!(l.bands[b].clean_db, 4.0);
+        assert!(!l.open(b));
+        assert_eq!(l.try_db(l.band_of(1_000.0)), FIRST_TRY_DB);
     }
 
     #[test]

@@ -516,6 +516,9 @@ pub struct FlatfieldApp {
     active_level: Option<ActiveLevel>,
     level_view: Option<LevelUpdate>,
     level_setting: Option<LevelUpdate>,
+    /// Each speaker's safe ceiling, probed at the first spot measured after the Level
+    /// step ([`crate::safe_level`]); a new level setting probes again.
+    safe_ceiling: Option<Vec<crate::safe_level::Ceiling>>,
     level_note: Option<String>,
     /// Latest room-noise silence capture from Level, written into the autosave session.
     noise_capture: Option<Capture>,
@@ -620,6 +623,7 @@ impl FlatfieldApp {
             active_level: None,
             level_view: None,
             level_setting: None,
+            safe_ceiling: None,
             level_note: None,
             noise_capture: None,
             pending_devices: None,
@@ -922,6 +926,7 @@ impl FlatfieldApp {
         self.scenario_confirmed = false;
         self.level_view = None;
         self.level_setting = None;
+        self.safe_ceiling = None;
         self.level_note = None;
         self.noise_capture = None;
         self.current_spot = 0;
@@ -1968,6 +1973,15 @@ impl FlatfieldApp {
             decisions: self.review.decisions().clone(),
             cal: self.calibration.as_ref().map(|c| c.cal.clone()),
             record,
+            reading: self.level_setting.as_ref().map(|u| {
+                crate::safe_level::LevelReading::from_update(
+                    u,
+                    self.calibration
+                        .as_ref()
+                        .is_some_and(|c| c.cal.sensitivity_dbfs_at_94().is_some()),
+                )
+            }),
+            ceiling: self.safe_ceiling.clone(),
         };
         let view = self.loop_view(self.current_spot);
         if let Ok(mut v) = view.lock() {
@@ -2069,6 +2083,12 @@ impl FlatfieldApp {
                     s.targets.clone_from(&m.targets);
                 }
                 self.spots[spot] = Some(m);
+                // The safe ceiling the first spot probed holds for every later spot.
+                if let Ok(v) = self.loop_view(spot).lock()
+                    && !v.ceiling.is_empty()
+                {
+                    self.safe_ceiling = Some(v.ceiling.clone());
+                }
                 // The boost limits this spot measured: Review solves with them.
                 let proven = self
                     .loop_view(spot)
@@ -2234,6 +2254,7 @@ impl FlatfieldApp {
         {
             self.level_dbfs = view.digital_dbfs;
             self.level_setting = Some(view);
+            self.safe_ceiling = None;
         }
         self.screen = Screen::Measure;
     }
@@ -2264,6 +2285,7 @@ impl FlatfieldApp {
                 if continue_after {
                     self.level_dbfs = out.last.digital_dbfs;
                     self.level_setting = Some(out.last);
+                    self.safe_ceiling = None;
                     self.screen = Screen::Measure;
                 } else if out.stopped {
                     self.level_note = Some("Test sound stopped.".to_string());
@@ -3814,6 +3836,32 @@ impl FlatfieldApp {
             .inner
     }
 
+    /// The Level page's sentence on how much louder Measure may play: the most the
+    /// hard, digital and ear caps allow at this reading (the speaker probe may hold
+    /// bands lower).
+    #[must_use]
+    pub fn safe_level_sentence(&self) -> String {
+        let most = self
+            .level_view
+            .as_ref()
+            .filter(|v| v.assessment.is_some())
+            .map(|v| {
+                let calibrated = self
+                    .calibration
+                    .as_ref()
+                    .is_some_and(|c| c.cal.sensitivity_dbfs_at_94().is_some());
+                let reading = crate::safe_level::LevelReading::from_update(v, calibrated);
+                let mut base = MeasureRequest::new("", "");
+                base.level_dbfs = v.digital_dbfs;
+                base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
+                crate::safe_level::pre_ceiling(Some(&reading), &base)
+                    .0
+                    .into_iter()
+                    .fold(0.0, f64::max)
+            });
+        crate::safe_level::level_sentence(most)
+    }
+
     /// The plain instruction line for the Level screen.
     fn level_instruction_text(&self) -> String {
         let running = self.is_level_running();
@@ -3899,21 +3947,39 @@ impl FlatfieldApp {
                             .text_style(readout_xl_style())
                             .color(tokens.text),
                     );
-                    ui.add_space(SPACE_XS);
-                    ui.add(egui::Label::new(
+                    // On a narrow window the unit and its note go under the
+                    // number: beside it they would run past the window's edge.
+                    if !compact {
+                        ui.add_space(SPACE_XS);
+                        ui.add(egui::Label::new(
+                            RichText::new("dB SPL")
+                                .text_style(heading_style())
+                                .color(tokens.text_muted),
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
+                            ui.label(
+                                RichText::new("typical band level")
+                                    .text_style(TextStyle::Small)
+                                    .color(tokens.text_muted),
+                            );
+                        });
+                    }
+                },
+            );
+            if compact {
+                ui.horizontal(|ui| {
+                    ui.label(
                         RichText::new("dB SPL")
                             .text_style(heading_style())
                             .color(tokens.text_muted),
-                    ));
-                    ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
-                        ui.label(
-                            RichText::new("typical band level")
-                                .text_style(TextStyle::Small)
-                                .color(tokens.text_muted),
-                        );
-                    });
-                },
-            );
+                    );
+                    ui.label(
+                        RichText::new("typical band level")
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    );
+                });
+            }
             ui.add_space(SPACE_SM);
             draw_level_meter(ui, tokens, reading, (win_lo, win_hi), compact);
             ui.add_space(SPACE_SM);
@@ -3947,34 +4013,47 @@ impl FlatfieldApp {
         });
 
         ui.add_space(gutter);
+        ui.add(
+            egui::Label::new(RichText::new(self.safe_level_sentence()).color(tokens.text)).wrap(),
+        );
+        ui.add_space(gutter);
 
         // Action row: start or restart the test sound. Moving on is the
-        // bottom bar's "Next: Measure", which notes the setting.
-        ui.horizontal(|ui| {
-            let info = match &self.level_view {
-                Some(v) => format!(
-                    "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
-                    room_noise_text(v)
-                ),
-                None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
-            };
-            ui.label(
-                RichText::new(info)
-                    .text_style(TextStyle::Small)
-                    .color(tokens.text_muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.level_view.is_some() {
-                    "Start again"
-                } else {
-                    "Start test sound"
-                };
-                let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
-                if ui.add_enabled(!running, btn).clicked() {
-                    self.start_level(ctx);
-                }
+        // bottom bar's "Next: Measure", which notes the setting. On a narrow
+        // window the note wraps above the button, so the page never runs wider
+        // than the window.
+        let info = match &self.level_view {
+            Some(v) => format!(
+                "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
+                room_noise_text(v)
+            ),
+            None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
+        };
+        let label = if self.level_view.is_some() {
+            "Start again"
+        } else {
+            "Start test sound"
+        };
+        let info = RichText::new(info)
+            .text_style(TextStyle::Small)
+            .color(tokens.text_muted);
+        let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
+        if compact {
+            ui.add(egui::Label::new(info).wrap());
+            ui.add_space(SPACE_XS);
+            if ui.add_enabled(!running, btn).clicked() {
+                self.start_level(ctx);
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(info);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(!running, btn).clicked() {
+                        self.start_level(ctx);
+                    }
+                });
             });
-        });
+        }
     }
 
     fn draw_band_tiles(&self, ui: &mut egui::Ui, tokens: &Tokens) {
