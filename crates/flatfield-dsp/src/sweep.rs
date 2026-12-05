@@ -9,9 +9,14 @@
 //!
 //! Everything is a pure function of [`SweepParams`], so a session stores only the params
 //! and regenerates the audio bit-exactly.
+//!
+//! A sweep is linear in its amplitude (and its inverse filters in `1/amplitude`), so each
+//! shape (every parameter but the amplitude) is built once at amplitude 1 and every level
+//! is that sweep scaled.
 
 use crate::fft;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Parameters that fully define a sweep. Frequencies in Hz.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,7 +102,8 @@ impl SweepParams {
     }
 }
 
-/// A generated sweep and its two inverse filters.
+/// A generated sweep and its two inverse filters. Read them, never edit them:
+/// deconvolution uses the spectrum shared by every sweep of the same shape.
 #[derive(Clone, Debug)]
 pub struct Sweep {
     pub params: SweepParams,
@@ -206,23 +212,80 @@ fn fade(n: usize, len: usize, fade_in: usize, fade_out: usize) -> f64 {
     g
 }
 
+/// Shapes kept built (the app uses one per sample rate; a unit laptop sweep with its
+/// inverse filters is 12 MB).
+const KEPT_SHAPES: usize = 4;
+
+/// The sweep of `p`'s shape at amplitude 1, built on first use and shared. `p` is
+/// checked first, so a bad request never reaches the shared list.
+pub(crate) fn unit(p: &SweepParams) -> Arc<Sweep> {
+    type Slot = (SweepParams, Arc<OnceLock<Arc<Sweep>>>);
+    static BUILT: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+    check(p);
+    let shape = SweepParams {
+        amplitude: 1.0,
+        ..*p
+    };
+    let slot = {
+        let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+        // Most recently used last.
+        let entry = match built.iter().position(|(q, _)| *q == shape) {
+            Some(i) => built.remove(i),
+            None => (shape, Arc::default()),
+        };
+        if built.len() >= KEPT_SHAPES {
+            built.remove(0);
+        }
+        let slot = entry.1.clone();
+        built.push(entry);
+        slot
+    };
+    // Built outside the list's lock: other shapes never wait for this one.
+    slot.get_or_init(|| Arc::new(Sweep::build(shape))).clone()
+}
+
+fn check(p: &SweepParams) {
+    assert!(
+        p.fs.is_finite() && p.fs > 0.0 && p.f1 > 0.0 && p.f2 > p.f1 && p.f2 <= p.fs / 2.0,
+        "bad sweep band: need 0 < f1 < f2 <= fs/2"
+    );
+    assert!(
+        p.amplitude.is_finite() && p.amplitude > 0.0,
+        "bad sweep amplitude {}: must be finite and > 0",
+        p.amplitude
+    );
+    assert!(
+        p.len >= 16 && p.fade_in + p.fade_out <= p.len,
+        "bad sweep length"
+    );
+}
+
+fn scaled(x: &[f64], k: f64) -> Vec<f64> {
+    x.iter().map(|v| v * k).collect()
+}
+
 impl Sweep {
     /// Generate the sweep and inverse filter from `params`.
     pub fn new(params: SweepParams) -> Self {
+        let u = unit(&params);
+        let a = params.amplitude;
+        Sweep {
+            params,
+            signal: scaled(&u.signal, a),
+            inverse: scaled(&u.inverse, 1.0 / a),
+            regularized: scaled(&u.regularized, 1.0 / a),
+            regularized_zero: u.regularized_zero,
+        }
+    }
+
+    /// Only the signal of [`Sweep::new`], for callers that never deconvolve.
+    pub fn signal_of(params: SweepParams) -> Vec<f64> {
+        scaled(&unit(&params).signal, params.amplitude)
+    }
+
+    /// The sweep computed directly at `params`, nothing shared.
+    fn build(params: SweepParams) -> Self {
         let p = params;
-        assert!(
-            p.fs.is_finite() && p.fs > 0.0 && p.f1 > 0.0 && p.f2 > p.f1 && p.f2 <= p.fs / 2.0,
-            "bad sweep band: need 0 < f1 < f2 <= fs/2"
-        );
-        assert!(
-            p.amplitude.is_finite() && p.amplitude > 0.0,
-            "bad sweep amplitude {}: must be finite and > 0",
-            p.amplitude
-        );
-        assert!(
-            p.len >= 16 && p.fade_in + p.fade_out <= p.len,
-            "bad sweep length"
-        );
         let l = p.rate();
         let k = 2.0 * PI * p.f1 * l;
         let signal: Vec<f64> = (0..p.len)
@@ -312,6 +375,41 @@ mod tests {
                 .zip(&b.inverse)
                 .all(|(x, y)| x.to_bits() == y.to_bits())
         );
+    }
+
+    #[test]
+    fn scaled_unit_sweep_matches_one_built_at_its_level() {
+        for amplitude in [0.5, 0.0123, 0.891_250_938] {
+            let p = SweepParams {
+                amplitude,
+                taper_hz: SWEEP_TAPER_HZ,
+                ..params()
+            };
+            let (old, new) = (Sweep::build(p), Sweep::new(p));
+            assert_eq!(new.params, p);
+            assert_eq!(new.regularized_zero, old.regularized_zero);
+            for (what, o, n) in [
+                ("signal", &old.signal, &new.signal),
+                ("inverse", &old.inverse, &new.inverse),
+                ("regularized", &old.regularized, &new.regularized),
+                ("signal_of", &old.signal, &Sweep::signal_of(p)),
+            ] {
+                assert_eq!(o.len(), n.len(), "{what}");
+                let peak = o.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let worst = o
+                    .iter()
+                    .zip(n)
+                    .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+                println!(
+                    "{amplitude}: {what} differs by {:e} of its peak",
+                    worst / peak
+                );
+                assert!(
+                    worst <= 1e-12 * peak,
+                    "{what} at {amplitude}: differs by {worst:e} (peak {peak:e})"
+                );
+            }
+        }
     }
 
     #[test]
