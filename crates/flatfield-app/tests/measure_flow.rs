@@ -144,6 +144,12 @@ fn drop_cal_file(harness: &mut Harness<'_, FlatfieldApp>, name: &str, bytes: &[u
         }));
 }
 
+/// The pause between frames while waiting for background work that stays done once
+/// reached. Frames drawn back to back take as much CPU as the solver being waited
+/// for; the wait is still counted in frames, never wall-clock time, so a loaded
+/// machine cannot make a correct run fail.
+const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
+
 /// Frames a wait may take before it is declared stuck. Deliberately huge: it
 /// only bounds a genuine hang, and is counted in frames, never wall-clock
 /// time, so a loaded machine cannot make a correct run fail.
@@ -156,7 +162,7 @@ fn step_until(harness: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldA
         if cond(harness.state()) {
             return;
         }
-        std::thread::yield_now();
+        std::thread::sleep(WAIT_PAUSE);
     }
     panic!("app state condition never became true within {FRAME_CAP} frames");
 }
@@ -186,7 +192,7 @@ fn wait_signal(harness: &mut Harness<'_, FlatfieldApp>, rx: &mpsc::Receiver<()>)
         if rx.try_recv().is_ok() {
             return;
         }
-        std::thread::yield_now();
+        std::thread::sleep(WAIT_PAUSE);
     }
     panic!("backend never signalled within {FRAME_CAP} frames");
 }
