@@ -575,53 +575,11 @@ pub(crate) fn render_volume_back(
     settings: VolumeBack,
 ) -> Result<String, ExportError> {
     let mut output = render_output(correction, profile)?;
-    let Some(Value::Array(order)) = output.get_mut("plugins_order") else {
+    let Some(Value::Array(mut order)) = output.remove("plugins_order") else {
         unreachable!("render_output writes plugins_order");
     };
-    if settings.high_pass_hz.is_some() {
-        order.push(Value::String("filter#0".into()));
-    }
-    order.push(Value::String("limiter#0".into()));
-    if let Some(f) = settings.high_pass_hz {
-        output.insert(
-            "filter#0".into(),
-            json!({
-                "balance": 0.0,
-                "bypass": false,
-                "decramp": "Off",
-                "equal-mode": "IIR",
-                "frequency": f,
-                "gain": 0.0,
-                "input-gain": 0.0,
-                "mode": "BWC (BT)",
-                "output-gain": 0.0,
-                "quality": 0.0,
-                "slope": "x1",
-                "type": "High-pass",
-                "width": 4.0
-            }),
-        );
-    }
-    output.insert(
-        "limiter#0".into(),
-        json!({
-            "alr": false,
-            "attack": LIMITER_LOOKAHEAD_MS,
-            "bypass": false,
-            "dithering": "None",
-            "gain-boost": false,
-            "input-gain": settings.makeup_db,
-            "lookahead": LIMITER_LOOKAHEAD_MS,
-            "mode": "Herm Thin",
-            "output-gain": 0.0,
-            "oversampling": "None",
-            "release": LIMITER_RELEASE_MS,
-            "sidechain-preamp": 0.0,
-            "sidechain-type": "Internal",
-            "stereo-link": 100.0,
-            "threshold": LIMITER_THRESHOLD_DB
-        }),
-    );
+    add_volume_back(&mut output, &mut order, settings);
+    output.insert("plugins_order".into(), Value::Array(order));
     to_text(&output, profile)
 }
 
@@ -667,4 +625,57 @@ pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, Expor
             .and_then(|f| f["frequency"].as_f64()),
         makeup_db: limiter["input-gain"].as_f64().unwrap_or(0.0),
     }))
+}
+
+/// Add the "with volume back" plugins (high-pass when `settings` has one, then the
+/// limiter with its makeup) after whatever `order` already plays.
+pub(crate) fn add_volume_back(
+    output: &mut Map<String, Value>,
+    order: &mut Vec<Value>,
+    settings: VolumeBack,
+) {
+    if settings.high_pass_hz.is_some() {
+        order.push(Value::String("filter#0".into()));
+    }
+    order.push(Value::String("limiter#0".into()));
+    if let Some(f) = settings.high_pass_hz {
+        output.insert(
+            "filter#0".into(),
+            json!({
+                "balance": 0.0,
+                "bypass": false,
+                "decramp": "Off",
+                "equal-mode": "IIR",
+                "frequency": f,
+                "gain": 0.0,
+                "input-gain": 0.0,
+                "mode": "BWC (BT)",
+                "output-gain": 0.0,
+                "quality": 0.0,
+                "slope": "x1",
+                "type": "High-pass",
+                "width": 4.0
+            }),
+        );
+    }
+    output.insert(
+        "limiter#0".into(),
+        json!({
+            "alr": false,
+            "attack": LIMITER_LOOKAHEAD_MS,
+            "bypass": false,
+            "dithering": "None",
+            "gain-boost": false,
+            "input-gain": settings.makeup_db,
+            "lookahead": LIMITER_LOOKAHEAD_MS,
+            "mode": "Herm Thin",
+            "output-gain": 0.0,
+            "oversampling": "None",
+            "release": LIMITER_RELEASE_MS,
+            "sidechain-preamp": 0.0,
+            "sidechain-type": "Internal",
+            "stereo-link": 100.0,
+            "threshold": LIMITER_THRESHOLD_DB
+        }),
+    );
 }

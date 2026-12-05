@@ -455,6 +455,21 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         let dir = root.join(&res.plain_name);
         let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
         let ok = res.outcome.as_ref().expect("saved");
+        if res.plain_name == "Convolver" {
+            // One filter file per speaker in each file: no one-EQ files. Every file the
+            // save wrote is linked on the page, and the steps keep the filter off the
+            // master bus.
+            for f in &ok.written_files {
+                let name = f.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(!name.contains("(one EQ for both speakers)"), "{name}");
+                assert!(
+                    page.contains(&format!("href=\"{}\"", percent_encode(&name))),
+                    "Convolver page lacks {name}"
+                );
+            }
+            assert!(visible_text(&page).contains("never on the master bus"));
+            continue;
+        }
         if res.plain_name == "EasyEffects" {
             // No one-EQ preset: its preset is a full EQ per speaker. Instead, per sound,
             // the exact preset and the "with volume back" one, each labelled.

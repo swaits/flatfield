@@ -2,8 +2,10 @@
 //! and plain-language installation instructions for every export target (SPEC §8).
 
 mod camilladsp;
+pub mod convolver;
 mod easyeffects;
 mod equalizer_apo;
+pub mod fir;
 mod format;
 mod generic_peq;
 mod graphic_eq;
@@ -32,6 +34,9 @@ pub enum FormatId {
     Camilladsp,
     GenericPeq,
     GraphicEq,
+    /// Correction filters (impulse responses) for convolvers, with a file for each
+    /// convolver app.
+    Convolver,
 }
 
 /// Export target profile loaded from built-in or user TOML data (SPEC §8.1).
@@ -185,6 +190,7 @@ pub fn export_named(
         FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, name),
         FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, name),
         FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, name),
+        FormatId::Convolver => convolver::write(correction, profile, out_dir, name),
     }
 }
 
@@ -217,11 +223,19 @@ pub fn export_volume_back(
     name: Option<&str>,
     low_end_hz: &[f64],
 ) -> Result<Vec<PathBuf>, ExportError> {
-    if profile.format != FormatId::Easyeffects {
-        return Ok(Vec::new());
-    }
     format::validate_correction(correction, profile)?;
-    easyeffects::write_volume_back(correction, profile, out_dir, name, low_end_hz)
+    match profile.format {
+        FormatId::Easyeffects => {
+            easyeffects::write_volume_back(correction, profile, out_dir, name, low_end_hz)
+        }
+        FormatId::Convolver => convolver::write_volume_back(
+            out_dir,
+            name,
+            format::effective_channels(correction).len(),
+            volume_back(correction, profile, low_end_hz),
+        ),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// What an EasyEffects "with volume back" preset adds after the correction, read from its
@@ -231,9 +245,10 @@ pub fn read_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> 
 }
 
 /// Whether `format` gets a one-EQ file beside its per-speaker one: not EasyEffects, whose
-/// preset is a full per-speaker EQ wherever it plays.
+/// preset is a full per-speaker EQ wherever it plays, nor the convolver files, which hold
+/// one filter per speaker in one file.
 pub fn has_one_eq_file(format: FormatId) -> bool {
-    format != FormatId::Easyeffects
+    !matches!(format, FormatId::Easyeffects | FormatId::Convolver)
 }
 
 /// What goes into a one-EQ file's name, right before its extension:
@@ -353,6 +368,10 @@ pub fn verify(
     let fs = profile.constraints.sample_rate;
     let grid48 = log_grid_48ppo(20.0, 20_000.0);
 
+    if profile.format == FormatId::Convolver {
+        return verify_convolver(&eval_quantized, profile, &config_paths, &grid48);
+    }
+
     if profile.format == FormatId::GraphicEq {
         let parsed = graphic_eq::parse_channels(&config_paths, &expected_names)?;
         let mut ch_reports = Vec::with_capacity(parsed.len());
@@ -395,7 +414,7 @@ pub fn verify(
         FormatId::EqualizerApo => equalizer_apo::parse(&config_paths[0], &expected_names)?,
         FormatId::Camilladsp => camilladsp::parse(&config_paths[0], &expected_names)?,
         FormatId::GenericPeq => generic_peq::parse(&config_paths, &expected_names)?,
-        FormatId::GraphicEq => unreachable!(),
+        FormatId::GraphicEq | FormatId::Convolver => unreachable!(),
     };
 
     if rebuilt.channels.len() != eval_quantized.channels.len() {
@@ -501,10 +520,80 @@ pub fn read_back_response_db(
         FormatId::EqualizerApo => equalizer_apo::parse(first, channel_names)?,
         FormatId::Camilladsp => camilladsp::parse(first, channel_names)?,
         FormatId::GenericPeq => generic_peq::parse(&config_paths, channel_names)?,
+        FormatId::Convolver => {
+            // The first filter file (the standard size at 48 kHz, or the one an app file
+            // names), as it plays.
+            let mut files = convolver::read_back(&config_paths[..1], freqs)?;
+            return Ok(files.remove(0).2);
+        }
     };
     Ok((0..rebuilt.channels.len())
         .map(|ch| rebuilt.response_db(ch, fs, freqs))
         .collect())
+}
+
+/// [`verify`] for the convolver files: every filter file written (or named by an app file)
+/// must read back, speaker by speaker, within [`ROUND_TRIP_TOLERANCE_DB`] of the
+/// correction on `grid` (from [`convolver::CHECK_FROM_HZ`] up).
+fn verify_convolver(
+    expected: &Correction,
+    profile: &Profile,
+    paths: &[PathBuf],
+    grid: &[f64],
+) -> Result<VerificationReport, ExportError> {
+    let grid: Vec<f64> = grid
+        .iter()
+        .copied()
+        .filter(|&f| f >= convolver::CHECK_FROM_HZ)
+        .collect();
+    let fs = profile.constraints.sample_rate;
+    let mut worst = vec![0.0f64; expected.channels.len()];
+    // Delays are whole samples at each file's rate (see `fir::design`).
+    let mut delay_worst = vec![0.0f64; expected.channels.len()];
+    for (path, rate, resp) in convolver::read_back(paths, &grid)? {
+        let r = f64::from(rate);
+        for (d, c) in delay_worst.iter_mut().zip(&expected.channels) {
+            let asked = c.delay_ms / 1000.0 * r;
+            *d = d.max((asked.round() - asked).abs() / r * 1000.0);
+        }
+        if resp.len() != expected.channels.len() {
+            return Err(ExportError::ParseFailed {
+                format: profile.name.clone(),
+                path,
+                reason: format!(
+                    "expected {} speakers, found {}",
+                    expected.channels.len(),
+                    resp.len()
+                ),
+            });
+        }
+        for (ch, got) in resp.iter().enumerate() {
+            let want = expected.response_db(ch, fs, &grid);
+            let e = want
+                .iter()
+                .zip(got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            worst[ch] = worst[ch].max(e);
+        }
+    }
+    let max = worst.iter().copied().fold(0.0f64, f64::max);
+    Ok(VerificationReport {
+        passed: max <= ROUND_TRIP_TOLERANCE_DB,
+        tolerance_db: ROUND_TRIP_TOLERANCE_DB,
+        max_error_db: max,
+        channels: expected
+            .channels
+            .iter()
+            .zip(worst.into_iter().zip(delay_worst))
+            .map(|(c, (e, d))| ChannelVerification {
+                channel_name: c.name.clone(),
+                max_error_db: e,
+                interpolation_max_error_db: None,
+                delay_error_ms: Some(d),
+            })
+            .collect(),
+    })
 }
 
 /// Build the plain-language Markdown instruction sheet for installing `written_files`.

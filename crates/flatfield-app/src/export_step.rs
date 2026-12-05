@@ -626,7 +626,9 @@ impl ExportState {
                     .collect();
                 let low_ends = corrections
                     .iter()
-                    .filter(|_| profile.format == FormatId::Easyeffects)
+                    .filter(|_| {
+                        matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
+                    })
                     .filter_map(|(curve, _)| {
                         let s = solved.for_curve(*curve)?;
                         Some((*curve, s.regions.iter().map(|r| r.lf_cutoff_hz).collect()))
@@ -1732,6 +1734,7 @@ pub fn plain_profile_name(profile: &Profile) -> &str {
         FormatId::Camilladsp => "CamillaDSP",
         FormatId::GenericPeq => "Generic EQ list",
         FormatId::GraphicEq => "GraphicEQ",
+        FormatId::Convolver => "Convolver",
     }
 }
 
@@ -1745,6 +1748,7 @@ pub fn plain_profile_description(profile: &Profile) -> &'static str {
         FormatId::Camilladsp => "flexible audio processor for Linux, macOS, and Raspberry Pi",
         FormatId::GenericPeq => "numbered filter list for apps that import text filters",
         FormatId::GraphicEq => "127-band curve for Wavelet, Poweramp, and Equalizer APO",
+        FormatId::Convolver => "correction filter files (WAV) for convolvers and music-app plugins",
     }
 }
 

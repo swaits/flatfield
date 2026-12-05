@@ -81,6 +81,72 @@ fn volume_back_step(cut: &str, preset: &str) -> Step {
     step
 }
 
+/// What every convolver needs to know about the filter files.
+fn convolver_notes() -> Vec<String> {
+    let rates = crate::convolver::RATES
+        .map(|r| r.to_string())
+        .join(" Hz and ");
+    vec![
+        format!("**Which filter file:** each sound has a filter file at {rates} Hz: use the one your audio runs at (most computers run at 48000 Hz). Apps that need the rate to match exactly (Equalizer APO, CamillaDSP, most plugins) play nothing, or play wrong, with the other one."),
+        "**The \"– light\" files** are half the length: less work for a slow computer or a small DSP, and still within 0.05 dB of the correction from your speakers' lowest bass up. Use the standard ones unless the app struggles.".to_string(),
+        "**One file holds every speaker:** channel 1 is the left speaker's filter, channel 2 the right's. Load it as a stereo impulse (not \"true stereo\"), with no automatic gain or normalizing and fully wet (no dry signal mixed in).".to_string(),
+        "**Hardware DSPs with FIR filters** (for example miniDSP): each model wants its own sample rate, length and file layout, and Flatfield does not write those yet; use the EQ files for those boxes.".to_string(),
+    ]
+}
+
+/// The steps for every convolver app, each with its own file from `files`.
+fn convolver_steps(files: &[String]) -> Vec<Step> {
+    let find = |end: &str| {
+        files
+            .iter()
+            .find(|f| f.ends_with(end) && !f.contains(crate::VOLUME_BACK_SUFFIX))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let irs = find(".irs");
+    let ee = find(".json");
+    let apo = find(" – Equalizer APO.txt");
+    let pw = find(" – PipeWire.conf");
+    let cdsp = find(" – CamillaDSP.yml");
+    let folder = format!("~/{}", crate::convolver::LINUX_FOLDER);
+    let mut steps = Vec::new();
+    if !ee.is_empty() {
+        let mut step = Step::new(format!(
+            "**EasyEffects (Linux):** copy `{irs}` (the 48000 Hz filter, named the way EasyEffects wants) into EasyEffects' impulse folder and `{ee}` into its output preset folder, then in EasyEffects click **Presets** -> **Output** and **Load** `{}`.",
+            ee.strip_suffix(".json").unwrap_or(&ee)
+        ))
+        .run(&format!(
+            "mkdir -p ~/.local/share/easyeffects/irs ~/.local/share/easyeffects/output && cp \"{irs}\" ~/.local/share/easyeffects/irs/ && cp \"{ee}\" ~/.local/share/easyeffects/output/"
+        ));
+        step.points = vec![
+            "Those are EasyEffects 8's folders; EasyEffects 7.x uses `~/.config/easyeffects/irs` and `~/.config/easyeffects/output`, the Flatpak `~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/` with the same two folders.".to_string(),
+        ];
+        steps.push(step);
+    }
+    steps.push(
+        Step::new(format!(
+            "**PipeWire (Linux, nothing to install):** copy every `.wav` file into `{folder}` and `{pw}` into `~/.config/pipewire/pipewire.conf.d/`, restart PipeWire, then pick the output device ending in **(convolver)**."
+        ))
+        .run(&format!(
+            "mkdir -p {folder} ~/.config/pipewire/pipewire.conf.d && cp *.wav {folder}/ && cp \"{pw}\" ~/.config/pipewire/pipewire.conf.d/ && systemctl --user restart pipewire pipewire-pulse wireplumber"
+        )),
+    );
+    steps.push(Step::new(format!(
+        "**Equalizer APO (Windows):** copy `{apo}` and every `.wav` file into `C:\\Program Files\\EqualizerAPO\\config\\`, then add the line `Include: {apo}` at the end of `config.txt` there. It picks the file for your device's rate (44100 or 48000 Hz)."
+    )));
+    steps.push(Step::new(format!(
+        "**CamillaDSP:** copy every `.wav` file into `{folder}`, set the capture and playback devices in `{cdsp}` (keep `samplerate` at 48000 or 44100), and start CamillaDSP with it."
+    )));
+    let mut daw = Step::new(
+        "**A convolver plugin in your music app (DAW) or player:** load the `.wav` for your project's sample rate into a convolution plugin (for example LSP Impulse Responses Stereo, or your DAW's own convolver), fully wet, no normalizing.",
+    );
+    daw.points = vec![
+        "Put it on your **monitor output** (the speakers' output or the control-room path), **never on the master bus**, so the speaker correction never ends up in your mixes or exports.".to_string(),
+    ];
+    steps.push(daw);
+    steps
+}
+
 impl Sheet {
     /// The sheet as Markdown.
     #[must_use]
@@ -193,7 +259,11 @@ pub(crate) fn sheet(
         FormatId::EqualizerApo | FormatId::GenericPeq | FormatId::GraphicEq => {
             "**Added latency:** The EQ filters add no delay themselves, and this format adds none.".to_string()
         }
+        FormatId::Convolver => "**Added latency:** The filters are minimum phase, so they add no delay of their own; the convolver app adds its usual buffering.".to_string(),
     });
+    if profile.format == FormatId::Convolver {
+        notes.extend(convolver_notes());
+    }
     notes.extend(delay_summary(&q, profile));
 
     let file_list = files
@@ -292,6 +362,7 @@ pub(crate) fn sheet(
                 )),
             ]
         }
+        FormatId::Convolver => convolver_steps(&files),
         FormatId::GraphicEq => {
             let mut import = Step::new("Import the file into your app:");
             import.points = [
@@ -313,6 +384,17 @@ pub(crate) fn sheet(
         }
     };
     steps.push(Step::new(VERIFY_STEP));
+    if profile.format == FormatId::Convolver
+        && let Some(json) = files.iter().find(|f| f.ends_with(".json"))
+    {
+        let preset = crate::volume_back_file_name(json);
+        let preset = preset.strip_suffix(".json").unwrap_or(&preset);
+        steps.extend(
+            volume_raise_db
+                .as_deref()
+                .map(|cut| volume_back_step(cut, preset)),
+        );
+    }
     if profile.format == FormatId::Easyeffects {
         let preset = crate::volume_back_file_name(primary);
         let preset = preset.strip_suffix(".json").unwrap_or(&preset);

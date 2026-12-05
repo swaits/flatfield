@@ -142,7 +142,8 @@ fn generic_filter_text_names_each_files_own_preamp() {
     );
 }
 
-/// Only the EasyEffects sheet ends with the optional way to win back volume (the "with
+/// Only the EasyEffects sheets (its equalizer preset, and the convolver files' EasyEffects
+/// preset) end with the optional way to win back volume (the "with
 /// volume back" preset; Loudness only as a taste option; back to the exact preset before
 /// Verify), in the README's Markdown and on its web page alike.
 #[test]
@@ -181,7 +182,8 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
 
         for (kind, text) in [("README", &md), ("web page", &page)] {
             let at = text.find("Optional: get the volume back");
-            if profile.format != FormatId::Easyeffects {
+            let offers = matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver);
+            if !offers {
                 assert!(
                     at.is_none() && !text.contains("Limiter") && !text.contains("Loudness"),
                     "{} {kind}: section out of place: {text}",
@@ -196,7 +198,11 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
             for says in [
                 "turns everything down by about",
                 "6.49 dB",
-                "flatfield (with volume back)",
+                if profile.format == FormatId::Convolver {
+                    "Flatfield – EasyEffects convolver (with volume back)"
+                } else {
+                    "flatfield (with volume back)"
+                },
                 "same correction",
                 "high-pass",
                 "Limiter",

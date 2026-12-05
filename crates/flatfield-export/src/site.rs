@@ -152,17 +152,24 @@ fn who_for(format: FormatId) -> &'static str {
         FormatId::GraphicEq => {
             "For apps that take a GraphicEQ curve, such as Wavelet or Poweramp on Android."
         }
+        FormatId::Convolver => {
+            "For convolvers: EasyEffects' Convolver, PipeWire, Equalizer APO, CamillaDSP and convolution plugins in music apps. The same correction as a filter file per sound."
+        }
     }
 }
 
 /// The situations "Start here" names, in the order it lists them.
-const START_HERE: [(FormatId, &str); 6] = [
+const START_HERE: [(FormatId, &str); 7] = [
     (FormatId::Easyeffects, "Linux with EasyEffects"),
     (FormatId::Pipewire, "Linux without EasyEffects"),
     (FormatId::EqualizerApo, "Windows"),
     (FormatId::GraphicEq, "Android (Wavelet or Poweramp)"),
     (FormatId::Camilladsp, "You already run CamillaDSP"),
     (FormatId::GenericPeq, "Any other equalizer"),
+    (
+        FormatId::Convolver,
+        "A convolver or a music app (DAW) plugin",
+    ),
 ];
 
 fn index_page(title: &str, site: &Site<'_>) -> String {

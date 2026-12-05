@@ -96,6 +96,21 @@ line "Successfully loaded the preset" instead.
 Runtime: the matrix (40 solves, 240 file sets) takes about 60 s on this laptop, the three
 engines about 25 s together, and `easyeffects_level_trim` about 60 s beside them (two engine starts, six presets); all run in the normal `cargo test`.
 
+## Convolver files
+
+The correction filters for convolvers (formats, sizes, sources and measured errors in
+`docs/export-formats.md`) have their own harness, `crates/flatfield-app/tests/export_conv.rs`:
+every filter file per sound, size and rate must read back within 0.05 dB of Review's
+correction from each speaker's low end to 20 kHz; every app file must name a filter file
+beside it; and EasyEffects (Convolver, exact and "with volume back"), PipeWire's
+filter-chain convolver and CamillaDSP's `Conv` must play the files within 0.1 dB of
+Review's correction. The convolver profile also runs through this matrix like every
+other format.
+
+```sh
+CAMILLADSP_BIN=<path> cargo test -p flatfield-app --test export_conv -- --nocapture
+```
+
 ## Isolation
 
 The engine tests never touch the person's running audio: PipeWire and WirePlumber run
