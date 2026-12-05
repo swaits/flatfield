@@ -15,6 +15,9 @@ use flatfield_dsp::timing::{
 use flatfield_session::{CaptureKind, SessionCapture};
 use std::sync::Arc;
 
+/// One take: its sweep's lowest frequency (Hz) and what the timing search made of it.
+type Analysed = (f64, Result<ChannelMeasurement, TimingError>);
+
 /// Which ear a spot is around, or the middle of the head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ear {
@@ -484,22 +487,21 @@ impl SpotMeasurement {
             takes.sort_by_key(|c| c.entry.take);
             by_label.push((label, takes));
         }
-        let mut analysed: Vec<Vec<Option<(f64, Result<ChannelMeasurement, TimingError>)>>> =
-            by_label
-                .iter()
-                .map(|(_, takes)| {
-                    takes
-                        .iter()
-                        .map(|cap| {
-                            let (f1, sweep, reference, plan, x) = setup(cap)?;
-                            Some((
-                                f1,
-                                timing::analyze(&x, &plan, &sweep, &reference, &timing_cfg),
-                            ))
-                        })
-                        .collect()
-                })
-                .collect();
+        let mut analysed: Vec<Vec<Option<Analysed>>> = by_label
+            .iter()
+            .map(|(_, takes)| {
+                takes
+                    .iter()
+                    .map(|cap| {
+                        let (f1, sweep, reference, plan, x) = setup(cap)?;
+                        Some((
+                            f1,
+                            timing::analyze(&x, &plan, &sweep, &reference, &timing_cfg),
+                        ))
+                    })
+                    .collect()
+            })
+            .collect();
         // A take whose end reference was not kept (the latency grew past the tail
         // stored after the plan): its drift is the median of this spot's other takes,
         // which share both clocks.
@@ -590,6 +592,155 @@ impl SpotMeasurement {
     }
 }
 
+/// The close-mic bass joined onto an ear-position curve (owner 2026-12-05: the mic about
+/// 2 cm in front of each speaker, where its bass stands ~28 dB higher over the room's
+/// noise). The nearfield reading is the speaker's own low-frequency output, free of the
+/// room, wherever the wavelength is large next to the driver (Keele, "Low-Frequency
+/// Loudspeaker Assessment by Nearfield Sound-Pressure Measurement", JAES 22(3), 1974); the
+/// two are spliced where both are valid and level-matched in the overlap (D'Appolito,
+/// *Testing Loudspeakers*, 1998).
+///
+/// The crossover `fc` is the lowest grid frequency, at or above the ear curve's room-free
+/// limit and at most [`CLOSE_MIC_MAX_HZ`], from which one octave up is measured (≥ 10 dB
+/// over the noise) in both. The close-mic level is matched to the ear's by their mean dB
+/// difference over that octave, then the two cross-fade over it (smoothstep in log f).
+/// Below `fc` the close-mic reading stands, its own too-quiet points still marked. `None`
+/// when no such octave exists (the ear curve is returned unchanged by the caller).
+#[must_use]
+pub fn join_close_mic(
+    ear: &MeasuredCurve,
+    close: &MeasuredCurve,
+    cal: Option<&Calibration>,
+) -> Option<(MeasuredCurve, f64)> {
+    let f = &ear.freqs_hz;
+    if close.freqs_hz != *f {
+        return None;
+    }
+    let from = ear.room_free_from_hz.unwrap_or(ear.f_lo).max(close.f_lo);
+    let clean = |i: usize| !ear.is_quiet(i) && !close.is_quiet(i);
+    let start = f.iter().position(|&x| x >= from)?;
+    let fc_i = (start..f.len())
+        .take_while(|&i| f[i] <= CLOSE_MIC_MAX_HZ)
+        .find(|&i| {
+            let top = f[i] * 2.0;
+            (i..f.len()).take_while(|&j| f[j] <= top).all(clean)
+        })?;
+    let fc = f[fc_i];
+    let octave: Vec<usize> = (fc_i..f.len()).take_while(|&j| f[j] <= fc * 2.0).collect();
+    let offset = octave
+        .iter()
+        .map(|&j| ear.uncalibrated_db[j] - close.uncalibrated_db[j])
+        .sum::<f64>()
+        / octave.len() as f64;
+    let mut out = ear.clone();
+    for i in 0..f.len() {
+        let t = ((f[i] / fc).log2()).clamp(0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        let near = close.uncalibrated_db[i] + offset;
+        out.uncalibrated_db[i] = w * ear.uncalibrated_db[i] + (1.0 - w) * near;
+        if f[i] < fc && out.quiet.len() == f.len() {
+            out.quiet[i] = close.is_quiet(i);
+        }
+    }
+    out.f_lo = ear.f_lo.min(close.f_lo);
+    out.apply_calibration(cal);
+    Some((out, fc))
+}
+
+/// Each speaker's close-mic bass curve from a session's close-mic captures
+/// ([`flatfield_session::CaptureEntry::close_mic`]); the latest take of a speaker wins.
+#[must_use]
+pub fn close_mic_curves(
+    captures: &[SessionCapture],
+    cal: Option<&Calibration>,
+) -> Vec<SpeakerCurve> {
+    let mut out: Vec<SpeakerCurve> = Vec::new();
+    for cap in captures
+        .iter()
+        .filter(|c| c.entry.close_mic && !c.entry.spoiled)
+    {
+        let Some(stim) = cap.entry.stimulus else {
+            continue;
+        };
+        let sweep_params = SweepParams::from(stim.sweep);
+        let sweep = Sweep::new(sweep_params);
+        let ref_params = RefParams::from(stim.timing_ref);
+        let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
+        let start = cap.entry.playback_start_sample.min(cap.samples.len());
+        let x: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
+        let Ok(a) = timing::analyze(
+            &x,
+            &plan,
+            &sweep,
+            &ref_params.signal(),
+            &TimingConfig::default(),
+        ) else {
+            continue;
+        };
+        let curve = MeasuredCurve::from_ir_band(&a.ir, cal, sweep_params.f1);
+        out.retain(|c| c.label != cap.entry.target_label);
+        out.push(SpeakerCurve {
+            label: cap.entry.target_label.clone(),
+            curve,
+            ir: Some(Arc::new(a.ir)),
+        });
+    }
+    out
+}
+
+/// Whether any speaker curve of `spots` is too quiet to measure somewhere in the bass
+/// (below 500 Hz): Measure then asks for the close-mic sweeps (a laptop).
+#[must_use]
+pub fn bass_too_quiet(spots: &[Option<SpotMeasurement>]) -> bool {
+    spots.iter().flatten().any(|m| {
+        m.curves
+            .iter()
+            .filter(|c| c.label != TOGETHER_LABEL)
+            .any(|c| {
+                c.curve
+                    .freqs_hz
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &f)| f >= c.curve.f_lo && f < 500.0 && c.curve.is_quiet(i))
+            })
+    })
+}
+
+/// The highest crossover the close-mic bass is joined at, Hz: a laptop driver (≈ 1–2 cm)
+/// is still small next to the wavelength there (ka ≈ 0.1–0.2), so the nearfield reading
+/// is its whole output (Keele 1974 asks ka < 1).
+pub const CLOSE_MIC_MAX_HZ: f64 = 1_000.0;
+
+impl SpotMeasurement {
+    /// This spot's curves for the setup: a laptop's room-free
+    /// ([`MeasuredCurve::from_ir_room_free`]) with each speaker's close-mic bass joined
+    /// below ([`join_close_mic`]); every other setup keeps the room, unchanged (owner
+    /// 2026-12-05: "laptop room-free, other setups keep the room; their room bass is what
+    /// needs fixing").
+    #[must_use]
+    pub fn for_setup(
+        mut self,
+        laptop: bool,
+        close: &[SpeakerCurve],
+        cal: Option<&Calibration>,
+    ) -> Self {
+        if !laptop {
+            return self;
+        }
+        for sc in &mut self.curves {
+            let Some(ir) = &sc.ir else { continue };
+            let mut c = MeasuredCurve::from_ir_room_free(ir, cal, sc.curve.f_lo);
+            if let Some(near) = close.iter().find(|x| x.label == sc.label)
+                && let Some((joined, _)) = join_close_mic(&c, &near.curve, cal)
+            {
+                c = joined;
+            }
+            sc.curve = c;
+        }
+        self
+    }
+}
+
 /// Per-frequency mean (in dB) of curves on the same grid, with `cal` applied.
 #[must_use]
 pub fn average_curve(
@@ -601,6 +752,10 @@ pub fn average_curve(
     for (i, v) in out.uncalibrated_db.iter_mut().enumerate() {
         *v = curves.iter().map(|c| c.uncalibrated_db[i]).sum::<f64>() / curves.len() as f64;
     }
+    // Too quiet in any curve averaged: too quiet in the average.
+    out.quiet = (0..out.freqs_hz.len())
+        .map(|i| curves.iter().any(|c| c.is_quiet(i)))
+        .collect();
     out.apply_calibration(cal);
     Some(out)
 }
@@ -723,6 +878,8 @@ mod tests {
             points: Vec::new(),
             calibrated: false,
             f_lo: crate::plot::NEARFIELD_F1_HZ,
+            quiet: Vec::new(),
+            room_free_from_hz: None,
         };
         let mut spots: Vec<Option<SpotMeasurement>> = (0..LAPTOP_SPOTS.len())
             .map(|_| {

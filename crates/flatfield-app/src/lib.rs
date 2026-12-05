@@ -18,7 +18,10 @@ pub use export_step::{ExportState, SavedProfileResult, SavedProfileSuccess};
 pub use flatfield_cal::CalStore;
 pub use flatfield_session::RecentSessions;
 pub use review::{ChannelModeChoice, Decisions, ReviewState, SolvedReview, TargetPreset};
-pub use spots::{Dot, SpeakerCurve, SpotMeasurement, SpotStatus, max_difference_db};
+pub use spots::{
+    CLOSE_MIC_MAX_HZ, Dot, SpeakerCurve, SpotMeasurement, SpotStatus, join_close_mic,
+    max_difference_db,
+};
 pub use theme::ThemeMode;
 
 use flatfield_audio::{Backend, FakeBackend};

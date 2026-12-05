@@ -1085,6 +1085,10 @@ pub fn short_db(
         .iter()
         .enumerate()
         .map(|(i, &f)| {
+            // Too quiet in either: the level there is not known.
+            if plain.is_quiet(i) || meas.is_quiet(i) {
+                return f64::NAN;
+            }
             plain.uncalibrated_db[i] + 20.0 * c.response(f).norm().max(1e-12).log10()
                 - meas.uncalibrated_db.get(i).copied().unwrap_or(f64::NAN)
         })
@@ -1785,7 +1789,13 @@ pub fn draw_chart<'a>(
         curve(Line::Verified, &chart.through),
     ];
     let id = format!("measure:{}", chart.label);
+    let quiet = chart
+        .steady
+        .as_ref()
+        .map(|c| crate::chart::quiet_ranges(&c.points))
+        .unwrap_or_default();
     let mini = FrequencyChart {
+        quiet: &quiet,
         id: &id,
         mini: true,
         f_lo: chart.steady.as_ref().map_or(NEARFIELD_F1_HZ, |c| c.f_lo),
@@ -1923,6 +1933,8 @@ mod tests {
             points: Vec::new(),
             calibrated: false,
             f_lo: 50.0,
+            quiet: Vec::new(),
+            room_free_from_hz: None,
         };
         let names = |view: &LoopView| -> Vec<&'static str> {
             legend_shown(view).iter().map(|e| e.0).collect()

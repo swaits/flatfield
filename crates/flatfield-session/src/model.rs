@@ -614,6 +614,10 @@ pub struct CaptureEntry {
     /// reopening divides out exactly what was played (SPEC §4 step 5, §5.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_through: Option<PlayedCorrection>,
+    /// A close-mic bass sweep (the mic about 2 cm in front of one speaker, no spot): its
+    /// bass is joined onto every spot's ear-position reading of that speaker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_mic: bool,
 }
 
 /// A correction a sweep was played through: filters in signal order, then a gain.
@@ -705,6 +709,7 @@ impl CaptureEntry {
             spoiled_reason: None,
             recorded_at: Some(now_utc_iso8601()),
             played_through: None,
+            close_mic: false,
         }
     }
 
@@ -731,6 +736,7 @@ impl CaptureEntry {
             spoiled_reason: None,
             recorded_at: Some(now_utc_iso8601()),
             played_through: None,
+            close_mic: false,
         }
     }
 }

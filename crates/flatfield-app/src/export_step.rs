@@ -633,16 +633,27 @@ impl ExportState {
                     })
                     .collect();
                 // No low ends, no high-pass: with a subwoofer the low end belongs to
-                // the speaker system and is never cut.
+                // the speaker system and is never cut; and only a speaker whose roll-off
+                // was measured clean and that needs protecting there gets one
+                // ([`high_pass_low_end`]), every speaker or none.
                 let low_ends = corrections
                     .iter()
                     .filter(|_| {
                         matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
                             && !self.has_subwoofer
                     })
-                    .filter_map(|(curve, _)| {
+                    .filter_map(|(curve, correction)| {
                         let s = solved.for_curve(*curve)?;
-                        Some((*curve, s.regions.iter().map(|r| r.lf_cutoff_hz).collect()))
+                        let extra = (-correction.preamp_db).max(0.0);
+                        let ends: Option<Vec<f64>> = s
+                            .regions
+                            .iter()
+                            .map(|r| {
+                                let limits = s.decisions.limits_for(&r.name);
+                                high_pass_low_end(&s.freqs, r, &limits, extra)
+                            })
+                            .collect();
+                        Some((*curve, ends.unwrap_or_default()))
                     })
                     .collect();
                 AppJob {
@@ -1851,6 +1862,43 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
+/// The low end a "with volume back" preset may put its high-pass under, for one speaker
+/// (`None`: no high-pass). The high-pass takes away bass, so it needs evidence (owner
+/// 2026-12-05; the v3 export's corner at 170.8 Hz cut 9.8 dB at 100 Hz from a low end
+/// "measured" in room noise and bought nothing back,
+/// `docs/findings/2026-12-05-laptop-bass.md`):
+///
+/// 1. the response from the corner ([`flatfield_export::HIGH_PASS_BELOW_LOW_END`] under the
+///    low end) up to the low end was measured at ≥ 10 dB over the noise at every spot
+///    (close-mic or ear position): nothing there is too quiet to measure; and
+/// 2. the speaker needs protecting there: a band at or below the low end was measured (a
+///    stored session: predicted from its distortion) to distort or stop getting louder at
+///    no more than `extra_db` over the plain sweep, the drive the preset's limiter gives
+///    back.
+#[must_use]
+pub fn high_pass_low_end(
+    freqs: &[f64],
+    region: &flatfield_dsp::target::ChannelRegion,
+    limits: &flatfield_dsp::push::Limits,
+    extra_db: f64,
+) -> Option<f64> {
+    let low = region.lf_cutoff_hz;
+    let corner = low / flatfield_export::HIGH_PASS_BELOW_LOW_END;
+    let measured = freqs
+        .iter()
+        .zip(&region.quiet)
+        .all(|(&f, &q)| !(q && f >= corner && f <= low));
+    let needs = limits.bands.iter().any(|b| {
+        b.hz <= low
+            && matches!(
+                b.why,
+                flatfield_dsp::push::Why::Distorts | flatfield_dsp::push::Why::NoRise
+            )
+            && b.bad_db.is_some_and(|d| d <= extra_db)
+    });
+    (measured && needs).then_some(low)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,6 +2073,8 @@ mod tests {
             points: Vec::new(),
             calibrated: false,
             f_lo: crate::plot::NEARFIELD_F1_HZ,
+            quiet: Vec::new(),
+            room_free_from_hz: None,
         };
         let speaker = |label: &str| SpeakerCurve {
             label: label.to_string(),
@@ -2107,6 +2157,61 @@ mod tests {
         // Two threads: each sees "stop" once, plus the checks on the way out.
         let after = checks.load(Ordering::SeqCst) - 10;
         assert!(after <= 6, "{after} checks after the stop");
+    }
+
+    /// Owner 2026-12-05: the volume-back high-pass only from clean data, and only when the
+    /// speaker needs protecting. A laptop rolling off at 450 Hz: with its bass too quiet to
+    /// measure, no high-pass even though it distorts; measured clean and distorting at the
+    /// drive the limiter gives back, one; clean but not distorting, none.
+    #[test]
+    fn volume_back_high_pass_needs_clean_bass_and_a_reason() {
+        let freqs = flatfield_dsp::target::grid();
+        let roll = |quiet_below: f64| {
+            let positions = vec![
+                freqs
+                    .iter()
+                    .map(|&f| {
+                        if f < quiet_below {
+                            f64::NAN
+                        } else {
+                            80.0 - 12.0 * (450.0 / f).log2().max(0.0)
+                        }
+                    })
+                    .collect(),
+            ];
+            let ch = ChannelMeasurements {
+                name: "Left".into(),
+                positions,
+                weights: vec![1.0],
+            };
+            flatfield_dsp::target::prepare(
+                &freqs,
+                &[ch],
+                &flatfield_dsp::target::Target::nearfield(),
+                &flatfield_dsp::target::Rules::nearfield(),
+            )
+            .remove(0)
+        };
+        let mut distorts = flatfield_dsp::push::Limits::new();
+        for b in &mut distorts.bands {
+            if (150.0..=300.0).contains(&b.hz) {
+                b.bad_db = Some(0.0);
+                b.why = flatfield_dsp::push::Why::Distorts;
+            }
+        }
+        let clean = flatfield_dsp::push::Limits::new();
+        let noisy = roll(200.0);
+        let measured = roll(60.0);
+        println!(
+            "low ends: noisy {:.0} Hz, measured {:.0} Hz",
+            noisy.lf_cutoff_hz, measured.lf_cutoff_hz
+        );
+        assert_eq!(high_pass_low_end(&freqs, &noisy, &distorts, 6.0), None);
+        assert_eq!(
+            high_pass_low_end(&freqs, &measured, &distorts, 6.0),
+            Some(measured.lf_cutoff_hz)
+        );
+        assert_eq!(high_pass_low_end(&freqs, &measured, &clean, 6.0), None);
     }
 
     fn two_speakers() -> Vec<ChannelMeasurements> {

@@ -562,6 +562,8 @@ pub struct SpeakerReviewPlot {
     /// Lowest and highest spot curve per point (empty with one spot).
     pub spread_min: Vec<PlotPoint>,
     pub spread_max: Vec<PlotPoint>,
+    /// Ranges (Hz) too quiet to measure at some spot: hatched, nothing drawn there.
+    pub quiet: Vec<(f64, f64)>,
     /// The correction's filters without preamp and trim (`f >= 50 Hz`).
     pub correction: Vec<PlotPoint>,
     /// Natural LF -6 dB roll-off cutoff, Hz.
@@ -1477,6 +1479,7 @@ fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChar
         low_end,
         broad_above: (sp.upper_limit_hz < 20_000.0).then_some(sp.upper_limit_hz),
         spread: (!sp.spread_min.is_empty()).then_some((&sp.spread_min, &sp.spread_max)),
+        quiet: &sp.quiet,
         lines: vec![
             (Line::Before, &sp.overall_measured),
             (Line::Target, &sp.target_curve),
@@ -1548,10 +1551,14 @@ pub fn build_channel_measurements(
                 if let Some(sc) = m.curves.iter().find(|c| c.label == label)
                     && sc.curve.uncalibrated_db.len() == freqs.len()
                 {
+                    // Too quiet to measure: NaN, which the solve neither aims at nor
+                    // corrects (flatfield_dsp::target::prepare).
                     let calibrated: Vec<f64> = freqs
                         .iter()
                         .zip(&sc.curve.uncalibrated_db)
-                        .map(|(&f, &raw)| match cal {
+                        .enumerate()
+                        .map(|(i, (&f, &raw))| match cal {
+                            _ if sc.curve.is_quiet(i) => f64::NAN,
                             Some(c) => c.apply_db(f, raw),
                             None => raw,
                         })
@@ -1952,7 +1959,7 @@ fn build_speaker_plot(
         .map(|p| {
             let (mut s, mut cnt) = (0.0, 0usize);
             for (&f, &v) in freqs.iter().zip(p) {
-                if (500.0..=2_000.0).contains(&f) {
+                if (500.0..=2_000.0).contains(&f) && !v.is_nan() {
                     s += v;
                     cnt += 1;
                 }
@@ -1993,12 +2000,12 @@ fn build_speaker_plot(
     // spatially averaged response.
     let pred_db: Vec<f64> = avg_db.iter().zip(&corr_db).map(|(m, c)| m + c).collect();
 
-    // Nothing below the measurements' sweep was measured, so nothing there is drawn.
-    let from = freqs
-        .iter()
-        .zip(&reg.in_range)
-        .find(|(_, inside)| **inside)
-        .map_or(NEARFIELD_F1_HZ, |(&f, _)| f);
+    // Nothing below the measurements' sweep was measured, so nothing there is drawn; a
+    // point too quiet to measure at any spot is drawn as such (hatched, no line).
+    let quiet_at = |i: usize| ch.positions.iter().any(|p| p[i].is_nan());
+    let from = (0..n)
+        .find(|&i| reg.in_range[i] || quiet_at(i))
+        .map_or(NEARFIELD_F1_HZ, |i| freqs[i]);
     let to_pts = |curve: &[f64]| -> Vec<PlotPoint> {
         freqs
             .iter()
@@ -2011,7 +2018,12 @@ fn build_speaker_plot(
     let (spread_min, spread_max) = if norm_positions.len() > 1 {
         let pick = |f: fn(f64, f64) -> f64| -> Vec<f64> {
             (0..n)
-                .map(|i| norm_positions.iter().map(|p| p[i]).reduce(f).unwrap_or(0.0))
+                .map(|i| {
+                    if quiet_at(i) {
+                        return f64::NAN;
+                    }
+                    norm_positions.iter().map(|p| p[i]).reduce(f).unwrap_or(0.0)
+                })
                 .collect()
         };
         (to_pts(&pick(f64::min)), to_pts(&pick(f64::max)))
@@ -2024,18 +2036,20 @@ fn build_speaker_plot(
     let low = reg.lf_cutoff_hz.max(from);
     let rms = |curve: &[f64]| -> f64 {
         let d: Vec<f64> = (0..n)
-            .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz)
+            .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz && !quiet_at(i))
             .map(|i| curve[i] - reg.target_db[i])
             .collect();
         (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
     };
 
+    let overall_measured = to_pts(&avg_db);
     SpeakerReviewPlot {
         name: ch.name.clone(),
         title: speaker_title(&ch.name),
         chart_id: format!("review:{}", ch.name),
         spot_curves,
-        overall_measured: to_pts(&avg_db),
+        quiet: crate::chart::quiet_ranges(&overall_measured),
+        overall_measured,
         target_curve: to_pts(&reg.target_db),
         predicted_curve: to_pts(&pred_db),
         spread_min,
@@ -2097,7 +2111,8 @@ fn with_gaps(
             .map(|&i| pred[i - skip] - target[i - skip])
             .sum::<f64>()
             / idx.len() as f64;
-        if off.abs() <= GAP_DB {
+        // Too quiet to measure: said once, below.
+        if off.is_nan() || off.abs() <= GAP_DB {
             continue;
         }
         if b.hz <= reg.lf_cutoff_hz {
@@ -2150,11 +2165,27 @@ fn with_gaps(
             crate::measure_loop::hz_words(reg.lf_cutoff_hz)
         )
     });
-    sp.gaps =
-        low_end
-            .into_iter()
-            .chain(rows.into_iter().take(MAX_GAPS - usize::from(below)).map(
-                |(lo, hi, off, why)| {
+    let quiet = sp.quiet.first().map(|&(lo, hi)| {
+        let first = sp.overall_measured.first().map_or(0.0, |p| 10f64.powf(p.x));
+        if lo <= first * 1.01 {
+            format!(
+                "Below {} — too quiet to measure, left as it is",
+                crate::measure_loop::hz_words(hi)
+            )
+        } else {
+            format!(
+                "Around {} — too quiet to measure, left as it is",
+                crate::measure_loop::hz_words((lo * hi).sqrt())
+            )
+        }
+    });
+    sp.gaps = quiet
+        .into_iter()
+        .chain(low_end)
+        .chain(
+            rows.into_iter()
+                .take(MAX_GAPS - usize::from(below) - usize::from(!sp.quiet.is_empty()))
+                .map(|(lo, hi, off, why)| {
                     let at = if (hi / lo).log2() < 0.1 {
                         format!("Around {}", crate::measure_loop::hz_words(lo))
                     } else {
@@ -2169,9 +2200,9 @@ fn with_gaps(
                         off.abs(),
                         if off < 0.0 { "short" } else { "over" }
                     )
-                },
-            ))
-            .collect();
+                }),
+        )
+        .collect();
     sp
 }
 
@@ -2300,6 +2331,8 @@ mod tests {
             points: Vec::new(),
             calibrated: false,
             f_lo: NEARFIELD_F1_HZ,
+            quiet: Vec::new(),
+            room_free_from_hz: None,
         }
     }
 

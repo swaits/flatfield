@@ -51,7 +51,14 @@ pub fn spot_low_end_hz(m: &SpotMeasurement) -> Option<f64> {
         .map(|i| {
             speakers
                 .iter()
-                .map(|s| 10f64.powf(s[i].y / 10.0))
+                // Too quiet to measure (NaN): not shown to play there.
+                .map(|s| {
+                    if s[i].y.is_nan() {
+                        0.0
+                    } else {
+                        10f64.powf(s[i].y / 10.0)
+                    }
+                })
                 .sum::<f64>()
                 / speakers.len() as f64
         })

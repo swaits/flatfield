@@ -93,8 +93,11 @@ const GATE_MOVE_DB: f64 = 1.0;
 const GATE_IDEAL_DB: f64 = 0.5;
 
 /// Spots' level range (dB) from which a de-weighted dip counts as position-dependent:
-/// the far end of [`DIP_AGREE_DB`], where a dip gets no agreement credit at all.
-const POSITION_DIP_RANGE_DB: f64 = DIP_AGREE_DB.1;
+/// the middle of [`DIP_AGREE_DB`], where the solver's agreement credit (a smoothstep
+/// across it) falls under one half. The far end (no credit at all) failed a dip the
+/// solver protects at 9 % credit: the owner's room-free Left at 2854 Hz, spots
+/// −4.4 / −4.8 / −8.1 dB (3.6 dB apart), weight 0.06 (bass-measure, 2026-12-05).
+const POSITION_DIP_RANGE_DB: f64 = 0.5 * (DIP_AGREE_DB.0 + DIP_AGREE_DB.1);
 
 /// The correction gate's findings for one channel.
 #[derive(Default)]
@@ -263,7 +266,17 @@ fn owner_session_reads_the_real_arrival() {
                 .map(|(_, v)| *v)
                 .collect();
             let mid = mid.iter().sum::<f64>() / mid.len() as f64;
-            println!("spot {} {label}: mid-band {mid:.2} dB", i + 1);
+            let quiet = (0..c.freqs_hz.len()).filter(|&k| c.is_quiet(k)).count();
+            let drawn = c.points.iter().filter(|p| p.y.is_finite()).count();
+            println!(
+                "spot {} {label}: mid-band {mid:.2} dB, {quiet} of {} points too quiet to measure (below {:.0} Hz), {drawn} drawn",
+                i + 1,
+                c.freqs_hz.len(),
+                (0..c.freqs_hz.len())
+                    .filter(|&k| c.is_quiet(k) && c.freqs_hz[k] < 1_000.0)
+                    .map(|k| c.freqs_hz[k])
+                    .fold(0.0f64, f64::max)
+            );
             assert!(
                 (mid - want).abs() <= 1.5,
                 "spot {} {label}: mid-band {mid:.2} dB, expected about {want}",
@@ -290,6 +303,16 @@ fn owner_session_reads_the_real_arrival() {
             .map(|x| x - off)
             .collect();
         let zero = vec![0.0; freqs.len()];
+        // Fault 51's reach: no point too quiet to measure is used as speaker data.
+        let used_quiet = (0..freqs.len())
+            .filter(|&i| reg.quiet[i] && (reg.in_range[i] || reg.weight[i] > 0.0))
+            .count();
+        println!(
+            "{}: {} grid point(s) too quiet to measure, {used_quiet} of them used",
+            reg.name,
+            reg.quiet.iter().filter(|q| **q).count()
+        );
+        assert_eq!(used_quiet, 0, "{}: too-quiet points used", reg.name);
         println!(
             "== {}: anchor {:.2} dB, trim {:.2} dB, preamp {:.2} dB, weighted error {:.2} -> {:.2} dB",
             reg.name,
@@ -685,6 +708,36 @@ fn owner_session_export() {
                     })
                 };
                 let exact = mine.iter().find(|p| exact_of(p)).expect("its exact preset");
+                // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
+                // nothing shows the speaker needs protecting: no high-pass, and the bass is
+                // the exact preset's (less the makeup) within 1 dB below 450 Hz.
+                if profile.format == FormatId::Easyeffects {
+                    let a =
+                        read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
+                            .expect("read back exact");
+                    let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
+                        .expect("read back volume back");
+                    let bass = a
+                        .iter()
+                        .zip(&b)
+                        .flat_map(|(a, b)| {
+                            a.iter()
+                                .zip(b)
+                                .zip(&freqs)
+                                .filter(|(_, fr)| **fr < 450.0)
+                                .map(|((x, y), _)| (y - v.makeup_db - x).abs())
+                        })
+                        .fold(0.0f64, f64::max);
+                    println!(
+                        "{} / {}: volume back high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
+                        profile.id,
+                        curve.name(),
+                        v.high_pass_hz,
+                        v.makeup_db
+                    );
+                    assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
+                    assert!(bass <= 1.0, "bass {bass:.2} dB off the exact preset");
+                }
                 let same = if profile.format == FormatId::Easyeffects {
                     // The equalizer as read back, less the makeup and high-pass the
                     // volume-back preset adds, is the exact preset's.

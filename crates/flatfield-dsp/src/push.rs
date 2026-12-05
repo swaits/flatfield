@@ -19,7 +19,9 @@
 //! Everything here is plain data; the solve reads the limits through
 //! [`Limits::grid_caps`].
 
-use crate::deconv::{FullIr, Ir, harmonic_irs, thd_vs_freq};
+use crate::deconv::{FullIr, Ir, harmonic_irs, linear_arrival, thd_vs_freq};
+use crate::noise;
+use crate::response;
 use crate::stopping::band_centres;
 use crate::sweep::Sweep;
 use crate::target::BoostLimits;
@@ -162,9 +164,20 @@ impl Limits {
             if x.stalled {
                 continue;
             }
+            // Too quiet to read the level, and no distortion measured with confidence:
+            // nothing was learned; the band stays as it was (owner 2026-12-05: unknown,
+            // never assumed).
+            if short_db[b].is_nan() && !thd[b].is_finite() {
+                continue;
+            }
             let no_rise = short_db[b] > NO_RISE_DB.max(d / 3.0);
-            let distorts =
-                thd[b] > thd_limit(x.hz) && thd[b] > thd_plain[b] * std::f64::consts::SQRT_2;
+            // No distortion measurable with the plain sweep: any measured now is new.
+            let plain = if thd_plain[b].is_finite() {
+                thd_plain[b]
+            } else {
+                0.0
+            };
+            let distorts = thd[b] > thd_limit(x.hz) && thd[b] > plain * std::f64::consts::SQRT_2;
             if no_rise || distorts {
                 if x.bad_db.is_none_or(|bad| d < bad) {
                     x.bad_db = Some(d);
@@ -235,10 +248,24 @@ const HARMONIC_PRE: usize = 256;
 
 /// Distortion (THD ratio) per band around `centres`: the median of five points across
 /// each band, from the linear IR `linear` and the full deconvolution `full` of a capture
-/// of `sweep` (`NaN` where no harmonic is measurable).
+/// of `sweep` (`NaN` where no harmonic is measurable: unknown, never "clean" or
+/// "distorts").
+///
+/// Only a reading with "extreme confidence" counts (owner 2026-12-05: "You can't decide
+/// something is one or the other unless you have extreme confidence"): the fundamental
+/// and each harmonic must stand [`noise::MIN_SNR_DB`] over the noise its own window reads
+/// at its own frequency ([`noise::NoisePsd`], from the same deconvolution after the IR
+/// has decayed). A harmonic that clears it sits in the time slot only a product of the
+/// sweep can reach, so it tracks the sweep; one under it is noise as far as anyone can
+/// tell and is left out. On the owner's laptop the "distortion" read below 200 Hz equals
+/// what pure noise reads (`docs/findings/2026-12-05-laptop-bass.md`): all of it is left
+/// out now.
 #[must_use]
 pub fn band_thd(linear: &Ir, full: &FullIr, sweep: &Sweep, centres: &[f64]) -> Vec<f64> {
     let harms = harmonic_irs(full, sweep, 5, HARMONIC_PRE);
+    let psd = noise::NoisePsd::of_full(full, linear_arrival(full, sweep));
+    let k = noise::min_snr_power();
+    let p = &sweep.params;
     let edge = 2f64.powf(1.0 / 6.0);
     centres
         .iter()
@@ -248,7 +275,30 @@ pub fn band_thd(linear: &Ir, full: &FullIr, sweep: &Sweep, centres: &[f64]) -> V
                 .collect();
             let mut v: Vec<f64> = thd_vs_freq(linear, &harms, sweep, &pts)
                 .into_iter()
-                .map(|p| p.thd)
+                .filter_map(|pt| {
+                    let Some(psd) = &psd else {
+                        return Some(pt.thd);
+                    };
+                    let f = pt.f;
+                    let h1 = response::dtft(&linear.samples, linear.fs, linear.t0, f).norm();
+                    if h1 * h1 < k * psd.at(f) * linear.samples.len() as f64 {
+                        return None;
+                    }
+                    let (mut sum, mut any) = (0.0, false);
+                    for (i, r) in pt.harmonics.iter().enumerate() {
+                        let fk = (i + 2) as f64 * f;
+                        if !r.is_finite() || fk >= p.fs / 2.0 {
+                            continue;
+                        }
+                        let hk = r * h1;
+                        let len = harms[i].samples.len() as f64;
+                        if hk * hk >= k * psd.at(fk) * len {
+                            sum += r * r;
+                            any = true;
+                        }
+                    }
+                    any.then(|| sum.sqrt())
+                })
                 .filter(|t| t.is_finite())
                 .collect();
             if v.is_empty() {

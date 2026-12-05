@@ -239,7 +239,17 @@ pub type PlaySweep<'a> =
 /// Band levels of an IR at `centres`, dB.
 fn levels(ir: &flatfield_dsp::deconv::Ir, centres: &[f64]) -> Vec<f64> {
     let c = MeasuredCurve::from_ir(ir, None);
-    stopping::band_levels(&c.freqs_hz, &c.uncalibrated_db, centres)
+    // Too quiet to measure: the band's level is unknown (NaN), so nothing is learned there.
+    let db: Vec<f64> = (0..c.freqs_hz.len())
+        .map(|i| {
+            if c.is_quiet(i) {
+                f64::NAN
+            } else {
+                c.uncalibrated_db[i]
+            }
+        })
+        .collect();
+    stopping::band_levels(&c.freqs_hz, &db, centres)
 }
 
 /// Probe one speaker: the plain sweep, then [`PROBE_STEP_DB`] louder each step, each band

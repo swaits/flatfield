@@ -172,6 +172,23 @@ fn response_at_frequency(
     sum
 }
 
+/// Sum of the squared weights of the window [`fdw_response_with_params`] reads `frequency`
+/// with (not cut short by the IR's ends): what white noise of unit variance per sample
+/// adds to the response's power there.
+#[must_use]
+pub fn window_energy(fs: f64, frequency: f64, params: &FdwParams) -> f64 {
+    let window_s = window_seconds(frequency, params);
+    let edge_s = if frequency < fs / 2.0 {
+        (EDGE_CYCLES / (fs / 2.0 - frequency)).min(params.min_window_s)
+    } else {
+        params.min_window_s
+    };
+    let pre_s = (window_s * 0.1).max(edge_s);
+    let post_s = (window_s * 0.9).max(edge_s);
+    // A Hann half-window's squared weights average 3/8.
+    0.375 * fs * (pre_s + post_s)
+}
+
 /// Minimum length of each side of the window, in periods of `fs/2 − f`.
 const EDGE_CYCLES: f64 = 4.0;
 
