@@ -519,6 +519,8 @@ pub struct FlatfieldApp {
     /// Each speaker's safe ceiling, probed at the first spot measured after the Level
     /// step ([`crate::safe_level`]); a new level setting probes again.
     safe_ceiling: Option<Vec<crate::safe_level::Ceiling>>,
+    /// The reading used when the Level step was not run ([`Self::assume_level_reading`]).
+    assumed_reading: Option<crate::safe_level::LevelReading>,
     level_note: Option<String>,
     /// Latest room-noise silence capture from Level, written into the autosave session.
     noise_capture: Option<Capture>,
@@ -624,6 +626,7 @@ impl FlatfieldApp {
             level_view: None,
             level_setting: None,
             safe_ceiling: None,
+            assumed_reading: None,
             level_note: None,
             noise_capture: None,
             pending_devices: None,
@@ -1973,14 +1976,18 @@ impl FlatfieldApp {
             decisions: self.review.decisions().clone(),
             cal: self.calibration.as_ref().map(|c| c.cal.clone()),
             record,
-            reading: self.level_setting.as_ref().map(|u| {
-                crate::safe_level::LevelReading::from_update(
-                    u,
-                    self.calibration
-                        .as_ref()
-                        .is_some_and(|c| c.cal.sensitivity_dbfs_at_94().is_some()),
-                )
-            }),
+            reading: self
+                .level_setting
+                .as_ref()
+                .map(|u| {
+                    crate::safe_level::LevelReading::from_update(
+                        u,
+                        self.calibration
+                            .as_ref()
+                            .is_some_and(|c| c.cal.sensitivity_dbfs_at_94().is_some()),
+                    )
+                })
+                .or_else(|| self.assumed_reading.clone()),
             ceiling: self.safe_ceiling.clone(),
         };
         let view = self.loop_view(self.current_spot);
@@ -3834,6 +3841,13 @@ impl FlatfieldApp {
                 .inner
             })
             .inner
+    }
+
+    /// Measure as if the Level step had read `r` at the listening spot, when it was not
+    /// run (a scripted session on a fake device); a real Level reading wins.
+    pub fn assume_level_reading(&mut self, r: crate::safe_level::LevelReading) {
+        self.assumed_reading = Some(r);
+        self.safe_ceiling = None;
     }
 
     /// The Level page's sentence on how much louder Measure may play: the most the

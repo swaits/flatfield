@@ -138,6 +138,16 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
 /// Measure two spots and land on a solved Review screen.
 fn review_solved(h: &mut Harness<'_, FlatfieldApp>) {
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    // No Level step here: measure as if it read 79 dB SPL in every band through the
+    // calibrated mic, so the ear limit holds every band to 6 dB louder (the fixed limit
+    // these curves were checked against). Without a reading the ceiling assumes a loud
+    // system (3 dB), which leaves the curves' corrections nearly alike; at the hard 12 dB
+    // this noiseless fake proves boosts deep into the bass and has no low end left.
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 79.0), (1_000.0, 79.0), (16_000.0, 79.0)],
+            calibrated: true,
+        });
     click(h, "Measure", false);
     for spot in 1..=2 {
         click(h, &format!("Measure spot {spot}"), true);
