@@ -481,7 +481,7 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
 fn decisions_round_trip_through_json_with_laptop_defaults() {
     let d = flatfield_app::Decisions::default();
     assert_eq!(d.target, flatfield_app::TargetPreset::Nearfield);
-    assert_eq!(d.max_boost_db, 6.0);
+    assert_eq!(d.max_boost_db, flatfield_dsp::push::CEILING_DB);
     assert_eq!(d.channel_mode, flatfield_app::ChannelModeChoice::Linked);
 
     let mut changed = d.clone();

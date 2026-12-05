@@ -281,6 +281,9 @@ fn sets() -> &'static [Set] {
                         let mut d = Decisions::for_scenario(scenario);
                         d.target = TargetPreset::from_curve(curve);
                         d.channel_mode = mode;
+                        // Every band proved clean to the 12 dB ceiling: the largest
+                        // boosts the measure loop can hand to an export.
+                        d.set_proven(&proven_to_ceiling(&channels), false);
                         let solved = compute_solve(&d, &channels);
                         let realized = realize_profiles(&solved, &[pw.clone(), conv.clone()]);
                         let dir = root.join(format!("{i:03}"));
@@ -325,6 +328,71 @@ fn sets() -> &'static [Set] {
         );
         all.into_iter().map(|(_, s)| s).collect()
     })
+}
+
+/// Each speaker's limits, every band proved clean to [`flatfield_dsp::push::CEILING_DB`].
+fn proven_to_ceiling(
+    channels: &[ChannelMeasurements],
+) -> Vec<(String, flatfield_dsp::push::Limits)> {
+    channels
+        .iter()
+        .map(|c| {
+            let mut l = flatfield_dsp::push::Limits::new();
+            for b in &mut l.bands {
+                b.clean_db = flatfield_dsp::push::CEILING_DB;
+                b.why = flatfield_dsp::push::Why::Ceiling;
+            }
+            (c.name.clone(), l)
+        })
+        .collect()
+}
+
+/// No sample of any filter file (exact and volume-back sets, every size and rate) is over
+/// full scale, with every band boosted as far as the measure loop allows.
+#[test]
+fn d_no_filter_file_sample_over_full_scale() {
+    let (mut files, mut worst) = (0, 0.0f32);
+    // The preamp takes the largest boost off the top: with the correction no frequency
+    // is played louder than without it (at the same volume setting).
+    let freqs = log_grid(20.0, 20_000.0, 48);
+    let mut top = f64::NEG_INFINITY;
+    for s in sets() {
+        for c in [&s.review, &s.realized] {
+            for ch in 0..c.channels.len() {
+                let m = c
+                    .response_db(ch, 48_000.0, &freqs)
+                    .into_iter()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    m <= 0.01,
+                    "{}: speaker {ch} played {m:+.2} dB louder",
+                    s.what
+                );
+                top = top.max(m);
+            }
+        }
+    }
+    println!("largest gain of any correction with its preamp: {top:+.2} dB");
+    for s in sets() {
+        for path in s.files.iter().chain(&s.volume_back) {
+            if path.extension().and_then(|e| e.to_str()) != Some("wav") {
+                continue;
+            }
+            let (_, chans) = flatfield_export::fir::read_wav(path).unwrap();
+            let peak = chans
+                .iter()
+                .flatten()
+                .fold(0.0f32, |m, v| m.max(v.abs() as f32));
+            assert!(peak <= 1.0, "{}: {path:?} peaks at {peak}", s.what);
+            worst = worst.max(peak);
+            files += 1;
+        }
+    }
+    println!(
+        "{files} filter files, largest sample {:.2} dBFS",
+        20.0 * f64::from(worst).log10()
+    );
+    assert!(files > 0);
 }
 
 fn report(failures: &[String]) {
@@ -566,6 +634,14 @@ fn bin(frames: &[[f32; 2]], ch: usize, start: usize, f: f64) -> f64 {
 
 /// Measured gain in dB per channel at each tone, from two windows that must agree.
 fn measured_gain(input: &[[f32; 2]], output: &[[f32; 2]]) -> Option<Vec<Vec<f64>>> {
+    let peak = output
+        .iter()
+        .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+    println!(
+        "engine output peak {:.2} dBFS",
+        20.0 * f64::from(peak).log10()
+    );
+    assert!(peak <= 1.0, "an output sample over full scale: {peak}");
     let t = tones();
     let onset = output
         .iter()

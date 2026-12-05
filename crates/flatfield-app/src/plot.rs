@@ -35,8 +35,9 @@ pub struct MeasuredCurve {
     pub f_lo: f64,
 }
 
-/// Lower sweep edge of the laptop/nearfield preset (SPEC §5.1).
-pub const NEARFIELD_F1_HZ: f64 = 50.0;
+/// Lowest frequency measured and corrected (SPEC §5.1: the sweep starts at 10 Hz, quieter
+/// below 40 Hz; nothing is corrected below 20 Hz).
+pub const NEARFIELD_F1_HZ: f64 = 20.0;
 
 impl MeasuredCurve {
     /// Compute the nearfield-windowed, variable-smoothed response from `ir`,
@@ -116,7 +117,7 @@ mod tests {
         assert!(!curve.calibrated);
         // Nothing is drawn below the sweep's f1.
         let first = 10.0_f64.powf(curve.points.first().unwrap().x);
-        assert!((50.0..52.0).contains(&first), "{first}");
+        assert!((20.0..21.0).contains(&first), "{first}");
         assert!((10.0_f64.powf(curve.points.last().unwrap().x) - 20_000.0).abs() < 1e-3);
 
         let y_uncal_1k = curve

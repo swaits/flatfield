@@ -293,3 +293,118 @@ fn chart_screenshots() {
     println!("saved {}", file.display());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Measure: each speaker's chart says how far off the curve every round measured,
+/// round by round ("2.5 → 1.9 dB off").
+#[test]
+fn measure_shows_each_rounds_error_vs_the_curve() {
+    let dir = temp("errors");
+    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    measure_until_corrected(&mut h);
+    step_until(&mut h, "a measured round through the correction", |s| {
+        s.loop_view_of(0)
+            .is_some_and(|v| v.charts.iter().any(|c| c.errors.len() >= 2))
+    });
+    let v = h.state().loop_view_of(0).unwrap();
+    let left = v.charts.iter().find(|c| c.label == "Left").unwrap();
+    let want = flatfield_app::measure_loop::round_errors_note(&left.errors).unwrap();
+    assert!(want.contains(" → ") && want.ends_with("dB off"), "{want}");
+    let shown: Vec<String> = h
+        .query_all_by_label_contains("dB off")
+        .filter_map(|n| {
+            let a = n.accesskit_node();
+            a.value().or(a.label())
+        })
+        .collect();
+    println!("shown: {shown:?}");
+    assert!(
+        shown.iter().any(|l| l.ends_with(&want)),
+        "{want} not in {shown:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review: under each speaker's chart, the accuracy gain beside its loudness cost, and
+/// every remaining gap with its reason.
+#[test]
+fn review_shows_loudness_cost_and_gap_reasons() {
+    let dir = temp("gaps");
+    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    review_session(&mut h, &dir);
+    let s = h.state().solved_review().unwrap().clone();
+    let labels: Vec<String> = h
+        .query_all_by_label_contains(" ")
+        .filter_map(|n| {
+            let a = n.accesskit_node();
+            a.value().or(a.label())
+        })
+        .collect();
+    for sp in &s.speaker_plots {
+        println!("{}: {}", sp.name, sp.loudness);
+        for g in &sp.gaps {
+            println!("  {g}");
+        }
+        assert!(
+            sp.loudness.starts_with("Closer to the curve: "),
+            "{}",
+            sp.loudness
+        );
+        assert!(sp.loudness.contains("dB quieter"), "{}", sp.loudness);
+        assert!(labels.contains(&sp.loudness), "{} not shown", sp.loudness);
+        assert!(!sp.gaps.is_empty(), "{}: no gaps listed", sp.name);
+        for g in &sp.gaps {
+            assert!(g.contains(" — "), "{g}");
+            assert!(labels.contains(g), "{g} not shown");
+        }
+    }
+    // The low end is the speaker's: the first listed gap below it says so.
+    assert!(
+        s.speaker_plots
+            .iter()
+            .any(|sp| sp.gaps.iter().any(|g| g.contains("can't play this low"))),
+        "no low-end gap"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Home's session list shows how far off the curve each session measured; a session
+/// saved before that number existed shows none.
+#[test]
+fn session_list_shows_each_sessions_error() {
+    use flatfield_session::Session;
+    use flatfield_session::model::{ChannelLayout, Manifest, ScenarioKind};
+    let dir = temp("list");
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    for (name, err) in [("Measured", Some(1.43)), ("Old", None)] {
+        let mut m = Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo());
+        m.error_db = err;
+        let path = dir.join(format!("{name}.flatfield"));
+        let s = Session::new(m);
+        s.save(&path).unwrap();
+        recents.record(&path, &s).unwrap();
+    }
+    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    h.state_mut().set_screen(Screen::Home);
+    h.run_steps(3);
+    let labels: Vec<String> = h
+        .query_all_by_label_contains("measured")
+        .filter_map(|n| {
+            let a = n.accesskit_node();
+            a.value().or(a.label())
+        })
+        .collect();
+    println!("{labels:?}");
+    assert!(
+        labels.iter().any(|l| l.contains("· 1.4 dB off the curve")),
+        "{labels:?}"
+    );
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|l| l.contains("off the curve"))
+            .count(),
+        1,
+        "{labels:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

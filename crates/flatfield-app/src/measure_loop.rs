@@ -9,12 +9,22 @@
 //! ([`flatfield_dsp::refine::remove`]), which gives a plain sample of the speaker as it
 //! behaves under the correction; the spot's estimate is the per-frequency median of all
 //! of them ([`flatfield_dsp::repeats::combine`]). The spot ends when every 1/3-octave
-//! band in the correction range is steady ([`flatfield_dsp::stopping`]).
+//! band in the correction range is steady ([`flatfield_dsp::stopping`]) and no band can
+//! come meaningfully closer to the house curve.
+//!
+//! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
+//! solve may boost each band up to its next try, the next round plays it, and the band
+//! keeps the boost only if the response rose by most of it (over the rest of the sweep)
+//! and its distortion stayed under the limit. Every sweep plays at the plain sweep's
+//! level through a correction whose preamp takes the largest boost off the top, so no
+//! frequency is ever driven harder than the plain sweep drives it (owner's rule): what
+//! a boost proves, it proves at this volume setting, never with the volume turned up.
 
 use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
+    swept_from_hz,
 };
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, speaker_name};
 use crate::theme::{SPACE_SM, Tokens};
@@ -29,8 +39,10 @@ use flatfield_audio::{
     PlayRecordRequest, SweepFilter,
 };
 use flatfield_cal::Calibration;
+use flatfield_dsp::biquad::Cascade;
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::deconv::Ir;
+use flatfield_dsp::push::{self, Limits as BandLimits};
 use flatfield_dsp::refine::{remove, through};
 use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine_played, played_level_db};
 use flatfield_dsp::stopping::{self, Next, STEADY_DB};
@@ -97,6 +109,9 @@ pub struct Chart {
     /// The latest round as measured through the correction (from round 2), until the
     /// next solve changes the correction.
     pub through: Option<MeasuredCurve>,
+    /// Off the house curve after each round, measured, dB: round 1 the plain sweep,
+    /// later rounds through the correction they played ([`off_curve`]).
+    pub errors: Vec<f64>,
 }
 
 /// What a solve says about one speaker's chart.
@@ -129,6 +144,10 @@ pub struct LoopView {
     pub dots: Vec<TargetDots>,
     /// Plain-words notes: bands that did not behave as predicted, why the spot stopped.
     pub notes: Vec<String>,
+    /// Each speaker's boost limits as measured so far (Review solves with them).
+    pub proven: Vec<(String, BandLimits)>,
+    /// Bands still being pushed toward the curve (0 when none can come closer).
+    pub pushing: usize,
 }
 
 impl LoopView {
@@ -287,7 +306,7 @@ fn sweep_seconds(base: &MeasureRequest) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn play_channel(
     backend: &dyn Backend,
-    req: &LoopRequest,
+    base: &MeasureRequest,
     ch: &SpotChannel,
     filter: Option<&SweepFilter>,
     delay_s: f64,
@@ -295,7 +314,7 @@ fn play_channel(
     extra_s: f64,
     events: &Sender<SpotEvent>,
 ) -> Result<MeasureResult, MeasureError> {
-    let mut sr = SpotRequest::new(req.base.clone(), vec![ch.clone()]);
+    let mut sr = SpotRequest::new(base.clone(), vec![ch.clone()]);
     sr.repeats = 1;
     sr.max_retakes = 0;
     sr.together = false;
@@ -330,11 +349,12 @@ fn play_channel(
 fn play_together(
     backend: &dyn Backend,
     req: &LoopRequest,
+    base: &MeasureRequest,
     filter: Option<&SweepFilter>,
     round: usize,
     events: &Sender<SpotEvent>,
 ) -> Result<MeasureResult, MeasureError> {
-    let mut r = req.base.clone();
+    let mut r = base.clone();
     let primary = req.channels[0].index;
     r.output_channel = primary;
     r.ref_channel = primary;
@@ -425,10 +445,10 @@ fn with_timing_retakes(
 /// iterations, ends within milliseconds.
 fn solve_stoppable(
     req: &LoopRequest,
+    decisions: Decisions,
     channels: Vec<flatfield_dsp::target::ChannelMeasurements>,
 ) -> Result<crate::review::SolvedReview, MeasureError> {
     let (tx, rx) = mpsc::channel();
-    let decisions = req.decisions.clone();
     let stop = req.base.stop.clone();
     std::thread::Builder::new()
         .name("loop-solve".into())
@@ -503,6 +523,19 @@ pub fn run_spot(
     let mut targets: Vec<(Vec<PlotPoint>, Option<Limits>)> =
         labels.iter().map(|_| (Vec::new(), None)).collect();
     let mut last: Option<SpotMeasurement> = None;
+    let fs = f64::from(req.base.sample_rate);
+    let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
+    let centres = push::centres();
+    let mut proven: Vec<(String, BandLimits)> = req
+        .channels
+        .iter()
+        .map(|c| (c.label.clone(), req.decisions.limits_for(&c.label)))
+        .collect();
+    let mut thd_plain: Vec<Vec<f64>> = vec![vec![f64::NAN; centres.len()]; req.channels.len()];
+    // The solve whose correction the round being measured plays.
+    let mut solved: Option<crate::review::SolvedReview> = None;
+    let mut off: Vec<Vec<f64>> = labels.iter().map(|_| Vec::new()).collect();
+    let mut pending = true;
     sh.update(|v| {
         *v = LoopView {
             charts: labels
@@ -525,42 +558,51 @@ pub fn run_spot(
         sh.update(|v| v.work = Work::Sweeping);
         let filters = correction.as_ref().map(|c| sweep_filters(c, &req.channels));
         let together = correction.as_ref().map(together_filter);
+        // Per speaker this round: the boost played per band (from round 2) and the
+        // distortion measured per band.
+        let mut tests: Vec<(Option<Vec<f64>>, Vec<f64>)> = Vec::new();
 
         // Every sweep of the round: each speaker, then all together.
-        let mut pending: Vec<Pending> = Vec::new();
+        let mut pending_takes: Vec<Pending> = Vec::new();
         let mut new: Vec<Take> = Vec::new();
         let n_targets = labels.len();
         let mut swept = || -> Result<(), MeasureError> {
             for (i, ch) in req.channels.iter().enumerate() {
                 let f = filters.as_ref().map(|f| &f[i]);
                 let extra = (n_targets - i - 1) as f64 * sweep_s;
+                let base = &req.base;
                 let m = with_timing_retakes(req, &sh, |attempt| {
                     let first = round == 1 && i == 0 && attempt == 0;
                     let delay = if first { req.countdown_s } else { 0.0 };
-                    play_channel(backend, req, ch, f, delay, first, extra, events)
+                    play_channel(backend, base, ch, f, delay, first, extra, events)
                 })?;
-                pending.push((
+                pending_takes.push((
                     ch.label.clone(),
                     vec![ch.index],
                     m.clone(),
-                    f.map(|f| played(&req.base, f)),
+                    f.map(|f| played(base, f)),
                 ));
-                new.push(take_of(&req.base, &m, f));
+                tests.push((
+                    f.map(|f| played_db(base, f, &centres)),
+                    push::band_thd(&m.ir, &m.full, &thd_sweep, &centres),
+                ));
+                new.push(take_of(base, &m, f));
                 if stopped() {
                     return Err(MeasureError::Stopped);
                 }
             }
             if both {
+                let base = &req.base;
                 let m = with_timing_retakes(req, &sh, |_| {
-                    play_together(backend, req, together.as_ref(), round, events)
+                    play_together(backend, req, base, together.as_ref(), round, events)
                 })?;
-                pending.push((
+                pending_takes.push((
                     TOGETHER_LABEL.to_string(),
                     req.channels.iter().map(|c| c.index).collect(),
                     m.clone(),
-                    together.as_ref().map(|f| played(&req.base, f)),
+                    together.as_ref().map(|f| played(base, f)),
                 ));
-                new.push(take_of(&req.base, &m, together.as_ref()));
+                new.push(take_of(base, &m, together.as_ref()));
             }
             Ok(())
         };
@@ -586,7 +628,7 @@ pub fn run_spot(
             takes[slot].push(t);
         }
         if let Some((rec, _)) = &req.record {
-            for (label, out, m, p) in &pending {
+            for (label, out, m, p) in &pending_takes {
                 rec(label, out, round, m, p.clone());
             }
         }
@@ -606,6 +648,7 @@ pub fn run_spot(
         let mut charts = Vec::new();
         let mut spoiled_notes = Vec::new();
         let mut notes = Vec::new();
+        let mut last_kept = Vec::new();
         for (li, label) in labels.iter().enumerate() {
             if stopped() {
                 return Err(MeasureError::Stopped);
@@ -620,6 +663,11 @@ pub fn run_spot(
             if let Some((_, rv)) = &req.record {
                 rv(label, &comb.takes);
             }
+            last_kept.push(
+                comb.takes
+                    .last()
+                    .is_some_and(|k| k.verdict == Verdict::Kept),
+            );
             for (r, k) in comb.takes.iter().enumerate() {
                 if matches!(k.verdict, Verdict::Spoiled { .. }) {
                     spoiled_notes.push((speaker_name(label), r + 1));
@@ -704,6 +752,52 @@ pub fn run_spot(
             curves,
             targets: dots.clone(),
         };
+        // What this round shows about each speaker's boost limits, and how far off the
+        // curve it measured through the correction it played.
+        let mut now_pending: Option<bool> = None;
+        for (li, ch) in req.channels.iter().enumerate() {
+            let (Some((played_b, thd)), Some(t)) = (tests.get(li), takes.get(li)) else {
+                continue;
+            };
+            if !last_kept.get(li).copied().unwrap_or(false) {
+                continue;
+            }
+            if round == 1 {
+                thd_plain[li].clone_from(thd);
+                continue;
+            }
+            let (Some(sv), Some(first), Some((th, f)), Some(played_b)) = (
+                &solved,
+                t.first(),
+                t.last().and_then(|k| k.through.as_ref()),
+                played_b,
+            ) else {
+                continue;
+            };
+            let meas = MeasuredCurve::from_ir(&through(th, &[], -f.gain_db), cal);
+            let plain = MeasuredCurve::from_ir(&first.raw, cal);
+            let short = short_db(&plain, &meas, &f.filters, fs, &centres);
+            let before = proven[li].1.clone();
+            proven[li].1.learn(played_b, &short, thd, &thd_plain[li]);
+            notes.extend(limit_notes(
+                &speaker_name(&ch.label),
+                &before,
+                &proven[li].1,
+            ));
+            if let Some((err, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
+                off[li].push(err);
+                let p = proven[li].1.pending(&shortfall);
+                now_pending = Some(now_pending.unwrap_or(false) || p);
+            }
+        }
+        if let Some(p) = now_pending {
+            pending = p;
+        }
+        for chart in &mut charts {
+            if let Some(li) = labels.iter().position(|l| *l == chart.label) {
+                chart.errors.clone_from(&off[li]);
+            }
+        }
         // Steadiness: every speaker's bands (empty before the first solve).
         let errors: Vec<Vec<f64>> = band_rounds
             .iter()
@@ -730,7 +824,8 @@ pub fn run_spot(
                 n => n,
             }
         };
-        let more = decision == Next::Continue;
+        let push_more = pending && round < push::MAX_ROUNDS;
+        let more = decision == Next::Continue || push_more;
         for (name, r) in spoiled_notes {
             notes.insert(
                 0,
@@ -757,9 +852,23 @@ pub fn run_spot(
                     "Steady after {round} rounds: every band agrees to within {STEADY_DB} dB."
                 ),
             });
+            notes.push(if pending {
+                format!(
+                    "Stopped at the {} round limit: some bands might still come closer to the curve.",
+                    push::MAX_ROUNDS
+                )
+            } else {
+                format!(
+                    "As close to the curve as these speakers go: no band can come more than {} dB closer.",
+                    push::CLOSER_DB
+                )
+            });
         }
+        let pushing = pushing_bands(&proven, pending);
         sh.update(|v| {
             v.rounds = round;
+            v.proven.clone_from(&proven);
+            v.pushing = pushing;
             v.charts.clone_from(&charts);
             v.bands.clone_from(&bands);
             v.steady = steady;
@@ -790,7 +899,31 @@ pub fn run_spot(
                 spots: n_spots,
             };
         });
-        let s = solve_stoppable(req, channels)?;
+        let mut decisions = req.decisions.clone();
+        decisions.set_proven(&proven, true);
+        decisions.swept_from_hz = swept_from_hz(&spots);
+        let s = solve_stoppable(req, decisions, channels)?;
+        if round == 1 {
+            // The plain sweep's distance from the curve, now that a solve says where the
+            // curve sits; and whether any band can come closer.
+            let mut any = false;
+            for (li, ch) in req.channels.iter().enumerate() {
+                let est = charts
+                    .iter()
+                    .find(|c| c.label == ch.label)
+                    .and_then(|c| c.steady.as_ref());
+                if let Some((err, shortfall)) = est.and_then(|e| off_curve(&s, &ch.label, e, cal)) {
+                    off[li] = vec![err];
+                    any |= proven[li].1.pending(&shortfall);
+                }
+            }
+            pending = any;
+            for chart in &mut charts {
+                if let Some(li) = labels.iter().position(|l| *l == chart.label) {
+                    chart.errors.clone_from(&off[li]);
+                }
+            }
+        }
         let corr = s.primary.correction.clone();
         bands = bands_in_range(&s);
         let filters =
@@ -819,7 +952,9 @@ pub fn run_spot(
                 shows.then(|| MeasuredCurve::from_ir(&through(ir, &f.filters, 0.0), cal));
             chart.through = None;
         }
+        let pushing = pushing_bands(&proven, pending);
         sh.update(|v| {
+            v.pushing = pushing;
             v.charts.clone_from(&charts);
             v.correction = Some(corr.clone());
             v.filters = filters;
@@ -829,7 +964,159 @@ pub fn run_spot(
             }
         });
         correction = Some(corr);
+        solved = Some(s);
     }
+}
+
+/// The boost a sweep through `f` gave each band around `centres` over the rest of the
+/// sweep, dB: the filters' gain there (with playback's clip-safety scale). The preamp
+/// takes the largest of these off the top, so against the plain sweep no band plays
+/// louder.
+#[must_use]
+pub fn played_db(base: &MeasureRequest, f: &SweepFilter, centres: &[f64]) -> Vec<f64> {
+    let fs = f64::from(base.sample_rate);
+    let c = Cascade::from_specs(&f.filters, fs);
+    let g = played(base, f).gain_db - f.gain_db;
+    centres
+        .iter()
+        .map(|&hz| 20.0 * c.response(hz).norm().max(1e-12).log10() + g)
+        .collect()
+}
+
+/// Per band around `centres`: how much less the response measured through `filters`
+/// (`meas`, the correction's gain removed) rose over the plain sweep (`plain`) than the
+/// filters asked, dB. A level change between rounds (the person moved, the room) is not
+/// the speaker: the median difference over 100 Hz–10 kHz is taken out first.
+#[must_use]
+pub fn short_db(
+    plain: &MeasuredCurve,
+    meas: &MeasuredCurve,
+    filters: &[flatfield_dsp::biquad::FilterSpec],
+    fs: f64,
+    centres: &[f64],
+) -> Vec<f64> {
+    let c = Cascade::from_specs(filters, fs);
+    let diff: Vec<f64> = plain
+        .freqs_hz
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            plain.uncalibrated_db[i] + 20.0 * c.response(f).norm().max(1e-12).log10()
+                - meas.uncalibrated_db.get(i).copied().unwrap_or(f64::NAN)
+        })
+        .collect();
+    let mut mid: Vec<f64> = plain
+        .freqs_hz
+        .iter()
+        .zip(&diff)
+        .filter(|(f, d)| (100.0..=10_000.0).contains(*f) && d.is_finite())
+        .map(|(_, d)| *d)
+        .collect();
+    mid.sort_by(f64::total_cmp);
+    let m = mid.get(mid.len() / 2).copied().unwrap_or(0.0);
+    let d: Vec<f64> = diff.iter().map(|v| v - m).collect();
+    stopping::band_levels(&plain.freqs_hz, &d, centres)
+}
+
+/// How far `curve` (one measurement of speaker `label` at a spot) is off the house curve
+/// in solve `s`: the RMS over the range the correction aims at, weighted as Review's own
+/// error is, with the curve's mid-band level matched to the target's, dB; and per push
+/// band ([`push::centres`]) how far below the curve it sits on average (positive: short).
+#[must_use]
+pub fn off_curve(
+    s: &crate::review::SolvedReview,
+    label: &str,
+    curve: &MeasuredCurve,
+    cal: Option<&Calibration>,
+) -> Option<(f64, Vec<f64>)> {
+    let reg = s.regions.iter().find(|r| r.name == label)?;
+    let n = s.freqs.len().min(curve.uncalibrated_db.len());
+    let x: Vec<f64> = (0..n)
+        .map(|i| {
+            let (f, d) = (s.freqs[i], curve.uncalibrated_db[i]);
+            cal.map_or(d, |c| c.apply_db(f, d)) - reg.target_db[i]
+        })
+        .collect();
+    let mid: Vec<f64> = (0..n)
+        .filter(|&i| (500.0..=2_000.0).contains(&s.freqs[i]))
+        .map(|i| x[i])
+        .collect();
+    if mid.is_empty() {
+        return None;
+    }
+    let off = mid.iter().sum::<f64>() / mid.len() as f64;
+    let chased = |i: usize| reg.in_range[i] && reg.weight[i] > 0.0 && s.freqs[i] > reg.lf_cutoff_hz;
+    let (mut num, mut den) = (0.0, 0.0);
+    for i in (0..n).filter(|&i| chased(i)) {
+        num += reg.weight[i] * (x[i] - off).powi(2);
+        den += reg.weight[i];
+    }
+    if den <= 0.0 {
+        return None;
+    }
+    let centres = push::centres();
+    let edge = 2f64.powf(1.0 / 6.0);
+    let shortfall = centres
+        .iter()
+        .map(|&c| {
+            let v: Vec<f64> = (0..n)
+                .filter(|&i| chased(i) && s.freqs[i] >= c / edge && s.freqs[i] < c * edge)
+                .map(|i| off - x[i])
+                .collect();
+            if v.is_empty() {
+                0.0
+            } else {
+                v.iter().sum::<f64>() / v.len() as f64
+            }
+        })
+        .collect();
+    Some(((num / den).sqrt(), shortfall))
+}
+
+/// How far off the house curve a finished spot measured: each speaker's last measured
+/// error, RMS over the speakers, dB; `None` before any.
+#[must_use]
+pub fn session_error_db(view: &LoopView) -> Option<f64> {
+    let last: Vec<f64> = view
+        .charts
+        .iter()
+        .filter(|c| c.label != TOGETHER_LABEL)
+        .filter_map(|c| c.errors.last().copied())
+        .collect();
+    (!last.is_empty()).then(|| (last.iter().map(|e| e * e).sum::<f64>() / last.len() as f64).sqrt())
+}
+
+/// Bands still being pushed (an open try), across speakers, while any is pending.
+fn pushing_bands(proven: &[(String, BandLimits)], pending: bool) -> usize {
+    if !pending {
+        return 0;
+    }
+    proven
+        .iter()
+        .map(|(_, l)| (0..l.bands.len()).filter(|&b| l.open(b)).count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Plain words for each band whose boost limit `after` found and `before` did not know.
+fn limit_notes(speaker: &str, before: &BandLimits, after: &BandLimits) -> Vec<String> {
+    before
+        .bands
+        .iter()
+        .zip(&after.bands)
+        .filter(|(b, a)| a.bad_db.is_some() && a.bad_db != b.bad_db)
+        .map(|(_, a)| {
+            let what = match a.why {
+                push::Why::Distorts => "distorts",
+                _ => "gets no louder",
+            };
+            format!(
+                "{speaker}, around {}: {what} with {:+.1} dB, so less boost is tried there.",
+                hz_words(a.hz),
+                a.bad_db.unwrap_or(0.0)
+            )
+        })
+        .collect()
 }
 
 /// One round's take of a sweep played through `f` (`None`: plain).
@@ -855,8 +1142,10 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>) ->
 
 /// Each chart's target at this spot from `s`: the curve as defined (the solve's
 /// `target_db`) over the whole axis, at the level the spot's estimate sits at (the
-/// estimate minus its deviation from target). `prior` is how many spots were measured
-/// before.
+/// estimate minus its deviation from target). The line is set by the spot's first solve
+/// and never moves after it (the curve is the curve); later solves change only the
+/// limits, so only the "can't play this low" band may move. `prior` is how many spots
+/// were measured before.
 fn set_targets(
     charts: &mut [Chart],
     s: &crate::review::SolvedReview,
@@ -867,6 +1156,15 @@ fn set_targets(
         let (Some(st), Some(dev)) = (&chart.steady, reg.deviation_db.get(prior)) else {
             continue;
         };
+        let limits = s.speaker_plots.get(ci).map(|sp| Limits {
+            low_hz: sp.lf_cutoff_hz,
+            upper_hz: sp.upper_limit_hz,
+            miss: (sp.miss_before_db, sp.miss_after_db),
+        });
+        if !chart.target.is_empty() {
+            chart.limits = limits;
+            continue;
+        }
         // The offset is a constant: averaged over the in-range mid band, so one noisy
         // point cannot move the line.
         let pick: Vec<usize> = (0..s.freqs.len())
@@ -897,11 +1195,7 @@ fn set_targets(
             .filter(|(f, _)| **f >= st.f_lo)
             .map(|(f, t)| PlotPoint::new(f.log10(), t + shift))
             .collect();
-        chart.limits = s.speaker_plots.get(ci).map(|sp| Limits {
-            low_hz: sp.lf_cutoff_hz,
-            upper_hz: sp.upper_limit_hz,
-            miss: (sp.miss_before_db, sp.miss_after_db),
-        });
+        chart.limits = limits;
     }
 }
 
@@ -1002,11 +1296,12 @@ pub fn gave_up_note(rounds: usize, unsteady: &[f64]) -> String {
 
 /// The longest headline [`status_line`] makes.
 pub const LONGEST_HEADLINE: &str =
-    "Spot 8 of 8 · round 6 · All speakers together · analysing the sweep";
+    "Spot 8 of 8 · round 8 · All speakers together · analysing the sweep";
 
 /// The longest progress line [`progress_wordings`] starts from.
 pub const LONGEST_PROGRESS: &str = "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in \
-     this round · 5 rounds done · 22 of 22 bands steady · correction: 99 adjustments";
+     this round · 7 rounds done · 22 of 22 bands steady · 31 bands still getting closer · \
+     correction: 99 adjustments";
 
 /// The progress line, fullest wording first: the sweep playing now, the rounds
 /// done, the bands steady, the size of the correction. Shorter wordings drop the
@@ -1025,6 +1320,13 @@ pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
     if !steady.is_empty() {
         facts.push(steady);
     }
+    if view.pushing > 0 {
+        facts.push(format!(
+            "{} band{} still getting closer",
+            view.pushing,
+            if view.pushing == 1 { "" } else { "s" }
+        ));
+    }
     let short = sweep
         .replace(" left in this sweep", " left")
         .replace(" left in this round", " left in round");
@@ -1042,10 +1344,14 @@ pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
             if view.filters == 1 { "" } else { "s" }
         ));
     }
+    // Narrow screens drop the band counts before the sweep's own time left.
+    let rounds: Vec<String> = facts.iter().take(1).cloned().collect();
     vec![
         join(sweep, &full),
         join(sweep, &facts),
         join(&short, &facts),
+        join(&short, &facts[..facts.len().min(2)]),
+        join(&short, &rounds),
     ]
 }
 
@@ -1320,16 +1626,33 @@ pub fn draw_chart<'a>(
     );
     let title_h = 20.0;
     let strip_h = 10.0;
-    // Once a solve exists: "3.5 → 1.4 dB off", right-aligned in the title row.
-    let note = chart.limits.map(|l| {
-        p.layout_no_wrap(
-            crate::chart::mini_note(l.miss.0, l.miss.1),
-            egui::FontId::monospace(10.0),
-            tokens.text_muted,
+    // Measured off the curve round by round ("2.5 → 1.9 → 1.6 dB off"); before any,
+    // the solve's prediction, right-aligned in the title row.
+    // The fullest note that leaves the whole title beside it (first → last when
+    // narrow), else none.
+    let title_w = p
+        .layout_no_wrap(
+            title.to_string(),
+            egui::FontId::proportional(CHART_TITLE_SIZE),
+            tokens.text,
         )
-    });
-    // Only where the title keeps 80 px beside it.
-    let note = note.filter(|g| g.size().x + 80.0 < rect.width());
+        .size()
+        .x;
+    let first_last = match chart.errors.as_slice() {
+        [a, .., b] => round_errors_note(&[*a, *b]),
+        _ => None,
+    };
+    let note = round_errors_note(&chart.errors)
+        .into_iter()
+        .chain(first_last)
+        .chain(
+            chart
+                .limits
+                .filter(|_| chart.errors.is_empty())
+                .map(|l| crate::chart::mini_note(l.miss.0, l.miss.1)),
+        )
+        .map(|text| p.layout_no_wrap(text, egui::FontId::monospace(10.0), tokens.text_muted))
+        .find(|g| title_w + CHART_TITLE_INSET + g.size().x + 8.0 < rect.width());
     let note_w = note.as_ref().map_or(0.0, |g| g.size().x + 8.0);
     // A name too long even in its short form ends in "…", never sliced at the edge.
     let mut job = egui::text::LayoutJob::simple_singleline(
@@ -1345,11 +1668,23 @@ pub fn draw_chart<'a>(
         tokens.text,
     );
     if let Some(g) = note {
-        p.galley(
-            Pos2::new(rect.right() - 10.0 - g.size().x, rect.top() + 7.0),
-            g,
-            tokens.text_muted,
-        );
+        let at = Pos2::new(rect.right() - 10.0 - g.size().x, rect.top() + 7.0);
+        let text = g.text().to_string();
+        let r = Rect::from_min_size(at, g.size());
+        p.galley(at, g, tokens.text_muted);
+        // Readable by screen readers (and tests): "Left: 2.5 → 1.9 dB off".
+        ui.interact(
+            r,
+            ui.scope_id().with(("off_curve", &chart.label)),
+            Sense::hover(),
+        )
+        .widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Label,
+                true,
+                format!("{}: {text}", short_speaker_name(&chart.label)),
+            )
+        });
     }
     let area = Rect::from_min_max(
         rect.left_top() + vec2(4.0, title_h + 4.0),
@@ -1410,6 +1745,21 @@ pub fn draw_chart<'a>(
             p.rect_stroke(r, 2.0, Stroke::new(1.0, tokens.border), StrokeKind::Inside);
         }
     }
+}
+
+/// Off the house curve round by round, measured: "2.5 → 1.9 → 1.6 dB off"; at most the
+/// first and the last three rounds ("2.5 → … → 1.7 → 1.6 → 1.6 dB off").
+#[must_use]
+pub fn round_errors_note(errors: &[f64]) -> Option<String> {
+    let words: Vec<String> = match errors {
+        [] => return None,
+        e if e.len() <= 4 => e.iter().map(|x| format!("{x:.1}")).collect(),
+        e => std::iter::once(format!("{:.1}", e[0]))
+            .chain(std::iter::once("…".to_string()))
+            .chain(e[e.len() - 3..].iter().map(|x| format!("{x:.1}")))
+            .collect(),
+    };
+    Some(format!("{} dB off", words.join(" → ")))
 }
 
 /// A chart title's text size, and the room the card keeps either side of it.

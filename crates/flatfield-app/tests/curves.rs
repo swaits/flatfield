@@ -300,7 +300,9 @@ fn chart_draws_each_curves_own_solve_and_definition() {
             let c = &own.primary.correction;
             let off = c.preamp_db + c.channels[ci].gain_db;
             let corr = c.response_db(ci, 48_000.0, &own.freqs);
-            let i0 = own.freqs.partition_point(|&f| f < 50.0);
+            let i0 = own
+                .freqs
+                .partition_point(|&f| f < flatfield_app::plot::NEARFIELD_F1_HZ);
             assert_eq!(sp.target_curve.len(), own.freqs.len() - i0);
             for (k, p) in sp.target_curve.iter().enumerate() {
                 let i = i0 + k;

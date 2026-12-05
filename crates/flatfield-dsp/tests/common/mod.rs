@@ -14,6 +14,7 @@ pub const IR_LEN: usize = 1 << 16;
 /// 0.25 s fade-in keeps the sweep's band-edge ripple out of the 20 Hz–20 kHz test band.
 pub fn sweep() -> Sweep {
     Sweep::new(SweepParams {
+        taper_hz: 0.0,
         f1: 5.0,
         f2: 24_000.0,
         len: 1 << 18,
