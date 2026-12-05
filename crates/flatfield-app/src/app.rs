@@ -3850,6 +3850,12 @@ impl FlatfieldApp {
         self.safe_ceiling = None;
     }
 
+    /// Measure with this safe ceiling instead of probing the speakers first (a scripted
+    /// session on a fake device that counts its play calls); a new Level setting clears it.
+    pub fn set_safe_ceiling(&mut self, c: Vec<crate::safe_level::Ceiling>) {
+        self.safe_ceiling = Some(c);
+    }
+
     /// The Level page's sentence on how much louder Measure may play: the most the
     /// hard, digital and ear caps allow at this reading (the speaker probe may hold
     /// bands lower).

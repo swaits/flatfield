@@ -7,6 +7,7 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
+use flatfield_app::safe_level::{Ceiling, HeldBy};
 use flatfield_app::{FlatfieldApp, Screen, ThemeMode};
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
@@ -212,6 +213,19 @@ fn to_measure(h: &mut Harness<'_, FlatfieldApp>) {
     step_until(h, |s| {
         s.screen() == Screen::Measure && !s.is_level_running()
     });
+    // No speaker probe: its sweeps would shift the fake's play-call count, so
+    // `bark_on` would land on a probe step instead of the sweep it names (the
+    // probe itself is tested in measure_loop.rs). The hard ceiling everywhere.
+    let n = flatfield_dsp::push::centres().len();
+    let hard = ["Left", "Right"]
+        .map(|label| Ceiling {
+            label: label.into(),
+            db: vec![flatfield_dsp::push::CEILING_DB; n],
+            held_by: vec![HeldBy::Hard; n],
+            probe: flatfield_dsp::push::Limits::new(),
+        })
+        .to_vec();
+    h.state_mut().set_safe_ceiling(hard);
     h.step();
 }
 
