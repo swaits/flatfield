@@ -9,6 +9,7 @@ pub mod plot;
 pub mod review;
 pub mod spot_diagram;
 mod spots;
+pub mod sub;
 pub mod theme;
 
 pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, NOT_BUILT, Scenario, Screen, level_request};
