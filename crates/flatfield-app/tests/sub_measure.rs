@@ -404,7 +404,7 @@ fn an_old_session_opens_unchanged_and_asks_only_to_measure_again() {
         assert!(!shows(&h, "deep bass") && !shows(&h, REMINDER), "{step}");
     }
     h.state_mut().finish_autosave();
-    assert_eq!(std::fs::read(&old).expect("read"), before, "file untouched");
+    assert!(std::fs::read(&old).expect("read") == before, "file untouched");
 
     // Measuring a spot again: the question first.
     h.state_mut().open_session(&old);
