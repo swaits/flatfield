@@ -8,7 +8,7 @@
 //! --test owner_push -- --ignored --nocapture`. The recording is never committed.
 
 use flatfield_app::review::{
-    ProvenSpeaker, build_channel_measurements, compute_solve_until, predict_proven,
+    ProvenSpeaker, build_channel_measurements, compute_solve_until, predict_proven, swept_from_hz,
 };
 use flatfield_app::{Decisions, SpotMeasurement};
 use flatfield_dsp::target::ChannelRegion;
@@ -37,9 +37,9 @@ impl Row {
             .iter()
             .map(|d| {
                 let (mut s, mut n) = (0.0, 0.0);
-                for i in 0..self.freqs.len() {
-                    if self.in_range[i] && self.freqs[i] > low {
-                        s += d[i] * d[i];
+                for ((&f, &inside), &x) in self.freqs.iter().zip(&self.in_range).zip(d) {
+                    if inside && f > low {
+                        s += x * x;
                         n += 1.0;
                     }
                 }
@@ -56,6 +56,7 @@ fn solve(
 ) -> (Vec<Row>, f64) {
     let decisions = Decisions {
         proven: proven.to_vec(),
+        swept_from_hz: swept_from_hz(spots),
         ..Decisions::default()
     };
     let channels = build_channel_measurements(spots, weights, None);
@@ -86,7 +87,11 @@ fn solve(
 
 fn before(spots: &[Option<SpotMeasurement>], weights: &[f64]) -> Vec<Row> {
     let channels = build_channel_measurements(spots, weights, None);
-    let s = compute_solve_until(&Decisions::default(), &channels, &|| false).expect("solve");
+    let decisions = Decisions {
+        swept_from_hz: swept_from_hz(spots),
+        ..Decisions::default()
+    };
+    let s = compute_solve_until(&decisions, &channels, &|| false).expect("solve");
     s.regions
         .iter()
         .map(|r| Row {

@@ -3502,6 +3502,8 @@ fn perturbed(preset: &serde_json::Value) -> serde_json::Value {
             ("band", "type") if v == "Hi-shelf" => json!("Lo-shelf"),
             ("band", "type") => json!("Hi-shelf"),
             ("equalizer#0", "mode") => json!("FIR"),
+            // 32 is the engine's most and its default; a preset already there is
+            // checked by its own runs (`settings_read_back`).
             ("equalizer#0", "num-bands") => json!(32),
             ("filter#0", "decramp") => json!(DECRAMPED),
             ("filter#0", "equal-mode") => json!("FIR"),
@@ -3527,7 +3529,7 @@ fn perturbed(preset: &serde_json::Value) -> serde_json::Value {
     let mut p = preset.clone();
     // One band more (the other value of `num-bands`) needs that band in both channels.
     let n = p["output"]["equalizer#0"]["num-bands"].as_u64().unwrap();
-    for side in ["left", "right"] {
+    for side in ["left", "right"].into_iter().filter(|_| n < 32) {
         let bands = &mut p["output"]["equalizer#0"][side];
         let last = bands[format!("band{}", n - 1)].clone();
         bands[format!("band{n}")] = last;
@@ -3573,11 +3575,26 @@ fn settings_read_back(s: &Saved) -> Option<Vec<String>> {
     let ours = run(&[file])?;
     let theirs = run(&[&other])?;
     let restored = run(&[&other, file])?;
+    // A preset using all 32 bands cannot be told apart by "32" above: for that one key
+    // the other value is 31.
+    let full = preset["output"]["equalizer#0"]["num-bands"] == 32;
+    let fewer = if full {
+        let mut p = preset.clone();
+        p["output"]["equalizer#0"]["num-bands"] = serde_json::json!(31);
+        let path = out_root().join("eekeys-31.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&p).unwrap()).unwrap();
+        Some((run(&[&path])?, run(&[&path, file])?))
+    } else {
+        None
+    };
     let keys = preset_keys(&preset);
     let mut fails = Vec::new();
     let (mut saved, mut at_default) = (0, 0);
     for (k, want) in &keys {
-        let (a, b, c) = (ours.get(k), theirs.get(k), restored.get(k));
+        let (a, mut b, mut c) = (ours.get(k), theirs.get(k), restored.get(k));
+        if let Some((alone, then_ours)) = fewer.as_ref().filter(|_| k.1 == "numBands") {
+            (b, c) = (alone.get(k), then_ours.get(k));
+        }
         let id = format!("{} {} = {want}", k.0, k.1);
         if !k.0.contains("Equalizer") {
             println!("SETTING {id}: engine holds {a:?}; with another value {b:?}; restored {c:?}");

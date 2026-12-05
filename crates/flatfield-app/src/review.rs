@@ -287,6 +287,11 @@ pub struct Decisions {
     /// what is proven.
     #[serde(skip)]
     pub pushing: bool,
+    /// The lowest frequency the measurements being solved were swept from, Hz
+    /// ([`swept_from_hz`]): nothing below it was measured, so nothing there is
+    /// corrected. 0: the current sweep's ([`NEARFIELD_F1_HZ`]).
+    #[serde(skip)]
+    pub swept_from_hz: f64,
 }
 
 /// One speaker's measured boost limits, as saved (`decisions.json`).
@@ -430,6 +435,7 @@ impl<'de> Deserialize<'de> for Decisions {
             channel_mode: raw.channel_mode,
             proven: raw.proven,
             pushing: false,
+            swept_from_hz: 0.0,
         })
     }
 }
@@ -455,6 +461,7 @@ impl Decisions {
             channel_mode: ChannelModeChoice::Linked,
             proven: Vec::new(),
             pushing: false,
+            swept_from_hz: 0.0,
         }
     }
 
@@ -473,7 +480,7 @@ impl Decisions {
     pub fn to_rules(&self) -> Rules {
         Rules {
             boost_cap_db: self.max_boost_db.min(push::FIRST_TRY_DB),
-            low_limit_hz: NEARFIELD_F1_HZ,
+            low_limit_hz: self.swept_from_hz.max(NEARFIELD_F1_HZ),
             upper_limit_hz: Some(self.correct_up_to_hz),
             ..Rules::nearfield()
         }
@@ -519,6 +526,20 @@ impl Decisions {
         }
         self.pushing = pushing;
     }
+}
+
+/// The lowest frequency every measured spot in `spots` was swept from, Hz, when that is
+/// above [`NEARFIELD_F1_HZ`] (sessions saved before the 10 Hz sweep start at 50 Hz);
+/// otherwise 0, as in untouched [`Decisions`].
+#[must_use]
+pub fn swept_from_hz(spots: &[Option<SpotMeasurement>]) -> f64 {
+    let from = spots
+        .iter()
+        .flatten()
+        .flat_map(|m| &m.curves)
+        .map(|c| c.curve.f_lo)
+        .fold(0.0, f64::max);
+    if from > NEARFIELD_F1_HZ { from } else { 0.0 }
 }
 
 /// Precomputed plot curves for one speaker on Review.
@@ -813,6 +834,7 @@ impl ReviewState {
         spot_weights: &[f64],
         cal: Option<&Calibration>,
     ) {
+        self.decisions.swept_from_hz = swept_from_hz(spots);
         self.land_selected();
         let filling = self.set.as_ref().is_some_and(|s| !s.all_ready());
         if filling {
@@ -1039,7 +1061,9 @@ impl ReviewState {
             ui.add_space(gutter);
             self.draw_advanced_card(ui, ctx, tokens, pad);
             ui.add_space(SPACE_SM);
-            let defaults = Decisions::for_scenario(self.scenario);
+            let mut defaults = Decisions::for_scenario(self.scenario);
+            // Where the sweep started is the measurements', not a setting.
+            defaults.swept_from_hz = self.decisions.swept_from_hz;
             let at_defaults = self.decisions == defaults;
             let reset_btn =
                 egui::Button::new("Reset to defaults").min_size(vec2(140.0, MIN_HIT_TARGET));
@@ -1428,8 +1452,13 @@ pub fn speaker_title(name: &str) -> String {
 
 /// Review's chart for one speaker (`docs/charts.md` §12): its id is `review:<name>`.
 fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChart<'a> {
-    let low = sp.lf_cutoff_hz.max(NEARFIELD_F1_HZ);
-    let low_end = (sp.lf_cutoff_hz > NEARFIELD_F1_HZ).then_some(sp.lf_cutoff_hz);
+    // Where the lines start: nothing below the measurements' sweep is drawn.
+    let from = sp
+        .target_curve
+        .first()
+        .map_or(NEARFIELD_F1_HZ, |p| 10f64.powf(p.x));
+    let low = sp.lf_cutoff_hz.max(from);
+    let low_end = (sp.lf_cutoff_hz > from).then_some(sp.lf_cutoff_hz);
     let (lo, hi) = (low.log10(), sp.upper_limit_hz.log10());
     let inside = || {
         sp.correction
@@ -1444,7 +1473,7 @@ fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChar
         .map(|p| (p.y, 10f64.powf(p.x)));
     FrequencyChart {
         id: sp.chart_id.as_str(),
-        f_lo: NEARFIELD_F1_HZ,
+        f_lo: from,
         low_end,
         broad_above: (sp.upper_limit_hz < 20_000.0).then_some(sp.upper_limit_hz),
         spread: (!sp.spread_min.is_empty()).then_some((&sp.spread_min, &sp.spread_max)),
@@ -1964,11 +1993,17 @@ fn build_speaker_plot(
     // spatially averaged response.
     let pred_db: Vec<f64> = avg_db.iter().zip(&corr_db).map(|(m, c)| m + c).collect();
 
+    // Nothing below the measurements' sweep was measured, so nothing there is drawn.
+    let from = freqs
+        .iter()
+        .zip(&reg.in_range)
+        .find(|(_, inside)| **inside)
+        .map_or(NEARFIELD_F1_HZ, |(&f, _)| f);
     let to_pts = |curve: &[f64]| -> Vec<PlotPoint> {
         freqs
             .iter()
             .zip(curve)
-            .filter(|&(&f, _)| f >= NEARFIELD_F1_HZ)
+            .filter(|&(&f, _)| f >= from)
             .map(|(&f, &db)| PlotPoint::new(f.log10(), db))
             .collect()
     };
@@ -1986,7 +2021,7 @@ fn build_speaker_plot(
 
     // The header's numbers: unweighted RMS distance from the target over the corrected
     // range, on the solve's grid.
-    let low = reg.lf_cutoff_hz.max(NEARFIELD_F1_HZ);
+    let low = reg.lf_cutoff_hz.max(from);
     let rms = |curve: &[f64]| -> f64 {
         let d: Vec<f64> = (0..n)
             .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz)
@@ -2042,6 +2077,8 @@ fn with_gaps(
     );
     let pred: Vec<f64> = sp.predicted_curve.iter().map(|p| p.y).collect();
     let target: Vec<f64> = sp.target_curve.iter().map(|p| p.y).collect();
+    // The lines start where the measurements' sweep did, this far up the grid.
+    let skip = freqs.len() - pred.len();
     let edge = 2f64.powf(1.0 / 6.0);
     let mut rows: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut below = false;
@@ -2049,13 +2086,17 @@ fn with_gaps(
         if b.hz < NEARFIELD_F1_HZ || b.hz > sp.upper_limit_hz {
             continue;
         }
-        let idx: Vec<usize> = (0..freqs.len().min(pred.len()).min(target.len()))
+        let idx: Vec<usize> = (skip..freqs.len())
             .filter(|&i| freqs[i] >= b.hz / edge && freqs[i] < b.hz * edge)
             .collect();
         if idx.is_empty() {
             continue;
         }
-        let off = idx.iter().map(|&i| pred[i] - target[i]).sum::<f64>() / idx.len() as f64;
+        let off = idx
+            .iter()
+            .map(|&i| pred[i - skip] - target[i - skip])
+            .sum::<f64>()
+            / idx.len() as f64;
         if off.abs() <= GAP_DB {
             continue;
         }
@@ -2154,6 +2195,71 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(pad))
+}
+
+/// A prediction of each speaker's boost limits from stored sweeps (a reopened session,
+/// where no new sweep can be played): per band, the median over that speaker's sweeps
+/// of [`push::predicted_clean_db`] from the distortion each measured at the boost it
+/// played. A band predicted under [`push::CEILING_DB`] is marked as distorting there.
+/// Not a measurement: a new Measure run proves or disproves it.
+#[must_use]
+pub fn predict_proven(captures: &[flatfield_session::SessionCapture]) -> Vec<ProvenSpeaker> {
+    use flatfield_dsp::biquad::Cascade;
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+    use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+    use flatfield_session::CaptureKind;
+    let centres = push::centres();
+    let mut per: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+    for cap in captures {
+        if cap.entry.kind != CaptureKind::ChannelSweep {
+            continue;
+        }
+        let Some(stim) = cap.entry.stimulus else {
+            continue;
+        };
+        let sweep = Sweep::new(SweepParams::from(stim.sweep));
+        let rp = RefParams::from(stim.timing_ref);
+        let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, stim.tail_s);
+        let start = cap.entry.playback_start_sample.min(cap.samples.len());
+        let x: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
+        let Ok(a) = timing::analyze(&x, &plan, &sweep, &rp.signal(), &TimingConfig::default())
+        else {
+            continue;
+        };
+        let thd = push::band_thd(&a.ir, &a.full, &sweep, &centres);
+        let played: Vec<f64> = match &cap.entry.played_through {
+            Some(p) => {
+                let f: Vec<FilterSpec> = p.filters.iter().map(|&x| FilterSpec::from(x)).collect();
+                let c = Cascade::from_specs(&f, sweep.params.fs);
+                centres
+                    .iter()
+                    .map(|&hz| 20.0 * c.response(hz).norm().max(1e-12).log10() + p.gain_db)
+                    .collect()
+            }
+            None => vec![0.0; centres.len()],
+        };
+        per.entry(cap.entry.target_label.clone())
+            .or_default()
+            .push(push::predicted_clean_db(&centres, &played, &thd));
+    }
+    per.into_iter()
+        .map(|(label, runs)| {
+            let mut l = Limits::new();
+            for (b, band) in l.bands.iter_mut().enumerate() {
+                let mut v: Vec<f64> = runs.iter().map(|r| r[b]).collect();
+                v.sort_by(f64::total_cmp);
+                let m = v[v.len() / 2];
+                band.clean_db = m;
+                if m < push::CEILING_DB {
+                    band.bad_db = Some(m);
+                    band.why = push::Why::Distorts;
+                } else {
+                    band.why = push::Why::Ceiling;
+                }
+            }
+            ProvenSpeaker::from_limits(&label, &l)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2831,75 +2937,4 @@ mod tests {
         assert_eq!(rs.scenario(), ScenarioKind::StereoRoom);
         assert_eq!(rs.decisions(), &custom);
     }
-}
-
-/// A prediction of each speaker's boost limits from stored sweeps (a reopened session,
-/// where no new sweep can be played): per band, the median over that speaker's sweeps
-/// of [`push::predicted_clean_db`] from the distortion each measured at the boost it
-/// played. A band predicted under [`push::CEILING_DB`] is marked as distorting there.
-/// Not a measurement: a new Measure run proves or disproves it.
-#[must_use]
-pub fn predict_proven(captures: &[flatfield_session::SessionCapture]) -> Vec<ProvenSpeaker> {
-    use flatfield_dsp::biquad::Cascade;
-    use flatfield_dsp::sweep::{Sweep, SweepParams};
-    use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
-    use flatfield_session::CaptureKind;
-    let centres = push::centres();
-    let mut per: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
-    // The plain sweeps' level: a sweep played louder (the loop's lift) drove harder.
-    let plain_level = captures
-        .iter()
-        .filter(|c| c.entry.played_through.is_none())
-        .find_map(|c| c.entry.stimulus.map(|s| s.effective_level_dbfs));
-    for cap in captures {
-        if cap.entry.kind != CaptureKind::ChannelSweep {
-            continue;
-        }
-        let Some(stim) = cap.entry.stimulus else {
-            continue;
-        };
-        let sweep = Sweep::new(SweepParams::from(stim.sweep));
-        let rp = RefParams::from(stim.timing_ref);
-        let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, stim.tail_s);
-        let start = cap.entry.playback_start_sample.min(cap.samples.len());
-        let x: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
-        let Ok(a) = timing::analyze(&x, &plan, &sweep, &rp.signal(), &TimingConfig::default())
-        else {
-            continue;
-        };
-        let thd = push::band_thd(&a.ir, &a.full, &sweep, &centres);
-        let lift = plain_level.map_or(0.0, |p| stim.effective_level_dbfs - p);
-        let played: Vec<f64> = match &cap.entry.played_through {
-            Some(p) => {
-                let f: Vec<FilterSpec> = p.filters.iter().map(|&x| FilterSpec::from(x)).collect();
-                let c = Cascade::from_specs(&f, sweep.params.fs);
-                centres
-                    .iter()
-                    .map(|&hz| 20.0 * c.response(hz).norm().max(1e-12).log10() + p.gain_db + lift)
-                    .collect()
-            }
-            None => vec![0.0; centres.len()],
-        };
-        per.entry(cap.entry.target_label.clone())
-            .or_default()
-            .push(push::predicted_clean_db(&centres, &played, &thd));
-    }
-    per.into_iter()
-        .map(|(label, runs)| {
-            let mut l = Limits::new();
-            for (b, band) in l.bands.iter_mut().enumerate() {
-                let mut v: Vec<f64> = runs.iter().map(|r| r[b]).collect();
-                v.sort_by(f64::total_cmp);
-                let m = v[v.len() / 2];
-                band.clean_db = m;
-                if m < push::CEILING_DB {
-                    band.bad_db = Some(m);
-                    band.why = push::Why::Distorts;
-                } else {
-                    band.why = push::Why::Ceiling;
-                }
-            }
-            ProvenSpeaker::from_limits(&label, &l)
-        })
-        .collect()
 }

@@ -5,7 +5,9 @@
 //!
 //! Per speaker and 1/3-octave band, [`Limits`] keeps two numbers: the largest boost
 //! measured clean (`clean_db`) and the smallest boost measured to fail (`bad_db`). Each
-//! round the solve may boost a band up to its next try ([`Limits::try_db`]): first
+//! round the solve may boost a band up to its next try ([`Limits::try_db`]; a boost is
+//! the band raised over the rest of the sweep, the preamp having taken it off the top,
+//! so no sweep drives any band harder than the plain sweep does): first
 //! [`FIRST_TRY_DB`] (today's fixed limit), then [`STEP_DB`] more each time a try is clean,
 //! up to [`CEILING_DB`]; once a try fails, halfway between clean and failed, until the two
 //! are within [`RESOLUTION_DB`]. A try is judged from the round played through it
@@ -135,13 +137,15 @@ impl Limits {
     }
 
     /// Learn from one round played through a correction. Per band: `played_db`, the
-    /// boost played over the plain sweep; `short_db`, how much less the response rose
-    /// than that; `thd` and `thd_plain`, distortion (ratio) measured through the
-    /// correction and with the plain sweep (`NaN`: not measurable, shows nothing).
+    /// boost played over the rest of the sweep; `short_db`, how much less the response
+    /// rose than that; `thd` and `thd_plain`, distortion (ratio) measured through the
+    /// correction and with the plain sweep (`NaN`: not measurable, shows nothing). A
+    /// response that rose more than [`NO_RISE_DB`] over the boost did not follow what
+    /// was played (room noise rather than the speaker): it proves nothing either way.
     pub fn learn(&mut self, played_db: &[f64], short_db: &[f64], thd: &[f64], thd_plain: &[f64]) {
         for (b, x) in self.bands.iter_mut().enumerate() {
             let d = played_db[b];
-            x.stalled = !(d > x.clean_db + NEW_DB);
+            x.stalled = d <= x.clean_db + NEW_DB || short_db[b] < -NO_RISE_DB;
             if x.stalled {
                 continue;
             }
@@ -321,6 +325,22 @@ mod tests {
         short[b] = 1.9;
         l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
         assert_eq!(l.bands[b].clean_db, 6.0);
+    }
+
+    /// A band where only room noise is heard does not drop with the quieter sweep, so
+    /// it reads as rising more than asked: nothing is proven there.
+    #[test]
+    fn a_response_that_does_not_follow_the_sweep_proves_nothing() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(30.0);
+        let mut played = vec![0.0; n];
+        played[b] = 6.0;
+        let mut short = vec![0.0; n];
+        short[b] = -4.0;
+        l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
+        assert_eq!((l.bands[b].clean_db, l.bands[b].bad_db), (0.0, None));
+        assert!(l.bands[b].stalled);
     }
 
     /// A speaker already over the limit with the plain sweep may keep its own
