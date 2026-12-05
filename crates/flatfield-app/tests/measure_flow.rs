@@ -150,6 +150,20 @@ fn drop_cal_file(harness: &mut Harness<'_, FlatfieldApp>, name: &str, bytes: &[u
 /// machine cannot make a correct run fail.
 const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
 
+/// Like [`step_until`] but with no pause between frames, for waits whose wall-clock
+/// time is what the test measures (a stop must land within 100 ms; a 40 ms pause per
+/// frame would be counted in it).
+fn step_until_now(harness: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
+    for _ in 0..FRAME_CAP {
+        harness.step();
+        if cond(harness.state()) {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("app state condition never became true within {FRAME_CAP} frames");
+}
+
 /// Frames a wait may take before it is declared stuck. Deliberately huge: it
 /// only bounds a genuine hang, and is counted in frames, never wall-clock
 /// time, so a loaded machine cannot make a correct run fail.
@@ -500,7 +514,7 @@ fn stop_halts_within_100_ms() {
     assert!(h.query_by_label("Stop sound").is_some());
     h.get_by_label("Stop sound").click();
     let t0 = Instant::now();
-    step_until(&mut h, |s| !s.is_measuring());
+    step_until_now(&mut h, |s| !s.is_measuring());
     let countdown_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // Mid-sweep.
@@ -511,7 +525,7 @@ fn stop_halts_within_100_ms() {
     });
     h.get_by_label("Stop sound").click();
     let t0 = Instant::now();
-    step_until(&mut h, |s| !s.is_measuring());
+    step_until_now(&mut h, |s| !s.is_measuring());
     let sweep_ms = t0.elapsed().as_secs_f64() * 1e3;
     h.step();
     assert_eq!(h.state().error_message(), Some("Measurement stopped."));
@@ -526,7 +540,7 @@ fn stop_halts_within_100_ms() {
     });
     h.key_press(egui::Key::Escape);
     let t0 = Instant::now();
-    step_until(&mut h, |s| !s.is_measuring());
+    step_until_now(&mut h, |s| !s.is_measuring());
     let esc_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // While the correction is being solved (after round 1).
@@ -538,7 +552,7 @@ fn stop_halts_within_100_ms() {
     });
     h.get_by_label("Stop sound").click();
     let t0 = Instant::now();
-    step_until(&mut h, |s| !s.is_measuring());
+    step_until_now(&mut h, |s| !s.is_measuring());
     let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
     h.step();
     assert_eq!(h.state().error_message(), Some("Measurement stopped."));

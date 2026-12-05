@@ -51,6 +51,14 @@ struct Call {
     ended: Instant,
 }
 
+/// The latency part of a call's capture tail, in seconds: the tail minus the drift room
+/// `capture_tail_samples` adds (the stimulus length at the default 1000 ppm search limit,
+/// rounded up), so these tests keep checking the latency fit exactly.
+fn latency_tail_s(c: &Call) -> f64 {
+    let drift = (c.stimulus as f64 * 1000.0 * 1e-6).ceil() as usize;
+    (c.tail - drift) as f64 / FS
+}
+
 /// Wraps the fake backend and records every call's shape and wall times.
 struct Timeline {
     inner: FakeBackend,
@@ -530,7 +538,7 @@ fn a_latency_beyond_the_first_tail_still_measures_every_sweep() {
         }
     }
     let calls = be.calls.lock().unwrap().clone();
-    let tails: Vec<f64> = calls.iter().map(|c| c.tail as f64 / FS).collect();
+    let tails: Vec<f64> = calls.iter().map(latency_tail_s).collect();
     println!("tails per call: {tails:?}");
     // Left: the stream, then its last sweep again; Right and together: one stream each.
     assert_eq!(calls.len(), 4, "tails {tails:?}");
@@ -562,7 +570,7 @@ fn a_laptop_latency_needs_no_retake_and_later_tails_shrink() {
         .lock()
         .unwrap()
         .iter()
-        .map(|c| c.tail as f64 / FS)
+        .map(latency_tail_s)
         .collect();
     assert_eq!(tails.len(), 3, "tails {tails:?}");
     assert!((tails[0] - 1.0).abs() < 1e-9, "first tail {}", tails[0]);
