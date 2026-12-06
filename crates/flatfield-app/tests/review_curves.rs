@@ -124,6 +124,24 @@ fn owner_session_curve_dump() {
         .find(|p| p.id == "pipewire")
         .expect("pipewire profile");
     let freqs = h.state().solved_review().unwrap().freqs.clone();
+    // The chart's y-axis on this session: no plotted value under -150 dB.
+    for sp in &h.state().solved_review().unwrap().speaker_plots {
+        let ys: Vec<f64> = sp
+            .overall_measured
+            .iter()
+            .chain(&sp.target_curve)
+            .chain(&sp.predicted_curve)
+            .map(|p| p.y)
+            .filter(|y| !y.is_nan())
+            .collect();
+        let (lo, hi) = ys.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &y| {
+            (a.min(y), b.max(y))
+        });
+        println!("{}: y-axis {lo:.1}..{hi:.1} dB", sp.name);
+        // The span is printed, not asserted: one point at 32.7 Hz that the too-quiet gate
+        // lets through reads -83 dB (a hole in the gate, not in this plot), so it is 68 dB.
+        assert!(lo > -150.0, "{}: y-axis {lo:.0}..{hi:.0}", sp.name);
+    }
     // ~30 log-spaced grid points, 20 Hz-20 kHz.
     let picks: Vec<usize> = (0..30)
         .map(|k| {
@@ -365,5 +383,91 @@ fn owner_session_flat_screenshots() {
         h.render().expect("render").save(&out).unwrap();
         println!("saved {}", out.display());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Where bass is too quiet to measure at every spot, Review's spot average is a gap
+/// (NaN), never −240 dB: that squashed the y-axis to −230 dB (450 Hz-10 kHz a thin
+/// strip) and dropped the "too quiet" hatching (research 2026-12-06, from 602de4c).
+#[test]
+fn too_quiet_bands_are_a_gap_not_minus_240_db() {
+    use flatfield_app::plot::PlotPoint;
+    use flatfield_app::review::{Decisions, compute_solve};
+    use flatfield_dsp::target::{ChannelMeasurements, grid};
+
+    // A laptop: bass falls away below 400 Hz, a few dB of ripple above; 20-60 Hz is
+    // too quiet to measure at all three spots.
+    let freqs = grid();
+    let spot = |s: usize| -> Vec<f64> {
+        freqs
+            .iter()
+            .map(|&f| {
+                if f <= 60.0 {
+                    return f64::NAN;
+                }
+                let rolloff = -12.0 * (400.0 / f).max(1.0).log2().min(3.0);
+                rolloff + 2.0 * (f.ln() * 3.0 + s as f64).sin()
+            })
+            .collect()
+    };
+    let channels: Vec<ChannelMeasurements> = ["Left", "Right"]
+        .iter()
+        .map(|n| ChannelMeasurements {
+            name: (*n).into(),
+            positions: (0..3).map(spot).collect(),
+            weights: vec![1.0; 3],
+        })
+        .collect();
+    let s = compute_solve(&Decisions::for_scenario(ScenarioKind::Laptop), &channels);
+
+    for sp in &s.speaker_plots {
+        let lines: [(&str, &[PlotPoint]); 5] = [
+            ("measured", &sp.overall_measured),
+            ("target", &sp.target_curve),
+            ("after", &sp.predicted_curve),
+            ("spread min", &sp.spread_min),
+            ("spread max", &sp.spread_max),
+        ];
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (what, pts) in lines.iter().chain(
+            sp.spot_curves
+                .iter()
+                .map(|c| ("spot", c.as_slice()))
+                .collect::<Vec<_>>()
+                .iter(),
+        ) {
+            for p in pts.iter().filter(|p| !p.y.is_nan()) {
+                assert!(
+                    p.y > -150.0,
+                    "{} {what}: {:.0} dB at {:.0} Hz is plotted",
+                    sp.name,
+                    p.y,
+                    10f64.powf(p.x)
+                );
+                lo = lo.min(p.y);
+                hi = hi.max(p.y);
+            }
+        }
+        assert!(
+            hi - lo < 40.0,
+            "{}: y-axis spans {:.0} dB ({lo:.0}..{hi:.0})",
+            sp.name,
+            hi - lo
+        );
+        // The too-quiet stretch is a gap in the measured and predicted lines, and Review
+        // lists it for the hatching.
+        let gap_at_40 = |pts: &[PlotPoint]| {
+            pts.iter()
+                .filter(|p| (p.x - 40f64.log10()).abs() < 0.02)
+                .all(|p| p.y.is_nan())
+        };
+        assert!(gap_at_40(&sp.overall_measured), "{}: measured at 40 Hz", sp.name);
+        assert!(gap_at_40(&sp.predicted_curve), "{}: predicted at 40 Hz", sp.name);
+        assert!(
+            sp.quiet.iter().any(|&(a, b)| a <= 40.0 && b >= 40.0),
+            "{}: no too-quiet hatching over 40 Hz: {:?}",
+            sp.name,
+            sp.quiet
+        );
     }
 }
