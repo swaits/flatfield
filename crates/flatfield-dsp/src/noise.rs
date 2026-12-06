@@ -29,6 +29,10 @@ use crate::smoothing;
 /// disagree by up to ~5 dB; at 20 dB, by under 1 dB.
 pub const MIN_SNR_DB: f64 = 10.0;
 
+/// A 1/3-octave average within this many dB over [`MIN_SNR_DB`] is borderline (a noise
+/// estimate from a few bins is good to about that), and is judged by the level drawn.
+pub const BORDERLINE_DB: f64 = 1.0;
+
 /// Where the noise is read, seconds after the IR's time zero: past the decay of a laptop or
 /// a living room (RT60 ≤ 0.6 s puts the response 60 dB down by then).
 pub const NOISE_FROM_S: f64 = 0.6;
@@ -109,13 +113,25 @@ impl NoisePsd {
 }
 
 /// Grid points (of `freqs`) whose response power `power` (as read through the window the
-/// noise `noise` was read through) is less than [`MIN_SNR_DB`] above that noise. Both are
-/// compared 1/3-octave smoothed, so a narrow dip inside a measured band is not marked.
+/// noise `noise` was read through) is less than [`MIN_SNR_DB`] above that noise. The
+/// 1/3-octave smoothed level decides (a narrow dip inside a measured band is not marked),
+/// except where it is borderline, less than [`BORDERLINE_DB`] over the limit: there the
+/// level that is drawn, the [`smoothing::variable`] curve (1/48 octave in the bass), must
+/// clear it too. The owner's laptop session read 10.2 dB at 1/3 octave and 7.2 dB drawn at
+/// 32.7 Hz, a point drawn near the noise and 11 dB under the nearest measured one, alone
+/// below the marked bass.
 #[must_use]
 pub fn too_quiet(freqs: &[f64], power: &[f64], noise: &[f64]) -> Vec<bool> {
     let third = smoothing::fractional_octave(freqs, power, 3.0);
-    let k = 10f64.powf(MIN_SNR_DB / 10.0);
-    third.iter().zip(noise).map(|(p, n)| *p < k * n).collect()
+    let drawn = smoothing::variable(freqs, power);
+    let k = min_snr_power();
+    let k_border = 10f64.powf((MIN_SNR_DB + BORDERLINE_DB) / 10.0);
+    third
+        .iter()
+        .zip(&drawn)
+        .zip(noise)
+        .map(|((t, d), n)| *t < k * n || (*t < k_border * n && *d < k * n))
+        .collect()
 }
 
 /// [`MIN_SNR_DB`] as a power ratio.
