@@ -31,7 +31,7 @@ use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
-    swept_from_hz,
+    room_free_from_hz, swept_from_hz,
 };
 use crate::safe_level::{self, Ceiling, LevelReading};
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, setup_curve, speaker_name};
@@ -1060,6 +1060,7 @@ pub fn run_spot(
             let mut decisions = req.decisions.clone();
             decisions.set_proven(&proven, pushing);
             decisions.swept_from_hz = swept_from_hz(&spots);
+            decisions.room_free_from_hz = room_free_from_hz(&spots);
             solve_stoppable(req, decisions, channels)
         };
         // Room-free: each speaker's error is Review's, from Review's solve.
@@ -1168,18 +1169,32 @@ pub fn run_spot(
     }
 }
 
-/// The boost a sweep through `f` gave each band around `centres` over the rest of the
-/// sweep, dB: the filters' gain there (with playback's clip-safety scale). Played louder
-/// by the preamp's cut (the volume-back level), each band plays this much louder than
-/// the plain sweep.
+/// The boost a sweep through `f` gave each 1/3-octave band around `centres` over the
+/// rest of the sweep, dB: the most the filters' gain reached anywhere in the band (with
+/// playback's clip-safety scale). Played louder by the preamp's cut (the volume-back
+/// level), no part of the band played more than this louder than the plain sweep. The
+/// most, not the centre's: a solve may boost the band up to its limit at any point, and
+/// the band's measured rise and distortion ([`push::Limits::learn`]) cover its whole
+/// shape, so the limit it proves is the largest boost the band actually played.
 #[must_use]
 pub fn played_db(base: &MeasureRequest, f: &SweepFilter, centres: &[f64]) -> Vec<f64> {
+    /// Points per band the gain is read at.
+    const READS: usize = 16;
     let fs = f64::from(base.sample_rate);
     let c = Cascade::from_specs(&f.filters, fs);
     let g = played(base, f).gain_db - f.gain_db;
+    let edge = 2f64.powf(1.0 / 6.0);
     centres
         .iter()
-        .map(|&hz| 20.0 * c.response(hz).norm().max(1e-12).log10() + g)
+        .map(|&hz| {
+            (0..=READS)
+                .map(|k| {
+                    let at = hz / edge * (edge * edge).powf(k as f64 / READS as f64);
+                    20.0 * c.response(at.min(0.45 * fs)).norm().max(1e-12).log10()
+                })
+                .fold(f64::NEG_INFINITY, f64::max)
+                + g
+        })
         .collect()
 }
 

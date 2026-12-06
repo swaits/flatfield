@@ -292,6 +292,10 @@ pub struct Decisions {
     /// corrected. 0: the current sweep's ([`NEARFIELD_F1_HZ`]).
     #[serde(skip)]
     pub swept_from_hz: f64,
+    /// The measurements being solved are room-free from this frequency up
+    /// ([`room_free_from_hz`]); `None`: in-room.
+    #[serde(skip)]
+    pub room_free_from_hz: Option<f64>,
 }
 
 /// One speaker's measured boost limits, as saved (`decisions.json`).
@@ -436,6 +440,7 @@ impl<'de> Deserialize<'de> for Decisions {
             proven: raw.proven,
             pushing: false,
             swept_from_hz: 0.0,
+            room_free_from_hz: None,
         })
     }
 }
@@ -462,6 +467,7 @@ impl Decisions {
             proven: Vec::new(),
             pushing: false,
             swept_from_hz: 0.0,
+            room_free_from_hz: None,
         }
     }
 
@@ -482,6 +488,7 @@ impl Decisions {
             boost_cap_db: self.max_boost_db.min(push::FIRST_TRY_DB),
             low_limit_hz: self.swept_from_hz.max(NEARFIELD_F1_HZ),
             upper_limit_hz: Some(self.correct_up_to_hz),
+            room_free_from_hz: self.room_free_from_hz,
             ..Rules::nearfield()
         }
     }
@@ -540,6 +547,22 @@ pub fn swept_from_hz(spots: &[Option<SpotMeasurement>]) -> f64 {
         .map(|c| c.curve.f_lo)
         .fold(0.0, f64::max);
     if from > NEARFIELD_F1_HZ { from } else { 0.0 }
+}
+
+/// The frequency from which every speaker reading in `spots` is room-free (a laptop,
+/// [`crate::plot::MeasuredCurve::from_ir_room_free`]): the highest of their gate limits; `None` when
+/// any reading keeps the room, or there is none.
+#[must_use]
+pub fn room_free_from_hz(spots: &[Option<SpotMeasurement>]) -> Option<f64> {
+    let mut from: Option<f64> = None;
+    for c in spots.iter().flatten().flat_map(|m| &m.curves) {
+        if c.label == TOGETHER_LABEL {
+            continue;
+        }
+        let lo = c.curve.room_free_from_hz?;
+        from = Some(from.map_or(lo, |f| f.max(lo)));
+    }
+    from
 }
 
 /// Precomputed plot curves for one speaker on Review.
@@ -837,6 +860,7 @@ impl ReviewState {
         cal: Option<&Calibration>,
     ) {
         self.decisions.swept_from_hz = swept_from_hz(spots);
+        self.decisions.room_free_from_hz = room_free_from_hz(spots);
         self.land_selected();
         let filling = self.set.as_ref().is_some_and(|s| !s.all_ready());
         if filling {
@@ -1066,6 +1090,7 @@ impl ReviewState {
             let mut defaults = Decisions::for_scenario(self.scenario);
             // Where the sweep started is the measurements', not a setting.
             defaults.swept_from_hz = self.decisions.swept_from_hz;
+            defaults.room_free_from_hz = self.decisions.room_free_from_hz;
             let at_defaults = self.decisions == defaults;
             let reset_btn =
                 egui::Button::new("Reset to defaults").min_size(vec2(140.0, MIN_HIT_TARGET));

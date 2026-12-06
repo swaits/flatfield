@@ -398,10 +398,13 @@ fn plain_sweep(base: &MeasureRequest) -> Arc<(Sweep, StimulusPlan)> {
 fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
     let (spy, took, view, base) = run(0.0);
     // Steady after 2 rounds; a noiseless, distortion-free fake then lets every short
-    // band climb 6 → 9 → 12 dB, so the loop goes on until nothing gets closer.
+    // band climb 6 → 9 → 12 dB, so the loop goes on until nothing gets closer. A band's
+    // proof is the most it played anywhere in it (`played_db`): the 400 Hz band, 6 dB
+    // short, plays about 0.45 dB more each round, so one round more than with the
+    // band-centre gain.
     assert_eq!(
-        view.rounds, 5,
-        "a noiseless linear spot: steady after 2, pushed to the ceiling by 5"
+        view.rounds, 6,
+        "a noiseless linear spot: steady after 2, pushed as far as it goes by 6"
     );
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
@@ -1255,12 +1258,11 @@ fn solve_of(view: &LoopView, base: &Decisions, pushing: bool) -> flatfield_app::
             .collect(),
         targets: Vec::new(),
     };
-    let channels = flatfield_app::review::build_channel_measurements(
-        &[Some(m), None, None],
-        &[1.0, 1.0, 0.5],
-        None,
-    );
+    let spots = [Some(m), None, None];
+    let channels =
+        flatfield_app::review::build_channel_measurements(&spots, &[1.0, 1.0, 0.5], None);
     let mut d = base.clone();
+    d.room_free_from_hz = flatfield_app::review::room_free_from_hz(&spots);
     d.set_proven(&view.proven, pushing);
     flatfield_app::review::compute_solve(&d, &channels)
 }
@@ -1719,4 +1721,100 @@ fn check_desk_null(view: &LoopView, seen: &Seen) {
         .collect();
     let rms = (review.iter().map(|e| e * e).sum::<f64>() / review.len() as f64).sqrt();
     assert_eq!(session, rms);
+}
+
+/// The owner's laptop as the fake: every sweep played through spot 1's measured Left IR
+/// (`FLATFIELD_OWNER_SESSION`, a scratch copy; never committed), steady room noise 60 dB
+/// under the first capture. Prints each round's loop error beside Review's, the largest
+/// boost proven and the 2–3.6 kHz bands before and after.
+#[test]
+#[ignore = "needs a copy of the owner's session (FLATFIELD_OWNER_SESSION)"]
+fn owner_ir_loop_replay() {
+    let path = std::env::var("FLATFIELD_OWNER_SESSION").expect("set FLATFIELD_OWNER_SESSION");
+    let opened = flatfield_session::Session::open(&path).expect("open");
+    let m = flatfield_app::SpotMeasurement::from_captures(1, &opened.session.captures, None)
+        .expect("spot 1");
+    let ir = m
+        .curves
+        .iter()
+        .find(|c| c.label == "Left")
+        .and_then(|c| c.ir.clone())
+        .expect("a Left IR");
+    let taps = ir.samples.clone();
+    let n = AtomicUsize::new(0);
+    let room: Mutex<Option<f64>> = Mutex::new(None);
+    let fake = FakeBackend::with_closure(move |played: &[f64]| {
+        let mut y = flatfield_dsp::fft::convolve(played, &taps);
+        let k = n.fetch_add(1, Ordering::SeqCst) as u64;
+        let sigma = *room.lock().unwrap().get_or_insert_with(|| {
+            let m = played.len().min(y.len());
+            (y[..m].iter().map(|v| v * v).sum::<f64>() / m as f64).sqrt() * 1e-3
+        });
+        let mut floor = Rng::new(7_000 + k);
+        for v in &mut y {
+            *v += sigma * floor.gaussian();
+        }
+        y
+    });
+    let spy = Arc::new(Spy {
+        inner: fake,
+        calls: Mutex::new(Vec::new()),
+        hook: None,
+        limit: hard_limit(),
+    });
+    let bands = flatfield_dsp::push::centres().len();
+    let hard = ["Left", "Right"]
+        .map(|label| Ceiling {
+            label: label.into(),
+            db: hard_limit(),
+            held_by: vec![HeldBy::Hard; bands],
+            probe: flatfield_dsp::push::Limits::new(),
+        })
+        .to_vec();
+    let decisions = Decisions::default();
+    let (_, _, view, _, seen) =
+        run_full(spy, decisions.clone(), Some(quiet_reading()), Some(hard), true).expect("spot");
+    for note in &seen.notes {
+        println!("note: {note}");
+    }
+    let solve = solve_of(&view, &decisions, false);
+    for sp in &solve.speaker_plots {
+        let chart = view.charts.iter().find(|c| c.label == sp.name).unwrap();
+        println!(
+            "{}: loop errors per round {:.3?}; Review {:.3} -> {:.3}; last differs by {:.4} dB",
+            sp.name,
+            chart.errors,
+            sp.miss_before_db,
+            sp.miss_after_db,
+            (chart.errors.last().unwrap() - sp.miss_after_db).abs()
+        );
+        let edge = 2f64.powf(1.0 / 6.0);
+        for c in [2_000.0, 2_520.0, 3_175.0] {
+            let mean = |curve: &[flatfield_app::plot::PlotPoint]| {
+                let d: Vec<f64> = curve
+                    .iter()
+                    .zip(&sp.target_curve)
+                    .filter(|(p, _)| {
+                        let f = 10f64.powf(p.x);
+                        f >= c / edge && f < c * edge
+                    })
+                    .map(|(p, t)| p.y - t.y)
+                    .collect();
+                d.iter().sum::<f64>() / d.len() as f64
+            };
+            println!(
+                "{} {c:.0} Hz: {:+.2} dB before, {:+.2} dB after",
+                sp.name,
+                mean(&sp.overall_measured),
+                mean(&sp.predicted_curve)
+            );
+        }
+    }
+    for (label, l) in &view.proven {
+        let top = l
+            .bands
+            .iter()
+            .fold((0.0f64, 0.0), |a, b| if b.clean_db > a.0 { (b.clean_db, b.hz) } else { a });
+        println!("{label}: largest boost proven {:+.2} dB at {:.0} Hz", top.0, top.1);
+    }
 }
