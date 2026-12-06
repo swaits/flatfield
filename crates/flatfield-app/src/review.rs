@@ -1975,9 +1975,17 @@ fn build_speaker_plot(
         .map(|(p, &m)| p.iter().map(|&d| d - m + reg.anchor_db).collect())
         .collect();
 
+    // A point too quiet to measure at any spot has no average: a gap (NaN), never a
+    // level. (`NaN.max(1e-24)` is 1e-24, i.e. -240 dB, which stretched Review's y-axis
+    // to -230 dB and hid the "too quiet" hatching.)
+    let quiet_at = |i: usize| ch.positions.iter().any(|p| p[i].is_nan());
+
     // Spatial power average across positions.
     let avg_db: Vec<f64> = (0..n)
         .map(|i| {
+            if quiet_at(i) {
+                return f64::NAN;
+            }
             let pwr: f64 = norm_positions
                 .iter()
                 .zip(&reg.position_weights)
@@ -2002,7 +2010,6 @@ fn build_speaker_plot(
 
     // Nothing below the measurements' sweep was measured, so nothing there is drawn; a
     // point too quiet to measure at any spot is drawn as such (hatched, no line).
-    let quiet_at = |i: usize| ch.positions.iter().any(|p| p[i].is_nan());
     let from = (0..n)
         .find(|&i| reg.in_range[i] || quiet_at(i))
         .map_or(NEARFIELD_F1_HZ, |i| freqs[i]);
