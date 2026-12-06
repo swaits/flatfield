@@ -3135,7 +3135,7 @@ impl FlatfieldApp {
                         let labels =
                             |again: &'static str, primary: &Option<(String, bool, Action)>| {
                                 [
-                                    Some(again.to_string()).filter(|_| again_shown),
+                                    again_shown.then(|| again.to_string()),
                                     primary.as_ref().map(|p| p.0.clone()),
                                 ]
                             };
