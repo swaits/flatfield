@@ -3095,10 +3095,16 @@ impl FlatfieldApp {
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
         let tight = self.screen == Screen::Measure && narrow;
         let (back_w, primary_w) = if tight {
-            (64.0, 0.0)
+            (56.0, 0.0)
         } else {
             (120.0, PRIMARY_BTN_MIN_WIDTH)
         };
+        let primary = self.primary();
+        let again_shown = self.screen == Screen::Measure
+            && !self.is_measuring()
+            && self.spots[self.current_spot].is_some();
+        let again_ready = !self.needs_sub_answer();
+        let again_label = "Measure this spot again";
         egui::Panel::bottom("bottom_bar")
             .exact_size(BOTTOM_BAR_HEIGHT)
             .resizable(false)
@@ -3106,19 +3112,46 @@ impl FlatfieldApp {
             .frame(
                 Frame::new()
                     .fill(tokens.bg)
-                    .inner_margin(Margin::symmetric(24, 14)),
+                    .inner_margin(Margin::symmetric(if tight { 12 } else { 24 }, 14)),
             )
             .show(ui, |ui| {
-                let r = ui.max_rect().expand2(vec2(24.0, 14.0));
+                let r = ui
+                    .max_rect()
+                    .expand2(vec2(if tight { 12.0 } else { 24.0 }, 14.0));
                 ui.painter().line_segment(
                     [r.left_top(), r.right_top()],
                     Stroke::new(1.0, tokens.border),
                 );
                 ui.horizontal_centered(|ui| {
+                    // Back, the primary button and "Measure this spot again" each wrap
+                    // to two lines (inside the 44 px height) and share the width left
+                    // after Back, so all three show whole.
+                    let mut widths = (0.0, 0.0);
+                    let mut again_label = again_label;
+                    let mut primary = primary.clone();
                     if tight {
                         ui.spacing_mut().item_spacing.x = SPACE_XS;
-                        // Two lines of text fit inside the 44 px button.
                         ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
+                        let labels =
+                            |again: &'static str, primary: &Option<(String, bool, Action)>| {
+                                [
+                                    Some(again.to_string()).filter(|_| again_shown),
+                                    primary.as_ref().map(|p| p.0.clone()),
+                                ]
+                            };
+                        let gaps = SPACE_XS * (1 + usize::from(again_shown) + 1) as f32;
+                        let free = ui.available_width() - back_w - gaps;
+                        let mut fit = shared_button_widths(ui, labels(again_label, &primary), free);
+                        if !fit.1 {
+                            // Too narrow for the whole words on two lines: the shorter
+                            // wordings of the same two buttons.
+                            again_label = "Measure again";
+                            if let Some((l, ..)) = primary.as_mut() {
+                                *l = short_primary(l);
+                            }
+                            fit = shared_button_widths(ui, labels(again_label, &primary), free);
+                        }
+                        widths = fit.0;
                     }
                     if let Some(prev) = self.screen.prev() {
                         let back =
@@ -3128,33 +3161,36 @@ impl FlatfieldApp {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some((label, enabled, a)) = self.primary() {
+                        if let Some((label, enabled, a)) = primary {
                             let btn = egui::Button::new(
                                 RichText::new(label).color(tokens.accent_on).strong(),
                             )
                             .fill(tokens.accent)
                             .corner_radius(CornerRadius::same(RADIUS_CARD))
                             .min_size(vec2(primary_w, PRIMARY_BTN_HEIGHT));
-                            if ui.add_enabled(enabled, btn).clicked() {
+                            let clicked = if tight {
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.add_sized(vec2(widths.1, PRIMARY_BTN_HEIGHT), btn.wrap())
+                                })
+                                .inner
+                            } else {
+                                ui.add_enabled(enabled, btn)
+                            };
+                            if clicked.clicked() {
                                 action = Some(a);
                             }
                         }
-                        if self.screen == Screen::Measure
-                            && !self.is_measuring()
-                            && self.spots[self.current_spot].is_some()
-                        {
-                            let again = egui::Button::new("Measure this spot again")
-                                .min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
-                            let ready = !self.needs_sub_answer();
+                        if again_shown {
+                            let again = egui::Button::new(again_label);
                             let again = if tight {
-                                let w = ui.available_width().min(200.0);
-                                ui.add_enabled_ui(ready, |ui| {
-                                    ui.add_sized(vec2(w, PRIMARY_BTN_HEIGHT), again.wrap())
+                                ui.add_enabled_ui(again_ready, |ui| {
+                                    ui.add_sized(vec2(widths.0, PRIMARY_BTN_HEIGHT), again.wrap())
                                 })
                                 .inner
                             } else {
                                 ui.add_space(SPACE_XS);
-                                ui.add_enabled(ready, again)
+                                let again = again.min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
+                                ui.add_enabled(again_ready, again)
                             };
                             if again.clicked() {
                                 action = Some(Action::MeasureSpot);
@@ -4457,6 +4493,70 @@ impl FlatfieldApp {
             );
         }
     }
+}
+
+/// The Measure bar's primary wording on a window too narrow for the whole words:
+/// "Measure left speaker up close" -> "Left speaker up close".
+fn short_primary(label: &str) -> String {
+    match label
+        .strip_prefix("Measure ")
+        .filter(|r| r.ends_with(" up close"))
+    {
+        Some(rest) => {
+            let mut c = rest.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
+        None => label.to_string(),
+    }
+}
+
+/// The widths of the Measure bar's two wrapping buttons (`labels`: "Measure this spot
+/// again" if shown, then the primary), sharing `free` px: each gets what its words need
+/// on two lines, and what is left over is shared out, so neither runs into the other,
+/// into Back or off the window. `.1` of the result says whether the words fit whole.
+fn shared_button_widths(
+    ui: &egui::Ui,
+    labels: [Option<String>; 2],
+    free: f32,
+) -> ((f32, f32), bool) {
+    let font = TextStyle::Button.resolve(ui.style());
+    let pad = 2.0 * SPACE_XS + 4.0;
+    let rows = |text: &str, w: f32| {
+        ui.painter()
+            .layout(text.to_string(), font.clone(), Color32::WHITE, w)
+            .rows
+            .len()
+    };
+    // The narrowest width that holds `text` in two lines, and in one.
+    let need = |text: &str| {
+        let one = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let (mut lo, mut hi) = (one / 3.0, one);
+        for _ in 0..7 {
+            let mid = (lo + hi) / 2.0;
+            if rows(text, mid) <= 2 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (hi + pad, one + pad)
+    };
+    let [a, p] = labels.map(|l| l.map(|t| need(&t)));
+    let Some(p) = p else {
+        return ((0.0, 0.0), true);
+    };
+    let Some(a) = a else {
+        return ((0.0, free.max(0.0)), p.0 <= free);
+    };
+    let spare = free - a.0 - p.0;
+    let share = |(need, one): (f32, f32)| (need + spare.max(0.0) / 2.0).min(one);
+    ((share(a), share(p)), spare >= 0.0)
 }
 
 impl eframe::App for FlatfieldApp {

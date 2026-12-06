@@ -178,14 +178,14 @@ pub struct LoopView {
 }
 
 impl LoopView {
-    /// "14 of 18 bands steady".
+    /// "14 of 18 bands settled".
     #[must_use]
     pub fn steady_line(&self) -> String {
         if self.bands.is_empty() {
             return String::new();
         }
         format!(
-            "{} of {} bands steady",
+            "{} of {} bands settled",
             self.steady.iter().filter(|s| **s).count(),
             self.bands.len()
         )
@@ -1530,12 +1530,11 @@ pub const LONGEST_HEADLINE: &str =
 
 /// The longest progress line [`progress_wordings`] starts from.
 pub const LONGEST_PROGRESS: &str = "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in \
-     this round · 7 rounds done · 22 of 22 bands steady · 31 bands still getting closer · \
-     correction: 99 adjustments";
+     this round · 7 rounds done · 22 of 22 bands settled · 31 bands still getting closer";
 
 /// The progress line, fullest wording first: the sweep playing now, the rounds
-/// done, the bands steady, the size of the correction. Shorter wordings drop the
-/// correction's size, then say the times in fewer words.
+/// done, the bands settled, the bands still getting closer. Shorter wordings drop
+/// the band counts, then say the times in fewer words.
 #[must_use]
 pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
     let mut facts = Vec::new();
