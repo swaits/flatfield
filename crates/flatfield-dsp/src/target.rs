@@ -123,6 +123,12 @@ pub struct Rules {
     pub no_boost: Option<Vec<bool>>,
     /// No null-filling: give narrow dips and position-dependent regions near-zero weight.
     pub null_weighting: bool,
+    /// The measurements are room-free from this frequency up (a laptop, owner
+    /// 2026-12-05; each reading's [`crate::gate`] limit, blended over the 1/3 octave
+    /// above it as the reading is). There a dip has no room in it: it is the speaker's
+    /// own, so its depth alone never takes weight or boost away (a position-dependent
+    /// one still loses both through the spread between spots). `None`: in-room.
+    pub room_free_from_hz: Option<f64>,
     /// Where an output's fixed filter bank places its filters: see [`BankDensity`].
     pub bank_density: BankDensity,
     /// Boost limits from measurement, per channel (in `prepare`'s order). When set, they
@@ -170,6 +176,7 @@ impl Rules {
             broad_above_limit: true,
             no_boost: None,
             null_weighting: true,
+            room_free_from_hz: None,
             bank_density: NEARFIELD_BANK_DENSITY,
             boost_db: None,
         }
@@ -229,6 +236,17 @@ pub const WEIGHT_FLOOR: f64 = 0.05;
 /// follow, so the fit has one clear answer rather than several near-equal compromises.
 pub const BOOST_RAMP_OCT: f64 = 1.0 / 3.0;
 
+/// How room-free the measurements are at `f`, in `[0, 1]`: 0 below
+/// [`Rules::room_free_from_hz`], 1 from a third of an octave above it, a cubic smoothstep
+/// between (as the room-free reading blends in).
+#[must_use]
+pub fn room_free_share(rules: &Rules, f: f64) -> f64 {
+    rules.room_free_from_hz.map_or(0.0, |lo| {
+        let t = ((f / lo).log2() * 3.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    })
+}
+
 /// One channel as measured: a smoothed dB curve per position on the grid, and weights.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelMeasurements {
@@ -267,6 +285,11 @@ pub struct ChannelRegion {
     pub quiet: Vec<bool>,
     /// The scenario's bank layout ([`Rules::bank_density`]).
     pub bank_density: BankDensity,
+    /// Per grid point, in `[0, 1]`: how much of a dip the in-room rule would have
+    /// de-weighted here is instead the speaker's own and boosted, since the reading is
+    /// room-free ([`Rules::room_free_from_hz`]). An output's bank follows such a dip as
+    /// closely as a protected one ([`crate::optimize`]).
+    pub filled_dip: Vec<f64>,
 }
 
 impl ChannelRegion {
@@ -572,6 +595,7 @@ fn prepare_channel(
         median(in_range)
     };
     let spread_scale = SPREAD_DB.max(SPREAD_REL * typical);
+    let mut filled_dip = vec![0.0; n];
     let mut weight: Vec<f64> = (0..n)
         .map(|i| {
             let f = freqs[i];
@@ -586,6 +610,9 @@ fn prepare_channel(
             let depth = (median(avg_db[lo..hi].to_vec()) - avg_db[i]).max(0.0);
             let spread_w = 1.0 / (1.0 + (spread[i] / spread_scale).powi(4));
             let dip_w = 1.0 / (1.0 + (depth / DIP_DB).powi(4));
+            // Room-free: a dip is the speaker's, as one every spot shows.
+            filled_dip[i] = room_free_share(rules, f) * (1.0 - dip_w);
+            let dip_w = dip_w + filled_dip[i];
             // A dip every spot shows is the speaker's, not the position's.
             let agree = dip_agreement(
                 x.iter()
@@ -688,6 +715,7 @@ fn prepare_channel(
             .collect(),
         quiet,
         bank_density: rules.bank_density,
+        filled_dip,
     }
 }
 

@@ -353,7 +353,14 @@ fn reset_to_defaults_restores_decisions_and_resolves_once() {
     // Reset: every knob back to the laptop defaults, one new solve.
     let g_before = h.state().solved_review().unwrap().generation;
     click_scrolled(&mut h, "Reset to defaults", true);
-    assert_eq!(h.state().decisions().clone(), Decisions::default());
+    // Every knob back; how the spots were measured (room-free from the gate's limit) is
+    // the measurements', not a setting, so it stays.
+    let want = Decisions {
+        room_free_from_hz: d.room_free_from_hz,
+        ..Decisions::default()
+    };
+    assert!(want.room_free_from_hz.is_some(), "a laptop reads room-free");
+    assert_eq!(h.state().decisions().clone(), want);
     step_until(&mut h, |s| {
         !s.is_solving()
             && s.solved_review()
@@ -365,7 +372,7 @@ fn reset_to_defaults_restores_decisions_and_resolves_once() {
         g_before + 1,
         "reset must trigger exactly one re-solve"
     );
-    assert_eq!(solved.decisions, Decisions::default());
+    assert_eq!(solved.decisions, want);
     // At defaults the button is disabled.
     let reset = h
         .get_all_by_label("Reset to defaults")

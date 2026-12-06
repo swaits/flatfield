@@ -20,15 +20,21 @@
 //! no band ever louder than the session's safe ceiling ([`crate::safe_level`]): the
 //! first spot starts with a stepped probe that sets it, and the probe's findings are
 //! each band's starting limits.
+//!
+//! Every reading the loop works from is the one Review corrects from
+//! ([`crate::spots::setup_curve`]): for a laptop the room-free reading (owner 2026-12-05),
+//! so a desk or head reflection that moves from spot to spot never steers the solve,
+//! the boost limits or the stop rule. For a laptop each speaker's error is Review's own
+//! number, from the same solve on the same spots ([`Chart::errors`]).
 
 use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
-    swept_from_hz,
+    room_free_from_hz, swept_from_hz,
 };
 use crate::safe_level::{self, Ceiling, LevelReading};
-use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, speaker_name};
+use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, setup_curve, speaker_name};
 use crate::theme::{SPACE_SM, Tokens};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use flatfield_audio::measure::{analyze_batch, batch_tail_samples, play_takes};
@@ -83,6 +89,12 @@ pub struct LoopRequest {
     pub reading: Option<LevelReading>,
     /// Each speaker's safe ceiling, once probed (`None`: this spot probes first).
     pub ceiling: Option<Vec<Ceiling>>,
+    /// The setup is measured room-free (a laptop): every reading is
+    /// [`setup_curve`]'s room-free one, as Review's.
+    pub room_free: bool,
+    /// Each speaker's close-mic bass curve so far (a laptop), joined below as Review
+    /// joins it.
+    pub close_mic: Vec<SpeakerCurve>,
 }
 
 /// What the loop is doing right now.
@@ -117,8 +129,11 @@ pub struct Chart {
     /// The latest round as measured through the correction (from round 2), until the
     /// next solve changes the correction.
     pub through: Option<MeasuredCurve>,
-    /// Off the house curve after each round, measured, dB: round 1 the plain sweep,
-    /// later rounds through the correction they played ([`off_curve`]).
+    /// Off the house curve, dB. Room kept: after each round, measured, round 1 the
+    /// plain sweep, later rounds through the correction they played ([`off_curve`]).
+    /// Room-free (a laptop): Review's own number ([`review_miss`]) from the same solve
+    /// of the same spots, first the spots without correction, then with each solve's
+    /// correction (one per round; the last is the correction Review shows).
     pub errors: Vec<f64>,
 }
 
@@ -287,23 +302,23 @@ struct Take {
     through_curve: OnceCell<MeasuredCurve>,
 }
 
+/// How a spot's loop reads one speaker's IR, uncalibrated: the setup's reading
+/// ([`setup_curve`]).
+type Read<'a> = dyn Fn(&Ir) -> MeasuredCurve + 'a;
+
 impl Take {
-    /// [`MeasuredCurve::from_ir`] of the raw sample.
-    fn raw_curve(&self, cal: Option<&Calibration>) -> MeasuredCurve {
-        calibrated(
-            self.raw_curve
-                .get_or_init(|| MeasuredCurve::from_ir(&self.raw, None)),
-            cal,
-        )
+    /// The setup's reading of the raw sample.
+    fn raw_curve(&self, read: &Read, cal: Option<&Calibration>) -> MeasuredCurve {
+        calibrated(self.raw_curve.get_or_init(|| read(&self.raw)), cal)
     }
 
-    /// The curve of the capture through the correction, the correction's gain taken out;
-    /// `None` for a plain sweep.
-    fn through_curve(&self, cal: Option<&Calibration>) -> Option<MeasuredCurve> {
+    /// The reading of the capture through the correction, the correction's gain taken
+    /// out; `None` for a plain sweep.
+    fn through_curve(&self, read: &Read, cal: Option<&Calibration>) -> Option<MeasuredCurve> {
         let (ir, f) = self.through.as_ref()?;
         let curve = self
             .through_curve
-            .get_or_init(|| MeasuredCurve::from_ir(&through(ir, &[], -f.gain_db), None));
+            .get_or_init(|| read(&through(ir, &[], -f.gain_db)));
         Some(calibrated(curve, cal))
     }
 }
@@ -580,6 +595,17 @@ pub fn run_spot(
     if both {
         labels.push(TOGETHER_LABEL.to_string());
     }
+    // Each chart's reading, as Review reads it (room-free for a laptop).
+    let readers: Vec<Box<Read>> = labels
+        .iter()
+        .map(|l| {
+            let l = l.clone();
+            Box::new(move |ir: &Ir| {
+                setup_curve(ir, &l, NEARFIELD_F1_HZ, req.room_free, &req.close_mic, None)
+            }) as Box<Read>
+        })
+        .collect();
+    let read_cal = |li: usize, ir: &Ir| calibrated(&readers[li](ir), cal);
     let sweep_s = sweep_seconds(&req.base);
     let mut takes: Vec<Vec<Take>> = labels.iter().map(|_| Vec::new()).collect();
     let mut correction: Option<Correction> = None;
@@ -824,7 +850,8 @@ pub fn run_spot(
                     })
                     .collect(),
             });
-            let per_round: Vec<MeasuredCurve> = t.iter().map(|k| k.raw_curve(None)).collect();
+            let read = &*readers[li];
+            let per_round: Vec<MeasuredCurve> = t.iter().map(|k| k.raw_curve(read, None)).collect();
             band_rounds.push(
                 per_round
                     .iter()
@@ -833,12 +860,12 @@ pub fn run_spot(
                     .map(|(c, _)| stopping::band_levels(&c.freqs_hz, &c.uncalibrated_db, &bands))
                     .collect(),
             );
-            let steady = MeasuredCurve::from_ir(&comb.ir, cal);
+            let steady = read_cal(li, &comb.ir);
             let mut chart = Chart {
                 label: label.clone(),
                 // With one round the latest sweep is the estimate: drawn once, not twice.
                 latest: (irs.len() > 1)
-                    .then(|| t.last().map(|k| k.raw_curve(cal)))
+                    .then(|| t.last().map(|k| k.raw_curve(read, cal)))
                     .flatten(),
                 steady: Some(steady.clone()),
                 target: targets[li].0.clone(),
@@ -851,7 +878,7 @@ pub fn run_spot(
                 .zip(&comb.takes)
                 .rev()
                 .find(|(k, r)| r.verdict == Verdict::Kept && k.through.is_some())
-                .and_then(|(k, _)| Some((&k.through.as_ref()?.1, k.through_curve(cal)?)));
+                .and_then(|(k, _)| Some((&k.through.as_ref()?.1, k.through_curve(read, cal)?)));
             // A together sweep whose correction has no part shared by every speaker
             // played uncorrected: its "predicted" and "measured with correction" lines
             // would lie on the estimate and hide it.
@@ -860,7 +887,7 @@ pub fn run_spot(
                 // Shapes, not levels: the correction's overall level (preamp and trim)
                 // is left out of both lines, as Review's plot does, so they compare
                 // with the target.
-                let pred = MeasuredCurve::from_ir(&through(&comb.ir, &f.filters, 0.0), cal);
+                let pred = read_cal(li, &through(&comb.ir, &f.filters, 0.0));
                 let mb = stopping::band_levels(&meas.freqs_hz, &meas.uncalibrated_db, &bands);
                 let pb = stopping::band_levels(&pred.freqs_hz, &pred.uncalibrated_db, &bands);
                 if let Some((hz, d)) = bands
@@ -905,13 +932,14 @@ pub fn run_spot(
             let (Some(sv), Some(first), Some((f, meas)), Some(played_b)) = (
                 &solved,
                 t.first(),
-                t.last()
-                    .and_then(|k| Some((&k.through.as_ref()?.1, k.through_curve(cal)?))),
+                t.last().and_then(|k| {
+                    Some((&k.through.as_ref()?.1, k.through_curve(&*readers[li], cal)?))
+                }),
                 played_b,
             ) else {
                 continue;
             };
-            let plain = first.raw_curve(cal);
+            let plain = first.raw_curve(&*readers[li], cal);
             let short = short_db(&plain, &meas, &f.filters, fs, &centres);
             let before = proven[li].1.clone();
             proven[li].1.learn(played_b, &short, thd, &thd_plain[li]);
@@ -921,7 +949,9 @@ pub fn run_spot(
                 &proven[li].1,
             ));
             if let Some((err, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
-                off[li].push(err);
+                if !req.room_free {
+                    off[li].push(err);
+                }
                 let p = proven[li].1.pending(&shortfall);
                 now_pending = Some(now_pending.unwrap_or(false) || p);
             }
@@ -1011,7 +1041,54 @@ pub fn run_spot(
             v.dots = dots;
             v.notes = notes;
         });
+        // Review's solve of every spot so far with this one's estimate: pushing (each
+        // band may boost to its next try) while the loop goes on; as Review solves it
+        // once the spot is done.
+        let solve_now = |m: &SpotMeasurement, pushing: bool| {
+            let mut spots = req.spots.clone();
+            if let Some(s) = spots.get_mut(req.spot) {
+                *s = Some(m.clone());
+            }
+            let channels = build_channel_measurements(&spots, &req.weights, cal);
+            let n_spots = spots.iter().flatten().count();
+            sh.update(|v| {
+                v.work = Work::Solving {
+                    speakers: channels.len(),
+                    spots: n_spots,
+                };
+            });
+            let mut decisions = req.decisions.clone();
+            decisions.set_proven(&proven, pushing);
+            decisions.swept_from_hz = swept_from_hz(&spots);
+            decisions.room_free_from_hz = room_free_from_hz(&spots);
+            solve_stoppable(req, decisions, channels)
+        };
+        // Room-free: each speaker's error is Review's, from Review's solve.
+        let review_errors = |s: &crate::review::SolvedReview, off: &mut [Vec<f64>]| {
+            for (li, ch) in req.channels.iter().enumerate() {
+                if let Some((before, after)) = review_miss(s, &ch.label) {
+                    if off[li].is_empty() {
+                        off[li].push(before);
+                    }
+                    off[li].push(after);
+                }
+            }
+        };
         if !more {
+            if req.room_free {
+                // The spot as Review will show it: its error with the correction it
+                // solves from these measurements.
+                let s = solve_now(&measurement, false)?;
+                review_errors(&s, &mut off);
+                let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
+                set_targets(&mut charts, &s, prior, cal);
+                for chart in &mut charts {
+                    if let Some(li) = labels.iter().position(|l| *l == chart.label) {
+                        chart.errors.clone_from(&off[li]);
+                    }
+                }
+                sh.update(|v| v.charts.clone_from(&charts));
+            }
             sh.update(|v| v.work = Work::Idle);
             return Ok(measurement);
         }
@@ -1022,23 +1099,8 @@ pub fn run_spot(
         // Solve again with everything measured so far.
         let estimates: Vec<Option<Arc<Ir>>> =
             measurement.curves.iter().map(|c| c.ir.clone()).collect();
-        let mut spots = req.spots.clone();
-        if let Some(s) = spots.get_mut(req.spot) {
-            *s = Some(measurement.clone());
-        }
+        let s = solve_now(&measurement, true)?;
         last = Some(measurement);
-        let channels = build_channel_measurements(&spots, &req.weights, cal);
-        let n_spots = spots.iter().flatten().count();
-        sh.update(|v| {
-            v.work = Work::Solving {
-                speakers: channels.len(),
-                spots: n_spots,
-            };
-        });
-        let mut decisions = req.decisions.clone();
-        decisions.set_proven(&proven, true);
-        decisions.swept_from_hz = swept_from_hz(&spots);
-        let s = solve_stoppable(req, decisions, channels)?;
         if round == 1 {
             // The plain sweep's distance from the curve, now that a solve says where the
             // curve sits; and whether any band can come closer.
@@ -1049,15 +1111,18 @@ pub fn run_spot(
                     .find(|c| c.label == ch.label)
                     .and_then(|c| c.steady.as_ref());
                 if let Some((err, shortfall)) = est.and_then(|e| off_curve(&s, &ch.label, e, cal)) {
-                    off[li] = vec![err];
+                    off[li] = if req.room_free { Vec::new() } else { vec![err] };
                     any |= proven[li].1.pending(&shortfall);
                 }
             }
             pending = any;
-            for chart in &mut charts {
-                if let Some(li) = labels.iter().position(|l| *l == chart.label) {
-                    chart.errors.clone_from(&off[li]);
-                }
+        }
+        if req.room_free {
+            review_errors(&s, &mut off);
+        }
+        for chart in &mut charts {
+            if let Some(li) = labels.iter().position(|l| *l == chart.label) {
+                chart.errors.clone_from(&off[li]);
             }
         }
         let corr = s.primary.correction.clone();
@@ -1084,8 +1149,8 @@ pub fn run_spot(
                 sweep[li.min(sweep.len().saturating_sub(1))].clone()
             };
             let shows = chart.label != TOGETHER_LABEL || !f.filters.is_empty();
-            chart.predicted =
-                shows.then(|| MeasuredCurve::from_ir(&through(ir, &f.filters, 0.0), cal));
+            let li = labels.iter().position(|l| *l == chart.label).unwrap_or(0);
+            chart.predicted = shows.then(|| read_cal(li, &through(ir, &f.filters, 0.0)));
             chart.through = None;
         }
         let pushing = pushing_bands(&proven, pending);
@@ -1104,18 +1169,32 @@ pub fn run_spot(
     }
 }
 
-/// The boost a sweep through `f` gave each band around `centres` over the rest of the
-/// sweep, dB: the filters' gain there (with playback's clip-safety scale). Played louder
-/// by the preamp's cut (the volume-back level), each band plays this much louder than
-/// the plain sweep.
+/// The boost a sweep through `f` gave each 1/3-octave band around `centres` over the
+/// rest of the sweep, dB: the most the filters' gain reached anywhere in the band (with
+/// playback's clip-safety scale). Played louder by the preamp's cut (the volume-back
+/// level), no part of the band played more than this louder than the plain sweep. The
+/// most, not the centre's: a solve may boost the band up to its limit at any point, and
+/// the band's measured rise and distortion ([`push::Limits::learn`]) cover its whole
+/// shape, so the limit it proves is the largest boost the band actually played.
 #[must_use]
 pub fn played_db(base: &MeasureRequest, f: &SweepFilter, centres: &[f64]) -> Vec<f64> {
+    /// Points per band the gain is read at.
+    const READS: usize = 16;
     let fs = f64::from(base.sample_rate);
     let c = Cascade::from_specs(&f.filters, fs);
     let g = played(base, f).gain_db - f.gain_db;
+    let edge = 2f64.powf(1.0 / 6.0);
     centres
         .iter()
-        .map(|&hz| 20.0 * c.response(hz).norm().max(1e-12).log10() + g)
+        .map(|&hz| {
+            (0..=READS)
+                .map(|k| {
+                    let at = hz / edge * (edge * edge).powf(k as f64 / READS as f64);
+                    20.0 * c.response(at.min(0.45 * fs)).norm().max(1e-12).log10()
+                })
+                .fold(f64::NEG_INFINITY, f64::max)
+                + g
+        })
         .collect()
 }
 
@@ -1211,6 +1290,17 @@ pub fn off_curve(
         })
         .collect();
     Some(((num / den).sqrt(), shortfall))
+}
+
+/// Review's number for speaker `label` in solve `s`: its RMS distance from the house
+/// curve over the corrected range, before and after the correction, dB (Review's chart
+/// header and loudness line show exactly these).
+#[must_use]
+pub fn review_miss(s: &crate::review::SolvedReview, label: &str) -> Option<(f64, f64)> {
+    s.speaker_plots
+        .iter()
+        .find(|p| p.name == label)
+        .map(|p| (p.miss_before_db, p.miss_after_db))
 }
 
 /// How far off the house curve a finished spot measured: each speaker's last measured

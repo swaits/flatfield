@@ -899,7 +899,8 @@ const LAYOUT_CELLS_PER_OCT: f64 = 192.0;
 
 /// How protected each grid point is, in `[0, 1]`, over every channel: how far the boost
 /// limit there falls below the channel's cap (a de-weighted, position-dependent dip, its
-/// boost-limit ramp, or a distortion mask; [`crate::target::prepare`]), a cubic
+/// boost-limit ramp, or a distortion mask; [`crate::target::prepare`]), or how much of a
+/// dip a room-free reading fills there ([`ChannelRegion::filled_dip`]), a cubic
 /// smoothstep reaching 1 at [`DIP_FULL_SHARE`] of the cap. Known before any solve, and
 /// continuous in the data. Not counted below the LF cutoff's own boost ramp (that edge
 /// is no dip) or outside the correction range.
@@ -920,9 +921,10 @@ fn dip_protection(freqs: &[f64], channels: &[ChannelRegion]) -> Vec<(f64, f64)> 
             if !ch.in_range[i] || freqs[i] < from {
                 continue;
             }
-            let t = (((cap - ch.max_db[i]) / cap - DIP_FROM_SHARE)
-                / (DIP_FULL_SHARE - DIP_FROM_SHARE))
-                .clamp(0.0, 1.0);
+            // Protected (its limit held down), or filled (a room-free dip as deep, which
+            // the bank must follow up rather than hold down).
+            let share = ((cap - ch.max_db[i]) / cap).max(ch.filled_dip[i]);
+            let t = ((share - DIP_FROM_SHARE) / (DIP_FULL_SHARE - DIP_FROM_SHARE)).clamp(0.0, 1.0);
             *pi = pi.max(t * t * (3.0 - 2.0 * t));
         }
     }
