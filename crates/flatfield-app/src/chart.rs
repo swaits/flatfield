@@ -213,10 +213,13 @@ fn tick_label(f: f64) -> String {
     }
 }
 
-/// Measure's one-line summary: `3.5 → 1.4 dB off`.
+/// How far a speaker is from its target, in the words every screen uses (Review's
+/// header, Measure's, the summary and the session list): `3.9 dB from your target ·
+/// was 5.6`. `after` and `before` are [`crate::review::SpeakerReviewPlot`]'s
+/// `miss_after_db` and `miss_before_db` (or their RMS over the speakers, for a session).
 #[must_use]
-pub fn mini_note(before: f64, after: f64) -> String {
-    format!("{before:.1} → {after:.1} dB off")
+pub fn miss_words(before: f64, after: f64) -> String {
+    format!("{after:.1} dB from your target · was {before:.1}")
 }
 
 /// The y range: every drawn value, padded 2 dB, rounded out to 5 dB, at least 20 dB.
@@ -1057,17 +1060,20 @@ impl FrequencyChart<'_> {
 
 impl Header<'_> {
     fn numbers(&self, tokens: &Tokens, wide: bool) -> LayoutJob {
+        // The words of [`miss_words`], the number large: "3.9 dB from your target · was 5.6".
         let size = if wide { 26.0 } else { 22.0 };
         let mut job = LayoutJob::default();
         let (was, now) = (tokens.text_muted, tokens.accent_text);
-        for (text, size, color) in [
-            (format!("{:.1}", self.before_db), size, was),
-            (" dB → ".into(), size * 0.7, was),
-            (format!("{:.1}", self.after_db), size, now),
-            (" dB".into(), size * 0.7, now),
+        let words = miss_words(self.before_db, self.after_db);
+        let num = format!("{:.1}", self.after_db);
+        let rest = words.strip_prefix(&num).unwrap_or(&words);
+        let unit_end = rest.find(" from").unwrap_or(0);
+        for (text, font, color) in [
+            (num.as_str(), FontId::monospace(size), now),
+            (&rest[..unit_end], FontId::monospace(size * 0.7), now),
+            (&rest[unit_end..], FontId::proportional(size * 0.6), was),
         ] {
-            let format = TextFormat::simple(FontId::monospace(size), color);
-            job.append(&text, 0.0, format);
+            job.append(text, 0.0, TextFormat::simple(font, color));
         }
         job
     }
@@ -1288,6 +1294,6 @@ mod tests {
         assert_eq!(hz_short(452.0), "450 Hz");
         assert_eq!(hz_short(4_130.0), "4.1 kHz");
         assert_eq!(hz_short(10_000.0), "10 kHz");
-        assert_eq!(mini_note(3.46, 1.44), "3.5 → 1.4 dB off");
+        assert_eq!(miss_words(5.64, 3.86), "3.9 dB from your target · was 5.6");
     }
 }

@@ -24,8 +24,9 @@
 //! Every reading the loop works from is the one Review corrects from
 //! ([`crate::spots::setup_curve`]): for a laptop the room-free reading (owner 2026-12-05),
 //! so a desk or head reflection that moves from spot to spot never steers the solve,
-//! the boost limits or the stop rule. For a laptop each speaker's error is Review's own
-//! number, from the same solve on the same spots ([`Chart::errors`]).
+//! the boost limits or the stop rule. Each speaker's error is Review's own number, from
+//! the same solve on the same spots ([`Chart::errors`]), and Measure draws Review's own
+//! chart from that solve ([`LoopView::solve`]).
 
 use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
@@ -35,7 +36,7 @@ use crate::review::{
 };
 use crate::safe_level::{self, Ceiling, LevelReading};
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, setup_curve, speaker_name};
-use crate::theme::{SPACE_SM, Tokens};
+use crate::theme::Tokens;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use flatfield_audio::measure::{analyze_batch, batch_tail_samples, play_takes};
 use flatfield_audio::spot::{
@@ -129,11 +130,9 @@ pub struct Chart {
     /// The latest round as measured through the correction (from round 2), until the
     /// next solve changes the correction.
     pub through: Option<MeasuredCurve>,
-    /// Off the house curve, dB. Room kept: after each round, measured, round 1 the
-    /// plain sweep, later rounds through the correction they played ([`off_curve`]).
-    /// Room-free (a laptop): Review's own number ([`review_miss`]) from the same solve
-    /// of the same spots, first the spots without correction, then with each solve's
-    /// correction (one per round; the last is the correction Review shows).
+    /// Off the house curve, dB: Review's own number ([`review_miss`]) from the same
+    /// solve of the same spots, first the spots without correction, then with each
+    /// solve's correction (one per round; the last is the correction Review shows).
     pub errors: Vec<f64>,
 }
 
@@ -173,6 +172,9 @@ pub struct LoopView {
     pub pushing: usize,
     /// Each speaker's safe ceiling (set by the probe, or passed in).
     pub ceiling: Vec<Ceiling>,
+    /// The latest solve of every spot so far with this one's estimate: Measure draws
+    /// Review's chart from it (the last one is the solve Review shows).
+    pub solve: Option<Arc<crate::review::SolvedReview>>,
 }
 
 impl LoopView {
@@ -948,10 +950,7 @@ pub fn run_spot(
                 &before,
                 &proven[li].1,
             ));
-            if let Some((err, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
-                if !req.room_free {
-                    off[li].push(err);
-                }
+            if let Some((_, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
                 let p = proven[li].1.pending(&shortfall);
                 now_pending = Some(now_pending.unwrap_or(false) || p);
             }
@@ -1063,7 +1062,7 @@ pub fn run_spot(
             decisions.room_free_from_hz = room_free_from_hz(&spots);
             solve_stoppable(req, decisions, channels)
         };
-        // Room-free: each speaker's error is Review's, from Review's solve.
+        // Each speaker's error is Review's, from Review's solve.
         let review_errors = |s: &crate::review::SolvedReview, off: &mut [Vec<f64>]| {
             for (li, ch) in req.channels.iter().enumerate() {
                 if let Some((before, after)) = review_miss(s, &ch.label) {
@@ -1075,20 +1074,22 @@ pub fn run_spot(
             }
         };
         if !more {
-            if req.room_free {
-                // The spot as Review will show it: its error with the correction it
-                // solves from these measurements.
-                let s = solve_now(&measurement, false)?;
-                review_errors(&s, &mut off);
-                let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
-                set_targets(&mut charts, &s, prior, cal);
-                for chart in &mut charts {
-                    if let Some(li) = labels.iter().position(|l| *l == chart.label) {
-                        chart.errors.clone_from(&off[li]);
-                    }
+            // The spot as Review will show it: its error with the correction it solves
+            // from these measurements.
+            let s = solve_now(&measurement, false)?;
+            review_errors(&s, &mut off);
+            let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
+            set_targets(&mut charts, &s, prior, cal);
+            for chart in &mut charts {
+                if let Some(li) = labels.iter().position(|l| *l == chart.label) {
+                    chart.errors.clone_from(&off[li]);
                 }
-                sh.update(|v| v.charts.clone_from(&charts));
             }
+            let shown = Arc::new(s);
+            sh.update(|v| {
+                v.charts.clone_from(&charts);
+                v.solve = Some(Arc::clone(&shown));
+            });
             sh.update(|v| v.work = Work::Idle);
             return Ok(measurement);
         }
@@ -1110,16 +1111,13 @@ pub fn run_spot(
                     .iter()
                     .find(|c| c.label == ch.label)
                     .and_then(|c| c.steady.as_ref());
-                if let Some((err, shortfall)) = est.and_then(|e| off_curve(&s, &ch.label, e, cal)) {
-                    off[li] = if req.room_free { Vec::new() } else { vec![err] };
+                if let Some((_, shortfall)) = est.and_then(|e| off_curve(&s, &ch.label, e, cal)) {
                     any |= proven[li].1.pending(&shortfall);
                 }
             }
             pending = any;
         }
-        if req.room_free {
-            review_errors(&s, &mut off);
-        }
+        review_errors(&s, &mut off);
         for chart in &mut charts {
             if let Some(li) = labels.iter().position(|l| *l == chart.label) {
                 chart.errors.clone_from(&off[li]);
@@ -1154,9 +1152,11 @@ pub fn run_spot(
             chart.through = None;
         }
         let pushing = pushing_bands(&proven, pending);
+        let shown = Arc::new(s.clone());
         sh.update(|v| {
             v.pushing = pushing;
             v.charts.clone_from(&charts);
+            v.solve = Some(Arc::clone(&shown));
             v.correction = Some(corr.clone());
             v.filters = filters;
             v.bands.clone_from(&bands);
@@ -1303,17 +1303,12 @@ pub fn review_miss(s: &crate::review::SolvedReview, label: &str) -> Option<(f64,
         .map(|p| (p.miss_before_db, p.miss_after_db))
 }
 
-/// How far off the house curve a finished spot measured: each speaker's last measured
-/// error, RMS over the speakers, dB; `None` before any.
+/// How far off the house curve a finished spot measured: Review's session number
+/// ([`crate::review::SolvedReview::session_miss`]) of the loop's last solve, dB; `None`
+/// before any.
 #[must_use]
 pub fn session_error_db(view: &LoopView) -> Option<f64> {
-    let last: Vec<f64> = view
-        .charts
-        .iter()
-        .filter(|c| c.label != TOGETHER_LABEL)
-        .filter_map(|c| c.errors.last().copied())
-        .collect();
-    (!last.is_empty()).then(|| (last.iter().map(|e| e * e).sum::<f64>() / last.len() as f64).sqrt())
+    view.solve.as_ref().map(|s| s.session_miss().1)
 }
 
 /// Bands still being pushed (an open try), across speakers, while any is pending.
@@ -1571,18 +1566,9 @@ pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" · ")
     };
-    let mut full = facts.clone();
-    if view.filters > 0 {
-        full.push(format!(
-            "correction: {} adjustment{}",
-            view.filters,
-            if view.filters == 1 { "" } else { "s" }
-        ));
-    }
     // Narrow screens drop the band counts before the sweep's own time left.
     let rounds: Vec<String> = facts.iter().take(1).cloned().collect();
     vec![
-        join(sweep, &full),
         join(sweep, &facts),
         join(&short, &facts),
         join(&short, &facts[..facts.len().min(2)]),
@@ -1737,334 +1723,136 @@ pub fn mic_meter(ui: &mut egui::Ui, tokens: &Tokens, peak_dbfs: Option<f64>, wid
     );
 }
 
-/// The legend shared by every chart: (name, line look from `chart.rs`).
-#[must_use]
-pub const fn legend() -> [(&'static str, Line); 5] {
-    [
-        ("Latest sweep", Line::Latest),
-        ("Estimate so far", Line::Before),
-        ("Target", Line::Target),
-        ("Predicted with correction", Line::After),
-        ("Measured with correction", Line::Verified),
-    ]
-}
-
-/// The legend entries for lines some chart draws now, in [`legend`] order.
-#[must_use]
-pub fn legend_shown(view: &LoopView) -> Vec<(&'static str, Line)> {
-    let any = |f: fn(&Chart) -> bool| view.charts.iter().any(f);
-    let drawn = [
-        any(|c| c.latest.is_some()),
-        any(|c| c.steady.is_some()),
-        any(|c| c.target.len() > 1),
-        any(|c| c.predicted.is_some()),
-        any(|c| c.through.is_some()),
-    ];
-    legend()
-        .into_iter()
-        .zip(drawn)
-        .filter_map(|(e, d)| d.then_some(e))
-        .collect()
-}
-
-/// The chart key: the lines some chart draws now, and the readiness cells. One row
-/// where the whole key fits; on a narrower window it wraps by whole entries into a
-/// slot of three lines. The slot's height depends on the width alone, so nothing
-/// below moves as lines appear. Returns whether it is the wrapped kind.
-pub fn draw_key(ui: &mut egui::Ui, tokens: &Tokens, view: &LoopView) -> bool {
-    const STEADY: &str = "Band steady";
-    const LINE_SW: f32 = 18.0;
-    const CELL_SW: f32 = 10.0;
-    let font = egui::TextStyle::Small.resolve(ui.style());
-    let inner = ui.spacing().item_spacing.x;
-    let gap = inner + SPACE_SM;
-    let width = ui.available_width();
-    let entry_w = |ui: &egui::Ui, swatch: f32, name: &str| {
-        let text = ui
-            .painter()
-            .layout_no_wrap(name.to_string(), font.clone(), tokens.text);
-        swatch + inner + text.size().x
-    };
-    let all = legend();
-    let full = all.iter().map(|e| entry_w(ui, LINE_SW, e.0)).sum::<f32>()
-        + entry_w(ui, CELL_SW, STEADY)
-        + gap * all.len() as f32;
-    let small_h = ui.text_style_height(&egui::TextStyle::Small);
-    let wrapped = full > width;
-    let (line_h, height) = if wrapped {
-        (small_h, KEY_WRAPPED_LINES * small_h)
-    } else {
-        let h = ui.spacing().interact_size.y;
-        (h, h)
-    };
-    let (slot, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-
-    let mut entries: Vec<(&str, f32, Option<Line>)> = legend_shown(view)
-        .into_iter()
-        .map(|(name, line)| (name, LINE_SW, Some(line)))
-        .collect();
-    if !view.bands.is_empty() {
-        entries.push((STEADY, CELL_SW, None));
-    }
-    let mut at = slot.min;
-    for (name, swatch, line) in entries {
-        let w = entry_w(ui, swatch, name);
-        if at.x > slot.left() && at.x + w > slot.right() {
-            at = Pos2::new(slot.left(), at.y + line_h);
-        }
-        let mut entry = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_size(at, vec2(w, line_h)))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let (sw, _) = entry.allocate_exact_size(vec2(swatch, 10.0), Sense::hover());
-        match line {
-            Some(line) => crate::chart::swatch(entry.painter(), sw, tokens, line),
-            None => {
-                entry.painter().rect_filled(sw, 2.0, tokens.accent);
-            }
-        }
-        entry.add(
-            egui::Label::new(
-                RichText::new(name)
-                    .text_style(egui::TextStyle::Small)
-                    .color(tokens.text),
-            )
-            .extend(),
-        );
-        at.x += w + gap;
-    }
-    wrapped
-}
-
-/// Lines reserved for the chart key where it does not fit on one.
-const KEY_WRAPPED_LINES: f32 = 3.0;
-
-/// One speaker's chart in `rect`: curves above, a readiness strip (one cell per band,
-/// filled when steady) along the bottom. Painted directly: no layout, no allocation
-/// beyond the polylines.
-pub fn draw_chart<'a>(
-    ui: &egui::Ui,
-    tokens: &Tokens,
-    rect: Rect,
-    title: &str,
-    chart: &'a Chart,
-    view: &LoopView,
-) {
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 6.0, tokens.surface_card);
-    p.rect_stroke(
-        rect,
-        6.0,
-        Stroke::new(1.0, tokens.border),
-        StrokeKind::Inside,
-    );
-    let title_h = 20.0;
-    let strip_h = 10.0;
-    // Measured off the curve round by round ("2.5 → 1.9 → 1.6 dB off"); before any,
-    // the solve's prediction, right-aligned in the title row.
-    // The fullest note that leaves the whole title beside it (first → last when
-    // narrow), else none.
-    let title_w = p
-        .layout_no_wrap(
-            title.to_string(),
-            egui::FontId::proportional(CHART_TITLE_SIZE),
-            tokens.text,
-        )
-        .size()
-        .x;
-    let first_last = match chart.errors.as_slice() {
-        [a, .., b] => round_errors_note(&[*a, *b]),
-        _ => None,
-    };
-    let note = round_errors_note(&chart.errors)
-        .into_iter()
-        .chain(first_last)
-        .chain(
-            chart
-                .limits
-                .filter(|_| chart.errors.is_empty())
-                .map(|l| crate::chart::mini_note(l.miss.0, l.miss.1)),
-        )
-        .map(|text| p.layout_no_wrap(text, egui::FontId::monospace(10.0), tokens.text_muted))
-        .find(|g| title_w + CHART_TITLE_INSET + g.size().x + 8.0 < rect.width());
-    let note_w = note.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-    // A name too long even in its short form ends in "…", never sliced at the edge.
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        title.to_string(),
-        egui::FontId::proportional(CHART_TITLE_SIZE),
-        tokens.text,
-    );
-    job.wrap =
-        egui::text::TextWrapping::truncate_at_width(rect.width() - CHART_TITLE_INSET - note_w);
-    p.galley(
-        rect.left_top() + vec2(10.0, 4.0),
-        p.layout_job(job),
-        tokens.text,
-    );
-    if let Some(g) = note {
-        let at = Pos2::new(rect.right() - 10.0 - g.size().x, rect.top() + 7.0);
-        let text = g.text().to_string();
-        let r = Rect::from_min_size(at, g.size());
-        p.galley(at, g, tokens.text_muted);
-        // Readable by screen readers (and tests): "Left: 2.5 → 1.9 dB off".
-        ui.interact(
-            r,
-            ui.scope_id().with(("off_curve", &chart.label)),
-            Sense::hover(),
-        )
-        .widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Label,
-                true,
-                format!("{}: {text}", short_speaker_name(&chart.label)),
-            )
-        });
-    }
-    let area = Rect::from_min_max(
-        rect.left_top() + vec2(4.0, title_h + 4.0),
-        rect.right_bottom() - vec2(4.0, strip_h + 8.0),
-    );
-    let curve = |line, c: &'a Option<MeasuredCurve>| c.as_ref().map(|c| (line, &c.points[..]));
-    let target = (chart.target.len() > 1).then_some((Line::Target, &chart.target[..]));
-    let lines = [
-        curve(Line::Latest, &chart.latest),
-        curve(Line::Before, &chart.steady),
-        target,
-        curve(Line::After, &chart.predicted),
-        curve(Line::Verified, &chart.through),
-    ];
-    let id = format!("measure:{}", chart.label);
-    let quiet = chart
-        .steady
-        .as_ref()
-        .map(|c| crate::chart::quiet_ranges(&c.points))
-        .unwrap_or_default();
-    let mini = FrequencyChart {
-        quiet: &quiet,
-        id: &id,
-        mini: true,
-        f_lo: chart.steady.as_ref().map_or(NEARFIELD_F1_HZ, |c| c.f_lo),
-        low_end: chart.limits.map(|l| l.low_hz),
-        broad_above: chart.limits.map(|l| l.upper_hz).filter(|&hz| hz < 20_000.0),
-        lines: lines.into_iter().flatten().collect(),
-        ..FrequencyChart::default()
-    };
-    let (geom, _) = mini.paint_in(ui, tokens, area);
-    let plot = geom.plot;
-    if chart.steady.is_none() {
-        // One line inside the plot: the longest of these that fits, never wrapped
-        // over the grid and its numbers.
-        let fits = ["Waiting for the first sweep", "No sweep yet", "No data"]
-            .into_iter()
-            .map(|words| {
-                p.layout_no_wrap(
-                    words.to_string(),
-                    egui::FontId::proportional(12.0),
-                    tokens.text_muted,
-                )
-            })
-            .find(|g| g.size().x <= plot.width() - 6.0);
-        if let Some(words) = fits {
-            let at = Rect::from_center_size(plot.center(), words.size());
-            // Backed, so no grid line strikes through it.
-            p.rect_filled(at.expand2(vec2(2.0, 1.0)), 2.0, tokens.surface_card);
-            p.galley(at.min, words, tokens.text_muted);
-        }
-    }
-    // Readiness strip: one cell per 1/3-octave band at its place on the chart's axis.
-    let strip_top = rect.bottom() - strip_h - 6.0;
-    let edge = 2f64.powf(1.0 / 6.0);
-    for (b, &c) in view.bands.iter().enumerate() {
-        let r = Rect::from_min_max(
-            Pos2::new(geom.x_of(c / edge) + 1.0, strip_top),
-            Pos2::new(geom.x_of(c * edge) - 1.0, strip_top + strip_h),
-        );
-        if view.steady.get(b).copied().unwrap_or(false) {
-            p.rect_filled(r, 2.0, tokens.accent);
-        } else {
-            p.rect_stroke(r, 2.0, Stroke::new(1.0, tokens.border), StrokeKind::Inside);
-        }
-    }
-}
-
-/// Off the house curve round by round, measured: "2.5 → 1.9 → 1.6 dB off"; at most the
-/// first and the last three rounds ("2.5 → … → 1.7 → 1.6 → 1.6 dB off").
-#[must_use]
-pub fn round_errors_note(errors: &[f64]) -> Option<String> {
-    let words: Vec<String> = match errors {
-        [] => return None,
-        e if e.len() <= 4 => e.iter().map(|x| format!("{x:.1}")).collect(),
-        e => std::iter::once(format!("{:.1}", e[0]))
-            .chain(std::iter::once("…".to_string()))
-            .chain(e[e.len() - 3..].iter().map(|x| format!("{x:.1}")))
-            .collect(),
-    };
-    Some(format!("{} dB off", words.join(" → ")))
-}
-
-/// A chart title's text size, and the room the card keeps either side of it.
-const CHART_TITLE_SIZE: f32 = 13.0;
-const CHART_TITLE_INSET: f32 = 14.0;
-
-/// A speaker's name in few words, for a narrow chart: "Left", "All together".
-#[must_use]
-pub fn short_speaker_name(label: &str) -> String {
-    if label == TOGETHER_LABEL {
-        "All together".to_string()
-    } else {
-        label.to_string()
-    }
-}
-
-/// Every speaker's chart, side by side when wide (≥ 1100 px), stacked when narrow,
-/// filling exactly `size` so nothing below moves as data arrives.
+/// Measure's charts: Review's own chart for each speaker ([`crate::review::speaker_chart`]),
+/// from the loop's latest solve ([`LoopView::solve`]), one card per speaker: side by
+/// side when `wide`, stacked otherwise. Every card has the same fixed height for the
+/// width (the tallest header the chart can have), and before the first solve an empty
+/// card of that height says when the chart comes, so nothing moves as rounds land.
+/// Returns the rect the cards fill.
 pub fn draw_charts(
     ui: &mut egui::Ui,
     tokens: &Tokens,
     view: &LoopView,
     labels: &[String],
-    size: egui::Vec2,
     wide: bool,
-) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let n = labels.len().max(1);
-    let wide = wide || n == 1;
+) -> Rect {
+    let speakers: Vec<&String> = labels.iter().filter(|l| *l != TOGETHER_LABEL).collect();
+    let n = speakers.len().max(1);
     let gap = 8.0;
-    let slot = if wide {
-        vec2((size.x - gap * (n - 1) as f32) / n as f32, size.y)
+    let width = ui.available_width();
+    let wide = wide && n > 1;
+    let card_w = if wide {
+        (width - gap * (n - 1) as f32) / n as f32
     } else {
-        vec2(size.x, (size.y - gap * (n - 1) as f32) / n as f32)
+        width
     };
-    // Every chart uses the short names as soon as one full name does not fit.
-    let short = labels.iter().any(|l| {
-        let name = ui.painter().layout_no_wrap(
-            speaker_name(l),
-            egui::FontId::proportional(CHART_TITLE_SIZE),
-            tokens.text,
-        );
-        name.size().x > slot.x - CHART_TITLE_INSET
-    });
-    let empty = Chart::default();
-    for (i, label) in labels.iter().enumerate() {
+    let card_h = card_height(ui, tokens, card_w);
+    let size = if wide {
+        vec2(width, card_h)
+    } else {
+        vec2(width, card_h * n as f32 + gap * (n - 1) as f32)
+    };
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let curve = view.solve.as_ref().map(|s| s.curve().name());
+    for (i, label) in speakers.iter().enumerate() {
         let step = if wide {
-            vec2(i as f32 * (slot.x + gap), 0.0)
+            vec2(i as f32 * (card_w + gap), 0.0)
         } else {
-            vec2(0.0, i as f32 * (slot.y + gap))
+            vec2(0.0, i as f32 * (card_h + gap))
         };
-        let r = Rect::from_min_size(rect.min + step, slot);
-        let chart = view.charts.iter().find(|c| &c.label == label);
-        let fallback = Chart {
-            label: label.clone(),
-            ..empty.clone()
-        };
-        let title = if short {
-            short_speaker_name(label)
-        } else {
-            speaker_name(label)
-        };
-        draw_chart(ui, tokens, r, &title, chart.unwrap_or(&fallback), view);
+        let r = Rect::from_min_size(rect.min + step, vec2(card_w, card_h));
+        let plot = view
+            .solve
+            .as_ref()
+            .and_then(|s| s.speaker_plots.iter().find(|p| &&p.name == label));
+        let mut card = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(r)
+                .id_salt(("measure-card", label.as_str()))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        chart_card(&mut card, tokens, r, |ui| match (plot, curve) {
+            (Some(sp), Some(curve)) => {
+                let id = format!("measure:{}", sp.name);
+                let mut chart = crate::review::speaker_chart(sp, curve);
+                chart.id = &id;
+                chart.show(ui, tokens);
+            }
+            _ => {
+                ui.label(
+                    RichText::new(crate::review::speaker_title(label))
+                        .text_style(crate::theme::heading_style())
+                        .color(tokens.text),
+                );
+                ui.label(
+                    RichText::new("The chart appears after the first round.")
+                        .text_style(egui::TextStyle::Small)
+                        .color(tokens.text_muted),
+                );
+            }
+        });
     }
+    rect
+}
+
+/// Inner padding of a Measure chart card, px.
+const CARD_PAD: f32 = 12.0;
+
+/// A card of exactly `r` with `add` inside it.
+fn chart_card(ui: &mut egui::Ui, tokens: &Tokens, r: Rect, add: impl FnOnce(&mut egui::Ui)) {
+    ui.painter().rect_filled(r, 8.0, tokens.surface_card);
+    ui.painter()
+        .rect_stroke(r, 8.0, Stroke::new(1.0, tokens.border), StrokeKind::Inside);
+    let inner = r.shrink(CARD_PAD);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(r.intersect(ui.clip_rect()));
+    add(&mut child);
+}
+
+/// A Measure card's height at `card_w`: Review's chart with the tallest header it can
+/// have (every chip, wide numbers), laid out once per width and kept.
+fn card_height(ui: &mut egui::Ui, tokens: &Tokens, card_w: f32) -> f32 {
+    let key = egui::Id::unique(("measure-card-h", card_w.round() as i32));
+    if let Some(h) = ui.data(|d| d.get_temp::<f32>(key)) {
+        return h;
+    }
+    let pts = [PlotPoint::new(1.7, 0.0), PlotPoint::new(4.3, 0.0)];
+    let chart = FrequencyChart {
+        id: "measure:sizing",
+        f_lo: 50.0,
+        low_end: Some(450.0),
+        broad_above: Some(10_000.0),
+        lines: vec![(Line::Before, &pts[..]), (Line::After, &pts[..])],
+        correction: Some(&pts[..]),
+        header: Some(crate::chart::Header {
+            title: "Right speaker",
+            curve: "Harman room",
+            before_db: 88.8,
+            after_db: 88.8,
+            range: (4_440.0, 18_800.0),
+            cut: (-18.8, 18_800.0),
+            lift: Some((18.8, 18_800.0)),
+            cant_help_below: Some(4_440.0),
+        }),
+        ..FrequencyChart::default()
+    };
+    let mut sizing = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(card_w - 2.0 * CARD_PAD, 10_000.0),
+            ))
+            .sizing_pass()
+            .invisible(),
+    );
+    chart.show(&mut sizing, tokens);
+    let h = sizing.min_rect().height().ceil() + 2.0 * CARD_PAD;
+    ui.data_mut(|d| d.insert_temp(key, h));
+    h
 }
 
 #[cfg(test)]
@@ -2117,38 +1905,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn legend_lists_only_lines_some_chart_draws() {
-        let curve = MeasuredCurve {
-            freqs_hz: vec![100.0, 1000.0],
-            uncalibrated_db: vec![0.0, 0.0],
-            points: Vec::new(),
-            calibrated: false,
-            f_lo: 50.0,
-            quiet: Vec::new(),
-            room_free_from_hz: None,
-        };
-        let names = |view: &LoopView| -> Vec<&'static str> {
-            legend_shown(view).iter().map(|e| e.0).collect()
-        };
-        let mut view = LoopView::default();
-        assert!(names(&view).is_empty(), "nothing drawn, nothing listed");
-        view.charts.push(Chart {
-            steady: Some(curve.clone()),
-            ..Chart::default()
-        });
-        assert_eq!(names(&view), ["Estimate so far"]);
-        view.charts.push(Chart {
-            steady: Some(curve.clone()),
-            target: vec![PlotPoint::new(2.0, 0.0), PlotPoint::new(3.0, 0.0)],
-            predicted: Some(curve),
-            ..Chart::default()
-        });
-        assert_eq!(
-            names(&view),
-            ["Estimate so far", "Target", "Predicted with correction"]
-        );
     }
 }

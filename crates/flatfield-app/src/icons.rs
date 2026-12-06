@@ -60,7 +60,6 @@ pub fn paint_step_indicator(
     size: f32,
     active: bool,
     completed: bool,
-    enabled: bool,
     tokens: &Tokens,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
@@ -80,12 +79,7 @@ pub fn paint_step_indicator(
         p.circle_stroke(c, r, Stroke::new(1.6, tokens.accent));
         p.circle_filled(c, r * 0.42, tokens.accent);
     } else {
-        let color = if enabled {
-            tokens.text_muted
-        } else {
-            tokens.text_muted.gamma_multiply(0.55)
-        };
-        p.circle_stroke(c, r, Stroke::new(1.25, color));
+        p.circle_stroke(c, r, Stroke::new(1.25, tokens.text_muted));
     }
 }
 

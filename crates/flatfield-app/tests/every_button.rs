@@ -2,13 +2,13 @@
 //! device names: Home → What you're tuning → Connect → Level → Measure (2 spots, one
 //! sweep spoiled by a noise and measured again) → Review → Export. Clicks every rail
 //! item and every primary button and checks what each one does (project
-//! rule); Back works from every step; Verify is listed, says "Not
-//! built yet" and cannot be entered.
+//! rule); Back works from every step; the rail lists no step that cannot be entered
+//! (no Verify).
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::theme::{self, BOTTOM_BAR_HEIGHT};
-use flatfield_app::{Dot, FlatfieldApp, NOT_BUILT, Scenario, Screen};
+use flatfield_app::{Dot, FlatfieldApp, Scenario, Screen};
 use flatfield_audio::{
     AudioError, Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest,
     RecordRequest, Result, StreamConfigDesc,
@@ -565,15 +565,9 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(h.state().scenario(), Scenario::Laptop);
     assert!(h.query_by_label_contains("isn't built yet").is_none());
 
-    // Verify: listed, plainly not built, not enterable.
-    assert_eq!(
-        h.query_all_by_label("Not built yet").count(),
-        NOT_BUILT.len()
-    );
-    for label in NOT_BUILT {
-        click(&mut h, label, false);
-        assert_eq!(st(&h), Screen::Scenario, "{label} must not open");
-    }
+    // The rail lists only steps that can be entered: no Verify.
+    assert!(h.query_by_label("Verify").is_none(), "no Verify step");
+    assert!(h.query_by_label("Not built yet").is_none());
 
     // Next: Connect.
     click(&mut h, "Next: Connect", true);
@@ -702,10 +696,14 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(st(&h), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-    assert!(h.query_by_label_contains("Within ±").is_some());
+    // The summary is Review's one session number, in the words every screen uses.
+    let (before, after) = h.state().solved_review().unwrap().session_miss();
     assert!(
-        h.query_by_label_contains("across your 2 spots (was ±")
-            .is_some()
+        h.query_by_label(&format!(
+            "Across your 2 spots: {}.",
+            flatfield_app::chart::miss_words(before, after)
+        ))
+        .is_some()
     );
 
     // Every Review button: the one Advanced disclosure, then the channel mode
@@ -738,7 +736,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert!(h.query_by_label("Refine").is_none(), "no Refine step");
     click(&mut h, "Next: Export", true);
     assert_eq!(st(&h), Screen::Export);
-    assert!(h.query_by_label("Verify isn't built yet.").is_some());
+    assert!(h.query_by_label_contains("Verify").is_none());
     wait_export_ready(&mut h);
     // One primary action; saving writes every format, then asks before overwriting.
     let tmp = std::env::temp_dir().join(format!("flatfield-every-btn-{}", std::process::id()));
@@ -1218,9 +1216,9 @@ fn render_review_and_export_screenshots() {
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("flatfield-shot"));
 }
 
-/// N12: the Measure screen's charts fit the window without scrolling at every width
-/// (side by side when wide, stacked when narrow and tall enough), and a phone-width
-/// window still gets readable charts.
+/// N12: the Measure screen's charts (Review's own chart per speaker) fit the window's
+/// width at every size: side by side when wide, stacked when narrow (the page scrolls),
+/// each card a readable height.
 #[test]
 fn measure_charts_fit_the_window_at_every_width() {
     for (w, hgt) in [
@@ -1237,25 +1235,28 @@ fn measure_charts_fit_the_window_at_every_width() {
         h.step();
         let r = h.state().measure_charts_rect().expect("charts drawn");
         eprintln!("{w}x{hgt}: charts {r:?}");
-        assert!(
-            r.bottom() <= hgt,
-            "{w}x{hgt}: charts end at {:.0}, below the window",
-            r.bottom()
-        );
-        assert!(
-            r.height() >= 90.0,
-            "{w}x{hgt}: charts {:.0} px tall",
+        let wide = w >= 1100.0;
+        let card_h = if wide {
             r.height()
+        } else {
+            (r.height() - 8.0) / 2.0
+        };
+        assert!(
+            card_h >= 300.0,
+            "{w}x{hgt}: a chart card {card_h:.0} px tall"
         );
-        assert!(r.right() <= w, "{w}x{hgt}: charts wider than the window");
+        assert!(
+            r.right() <= w + 0.5,
+            "{w}x{hgt}: charts wider than the window"
+        );
     }
 }
 
-/// A measured spot on the Measure screen (chart key and all three bottom bar
-/// buttons showing) fits the window's width at every size, both with "Next spot" and
-/// with "Next: Review": the page is never wider than the window, every key entry sits
-/// above the charts, no bottom bar button is cut off or covers another, and the key's
-/// slot keeps its height as lines appear.
+/// A measured spot on the Measure screen (charts and all three bottom bar buttons
+/// showing) fits the window's width at every size, both with "Next spot" and with
+/// "Next: Review": the page is never wider than the window, the charts neither move
+/// nor change height as they fill, and no bottom bar button is cut off or covers
+/// another.
 #[test]
 fn measured_spot_page_is_never_wider_than_the_window() {
     const SIZES: [(f32, f32); 5] = [
@@ -1276,7 +1277,7 @@ fn measured_spot_page_is_never_wider_than_the_window() {
     h.state_mut().set_screen(Screen::Measure);
     let tops_empty = SIZES.map(|(w, hgt)| {
         resize(&mut h, w, hgt);
-        h.state().measure_charts_rect().expect("charts").top()
+        h.state().measure_charts_rect().expect("charts")
     });
     let mut failures = Vec::new();
     for (spots, primary) in [(1, "Next spot"), (3, "Next: Review")] {
@@ -1322,42 +1323,29 @@ fn measured_spot_page_is_never_wider_than_the_window() {
             if charts.right() > w + 0.5 {
                 failures.push(format!("{w}: charts end at {:.0}", charts.right()));
             }
-            // No vertical scroll: the page, and the charts in it, end above the
-            // bottom bar.
-            let bar_top = hgt - BOTTOM_BAR_HEIGHT;
-            if charts.bottom() > bar_top + 0.5 || charts.height() < 90.0 {
-                failures.push(format!("{w} spot {spots}: charts {charts:?}"));
-            }
-            if page.bottom() > bar_top + 0.5 {
+            if spots == 1
+                && ((charts.top() - top_empty.top()).abs() > 0.5
+                    || (charts.height() - top_empty.height()).abs() > 0.5)
+            {
                 failures.push(format!(
-                    "{w} spot {spots}: page scrolls, ends at {:.0} below {bar_top:.0}",
-                    page.bottom()
+                    "{w}: charts went from {top_empty:?} to {charts:?} as they filled"
                 ));
             }
-            if spots == 1 && (charts.top() - top_empty).abs() > 0.5 {
-                failures.push(format!(
-                    "{w}: charts moved from {top_empty:.0} to {:.0} as lines appeared",
-                    charts.top()
-                ));
-            }
-            let mut keys = 0;
-            for name in [
-                "Latest sweep",
-                "Estimate so far",
-                "Target",
-                "Predicted with correction",
-                "Measured with correction",
-                "Band steady",
-            ] {
-                for n in h.query_all_by_label(name) {
-                    keys += 1;
-                    let r = n.rect();
-                    if r.right() > w + 0.5 || r.bottom() > charts.top() + 0.5 {
-                        failures.push(format!("{w}: key entry {name} at {r:?}"));
-                    }
+            // Review's chart, one per speaker, with its one number.
+            for speaker in ["Left", "Right"] {
+                if h.query_all_by_label(&format!("{speaker} speaker"))
+                    .next()
+                    .is_none()
+                {
+                    failures.push(format!("{w}: no {speaker} speaker chart"));
                 }
             }
-            assert!(keys >= 4, "{w}: only {keys} key entries");
+            if h.query_all_by_label_contains("dB from your target · was")
+                .count()
+                != 2
+            {
+                failures.push(format!("{w}: not one number per speaker"));
+            }
             let rail = if w < 1100.0 { 64.0 } else { 272.0 };
             let bar: Vec<(&str, egui::Rect)> = ["Back", "Measure this spot again", primary]
                 .into_iter()
@@ -1389,15 +1377,15 @@ fn measured_spot_page_is_never_wider_than_the_window() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// At phone width every spot's Measure page fits above the bottom bar: no vertical
-/// scroll, charts at their full minimum height. Spot 3 has the longest words.
+/// At phone width every spot's Measure page is no wider than the window and its
+/// charts keep one height whichever spot is shown. Spot 3 has the longest words.
 #[test]
-fn measure_page_never_scrolls_at_phone_width() {
+fn measure_page_fits_the_width_at_phone_width() {
     let (w, hgt) = (420.0, 860.0);
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
     h.state_mut().set_screen(Screen::Measure);
-    let bar_top = hgt - BOTTOM_BAR_HEIGHT;
     let mut failures = Vec::new();
+    let mut height = None;
     for i in 0..h.state().spot_count() {
         h.state_mut().select_spot(i);
         h.step();
@@ -1406,19 +1394,18 @@ fn measure_page_never_scrolls_at_phone_width() {
         let page = h.state().page_content_rect().expect("page drawn");
         let charts = h.state().measure_charts_rect().expect("charts drawn");
         eprintln!("spot {}: page {page:?} charts {charts:?}", i + 1);
-        if charts.bottom() > bar_top + 0.5 || charts.height() < 90.0 {
+        if *height.get_or_insert(charts.height()) != charts.height() {
             failures.push(format!("spot {}: charts {charts:?}", i + 1));
         }
-        if page.bottom() > bar_top + 0.5 || page.right() > w + 0.5 {
+        if page.right() > w + 0.5 || charts.right() > w + 0.5 {
             failures.push(format!("spot {}: page {page:?}", i + 1));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// At phone width the three small charts say, before the first sweep, that there is
-/// nothing yet: one short line inside each chart, never wrapped word by word and never
-/// over the title, grid numbers or axis labels (fault 39).
+/// At phone width each speaker's chart card says, before the first round, when its
+/// chart comes: one line, whole, inside the card, over nothing else (fault 39).
 #[test]
 fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
     let (w, hgt) = (420.0, 860.0);
@@ -1443,11 +1430,14 @@ fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
         .collect();
     let notes: Vec<_> = words
         .iter()
-        .filter(|(t, ..)| {
-            ["Waiting for the first sweep", "No sweep yet", "No data"].contains(&t.as_str())
-        })
+        .filter(|(t, ..)| t == "The chart appears after the first round.")
         .collect();
-    assert_eq!(notes.len(), 3, "one note per chart: {words:?}");
+    // Stacked at phone width: the second card is below the fold (the page scrolls).
+    assert!(!notes.is_empty(), "a note per card: {words:?}");
+    assert!(
+        words.iter().any(|w| w.0 == "Left speaker"),
+        "the card names its speaker: {words:?}"
+    );
     for (text, rows, ink, clip) in &notes {
         assert_eq!(*rows, 1, "{text:?} wraps onto {rows} lines");
         assert!(
@@ -1462,15 +1452,6 @@ fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
                 );
             }
         }
-        // Inside the plot: right of the dB numbers' column.
-        assert!(
-            ink.left() >= clip.left() + 29.5,
-            "{text:?} {ink:?} over the dB axis of {clip:?}"
-        );
-        assert!(
-            ink.right() <= clip.right() - 9.5,
-            "{text:?} {ink:?} past the plot of {clip:?}"
-        );
     }
 }
 
@@ -1657,7 +1638,7 @@ fn diagram_clashes(h: &Harness<'_, FlatfieldApp>) -> Vec<String> {
 
 /// Measure reads whole at every width from phone up, while a spot is measured and
 /// after: no status, progress or chart words cut off, nothing in the spot drawing
-/// on top of anything else, and nothing below moving as the words change.
+/// on top of anything else, and the charts neither moving nor changing height.
 #[test]
 fn measure_words_are_whole_and_the_spot_drawing_never_overlaps() {
     let mut failures = std::collections::BTreeSet::new();
@@ -1666,22 +1647,19 @@ fn measure_words_are_whole_and_the_spot_drawing_never_overlaps() {
         h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
         h.state_mut().set_screen(Screen::Measure);
         h.run_steps(3);
-        let top = h.state().measure_charts_rect().expect("charts").top();
-        let bar_top = hgt - BOTTOM_BAR_HEIGHT;
+        let first = h.state().measure_charts_rect().expect("charts");
         let mut check = |h: &Harness<'_, FlatfieldApp>, when: &str| {
             for f in cut_words(h).into_iter().chain(diagram_clashes(h)) {
                 failures.insert(format!("{w} {when}: {f}"));
             }
+            // Nothing moves or changes height as rounds land (the page may scroll).
             let charts = h.state().measure_charts_rect().expect("charts");
-            if (charts.top() - top).abs() > 0.5 {
+            if (charts.top() - first.top()).abs() > 0.5
+                || (charts.height() - first.height()).abs() > 0.5
+            {
                 failures.insert(format!(
-                    "{w} {when}: charts moved from {top:.0} to {:.0}",
-                    charts.top()
+                    "{w} {when}: charts went from {first:?} to {charts:?}"
                 ));
-            }
-            let page = h.state().page_content_rect().expect("page drawn");
-            if page.bottom() > bar_top + 0.5 || charts.height() < 90.0 {
-                failures.insert(format!("{w} {when}: page {page:?} charts {charts:?}"));
             }
         };
         check(&h, "ready");

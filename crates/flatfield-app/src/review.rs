@@ -638,7 +638,25 @@ pub struct SolvedReview {
     pub curves: Arc<CurveSet>,
 }
 
+/// A session's one distance from its target, before and after, dB: each speaker's
+/// header number ([`SpeakerReviewPlot::miss_before_db`], `miss_after_db`), RMS over the
+/// speakers. Review's summary, Measure and the session list all show this.
+#[must_use]
+pub fn session_miss(plots: &[SpeakerReviewPlot]) -> (f64, f64) {
+    let n = plots.len().max(1) as f64;
+    let rms = |f: fn(&SpeakerReviewPlot) -> f64| {
+        (plots.iter().map(|p| f(p).powi(2)).sum::<f64>() / n).sqrt()
+    };
+    (rms(|p| p.miss_before_db), rms(|p| p.miss_after_db))
+}
+
 impl SolvedReview {
+    /// [`session_miss`] of this solve.
+    #[must_use]
+    pub fn session_miss(&self) -> (f64, f64) {
+        session_miss(&self.speaker_plots)
+    }
+
     /// The house curve this solve aims at.
     #[must_use]
     pub fn curve(&self) -> HouseCurve {
@@ -1478,7 +1496,7 @@ pub fn speaker_title(name: &str) -> String {
 }
 
 /// Review's chart for one speaker (`docs/charts.md` §12): its id is `review:<name>`.
-fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChart<'a> {
+pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> FrequencyChart<'a> {
     // Where the lines start: nothing below the measurements' sweep is drawn.
     let from = sp
         .target_curve
@@ -1759,11 +1777,11 @@ pub fn compute_solve_until(
     let after_error_db = (after_sq_sum / nch).sqrt();
     let spot_count = channels.first().map_or(0, |c| c.positions.len());
 
+    let (miss_before, miss_after) = session_miss(&speaker_plots);
     let summary_sentence = format!(
-        "Within ±{:.1} dB of the target across your {} (was ±{:.1} dB).",
-        after_error_db,
+        "Across your {}: {}.",
         spot_noun(spot_count),
-        before_error_db
+        crate::chart::miss_words(miss_before, miss_after)
     );
 
     Some(SolvedReview {

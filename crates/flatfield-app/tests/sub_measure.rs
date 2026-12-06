@@ -712,15 +712,16 @@ fn cut_in(h: &Harness<'_, FlatfieldApp>, area: egui::Rect) -> Vec<String> {
 }
 
 fn assert_measure_fits(h: &Harness<'_, FlatfieldApp>, size: Vec2, state: &str) {
-    let bar_top = size.y - BOTTOM_BAR_HEIGHT;
+    // The page may scroll down to the charts (Review's own chart per speaker); it is
+    // never wider than the window.
     let page = h.state().page_content_rect().expect("page");
     let charts = h.state().measure_charts_rect().expect("charts");
     assert!(
-        charts.height() >= 90.0 && charts.bottom() <= bar_top + 0.5,
+        charts.height() >= 300.0 && charts.right() <= size.x + 0.5,
         "{state} at {size:?}: charts {charts:?}"
     );
     assert!(
-        page.bottom() <= bar_top + 0.5 && page.right() <= size.x + 0.5,
+        page.right() <= size.x + 0.5,
         "{state} at {size:?}: page {page:?}"
     );
     let cut = cut_in(

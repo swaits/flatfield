@@ -203,6 +203,152 @@ pub fn draw(
     clicked
 }
 
+/// The close-mic bass step's drawing: the laptop seen from above (screen at the top,
+/// keyboard, a speaker grille either side of it), the speaker being measured
+/// highlighted with the mic drawn at it, the other one plain. Drawn `width` px wide
+/// (at least wide enough for its words); its height depends on the width alone.
+pub fn draw_close_mic(ui: &mut Ui, tokens: &Tokens, width: f32, left: bool) {
+    let k = width / W;
+    let small = FontId::proportional(12.0);
+    let word = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_string(), small.clone(), tokens.text)
+            .size()
+    };
+    let (screen_word, keys_word, mic_word) = (
+        word("Screen"),
+        word("Keyboard"),
+        word("Mic about 2 cm away"),
+    );
+    let text_h = screen_word.y;
+    let keys_w = (150.0 * k).max(keys_word.x + 8.0);
+    let keys_h = (52.0 * k).max(keys_word.y + 8.0);
+    let grille_w = (34.0 * k).max(16.0);
+    let deck_w = keys_w + 2.0 * (grille_w + 10.0);
+    let mic_r = (12.0 * k).max(MIN_NOW_R);
+    let block_w = width
+        .max(deck_w + 2.0 * (screen_word.x + 8.0))
+        .max(mic_word.x + 4.0);
+    let screen_h = (6.0 * k).max(4.0);
+    let deck_top = text_h + 4.0;
+    let deck_h = keys_h + 16.0;
+    let block_h = deck_top + deck_h + 2.0 * mic_r + 4.0 + text_h + 2.0;
+    let (block, resp) = ui.allocate_exact_size(vec2(block_w, block_h), Sense::hover());
+    let side_word = if left { "left" } else { "right" };
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            format!("Laptop from above: the mic about 2 cm from the {side_word} speaker"),
+        )
+    });
+    let p = ui.painter_at(block);
+    let mid = block.center().x;
+    let o = block.min;
+
+    // Screen edge at the top, with its name beside it.
+    let screen = Rect::from_center_size(pos2(mid, o.y + text_h / 2.0), vec2(deck_w, screen_h));
+    p.rect_filled(screen, CornerRadius::same(3), tokens.text_muted);
+    p.text(
+        pos2(screen.right() + 6.0, screen.center().y),
+        Align2::LEFT_CENTER,
+        "Screen",
+        small.clone(),
+        tokens.text,
+    );
+    // The deck: keyboard in the middle, a grille either side.
+    let deck = Rect::from_min_size(
+        pos2(mid - deck_w / 2.0, o.y + deck_top),
+        vec2(deck_w, deck_h),
+    );
+    p.rect(
+        deck,
+        CornerRadius::same(6),
+        tokens.surface_card,
+        Stroke::new(1.5, tokens.text_muted),
+        StrokeKind::Inside,
+    );
+    let keys = Rect::from_center_size(deck.center(), vec2(keys_w, keys_h));
+    p.rect(
+        keys,
+        CornerRadius::same(4),
+        tokens.surface_input,
+        Stroke::new(1.0, tokens.border),
+        StrokeKind::Inside,
+    );
+    p.text(
+        keys.center(),
+        Align2::CENTER_CENTER,
+        "Keyboard",
+        small.clone(),
+        tokens.text_muted,
+    );
+    let mut mic_at = deck.center();
+    for (is_left, sign) in [(true, -1.0f32), (false, 1.0)] {
+        let c = pos2(
+            mid + sign * (keys_w / 2.0 + 5.0 + grille_w / 2.0),
+            deck.center().y,
+        );
+        let g = Rect::from_center_size(c, vec2(grille_w, keys_h));
+        let on = is_left == left;
+        let (fill, edge) = if on {
+            (tokens.accent_tint, Stroke::new(2.0, tokens.accent))
+        } else {
+            (tokens.surface_card, Stroke::new(1.0, tokens.border))
+        };
+        p.rect(g, CornerRadius::same(4), fill, edge, StrokeKind::Inside);
+        // Grille holes.
+        let dot = if on { tokens.accent } else { tokens.text_muted };
+        let step = (keys_h / 6.0).max(5.0);
+        let mut y = g.top() + step;
+        while y < g.bottom() - step / 2.0 {
+            for dx in [-0.22f32, 0.22] {
+                p.circle_filled(pos2(c.x + dx * grille_w, y), 1.3, dot);
+            }
+            y += step;
+        }
+        // The side's letter outside the deck, level with its grille.
+        let (at, align) = if is_left {
+            (pos2(deck.left() - 6.0, c.y), Align2::RIGHT_CENTER)
+        } else {
+            (pos2(deck.right() + 6.0, c.y), Align2::LEFT_CENTER)
+        };
+        p.text(
+            at,
+            align,
+            if is_left { "L" } else { "R" },
+            FontId::proportional(13.0),
+            if on { tokens.text } else { tokens.text_muted },
+        );
+        if on {
+            mic_at = pos2(c.x, deck.bottom() + mic_r + 4.0);
+        }
+    }
+    // The mic just in front of the highlighted grille, pointing at it.
+    p.line_segment(
+        [mic_at - vec2(0.0, mic_r), mic_at - vec2(0.0, mic_r + 4.0)],
+        Stroke::new(1.5, tokens.accent),
+    );
+    p.circle(
+        mic_at,
+        mic_r,
+        tokens.accent,
+        Stroke::new(2.0, tokens.accent_on),
+    );
+    paint_mic(&p, mic_at, mic_r, tokens.accent_on);
+    let label_x = mic_at.x.clamp(
+        block.left() + mic_word.x / 2.0,
+        block.right() - mic_word.x / 2.0,
+    );
+    p.text(
+        pos2(label_x, mic_at.y + mic_r + 2.0),
+        Align2::CENTER_TOP,
+        "Mic about 2 cm away",
+        small,
+        tokens.text,
+    );
+}
+
 /// One row saying what the three kinds of spot in the drawing look like.
 pub fn draw_legend(ui: &mut Ui, tokens: &Tokens) {
     let small = FontId::proportional(12.0);

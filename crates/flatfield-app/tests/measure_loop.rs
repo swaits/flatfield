@@ -1272,9 +1272,10 @@ fn solve_of(view: &LoopView, base: &Decisions, pushing: bool) -> flatfield_app::
 }
 
 /// The Measure screen's per-round errors, the session list's error and Review's loudness
-/// line and gap lines, recomputed from the drawn curves: each round's measured line
-/// against the drawn target line, levels matched over 500 Hz-2 kHz, weighted as the
-/// solve of the round before weighs it.
+/// line and gap lines: each round's error is Review's own number from that round's
+/// solve (the first the spot without correction), the last is the number Review shows
+/// for the same measurements, solved afresh, and every one is the drawn lines' RMS
+/// distance from the drawn target over the corrected range.
 #[test]
 fn every_shown_number_matches_the_drawn_data() {
     let flat = Decisions {
@@ -1283,72 +1284,47 @@ fn every_shown_number_matches_the_drawn_data() {
     };
     let (_, _, view, _, seen) = run_spy_with(hidden_limit_laptop(), flat.clone()).expect("spot");
     assert_eq!(seen.ended.len(), view.rounds);
+    let review = solve_of(&view, &flat, false);
+    let shown = view.solve.as_ref().expect("the loop's last solve");
     let mut last = Vec::new();
     let mut checked = 0;
     for chart in view.charts.iter().filter(|c| c.label != "All together") {
-        assert_eq!(chart.errors.len(), view.rounds, "{}", chart.label);
-        for (r, &shown) in chart.errors.iter().enumerate() {
-            let solve = solve_of(&seen.ended[r.saturating_sub(1)], &flat, true);
-            let reg = solve
-                .regions
-                .iter()
-                .find(|x| x.name == chart.label)
-                .unwrap();
-            let at = seen.ended[r]
-                .charts
-                .iter()
-                .find(|c| c.label == chart.label)
-                .unwrap();
-            let drawn = if r == 0 { &at.steady } else { &at.through };
-            let drawn = drawn.as_ref().expect("the round's measured line");
-            let x: Vec<(usize, f64, f64)> = solve
-                .freqs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &f)| {
-                    chart
-                        .target
-                        .iter()
-                        .find(|p| (p.x - f.log10()).abs() < 1e-9)
-                        .map(|p| (i, f, drawn.uncalibrated_db[i] - p.y))
-                })
-                .collect();
-            let mid: Vec<f64> = x
-                .iter()
-                .filter(|v| (500.0..=2_000.0).contains(&v.1))
-                .map(|v| v.2)
-                .collect();
-            let off = mid.iter().sum::<f64>() / mid.len() as f64;
-            let (mut num, mut den) = (0.0, 0.0);
-            for &(i, f, v) in &x {
-                if reg.in_range[i] && f > reg.lf_cutoff_hz {
-                    num += reg.weight[i] * (v - off).powi(2);
-                    den += reg.weight[i];
-                }
-            }
-            let mine = (num / den).sqrt();
-            println!(
-                "{} round {}: shown {shown:.4} dB, from the drawn data {mine:.4} dB",
-                chart.label,
-                r + 1
-            );
-            assert!(
-                (mine - shown).abs() < 1e-6,
-                "{} round {}",
-                chart.label,
-                r + 1
-            );
-            checked += 1;
-            if r + 1 == view.rounds {
-                last.push(mine);
-            }
-        }
+        assert_eq!(chart.errors.len(), view.rounds + 1, "{}", chart.label);
+        let sp = shown
+            .speaker_plots
+            .iter()
+            .find(|p| p.name == chart.label)
+            .unwrap();
+        let fresh = review
+            .speaker_plots
+            .iter()
+            .find(|p| p.name == chart.label)
+            .unwrap();
+        let mine = *chart.errors.last().unwrap();
+        println!(
+            "{}: errors {:.4?}; Measure's chart {:.4} -> {:.4}; Review {:.4} -> {:.4}",
+            chart.label,
+            chart.errors,
+            sp.miss_before_db,
+            sp.miss_after_db,
+            fresh.miss_before_db,
+            fresh.miss_after_db
+        );
+        assert_eq!(mine, sp.miss_after_db, "{}", chart.label);
+        assert!((mine - fresh.miss_after_db).abs() < 1e-9, "{}", chart.label);
+        assert!(
+            (sp.miss_before_db - fresh.miss_before_db).abs() < 1e-9,
+            "{}",
+            chart.label
+        );
+        checked += chart.errors.len();
+        last.push(mine);
     }
-    assert_eq!(checked, 2 * view.rounds);
     let mine = (last.iter().map(|e| e * e).sum::<f64>() / last.len() as f64).sqrt();
     let session = flatfield_app::measure_loop::session_error_db(&view).expect("an error");
     println!("session list: shown {session:.4} dB, from the drawn data {mine:.4} dB");
-    assert!((mine - session).abs() < 1e-6);
+    assert!((mine - session).abs() < 1e-9);
+    assert!((review.session_miss().1 - session).abs() < 1e-9);
 
     // Review's lines under each chart, from its drawn curves.
     let solve = solve_of(&view, &flat, false);

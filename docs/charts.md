@@ -209,7 +209,7 @@ The chart's height depends on the width alone, so nothing below moves as data ar
 | Screen | Form | Layers | Header | Lane |
 |---|---|---|---|---|
 | Review, one card per speaker | Review | CantLift, BroadOnly, Spread, Before, Target, After | yes | yes (A, C) |
-| Measure, three live charts (Left, Right, All together) | Mini | CantLift, BroadOnly, LatestSweep, Before (the estimate so far), Target, After (predicted), Verified (measured through the correction) | one right-aligned mono line `4.0 → 1.6 dB off` once a solve exists | no |
+| Measure, one card per speaker (no "All together") | Review (the same `review::speaker_chart`, from the loop's latest solve, `LoopView::solve`) | as Review | as Review | yes |
 | Verify (when built) | Verify | CantLift, BroadOnly, Before, Target, After (demoted), Verified (hero) | `Predicted 1.4 · measured 1.6 dB` | no |
 | Connect, calibration preview (if added) | Mini | Before (the cal curve) | none | no |
 
@@ -271,3 +271,23 @@ on the chart's x mapping (`FrequencyChart::x_of`).
   band draws nothing in the previews; it is specified, not yet seen with real spread.
 - Preview correction values are the realized correction sampled every 1/6 octave
   (`old_session_2spot.expected.txt`) and interpolated; the app uses the exact filter response.
+
+## 16. Measure shows Review's chart (2026-12-06, owner's option C)
+
+- Measure draws `review::speaker_chart` for each speaker from the loop's latest solve
+  (`LoopView::solve`), id `measure:<speaker>`: the same layers, axes, key, lane and header
+  as Review. It updates after every round's solve; the last one is the solve Review shows.
+  Side by side at ≥ 1100 px, stacked (the page scrolls) below.
+- Every card has one fixed height per width: the tallest header the chart can have (all
+  three chips), measured once per width by an invisible layout pass
+  (`measure_loop::card_height`). Before the first solve the card says "The chart appears
+  after the first round." So nothing moves or grows as rounds land.
+- The Mini form's Measure uses (the key row, readiness strip, latest sweep, estimate,
+  predicted and measured-through lines, the "All together" chart) are gone from Measure.
+- One number everywhere: the header reads `3.9 dB from your target · was 5.6`
+  (`chart::miss_words`), each speaker's `miss_after_db` / `miss_before_db`. The loop's
+  per-round errors are these numbers from each round's solve for every setup (no separate
+  in-room `off_curve` number on screen). Review's summary ("Across your 3 spots: …") and
+  the session list ("· 2.5 dB from your target") show the session's number,
+  `review::session_miss` (RMS of the speakers' numbers), written to the session whenever
+  Review's solve changes it.
