@@ -293,7 +293,7 @@ fn advanced_controls_hidden_by_default() {
     assert!(h.query_by_label("Left speaker").is_some());
     assert!(h.query_by_label("Right speaker").is_some());
     assert!(
-        h.query_by_label_contains("Within ±").is_some(),
+        h.query_by_label_contains("Across your ").is_some(),
         "the plain result line"
     );
     for hidden in ["Bass", "Treble tilt", "Maximum boost", "Correct up to"] {
@@ -409,7 +409,7 @@ fn nothing_overflows_at_the_960px_minimum_width() {
         &[
             "Left speaker",
             "Right speaker",
-            "Within ±",
+            "Across your ",
             "Advanced settings",
         ],
     );

@@ -60,7 +60,6 @@ const MIN_LEVEL_DBFS: f64 = -80.0;
 pub const DEFAULT_COUNTDOWN_S: f64 = 3.0;
 
 /// Below this height per chart, the Measure charts sit side by side instead of stacked.
-const STACKED_CHART_MIN_H: f32 = 140.0;
 
 #[derive(Clone, Debug)]
 struct LoadedCalibration {
@@ -119,9 +118,6 @@ impl Screen {
         i.checked_sub(1).map(|j| Self::ALL[j])
     }
 }
-
-/// Steps listed in the rail that are not built yet: shown, never entered.
-pub const NOT_BUILT: [&str; 1] = ["Verify"];
 
 /// What is being tuned (SPEC §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,6 +660,8 @@ pub struct FlatfieldApp {
     loop_views: Vec<Arc<Mutex<LoopView>>>,
     /// Where the Measure screen's charts were drawn last frame.
     charts_rect: Option<Rect>,
+    /// The session-list number last written to the session ([`Self::note_error_db`]).
+    error_db_noted: Option<f64>,
     /// What the scrolled page covered last frame, margins included.
     page_rect: Option<Rect>,
     export: ExportState,
@@ -757,6 +755,7 @@ impl FlatfieldApp {
             review: ReviewState::new(),
             loop_views: Vec::new(),
             charts_rect: None,
+            error_db_noted: None,
             page_rect: None,
             export: ExportState::new(ScenarioKind::Laptop),
             sessions_dir: if is_fake_audio {
@@ -2535,6 +2534,28 @@ impl FlatfieldApp {
         }
     }
 
+    /// The session keeps Review's number ([`crate::review::SolvedReview::session_miss`])
+    /// for the session list, whenever Review's solve changes it.
+    fn note_error_db(&mut self) {
+        let Some(e) = self.review.solved().map(|s| s.session_miss().1) else {
+            return;
+        };
+        if self.error_db_noted.is_some_and(|n| (n - e).abs() < 1e-9) || self.is_measuring() {
+            return;
+        }
+        self.error_db_noted = Some(e);
+        if let Some(auto) = &self.autosave
+            && let Ok(mut g) = auto.lock()
+        {
+            let _ = g.update_manifest(|m| m.error_db = Some(e));
+        }
+        if let (Some(path), Some(auto)) = (&self.active_session_path, &self.autosave)
+            && let Ok(g) = auto.lock()
+        {
+            self.record_recent(path, g.session());
+        }
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_session_files(ctx);
         self.poll_devices();
@@ -2542,6 +2563,7 @@ impl FlatfieldApp {
         self.poll_spot(ctx);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
         self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
+        self.note_error_db();
         self.export.poll_save(ctx);
 
         if let Some(mut fut) = self.pending_file_pick.take() {
@@ -2756,27 +2778,18 @@ impl FlatfieldApp {
                 });
                 ui.add_space(20.0);
 
-                let rows: Vec<(&str, Option<Screen>)> = Screen::ALL
-                    .iter()
-                    .map(|s| (s.label(), Some(*s)))
-                    .chain(NOT_BUILT.iter().map(|l| (*l, None)))
-                    .collect();
-                for (label, target) in rows {
-                    let active = target == Some(self.screen);
-                    let built = target.is_some();
-                    let completed = target.is_some_and(|s| self.step_done(s));
-                    let text_color = if built {
-                        tokens.text
-                    } else {
-                        tokens.text_muted.gamma_multiply(0.6)
-                    };
+                for target in Screen::ALL {
+                    let label = target.label();
+                    let active = target == self.screen;
+                    let completed = self.step_done(target);
+                    let text_color = tokens.text;
 
                     // The whole row is the click target, registered up front so
                     // the very first click lands (no one-frame sense delay).
                     let row_h = 40.0;
                     let row_w = ui.available_width();
                     let busy = self.is_measuring() || self.is_opening();
-                    let sense = if built && !busy {
+                    let sense = if !busy {
                         egui::Sense::click()
                     } else {
                         egui::Sense::hover()
@@ -2784,18 +2797,13 @@ impl FlatfieldApp {
                     let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), sense);
                     if collapsed {
                         // Expanded rows are named by their visible label.
-                        let name = if built {
-                            label.to_string()
-                        } else {
-                            format!("{label} — not built yet")
-                        };
                         resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, built, &name)
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
                         });
                     }
                     let fill = if active {
                         tokens.accent_tint
-                    } else if resp.hovered() && built && !busy {
+                    } else if resp.hovered() && !busy {
                         tokens.border.gamma_multiply(0.25)
                     } else {
                         Color32::TRANSPARENT
@@ -2821,18 +2829,17 @@ impl FlatfieldApp {
                             .max_rect(inner)
                             .layout(Layout::left_to_right(Align::Center)),
                         |ui| {
-                            if target == Some(Screen::Home) {
+                            if target == Screen::Home {
                                 paint_home_indicator(ui, 18.0, active, tokens);
                             } else {
-                                paint_step_indicator(ui, 18.0, active, completed, built, tokens);
+                                paint_step_indicator(ui, 18.0, active, completed, tokens);
                             }
                             if !collapsed {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(label).color(text_color));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let note = match target {
-                                        None => "Not built yet".to_string(),
-                                        Some(Screen::Measure) => self.spot_wording(),
+                                        Screen::Measure => self.spot_wording(),
                                         _ => String::new(),
                                     };
                                     if !note.is_empty() {
@@ -2847,10 +2854,8 @@ impl FlatfieldApp {
                         },
                     );
 
-                    if let Some(t) = target
-                        && resp.clicked()
-                    {
-                        self.set_screen(t);
+                    if resp.clicked() {
+                        self.set_screen(target);
                         ui.ctx().request_discard("rail click");
                     }
                     ui.add_space(4.0);
@@ -3084,10 +3089,7 @@ impl FlatfieldApp {
             }
             _ => String::new(),
         };
-        let status = match self.screen {
-            Screen::Export => "Verify isn't built yet.".to_string(),
-            _ => device_status(),
-        };
+        let status = device_status();
         // On a narrow window the Measure screen's three buttons only fit with less
         // padding, and "Measure this spot again" on two lines. The bar's height stays.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
@@ -3259,7 +3261,7 @@ impl FlatfieldApp {
                             format!("{} spots measured", entry.spots_measured)
                         };
                         if let Some(e) = entry.error_db {
-                            spots.push_str(&format!(" · {e:.1} dB off the curve"));
+                            spots.push_str(&format!(" · {e:.1} dB from your target"));
                         }
                         ui.label(
                             RichText::new(format!(
@@ -3857,29 +3859,21 @@ impl FlatfieldApp {
         });
         ui.add_space(gutter);
 
-        // One chart per speaker, filling what is left of the window.
-        if !crate::measure_loop::draw_key(ui, tokens, &view) {
-            ui.add_space(SPACE_XS);
-        }
+        // Review's own chart per speaker, live from the loop's latest solve: side by
+        // side on a wide window, stacked (the page scrolls) on a narrow one.
         let labels = self.spot_labels();
-        // The charts take what is left of the window and never scroll: stacked only
-        // when narrow and each chart still gets a readable height, else side by side.
-        let left = (ui.clip_rect().bottom() - ui.cursor().top() - 24.0).max(90.0);
-        let h = left;
-        let wide = window.x >= RAIL_COLLAPSE_BREAKPOINT
-            || left < STACKED_CHART_MIN_H * labels.len().max(1) as f32;
-        self.charts_rect = Some(Rect::from_min_size(
-            ui.cursor().min,
-            vec2(ui.available_width(), h),
+        let wide = window.x >= RAIL_COLLAPSE_BREAKPOINT;
+        self.charts_rect = Some(crate::measure_loop::draw_charts(
+            ui, tokens, &view, &labels, wide,
         ));
-        crate::measure_loop::draw_charts(
-            ui,
-            tokens,
-            &view,
-            &labels,
-            vec2(ui.available_width(), h),
-            wide,
-        );
+    }
+
+    /// The speaker the close-mic bass step is on (being measured, or next), if any.
+    fn close_mic_label(&self) -> Option<String> {
+        self.spot_run
+            .as_ref()
+            .and_then(|r| r.close.clone())
+            .or_else(|| self.close_mic_next())
     }
 
     /// The spot card's words: which spot, how to hold the mic, what happens, and
@@ -3887,12 +3881,7 @@ impl FlatfieldApp {
     fn spot_card_words(&self, ui: &mut egui::Ui, tokens: &Tokens, cur: usize) -> Option<SubClick> {
         // After the spots, a laptop whose bass is too quiet at the ears: the same card asks
         // for each speaker's close-mic sweep (owner 2026-12-05).
-        let close = self
-            .spot_run
-            .as_ref()
-            .and_then(|r| r.close.clone())
-            .or_else(|| self.close_mic_next());
-        if let Some(label) = close {
+        if let Some(label) = self.close_mic_label() {
             let who = speaker_word(&label).to_lowercase();
             ui.label(
                 RichText::new(format!("Bass up close — {who} speaker"))
@@ -3903,9 +3892,11 @@ impl FlatfieldApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "Hold the mic about 2 cm in front of the {who} speaker, pointing at it, \
-                         and keep still. One sweep, about 30 seconds: at your ears this \
-                         laptop's bass is too quiet to measure over the room's noise."
+                        "Hold the mic about 2 cm from the {who} speaker — a finger's width — \
+                         pointing at the grille, and keep still. If the speaker is underneath, \
+                         hold the mic at the front edge on that side and keep the laptop on its \
+                         usual surface. One sweep, about 30 seconds: at your ears this laptop's \
+                         bass is too quiet to measure over the room's noise."
                     ))
                     .text_style(TextStyle::Body)
                     .color(tokens.text_muted),
@@ -4061,6 +4052,12 @@ impl FlatfieldApp {
 
     /// The top-down drawing; returns a clicked spot.
     fn draw_spot_diagram(&self, ui: &mut egui::Ui, tokens: &Tokens, width: f32) -> Option<usize> {
+        // The close-mic bass step: the laptop, the mic at the speaker being measured.
+        if let Some(label) = self.close_mic_label() {
+            let left = speaker_word(&label).eq_ignore_ascii_case("left");
+            spot_diagram::draw_close_mic(ui, tokens, width, left);
+            return None;
+        }
         let done: Vec<bool> = self.spots.iter().map(Option::is_some).collect();
         let n = self.spots.len().min(self.spot_table.len());
         spot_diagram::draw(

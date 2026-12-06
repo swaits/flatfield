@@ -1,6 +1,7 @@
 //! The close-mic bass step (owner 2026-12-05): when a laptop's bass is too quiet to
-//! measure at the ears, Measure asks, after the three spots, "Hold the mic about 2 cm in
-//! front of the left speaker", then the right, one sweep each in the same card; each
+//! measure at the ears, Measure asks, after the three spots, "Hold the mic about 2 cm
+//! from the left speaker — a finger's width — pointing at the grille", then the right,
+//! beside a drawing of the laptop from above with that speaker marked, one sweep each in the same card; each
 //! speaker's curves then take their bass from that sweep, level-matched, so the bass the
 //! ears could not hear over the room is measured and drawn. The step is saved with the
 //! session and comes back on reopening it.
@@ -158,9 +159,13 @@ fn top(k: &flatfield_app::plot::MeasuredCurve) -> f64 {
         .fold(0.0, f64::max)
 }
 
-#[test]
-fn quiet_laptop_bass_is_measured_up_close_and_joined() {
-    let dir = test_dir();
+/// The app at `size` (offscreen wgpu when `wgpu`) with all three spots measured on the
+/// quiet-bass laptop, at the close-mic step; and the flag that moves the mic up close.
+fn at_close_mic(
+    size: Vec2,
+    wgpu: bool,
+    dir: &std::path::Path,
+) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
     let mut level = FakeBackend::delay_gain(240, 0.092);
     level.ambient = (0..48_000)
         .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
@@ -178,14 +183,14 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
         }),
     });
     let sessions = dir.join("sessions");
-    let mut h = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| {
-            let mut a = FlatfieldApp::new(cc, backend, true);
-            a.set_countdown_s(0.0);
-            a.set_session_store(Some(sessions), None);
-            a
-        });
+    let b = Harness::builder().with_size(size);
+    let b = if wgpu { b.wgpu() } else { b };
+    let mut h = b.build_eframe(move |cc| {
+        let mut a = FlatfieldApp::new(cc, backend, true);
+        a.set_countdown_s(0.0);
+        a.set_session_store(Some(sessions), None);
+        a
+    });
     step_until(&mut h, |s| !s.devices_loading());
     click(&mut h, "New measurement");
     click(&mut h, "Next: Connect");
@@ -210,6 +215,13 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
         step_until(&mut h, |s| !s.is_measuring());
         assert_eq!(h.state().error_message(), None);
     }
+    (h, close)
+}
+
+#[test]
+fn quiet_laptop_bass_is_measured_up_close_and_joined() {
+    let dir = test_dir();
+    let (mut h, close) = at_close_mic(Vec2::new(1280.0, 800.0), false, &dir);
 
     // The bass is too quiet at the ears: Measure asks for the close-mic sweeps.
     let before = quiet_bass(h.state());
@@ -221,19 +233,39 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     assert_eq!(h.state().close_mic_next().as_deref(), Some("Left"));
     h.run_steps(2);
     assert!(
-        h.query_by_label_contains("Hold the mic about 2 cm in front of the left speaker")
-            .is_some(),
+        h.query_by_label_contains(
+            "Hold the mic about 2 cm from the left speaker — a finger's width — pointing at \
+             the grille"
+        )
+        .is_some(),
         "the card asks for the left speaker up close"
     );
+    assert!(
+        h.query_by_label_contains("If the speaker is underneath, hold the mic at the front edge")
+            .is_some(),
+        "the card says what to do with a speaker underneath"
+    );
+    // The drawing is the laptop with the left speaker marked, not the ear spots.
+    assert!(
+        h.query_by_label("Laptop from above: the mic about 2 cm from the left speaker")
+            .is_some(),
+        "the laptop drawing marks the left speaker"
+    );
+    assert!(h.query_by_label("Spot 1").is_none(), "no ear-spot drawing");
     close.store(true, Ordering::SeqCst);
     click(&mut h, "Measure left speaker up close");
     step_until(&mut h, |s| !s.is_measuring());
     assert_eq!(h.state().error_message(), None);
     h.run_steps(2);
     assert!(
-        h.query_by_label_contains("Hold the mic about 2 cm in front of the right speaker")
+        h.query_by_label_contains("Hold the mic about 2 cm from the right speaker")
             .is_some(),
         "then the right"
+    );
+    assert!(
+        h.query_by_label("Laptop from above: the mic about 2 cm from the right speaker")
+            .is_some(),
+        "the drawing moves to the right speaker"
     );
     click(&mut h, "Measure right speaker up close");
     step_until(&mut h, |s| !s.is_measuring());
@@ -279,4 +311,31 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     println!("too-quiet bass after reopening up to (Hz): {reopened:.0?}");
     assert_eq!(reopened, after);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Offscreen wgpu renders (never a window) of the close-mic step at 420x860 and
+/// 1280x720, to `FLATFIELD_SHOTS` (else `target/chart-shots`).
+#[test]
+#[ignore = "writes screenshots"]
+fn close_mic_screenshots() {
+    let out = std::env::var_os("FLATFIELD_SHOTS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/chart-shots"),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    for (w, hgt) in [(420.0f32, 860.0f32), (1280.0, 720.0)] {
+        let dir = std::env::temp_dir().join(format!(
+            "flatfield-close-mic-shot-{w}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut h, _) = at_close_mic(Vec2::new(w, hgt), true, &dir);
+        h.run_steps(3);
+        let file = out.join(format!("measure-close-mic-{w}x{hgt}.png"));
+        h.render().expect("render").save(&file).unwrap();
+        println!("saved {}", file.display());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

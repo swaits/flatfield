@@ -125,7 +125,7 @@ fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
         assert!(sp.miss_after_db < sp.miss_before_db, "{}", sp.name);
         // And the header on screen shows exactly those.
         let text = |p: &flatfield_app::review::SpeakerReviewPlot| {
-            format!("{:.1} dB → {:.1} dB", p.miss_before_db, p.miss_after_db)
+            flatfield_app::chart::miss_words(p.miss_before_db, p.miss_after_db)
         };
         let numbers = text(sp);
         let want = s
@@ -212,22 +212,23 @@ fn review_chips_and_cards_fit_a_narrow_window() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Measure's live charts are the Mini chart: once the first solve lands, each speaker's
-/// chart paints the low-end region, grid, the latest sweep, the estimate (Before), the
-/// target and the prediction (After) last.
+/// Measure's live charts are Review's own chart: once the first solve lands, each
+/// speaker's chart paints Review's layers (Before, Target, After, the Correction lane)
+/// in Review's order, with Review's header number for that solve.
 #[test]
-fn measure_charts_are_the_shared_mini_chart() {
+fn measure_charts_are_reviews_chart() {
     let dir = temp("measure");
     let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
     measure_until_corrected(&mut h);
+    h.run_steps(2);
     let order = painted(&h.ctx, "measure:Left");
-    assert_eq!(order[..2], ["BroadOnly", "CantLift"], "{order:?}");
     let lines: Vec<&str> = order
         .iter()
         .copied()
         .filter(|l| {
             [
                 "Grid",
+                "Lane",
                 "LatestSweep",
                 "Before",
                 "Target",
@@ -236,18 +237,107 @@ fn measure_charts_are_the_shared_mini_chart() {
             ]
             .contains(l)
         })
-        .filter(|l| *l != "Verified")
         .collect();
     assert_eq!(
         lines,
-        ["Grid", "LatestSweep", "Before", "Target", "After"],
+        ["Grid", "Lane", "Before", "Target", "After"],
         "{order:?}"
     );
-    assert_eq!(
-        order.last(),
-        Some(&"After"),
-        "the prediction is painted last: {order:?}"
+    let v = h.state().loop_view_of(0).unwrap();
+    let s = v.solve.as_ref().expect("a solve");
+    for sp in &s.speaker_plots {
+        let words = flatfield_app::chart::miss_words(sp.miss_before_db, sp.miss_after_db);
+        assert!(
+            h.query_all_by_label(&words).next().is_some(),
+            "{}: {words:?} not shown",
+            sp.name
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One number for one session on every screen: after a whole spot, Measure's number
+/// for each speaker is the one Review shows for the same measurements, and the
+/// session list's number is Review's summary number.
+#[test]
+fn measure_review_and_session_list_show_one_number() {
+    let dir = temp("one-number");
+    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    h.get_all_by_label("Measure spot 1")
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .expect("Measure spot 1")
+        .click();
+    step_until(&mut h, "the spot", |s| {
+        s.measured_spots() == 1 && !s.is_measuring()
+    });
+    h.run_steps(2);
+    let v = h.state().loop_view_of(0).unwrap();
+    let measure: Vec<String> = v
+        .solve
+        .as_ref()
+        .expect("a solve")
+        .speaker_plots
+        .iter()
+        .map(|p| flatfield_app::chart::miss_words(p.miss_before_db, p.miss_after_db))
+        .collect();
+    for words in &measure {
+        assert!(
+            h.query_all_by_label(words).next().is_some(),
+            "Measure: {words:?} not shown"
+        );
+    }
+    h.state_mut().set_screen(Screen::Review);
+    step_until(&mut h, "Review's solve", |s| {
+        !s.is_solving() && s.solved_review().is_some()
+    });
+    h.run_steps(3);
+    let s = h.state().solved_review().unwrap().clone();
+    let review: Vec<String> = s
+        .speaker_plots
+        .iter()
+        .map(|p| flatfield_app::chart::miss_words(p.miss_before_db, p.miss_after_db))
+        .collect();
+    println!(
+        "Measure {measure:?}\nReview  {review:?}\nsummary {}",
+        s.summary_sentence
     );
+    assert_eq!(measure, review, "Measure and Review differ");
+    for words in &review {
+        assert!(
+            h.query_all_by_label(words).next().is_some(),
+            "Review: {words:?} not shown"
+        );
+    }
+    let (before, after) = s.session_miss();
+    assert!(
+        s.summary_sentence.ends_with(&format!(
+            "{}.",
+            flatfield_app::chart::miss_words(before, after)
+        )),
+        "{}",
+        s.summary_sentence
+    );
+    // The session list: the same number.
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    let listed = recents.list().unwrap().into_iter().find_map(|e| e.error_db);
+    println!("session list {listed:?}, summary {after:.3}");
+    assert_eq!(
+        listed.map(|e| format!("{e:.1}")),
+        Some(format!("{after:.1}"))
+    );
+    // Distinct numbers for this session across the screens (per speaker, and the
+    // session's): Measure, Review's headers, the summary, the list.
+    // At most one per speaker, whatever the screen.
+    let mut seen: Vec<String> = measure.iter().chain(&review).cloned().collect();
+    seen.sort();
+    seen.dedup();
+    println!(
+        "distinct per-speaker numbers across Measure and Review: {}",
+        seen.len()
+    );
+    assert!(seen.len() <= s.speaker_plots.len(), "{seen:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -262,6 +352,7 @@ fn measure_until_corrected(h: &mut Harness<'_, FlatfieldApp>) {
     step_until(h, "a solve during the spot", |s| {
         s.loop_view_of(0).is_some_and(|v| {
             v.rounds >= 2
+                && v.solve.is_some()
                 && v.charts
                     .iter()
                     .any(|c| c.limits.is_some() && c.predicted.is_some() && c.latest.is_some())
@@ -274,7 +365,10 @@ fn measure_until_corrected(h: &mut Harness<'_, FlatfieldApp>) {
 #[test]
 #[ignore = "writes screenshots to target/chart-shots"]
 fn chart_screenshots() {
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/chart-shots");
+    let out = std::env::var_os("FLATFIELD_SHOTS").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/chart-shots"),
+        std::path::PathBuf::from,
+    );
     std::fs::create_dir_all(&out).unwrap();
     for (w, hgt) in [(420.0f32, 860.0f32), (1280.0, 720.0)] {
         let dir = temp(&format!("shot-{w}"));
@@ -307,43 +401,18 @@ fn chart_screenshots() {
     println!("saved {}", file.display());
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
-    let dir = temp("shot-measure");
-    let mut h = harness(Vec2::new(420.0, 860.0), true, &dir);
-    measure_until_corrected(&mut h);
-    let file = out.join("measure-420x860.png");
-    h.render().expect("render").save(&file).unwrap();
-    println!("saved {}", file.display());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Measure: each speaker's chart says how far off the curve every round measured,
-/// round by round ("2.5 → 1.9 dB off").
-#[test]
-fn measure_shows_each_rounds_error_vs_the_curve() {
-    let dir = temp("errors");
-    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
-    measure_until_corrected(&mut h);
-    step_until(&mut h, "a measured round through the correction", |s| {
-        s.loop_view_of(0)
-            .is_some_and(|v| v.charts.iter().any(|c| c.errors.len() >= 2))
-    });
-    let v = h.state().loop_view_of(0).unwrap();
-    let left = v.charts.iter().find(|c| c.label == "Left").unwrap();
-    let want = flatfield_app::measure_loop::round_errors_note(&left.errors).unwrap();
-    assert!(want.contains(" → ") && want.ends_with("dB off"), "{want}");
-    let shown: Vec<String> = h
-        .query_all_by_label_contains("dB off")
-        .filter_map(|n| {
-            let a = n.accesskit_node();
-            a.value().or(a.label())
-        })
-        .collect();
-    println!("shown: {shown:?}");
-    assert!(
-        shown.iter().any(|l| l.ends_with(&want)),
-        "{want} not in {shown:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+    // Measure mid-loop, in windows tall enough to show the whole page.
+    for (w, hgt) in [(420.0f32, 1700.0f32), (1280.0, 1000.0)] {
+        let dir = temp(&format!("shot-measure-{w}"));
+        let mut h = harness(Vec2::new(w, hgt), true, &dir);
+        measure_until_corrected(&mut h);
+        h.run_steps(2);
+        let file = out.join(format!("measure-{w}x{hgt}.png"));
+        h.render().expect("render").save(&file).unwrap();
+        println!("saved {}", file.display());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Review: under each speaker's chart, the accuracy gain beside its loudness cost, and
@@ -389,7 +458,7 @@ fn review_shows_loudness_cost_and_gap_reasons() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Home's session list shows how far off the curve each session measured; a session
+/// Home's session list shows how far from its target each session is; a session
 /// saved before that number existed shows none.
 #[test]
 fn session_list_shows_each_sessions_error() {
@@ -417,13 +486,15 @@ fn session_list_shows_each_sessions_error() {
         .collect();
     println!("{labels:?}");
     assert!(
-        labels.iter().any(|l| l.contains("· 1.4 dB off the curve")),
+        labels
+            .iter()
+            .any(|l| l.contains("· 1.4 dB from your target")),
         "{labels:?}"
     );
     assert_eq!(
         labels
             .iter()
-            .filter(|l| l.contains("off the curve"))
+            .filter(|l| l.contains("from your target"))
             .count(),
         1,
         "{labels:?}"
