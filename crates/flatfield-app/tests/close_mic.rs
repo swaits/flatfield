@@ -135,7 +135,13 @@ fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
 }
 
 fn test_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("flatfield-close-mic-{}", std::process::id()));
+    // One folder per call: tests of this program run side by side in one process.
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "flatfield-close-mic-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -159,9 +165,9 @@ fn top(k: &flatfield_app::plot::MeasuredCurve) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// The app at `size` (offscreen wgpu when `wgpu`) with all three spots measured on the
-/// quiet-bass laptop, at the close-mic step; and the flag that moves the mic up close.
-fn at_close_mic(
+/// The app at `size` (offscreen wgpu when `wgpu`) on the Measure page of the quiet-bass
+/// laptop, nothing measured yet; and the flag that moves the mic up close.
+fn at_measure(
     size: Vec2,
     wgpu: bool,
     dir: &std::path::Path,
@@ -207,6 +213,16 @@ fn at_close_mic(
     step_until(&mut h, |s| {
         s.screen() == Screen::Measure && !s.is_level_running()
     });
+    (h, close)
+}
+
+/// [`at_measure`] with all three spots measured: at the close-mic step.
+fn at_close_mic(
+    size: Vec2,
+    wgpu: bool,
+    dir: &std::path::Path,
+) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
+    let (mut h, close) = at_measure(size, wgpu, dir);
     for spot in 1..=3 {
         if spot > 1 {
             click(&mut h, "Next spot");
@@ -323,7 +339,12 @@ fn close_mic_screenshots() {
         PathBuf::from,
     );
     std::fs::create_dir_all(&out).unwrap();
+    // `FLATFIELD_SHOT_WIDTH` picks the one width to render.
+    let only = std::env::var("FLATFIELD_SHOT_WIDTH").ok();
     for (w, hgt) in [(420.0f32, 860.0f32), (1280.0, 720.0)] {
+        if only.as_ref().is_some_and(|o| o.parse() != Ok(w)) {
+            continue;
+        }
         let dir = std::env::temp_dir().join(format!(
             "flatfield-close-mic-shot-{w}-{}",
             std::process::id()
@@ -337,5 +358,155 @@ fn close_mic_screenshots() {
         println!("saved {}", file.display());
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The bottom bar's buttons (label, rect) in this frame: everything clickable in the
+/// bar's 72 px strip under the window's bottom edge, beside the rail (whose own
+/// "Light mode" button sits at the same height).
+fn bar_buttons(h: &Harness<'_, FlatfieldApp>, size: Vec2) -> Vec<(String, egui::Rect)> {
+    h.get_all_by_role(egui::Role::Button)
+        .filter(|n| {
+            n.rect().top() >= size.y - 72.0
+                && n.rect().height() > 0.0
+                && n.accesskit_node().label().as_deref() != Some("Light mode")
+        })
+        .map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect()))
+        .collect()
+}
+
+/// Every Measure step shows Back and its own primary button whole inside the window,
+/// to the right of the step rail, and no two bar buttons touch. `want` is the primary
+/// button's words; `again` whether "Measure this spot again" sits beside it.
+fn check_bar(h: &Harness<'_, FlatfieldApp>, size: Vec2, step: &str, want: &str, again: bool) {
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let rail = if size.x < 1100.0 { 64.0 } else { 272.0 };
+    let buttons = bar_buttons(h, size);
+    let names: Vec<&str> = buttons.iter().map(|(l, _)| l.as_str()).collect();
+    // Under about 400 px the two long wordings are the short ones.
+    let short = size.x < 400.0;
+    let want = match want.strip_prefix("Measure ") {
+        Some(r) if short && r.ends_with(" up close") => {
+            let (f, rest) = r.split_at(1);
+            format!("{}{rest}", f.to_uppercase())
+        }
+        _ => want.to_string(),
+    };
+    let mut expect = vec!["Back", want.as_str()];
+    if again {
+        // The long wording where it fits, else the short one.
+        let long = names.contains(&"Measure this spot again");
+        expect.push(if short && !long {
+            "Measure again"
+        } else {
+            "Measure this spot again"
+        });
+    }
+    for e in &expect {
+        assert!(
+            names.contains(e),
+            "{step} at {}px: no {e:?} button in the bar: {names:?}",
+            size.x
+        );
+    }
+    assert_eq!(
+        buttons.len(),
+        expect.len(),
+        "{step} at {}px: the bar's buttons: {names:?}",
+        size.x
+    );
+    for (label, r) in &buttons {
+        assert!(
+            window.contains_rect(*r) && r.left() >= rail - 0.5 && r.width() >= 40.0,
+            "{step} at {}px: {label:?} {r:?} is not whole inside the window right of the rail",
+            size.x
+        );
+    }
+    for (i, (a, ra)) in buttons.iter().enumerate() {
+        for (b, rb) in &buttons[i + 1..] {
+            assert!(
+                !ra.intersects(*rb),
+                "{step} at {}px: {a:?} {ra:?} overlaps {b:?} {rb:?}",
+                size.x
+            );
+        }
+    }
+}
+
+/// Back and the primary button are fully visible on every Measure step (the three
+/// spots, each unmeasured, measuring and measured; the two close-mic sweeps; done) at
+/// phone widths and the desktop width.
+#[test]
+fn every_measure_step_shows_back_and_its_primary_button_whole() {
+    for (w, hgt) in [(420.0f32, 860.0f32), (360.0, 800.0), (1280.0, 720.0)] {
+        let size = Vec2::new(w, hgt);
+        let dir = test_dir();
+        let (mut h, close) = at_measure(size, false, &dir);
+        let mut measuring_seen = 0;
+        for spot in 1..=3 {
+            if spot > 1 {
+                click(&mut h, "Next spot");
+            }
+            h.run_steps(2);
+            check_bar(
+                &h,
+                size,
+                &format!("spot {spot} unmeasured"),
+                &format!("Measure spot {spot}"),
+                false,
+            );
+            click(&mut h, &format!("Measure spot {spot}"));
+            while h.state().is_measuring() {
+                h.step();
+                if h.state().is_measuring() {
+                    check_bar(
+                        &h,
+                        size,
+                        &format!("spot {spot} measuring"),
+                        "Measuring…",
+                        false,
+                    );
+                    measuring_seen += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(h.state().error_message(), None);
+            h.run_steps(2);
+            let want = if spot < 3 {
+                "Next spot"
+            } else {
+                "Measure left speaker up close"
+            };
+            check_bar(&h, size, &format!("spot {spot} measured"), want, true);
+        }
+        assert!(measuring_seen > 0, "a measuring frame was checked");
+        close.store(true, Ordering::SeqCst);
+        click_close_mic(&mut h, "left", size);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.run_steps(2);
+        check_bar(
+            &h,
+            size,
+            "left up close measured",
+            "Measure right speaker up close",
+            true,
+        );
+        click_close_mic(&mut h, "right", size);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.run_steps(2);
+        check_bar(&h, size, "right up close measured", "Next: Review", true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Click the bar's close-mic button for `side` under its wording at this width.
+fn click_close_mic(h: &mut Harness<'_, FlatfieldApp>, side: &str, size: Vec2) {
+    if size.x < 400.0 {
+        click(
+            h,
+            &format!("{} speaker up close", side[..1].to_uppercase() + &side[1..]),
+        );
+    } else {
+        click(h, &format!("Measure {side} speaker up close"));
     }
 }
