@@ -2,8 +2,18 @@
 //!
 //! The returned phase is referenced to `ref_index`: an ideal impulse at that
 //! index has unit response at every frequency. Windows are asymmetric Hann
-//! windows, with a short fade-in before the reference and a longer decay after
-//! it. This keeps the direct sound at unit gain while rejecting late arrivals.
+//! windows, with a short fade-in before the sound's first arrival and a longer
+//! decay after it. This keeps the direct sound at unit gain while rejecting late
+//! arrivals.
+//!
+//! The fade-in ends at the sound's first arrival, not at `ref_index`, and the weight stays
+//! one from there through `ref_index`: callers pass the timing reference, which sits on
+//! the impulse's peak, and a speaker's first sound can lead its peak by more than the
+//! fade-in (0.14–0.22 ms on the owner's laptop, where the fade-in at 2.8 kHz is 0.21 ms). Dropping that first arrival let the later ones cancel into a
+//! false null 4–15 dB deeper than the room-free reading
+//! (`docs/findings/2026-12-06-first-arrival.md`).
+
+use crate::onset;
 
 use num_complex::Complex;
 use std::f64::consts::TAU;
@@ -74,10 +84,11 @@ pub fn fdw_response(
 /// below it, `max(min_window_s, cycles / f)`, so the bass response includes the
 /// room's steady-state behavior. The two are crossfaded (in log length) over the
 /// octave centred on `schroeder_hz`, so the response has no step there. Ten
-/// percent of each window precedes the reference, but each side is at least four
+/// percent of each window precedes the reference, but the fade-in ends at the first
+/// arrival if that comes earlier (see the module docs); but each side is at least four
 /// periods of `fs/2 − f`, so an arrival at a fractional sample position keeps its
-/// own sinc tails. Both sides use Hann half-windows and the reference itself has
-/// unit weight. The DFT is evaluated directly at each requested frequency.
+/// own sinc tails. Both sides use Hann half-windows, with unit weight from the first
+/// arrival through the reference. The DFT is evaluated directly at each requested frequency.
 ///
 /// # Panics
 ///
@@ -114,16 +125,44 @@ pub fn fdw_response_with_params(
         "frequencies must be non-negative and finite"
     );
 
+    let anchor = window_anchor(ir, fs, ref_index);
     freqs
         .iter()
-        .map(|&frequency| response_at_frequency(ir, fs, ref_index, frequency, params))
+        .map(|&frequency| response_at_frequency(ir, fs, ref_index, anchor, frequency, params))
         .collect()
+}
+
+/// How far either side of `ref_index` the first arrival is looked for, s.
+pub const ANCHOR_SEARCH_S: f64 = 1.0e-3;
+
+/// Where the fade-in ends: the onset ([`onset::onset_index`], the same reference the
+/// room-free gate starts from) of the sound within [`ANCHOR_SEARCH_S`] of `ref_index`,
+/// never later than `ref_index`. The search stays local so a louder later arrival, or
+/// noise elsewhere in the IR, cannot move the window off the direct sound.
+fn window_anchor(ir: &[f64], fs: f64, ref_index: f64) -> f64 {
+    let span = ANCHOR_SEARCH_S * fs;
+    let lo = (ref_index - span).floor().max(0.0) as usize;
+    let hi = ((ref_index + span).ceil() as usize + 1).min(ir.len());
+    if lo >= hi {
+        return ref_index;
+    }
+    let local = onset::onset_index_bridged(
+        &ir[lo..hi],
+        onset::DEFAULT_THRESHOLD_DB,
+        onset::BRIDGE_S * fs,
+    );
+    if local.is_finite() {
+        (lo as f64 + local).min(ref_index)
+    } else {
+        ref_index
+    }
 }
 
 fn response_at_frequency(
     ir: &[f64],
     fs: f64,
     ref_index: f64,
+    anchor: f64,
     frequency: f64,
     params: &FdwParams,
 ) -> Complex<f64> {
@@ -143,7 +182,7 @@ fn response_at_frequency(
     };
     let pre_s = (window_s * 0.1).max(edge_s);
     let post_s = (window_s * 0.9).max(edge_s);
-    let first_f = (ref_index - pre_s * fs).ceil().max(0.0);
+    let first_f = (anchor - pre_s * fs).ceil().max(0.0);
     let last_f = (ref_index + post_s * fs).floor().min(ir.len() as f64 - 1.0);
     if first_f > last_f {
         return Complex::new(0.0, 0.0);
@@ -157,12 +196,14 @@ fn response_at_frequency(
     let mut sum = Complex::new(0.0, 0.0);
 
     for (offset, &sample) in ir[first..=last].iter().enumerate() {
-        let index = first + offset;
-        let time_s = (index as f64 - ref_index) / fs;
-        let weight = if time_s < 0.0 {
-            let phase = (time_s + pre_s) / pre_s;
+        let index = (first + offset) as f64;
+        let weight = if index < anchor {
+            let phase = ((index - anchor) / fs + pre_s) / pre_s;
             0.5 * (1.0 - (std::f64::consts::PI * phase).cos())
+        } else if index <= ref_index {
+            1.0
         } else {
+            let time_s = (index - ref_index) / fs;
             0.5 * (1.0 + (std::f64::consts::PI * time_s / post_s).cos())
         };
         sum += sample * weight * phasor;
@@ -173,8 +214,9 @@ fn response_at_frequency(
 }
 
 /// Sum of the squared weights of the window [`fdw_response_with_params`] reads `frequency`
-/// with (not cut short by the IR's ends): what white noise of unit variance per sample
-/// adds to the response's power there.
+/// with (not cut short by the IR's ends, and with no sound leading the reference, which
+/// would add one per sample of lead): what white noise of unit variance per sample adds
+/// to the response's power there.
 #[must_use]
 pub fn window_energy(fs: f64, frequency: f64, params: &FdwParams) -> f64 {
     let window_s = window_seconds(frequency, params);
