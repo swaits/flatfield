@@ -2102,6 +2102,8 @@ impl FlatfieldApp {
                 })
                 .or_else(|| self.assumed_reading.clone()),
             ceiling: self.safe_ceiling.clone(),
+            room_free: self.kind == ScenarioKind::Laptop,
+            close_mic: self.close_mic.clone(),
         };
         let view = self.loop_view(self.current_spot);
         if let Ok(mut v) = view.lock() {

@@ -244,7 +244,7 @@ fn run_spy_with(
             probe: flatfield_dsp::push::Limits::new(),
         })
         .to_vec();
-    run_full(spy, decisions, Some(quiet_reading()), Some(hard))
+    run_full(spy, decisions, Some(quiet_reading()), Some(hard), false)
 }
 
 /// As [`run_spy_with`], with the Level step's `reading` and the speakers probed first.
@@ -253,7 +253,7 @@ fn run_probed(
     decisions: Decisions,
     reading: LevelReading,
 ) -> std::result::Result<Ran, flatfield_audio::MeasureError> {
-    run_full(spy, decisions, Some(reading), None)
+    run_full(spy, decisions, Some(reading), None, false)
 }
 
 fn run_full(
@@ -261,6 +261,7 @@ fn run_full(
     decisions: Decisions,
     reading: Option<LevelReading>,
     ceiling: Option<Vec<Ceiling>>,
+    room_free: bool,
 ) -> std::result::Result<Ran, flatfield_audio::MeasureError> {
     let base = MeasureRequest::new("out", "in");
     let took: Arc<Mutex<Vec<Took>>> = Arc::new(Mutex::new(Vec::new()));
@@ -302,6 +303,8 @@ fn run_full(
         record: Some((on_take, on_verdicts)),
         reading,
         ceiling,
+        room_free,
+        close_mic: Vec::new(),
     };
     let view = Arc::new(Mutex::new(LoopView::default()));
     let (tx, rx) = mpsc::channel();
@@ -1485,4 +1488,235 @@ fn every_shown_number_matches_the_drawn_data() {
         "checked from the drawn data: {checked} round errors, 1 session error, {losses} \
          loudness-line numbers, {gaps} gap lines"
     );
+}
+
+/// A laptop at the ear whose first arrival leads the IR's peak by 0.25 ms, then its desk
+/// bounce `1 / (2 null_hz)` after the peak: as the owner's 2026-12-06 session reads
+/// (every capture's onset 0.14–0.22 ms before its reference), the in-room reading's lead-in
+/// taper all but drops the first arrival, so peak and bounce cancel into a deep null near
+/// `null_hz` that the room-free reading (gated from the onset, first arrival kept) does
+/// not have. Linear, steady room noise 60 dB under the first capture.
+fn desk_null_laptop(null_hz: f64) -> Arc<Spy> {
+    let n = AtomicUsize::new(0);
+    let room: Mutex<Option<f64>> = Mutex::new(None);
+    let fake = FakeBackend::with_closure(move |played: &[f64]| {
+        let mut sys = desk_null_system(null_hz);
+        sys.snr_db = None;
+        let mut y = sys.run(played, 48_000);
+        let k = n.fetch_add(1, Ordering::SeqCst) as u64;
+        let sigma = *room.lock().unwrap().get_or_insert_with(|| {
+            let m = played.len().min(y.len());
+            (y[..m].iter().map(|v| v * v).sum::<f64>() / m as f64).sqrt() * 1e-3
+        });
+        let mut floor = Rng::new(9_000 + k);
+        for v in &mut y {
+            *v += sigma * floor.gaussian();
+        }
+        y
+    });
+    Arc::new(Spy {
+        inner: fake,
+        calls: Mutex::new(Vec::new()),
+        hook: None,
+        limit: hard_limit(),
+    })
+}
+
+fn desk_null_system(null_hz: f64) -> SimSystem {
+    use flatfield_dsp::sim::Reflection;
+    let mut sys = SimSystem::laptop(48_000.0);
+    sys.room_modes = flatfield_dsp::biquad::Cascade::default();
+    // Overall level as the plain laptop's: the three arrivals sum to about 4.
+    sys.gain = 0.5 / 4.0 * 1.5;
+    let lead = 0.000_25;
+    sys.reflections = [
+        (lead, 1.5),
+        (lead + 1.0 / (2.0 * null_hz), 1.2),
+        (0.006, 0.3),
+    ]
+    .into_iter()
+    .map(|(delay_s, gain)| Reflection { delay_s, gain })
+    .collect();
+    sys
+}
+
+/// Bands 2.5–3.15 kHz: where the desk null sits in-room.
+fn null_bands(l: &flatfield_dsp::push::Limits) -> Vec<flatfield_dsp::push::Band> {
+    l.bands
+        .iter()
+        .filter(|b| (2_400.0..=3_200.0).contains(&b.hz))
+        .copied()
+        .collect()
+}
+
+/// Deepest point 2–3.6 kHz below the 500 Hz–2 kHz mean, dB, and where.
+fn deepest(c: &flatfield_app::plot::MeasuredCurve) -> (f64, f64) {
+    let mid: Vec<f64> = c
+        .freqs_hz
+        .iter()
+        .zip(&c.uncalibrated_db)
+        .filter(|(f, _)| (500.0..=2_000.0).contains(*f))
+        .map(|(_, d)| *d)
+        .collect();
+    let m = mid.iter().sum::<f64>() / mid.len() as f64;
+    c.freqs_hz
+        .iter()
+        .zip(&c.uncalibrated_db)
+        .filter(|(f, _)| (2_000.0..=3_600.0).contains(*f))
+        .map(|(f, d)| (d - m, *f))
+        .fold((f64::INFINITY, 0.0), |a, v| if v.0 < a.0 { v } else { a })
+}
+
+/// The loop on [`desk_null_laptop`] (Flat, hard ceiling): `room_free` as a laptop is
+/// measured now; `false` as the loop read a laptop before (in-room).
+fn run_desk_null(room_free: bool) -> (LoopView, Seen) {
+    let n = flatfield_dsp::push::centres().len();
+    let hard = ["Left", "Right"]
+        .map(|label| Ceiling {
+            label: label.into(),
+            db: hard_limit(),
+            held_by: vec![HeldBy::Hard; n],
+            probe: flatfield_dsp::push::Limits::new(),
+        })
+        .to_vec();
+    let (_, _, view, _, seen) = run_full(
+        desk_null_laptop(2_800.0),
+        flat(),
+        Some(quiet_reading()),
+        Some(hard),
+        room_free,
+    )
+    .expect("spot");
+    (view, seen)
+}
+
+/// The fake has the owner's desk null: in-room more than 10 dB deeper than room-free.
+#[test]
+fn desk_null_fake_reads_like_the_owners_laptop() {
+    let mut sp = flatfield_dsp::sweep::SweepParams::laptop(48_000.0);
+    sp.amplitude = 0.28;
+    let sweep = Sweep::new(sp);
+    let mut rp = RefParams::default_at(48_000.0);
+    rp.amplitude = 0.28;
+    let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, 1.25);
+    let stim = plan.render(&sweep, &rp.signal()).remove(0);
+    let mut sys = desk_null_system(2_800.0);
+    sys.snr_db = None;
+    let y = sys.run(&stim, 48_000);
+    let ir = flatfield_dsp::timing::analyze(
+        &y,
+        &plan,
+        &sweep,
+        &rp.signal(),
+        &flatfield_dsp::timing::TimingConfig::default(),
+    )
+    .expect("sweep found")
+    .ir;
+    let in_room = deepest(&flatfield_app::plot::MeasuredCurve::from_ir(&ir, None));
+    let free = deepest(&flatfield_app::plot::MeasuredCurve::from_ir_room_free(
+        &ir, None, 20.0,
+    ));
+    println!("in-room {in_room:.1?}, room-free {free:.1?} (dB, Hz)");
+    assert!(in_room.0 < free.0 - 10.0, "{in_room:?} vs {free:?}");
+}
+
+/// A laptop's loop reads room-free, as Review does: the desk null that only the in-room
+/// reading has caps no boost (no limit found at 2.5–3.15 kHz), the room-free shortfall
+/// there is boosted to within 1.5 dB of the curve, and every error the loop shows is
+/// Review's: its last equals Review's "after" of the same spot exactly.
+#[test]
+fn desk_null_caps_no_boost_on_a_room_free_laptop() {
+    let (view, seen) = run_desk_null(true);
+    check_desk_null(&view, &seen);
+}
+
+/// The old in-room reading on the same fake, for the record (not part of the check:
+/// run with `-- --ignored` to see it fail).
+#[test]
+#[ignore = "shows the in-room loop failing the desk-null check"]
+fn desk_null_in_room_loop_fails() {
+    let (view, seen) = run_desk_null(false);
+    check_desk_null(&view, &seen);
+}
+
+fn check_desk_null(view: &LoopView, seen: &Seen) {
+    println!("rounds {}", view.rounds);
+    for n in &seen.notes {
+        println!("note: {n}");
+    }
+    let solve = solve_of(view, &flat(), false);
+    for (label, l) in &view.proven {
+        let bands = null_bands(l);
+        for b in &bands {
+            println!(
+                "{label} {:.0} Hz: clean {:+.2} dB, failed {:?}, {:?}",
+                b.hz, b.clean_db, b.bad_db, b.why
+            );
+        }
+        let sp = solve
+            .speaker_plots
+            .iter()
+            .find(|p| &p.name == label)
+            .unwrap();
+        let chart = view.charts.iter().find(|c| &c.label == label).unwrap();
+        println!(
+            "{label}: loop errors {:.4?}; Review {:.4} -> {:.4}; reading deepest {:.1?}",
+            chart.errors,
+            sp.miss_before_db,
+            sp.miss_after_db,
+            deepest(chart.steady.as_ref().unwrap())
+        );
+        for b in &bands {
+            assert!(
+                b.bad_db.is_none(),
+                "{label} {:.0} Hz: a boost limit was recorded ({:?} at {:?})",
+                b.hz,
+                b.why,
+                b.bad_db
+            );
+        }
+        assert_eq!(
+            chart.errors.last().copied(),
+            Some(sp.miss_after_db),
+            "{label}"
+        );
+        assert_eq!(
+            chart.limits.map(|l| l.miss),
+            Some((sp.miss_before_db, sp.miss_after_db))
+        );
+        // Predicted (Review's after) and before, per band, around the null.
+        let edge = 2f64.powf(1.0 / 6.0);
+        for b in &bands {
+            let mean = |curve: &[flatfield_app::plot::PlotPoint]| {
+                let d: Vec<f64> = curve
+                    .iter()
+                    .zip(&sp.target_curve)
+                    .filter(|(p, _)| {
+                        let f = 10f64.powf(p.x);
+                        f >= b.hz / edge && f < b.hz * edge
+                    })
+                    .map(|(p, t)| p.y - t.y)
+                    .collect();
+                d.iter().sum::<f64>() / d.len() as f64
+            };
+            let (before, after) = (mean(&sp.overall_measured), mean(&sp.predicted_curve));
+            println!(
+                "{label} {:.0} Hz: {before:+.2} dB before, {after:+.2} dB after",
+                b.hz
+            );
+            assert!(
+                after.abs() <= 1.5,
+                "{label} {:.0} Hz: {after:+.2} dB from the curve after (before {before:+.2})",
+                b.hz
+            );
+        }
+    }
+    let session = flatfield_app::measure_loop::session_error_db(view).unwrap();
+    let review: Vec<f64> = solve
+        .speaker_plots
+        .iter()
+        .map(|p| p.miss_after_db)
+        .collect();
+    let rms = (review.iter().map(|e| e * e).sum::<f64>() / review.len() as f64).sqrt();
+    assert_eq!(session, rms);
 }

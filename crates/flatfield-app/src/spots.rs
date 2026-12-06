@@ -729,16 +729,34 @@ impl SpotMeasurement {
         }
         for sc in &mut self.curves {
             let Some(ir) = &sc.ir else { continue };
-            let mut c = MeasuredCurve::from_ir_room_free(ir, cal, sc.curve.f_lo);
-            if let Some(near) = close.iter().find(|x| x.label == sc.label)
-                && let Some((joined, _)) = join_close_mic(&c, &near.curve, cal)
-            {
-                c = joined;
-            }
-            sc.curve = c;
+            sc.curve = setup_curve(ir, &sc.label, sc.curve.f_lo, laptop, close, cal);
         }
         self
     }
+}
+
+/// The reading of speaker `label`'s IR that the setup corrects from, as Review, the
+/// export and the Measure loop all read it: a laptop's room-free
+/// ([`MeasuredCurve::from_ir_room_free`]) with the speaker's close-mic bass joined below
+/// ([`join_close_mic`]); any other setup's in-room ([`MeasuredCurve::from_ir_band`]).
+#[must_use]
+pub fn setup_curve(
+    ir: &Ir,
+    label: &str,
+    f_lo: f64,
+    laptop: bool,
+    close: &[SpeakerCurve],
+    cal: Option<&Calibration>,
+) -> MeasuredCurve {
+    if !laptop {
+        return MeasuredCurve::from_ir_band(ir, cal, f_lo);
+    }
+    let c = MeasuredCurve::from_ir_room_free(ir, cal, f_lo);
+    close
+        .iter()
+        .find(|x| x.label == label)
+        .and_then(|near| join_close_mic(&c, &near.curve, cal))
+        .map_or(c, |(joined, _)| joined)
 }
 
 /// Per-frequency mean (in dB) of curves on the same grid, with `cal` applied.
