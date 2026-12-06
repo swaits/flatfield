@@ -134,9 +134,11 @@ fn owner_session_curve_dump() {
             .map(|p| p.y)
             .filter(|y| !y.is_nan())
             .collect();
-        let (lo, hi) = ys.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &y| {
-            (a.min(y), b.max(y))
-        });
+        let (lo, hi) = ys
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &y| {
+                (a.min(y), b.max(y))
+            });
         println!("{}: y-axis {lo:.1}..{hi:.1} dB", sp.name);
         // The span is printed, not asserted: one point at 32.7 Hz that the too-quiet gate
         // lets through reads -83 dB (a hole in the gate, not in this plot), so it is 68 dB.
@@ -461,8 +463,16 @@ fn too_quiet_bands_are_a_gap_not_minus_240_db() {
                 .filter(|p| (p.x - 40f64.log10()).abs() < 0.02)
                 .all(|p| p.y.is_nan())
         };
-        assert!(gap_at_40(&sp.overall_measured), "{}: measured at 40 Hz", sp.name);
-        assert!(gap_at_40(&sp.predicted_curve), "{}: predicted at 40 Hz", sp.name);
+        assert!(
+            gap_at_40(&sp.overall_measured),
+            "{}: measured at 40 Hz",
+            sp.name
+        );
+        assert!(
+            gap_at_40(&sp.predicted_curve),
+            "{}: predicted at 40 Hz",
+            sp.name
+        );
         assert!(
             sp.quiet.iter().any(|&(a, b)| a <= 40.0 && b >= 40.0),
             "{}: no too-quiet hatching over 40 Hz: {:?}",

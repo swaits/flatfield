@@ -38,6 +38,10 @@ pub const RESOLUTION_DB: f64 = 1.0;
 pub const CLOSER_DB: f64 = 0.5;
 /// A boost played counts as tried only when it is this much over the last clean one, dB.
 const NEW_DB: f64 = 0.25;
+/// The solve played more than this under the boost a band was offered: it does not want
+/// more there, and offering more shows nothing, dB. (Not 0: a solve rarely plays exactly
+/// the cap; and not creeping up a fraction of a dB per round on a band it barely uses.)
+pub const UNUSED_DB: f64 = 1.0;
 /// The response fell short of the boost played by more than this (or a third of the
 /// boost, if larger): the boost did not show up, dB. Same as the loop's "not as
 /// predicted" threshold.
@@ -81,7 +85,9 @@ pub struct Band {
     pub bad_db: Option<f64>,
     pub why: Why,
     /// The last round offered a larger boost and the solve did not use it (the target
-    /// needs no more, or the filters cannot follow): pushing it further shows nothing.
+    /// needs no more, or the filters cannot follow): it played no more than the clean
+    /// boost already known, or [`UNUSED_DB`] under the boost offered. Pushing further
+    /// shows nothing.
     pub stalled: bool,
     /// The most any try may be, dB: [`CEILING_DB`], or the session's safe ceiling for
     /// this band ([`Limits::set_ceiling`]), whichever is lower.
@@ -158,12 +164,16 @@ impl Limits {
     /// response that rose more than [`NO_RISE_DB`] over the boost did not follow what
     /// was played (room noise rather than the speaker): it proves nothing either way.
     pub fn learn(&mut self, played_db: &[f64], short_db: &[f64], thd: &[f64], thd_plain: &[f64]) {
+        let offered: Vec<f64> = (0..self.bands.len()).map(|b| self.try_db(b)).collect();
         for (b, x) in self.bands.iter_mut().enumerate() {
             let d = played_db[b];
             x.stalled = d <= x.clean_db + NEW_DB || short_db[b] < -NO_RISE_DB;
             if x.stalled {
                 continue;
             }
+            // Played well under the offer: what it did play is learned below, but there
+            // is nothing more to offer in this band.
+            x.stalled = d < offered[b] - UNUSED_DB;
             // Too quiet to read the level, and no distortion measured with confidence:
             // nothing was learned; the band stays as it was (owner 2026-12-05: unknown,
             // never assumed).
@@ -439,6 +449,29 @@ mod tests {
         assert_eq!(l.bands[b].clean_db, 4.0);
         assert!(!l.open(b));
         assert_eq!(l.try_db(l.band_of(1_000.0)), FIRST_TRY_DB);
+    }
+
+    /// A band the solve barely uses (offered 6 dB, played 1.4) is learned at what it
+    /// played and then stalled: it does not creep up round after round, each a "new try".
+    #[test]
+    fn a_band_the_solve_barely_uses_is_stalled_not_crept() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(1_000.0);
+        let (none, mut played) = (vec![f64::NAN; n], vec![0.0; n]);
+        played[b] = 1.4;
+        l.learn(&played, &vec![0.0; n], &none, &none);
+        assert_eq!(l.bands[b].clean_db, 1.4);
+        assert!(l.bands[b].stalled);
+        let mut short = vec![0.0; n];
+        short[b] = 3.0;
+        assert!(!l.pending(&short), "nothing to push in a stalled band");
+        // Within the allowance of the offer it is still being pushed.
+        let mut l = Limits::new();
+        played[b] = FIRST_TRY_DB - 0.5;
+        l.learn(&played, &vec![0.0; n], &none, &none);
+        assert!(!l.bands[b].stalled);
+        assert!(l.pending(&short));
     }
 
     #[test]

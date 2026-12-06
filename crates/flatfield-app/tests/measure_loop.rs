@@ -397,14 +397,15 @@ fn plain_sweep(base: &MeasureRequest) -> Arc<(Sweep, StimulusPlan)> {
 #[test]
 fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
     let (spy, took, view, base) = run(0.0);
-    // Steady after 2 rounds; a noiseless, distortion-free fake then lets every short
-    // band climb 6 → 9 → 12 dB, so the loop goes on until nothing gets closer. A band's
-    // proof is the most it played anywhere in it (`played_db`): the 400 Hz band, 6 dB
-    // short, plays about 0.45 dB more each round, so one round more than with the
-    // band-centre gain.
+    // Steady after 2 rounds. A noiseless, distortion-free fake offers every short band
+    // 6 dB, and the solve plays the 400 Hz band (7 dB short, a dip the filters cannot
+    // follow) only 3-4 dB of it: a band the solve plays well under its offer is stalled
+    // (`push::UNUSED_DB`), so the loop ends after the one round that still brought the
+    // error closer. Measured on this fake: error 1.70 dB after 2 rounds, 1.54 after 3, and
+    // 1.52 after 7 rounds with the rule off: the 4 more rounds were 0.015 dB.
     assert_eq!(
-        view.rounds, 6,
-        "a noiseless linear spot: steady after 2, pushed as far as it goes by 6"
+        view.rounds, 3,
+        "a noiseless linear spot: steady after 2, one round more to push, then stalled"
     );
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
@@ -504,8 +505,11 @@ fn through_correction_divided_out_matches_the_plain_sweep() {
 fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
     let (_, _, view, _) = run(0.01);
     eprintln!("noisy: {} rounds, {}", view.rounds, view.steady_line());
+    // Room rumble below 200 Hz leaves the bands it buries unread and the solve plays
+    // little there, so nothing is offered more and no round is spent on them; more rounds
+    // here made the error worse (1.28 dB after 2 rounds, 1.68 after 8), not better.
     assert!(
-        (3..=flatfield_dsp::push::MAX_ROUNDS).contains(&view.rounds),
+        (2..=flatfield_dsp::push::MAX_ROUNDS).contains(&view.rounds),
         "{} rounds",
         view.rounds
     );
@@ -1592,7 +1596,11 @@ fn run_desk_null(room_free: bool) -> (LoopView, Seen) {
     (view, seen)
 }
 
-/// The fake has the owner's desk null: in-room more than 10 dB deeper than room-free.
+/// The fake has the owner's desk null (first arrival 0.25 ms before the IR peak, a
+/// 1.2-gain bounce half a period of 2.8 kHz after it): a real dip about 10 dB deep at
+/// 3.1 kHz, in both readings. Before the in-room window faded in ahead of the first
+/// arrival (docs/findings/2026-12-06-first-arrival.md) the in-room reading read it more
+/// than 10 dB deeper than room-free, a false null; now the two agree to 1.5 dB.
 #[test]
 fn desk_null_fake_reads_like_the_owners_laptop() {
     let mut sp = flatfield_dsp::sweep::SweepParams::laptop(48_000.0);
@@ -1619,11 +1627,15 @@ fn desk_null_fake_reads_like_the_owners_laptop() {
         &ir, None, 20.0,
     ));
     println!("in-room {in_room:.1?}, room-free {free:.1?} (dB, Hz)");
-    assert!(in_room.0 < free.0 - 10.0, "{in_room:?} vs {free:?}");
+    assert!(free.0 < -8.0, "a real dip: {free:?}");
+    assert!(
+        (in_room.0 - free.0).abs() < 1.5,
+        "no false in-room null: {in_room:?} vs {free:?}"
+    );
 }
 
-/// A laptop's loop reads room-free, as Review does: the desk null that only the in-room
-/// reading has caps no boost (no limit found at 2.5–3.15 kHz), the room-free shortfall
+/// A laptop's loop reads room-free, as Review does: the desk null (a dip the room-free
+/// reading fills as the speaker's own) caps no boost (no limit found at 2.5–3.15 kHz), the shortfall
 /// there is boosted to within 1.5 dB of the curve, and every error the loop shows is
 /// Review's: its last equals Review's "after" of the same spot exactly.
 #[test]
@@ -1772,8 +1784,14 @@ fn owner_ir_loop_replay() {
         })
         .to_vec();
     let decisions = Decisions::default();
-    let (_, _, view, _, seen) =
-        run_full(spy, decisions.clone(), Some(quiet_reading()), Some(hard), true).expect("spot");
+    let (_, _, view, _, seen) = run_full(
+        spy,
+        decisions.clone(),
+        Some(quiet_reading()),
+        Some(hard),
+        true,
+    )
+    .expect("spot");
     for note in &seen.notes {
         println!("note: {note}");
     }
@@ -1811,10 +1829,16 @@ fn owner_ir_loop_replay() {
         }
     }
     for (label, l) in &view.proven {
-        let top = l
-            .bands
-            .iter()
-            .fold((0.0f64, 0.0), |a, b| if b.clean_db > a.0 { (b.clean_db, b.hz) } else { a });
-        println!("{label}: largest boost proven {:+.2} dB at {:.0} Hz", top.0, top.1);
+        let top = l.bands.iter().fold((0.0f64, 0.0), |a, b| {
+            if b.clean_db > a.0 {
+                (b.clean_db, b.hz)
+            } else {
+                a
+            }
+        });
+        println!(
+            "{label}: largest boost proven {:+.2} dB at {:.0} Hz",
+            top.0, top.1
+        );
     }
 }

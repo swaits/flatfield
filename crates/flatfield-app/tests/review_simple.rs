@@ -355,8 +355,10 @@ fn reset_to_defaults_restores_decisions_and_resolves_once() {
     click_scrolled(&mut h, "Reset to defaults", true);
     // Every knob back; how the spots were measured (room-free from the gate's limit) is
     // the measurements', not a setting, so it stays.
-    let mut want = Decisions::default();
-    want.room_free_from_hz = d.room_free_from_hz;
+    let want = Decisions {
+        room_free_from_hz: d.room_free_from_hz,
+        ..Decisions::default()
+    };
     assert!(want.room_free_from_hz.is_some(), "a laptop reads room-free");
     assert_eq!(h.state().decisions().clone(), want);
     step_until(&mut h, |s| {
