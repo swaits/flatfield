@@ -25,8 +25,9 @@
 //! [`optimize`] picks the makeup and the limiter's time constants under [`Limits`], closest
 //! to ΔV = 0 and never above it. A broadband linked limiter scales all frequencies
 //! together, so it cannot bend the curve; its risk is distortion while its gain moves, and
-//! the engine's longest release (20 ms) is only 2 cycles at 100 Hz. So safety comes from
-//! the limiter staying idle, not from its time constants: see [`Limits`].
+//! the real plugin's gain dips and returns within twice the attack time (the release
+//! setting does nothing in this mode), inside a bass cycle. So safety comes from the
+//! limiter staying idle, not from its time constants: see [`Limits`].
 
 use std::sync::{Arc, Mutex};
 
@@ -134,7 +135,9 @@ pub struct Row {
     pub delta_v: DeltaV,
 }
 
-/// The hard limits a chain must keep on every program at every level.
+/// The hard limits a chain must keep on every program at every level. The limiter's
+/// ceiling is a sample peak (−1 dBFS as exported); the true-peak limit is "under 0 dBTP":
+/// no inter-sample clipping, with no further margin asked of it (lead decision 12-07).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     /// Largest share of samples limited. 0.1%: on 5.5 s that is 5 ms, about one peak.
@@ -430,14 +433,19 @@ fn linear(p: &Programs, eq: &Eq, preamp_db: f64, high_pass_hz: Option<f64>) -> V
 /// The limiter's gain for the side-chain `side · scale`, or `None` when nothing reaches
 /// the threshold. LSP's "Herm Thin": for each peak over the threshold the gain is turned
 /// down by exactly the overshoot along a smooth (Hermite) curve over the attack before the
-/// peak and back over the release after it; overlapping reductions multiply. The
+/// peak and back the same way after it; overlapping reductions multiply. Checked against
+/// the real plugin offline (`tests/limiter_real.rs`): with the limiter under 5% busy the
+/// limited share agrees within 15% of itself; busier, the model reduces more than the plugin. The
 /// lookahead only delays the output so that the attack can come first.
-fn limiter_gain(side: &[f64], scale: f64, lim: &Limiter, fs: f64) -> Option<Vec<f64>> {
+pub fn limiter_gain(side: &[f64], scale: f64, lim: &Limiter, fs: f64) -> Option<Vec<f64>> {
     let thr = lin(lim.threshold_db) / scale;
     let n = side.len();
     let mut gain: Option<Vec<f64>> = None;
     let attack = ((lim.attack_ms.min(lim.lookahead_ms) * 1e-3 * fs).round() as usize).max(1);
-    let release = ((lim.release_ms * 1e-3 * fs).round() as usize).max(1);
+    // Measured on the real plugin (tests/limiter_real.rs): in "Herm Thin" the gain comes
+    // back over the attack time, mirrored around the peak; the release setting changes
+    // nothing (1 to 20 ms tried), nor does a lookahead longer than the attack.
+    let release = attack;
     let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
     for _pass in 0..32 {
         let mut any = false;
@@ -526,7 +534,7 @@ fn true_peak(x: &[f64]) -> f64 {
 
 /// Largest level-matched difference between the 1/6-octave spectra of `a` and `b` from
 /// `playable.0` to `playable.1`, dB.
-fn shape_change(a: &[f64], b: &[f64], fs: f64, playable: (f64, f64)) -> f64 {
+pub fn shape_change(a: &[f64], b: &[f64], fs: f64, playable: (f64, f64)) -> f64 {
     let (sa, sb) = (rfft(a, N), rfft(b, N));
     let step = 2f64.powf(1.0 / 6.0);
     let mut diffs = Vec::new();
@@ -757,7 +765,7 @@ pub fn mean_delta_v(rows: &[Row]) -> DeltaV {
 
 /// What the search may choose from. The threshold is fixed at the ceiling; attack equals
 /// lookahead (a shorter attack than the lookahead only steepens the gain's slope).
-pub const RELEASES_MS: [f64; 3] = [20.0, 10.0, 5.0];
+pub const RELEASES_MS: [f64; 1] = [20.0];
 pub const ATTACKS_MS: [f64; 3] = [5.0, 2.5, 1.0];
 /// Faster time constants are taken whenever they win back more than this, dB: nothing
 /// the limits allow is left unused (owner 2026-12-07); only exact ties go to the gentler.
@@ -907,7 +915,7 @@ mod tests {
     }
 
     /// The limiter holds the ceiling, turns a lone peak down by its overshoot, and is
-    /// back to unity one release later; under the threshold it does nothing.
+    /// back to unity one attack later; under the threshold it does nothing.
     #[test]
     fn limiter_shape() {
         let fs = 48_000.0;
@@ -924,8 +932,8 @@ mod tests {
         let g = limiter_gain(&side, 1.0, &lim, fs).expect("limited");
         assert!((db(g[4_800]) + 1.0).abs() < 1e-6, "{}", db(g[4_800]));
         assert_eq!(g[4_800 - 241], 1.0);
-        assert!(g[4_800 - 120] < 1.0 && g[4_800 + 480] < 1.0);
-        assert_eq!(g[4_800 + 961], 1.0);
+        assert!(g[4_800 - 120] < 1.0 && g[4_800 + 120] < 1.0);
+        assert_eq!(g[4_800 + 241], 1.0);
         // A steady tone over the threshold never leaves over the ceiling.
         let tone: Vec<f64> = (0..9_600).map(|i| (i as f64 * 0.13).sin().abs()).collect();
         let g = limiter_gain(&tone, 2.0, &lim, fs).unwrap();

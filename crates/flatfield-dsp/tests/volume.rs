@@ -146,23 +146,23 @@ fn golden_fixture_choice() {
         Limiter {
             threshold_db: -1.0,
             attack_ms: 1.0,
-            release_ms: 5.0,
+            release_ms: 20.0,
             lookahead_ms: 1.0,
-            makeup_db: 0.6
+            makeup_db: 0.8
         }
     );
     assert_eq!(c.high_pass_hz, Some(HIGH_PASS_HZ));
     assert!(c.within_limits);
     assert_eq!(c.limited_by, "limiter activity");
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
-    assert_eq!(r2(c.delta_v.sound_lu), -5.88);
+    assert_eq!(r2(c.delta_v.sound_lu), -5.68);
     assert_eq!(
         c.delta_v
             .per_speaker_lu
             .iter()
             .map(|v| r2(*v))
             .collect::<Vec<_>>(),
-        [-5.87, -5.89]
+        [-5.67, -5.69]
     );
     // Every limit holds on every program at every level; all rows are there.
     assert_eq!(c.rows.len(), 4 * LEVELS_DB.len());
