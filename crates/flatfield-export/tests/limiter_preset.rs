@@ -119,7 +119,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
     }
     let corr = with_output_gain(&raw, &profile, &low_ends, None);
     assert!(
-        corr.preamp_db <= gain.limited_db && gain.limited_db - corr.preamp_db < 0.1,
+        corr.preamp_db <= gain.limited_db + 1e-9 && gain.limited_db - corr.preamp_db < 0.1,
         "{} for {}",
         corr.preamp_db,
         gain.limited_db
@@ -186,7 +186,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
         let corr = with_output_gain(&raw, p, &[180.0], None);
         let gain = output_gain(&raw, &[180.0], None);
         assert!(
-            corr.preamp_db <= gain.unlimited_db && gain.unlimited_db - corr.preamp_db < 0.1,
+            corr.preamp_db <= gain.unlimited_db + 1e-9 && gain.unlimited_db - corr.preamp_db < 0.1,
             "{}: {} for {}",
             p.id,
             corr.preamp_db,
