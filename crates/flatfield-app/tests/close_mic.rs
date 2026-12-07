@@ -16,8 +16,8 @@ use flatfield_audio::{
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::sim::{Rng, SimSystem};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 const FS: f64 = 48_000.0;
@@ -30,6 +30,31 @@ const EAR: f64 = 0.25;
 struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
+    probe: Arc<Probe>,
+}
+
+/// One play-and-record of the fake: the speaker, any speakers playing along, and the
+/// lengths of what was played and recorded, samples.
+#[derive(Clone, Debug)]
+struct Play {
+    channel: usize,
+    also: Vec<usize>,
+    played: usize,
+    recorded: usize,
+}
+
+/// What the fake played, and a switch that makes it record silence once (the app
+/// "couldn't hear" its chirp).
+#[derive(Default)]
+struct Probe {
+    log: Mutex<Vec<Play>>,
+    deaf_once: AtomicBool,
+}
+
+impl Probe {
+    fn take(&self) -> Vec<Play> {
+        std::mem::take(&mut self.log.lock().unwrap())
+    }
 }
 
 fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
@@ -99,7 +124,19 @@ impl Backend for Laptop {
         Ok(d)
     }
     fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
-        self.measure.play_record(o, i, req)
+        let mut play = Play {
+            channel: req.output_channel,
+            also: req.also_output_channels.clone(),
+            played: req.stimulus.len(),
+            recorded: 0,
+        };
+        let mut cap = self.measure.play_record(o, i, req)?;
+        play.recorded = cap.samples.len();
+        self.probe.log.lock().unwrap().push(play);
+        if self.probe.deaf_once.swap(false, Ordering::SeqCst) {
+            cap.samples.fill(0.0);
+        }
+        Ok(cap)
     }
     fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
         self.level.record(i, req)
@@ -172,6 +209,15 @@ fn at_measure(
     wgpu: bool,
     dir: &std::path::Path,
 ) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
+    at_measure_probed(size, wgpu, dir, Arc::default())
+}
+
+fn at_measure_probed(
+    size: Vec2,
+    wgpu: bool,
+    dir: &std::path::Path,
+    probe: Arc<Probe>,
+) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
     let mut level = FakeBackend::delay_gain(240, 0.092);
     level.ambient = (0..48_000)
         .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
@@ -180,6 +226,7 @@ fn at_measure(
     let (flag, n) = (close.clone(), AtomicU64::new(0));
     let backend = Arc::new(Laptop {
         level,
+        probe,
         measure: FakeBackend::with_closure(move |p| {
             hear(
                 p,
@@ -222,7 +269,16 @@ fn at_close_mic(
     wgpu: bool,
     dir: &std::path::Path,
 ) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
-    let (mut h, close) = at_measure(size, wgpu, dir);
+    at_close_mic_probed(size, wgpu, dir, Arc::default())
+}
+
+fn at_close_mic_probed(
+    size: Vec2,
+    wgpu: bool,
+    dir: &std::path::Path,
+    probe: Arc<Probe>,
+) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
+    let (mut h, close) = at_measure_probed(size, wgpu, dir, probe);
     for spot in 1..=3 {
         if spot > 1 {
             click(&mut h, "Next spot");
@@ -248,6 +304,14 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     );
     assert_eq!(h.state().close_mic_next().as_deref(), Some("Left"));
     h.run_steps(2);
+    step_until(&mut h, |s| s.solved_review().is_some());
+    for s in [Screen::Measure, Screen::Review] {
+        assert!(
+            !h.state().step_ticked(s),
+            "{} ticked with the close-mic sweeps still to do",
+            s.label()
+        );
+    }
     assert!(
         h.query_by_label_contains(
             "Hold the mic about 2 cm from the left speaker — a finger's width — pointing at \
@@ -288,6 +352,9 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     assert_eq!(h.state().error_message(), None);
     assert_eq!(h.state().close_mic_curves().len(), 2);
     assert_eq!(h.state().close_mic_next(), None);
+    step_until(&mut h, |s| s.solved_review().is_some());
+    assert!(h.state().step_ticked(Screen::Measure));
+    assert!(h.state().step_ticked(Screen::Review));
 
     let close_tops: Vec<f64> = h
         .state()
@@ -298,11 +365,11 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     let after = quiet_bass(h.state());
     println!("close-mic sweeps too quiet up to (Hz): {close_tops:.0?}");
     println!("too-quiet bass after the join up to (Hz): {after:.0?}");
-    // Every curve's bass is measured over half an octave lower than the ears could, down
-    // to where the close-mic sweep itself meets the noise.
+    // Every curve's bass is measured at least half an octave lower than the ears could,
+    // down to where the short close-mic sweep itself meets the noise.
     for (b, a) in before.iter().zip(&after) {
         assert!(
-            a * 1.5 <= *b,
+            a * std::f64::consts::SQRT_2 <= *b,
             "close-mic bass measured: {before:.0?} -> {after:.0?}"
         );
     }
@@ -383,10 +450,12 @@ fn check_bar(h: &Harness<'_, FlatfieldApp>, size: Vec2, step: &str, want: &str, 
     let rail = if size.x < 1100.0 { 64.0 } else { 272.0 };
     let buttons = bar_buttons(h, size);
     let names: Vec<&str> = buttons.iter().map(|(l, _)| l.as_str()).collect();
-    // Under about 400 px the two long wordings are the short ones.
+    // Under about 400 px the two long wordings are the short ones, unless there is room
+    // (no "Measure again" beside the primary button).
     let short = size.x < 400.0;
+    let room = !again && names.contains(&want);
     let want = match want.strip_prefix("Measure ") {
-        Some(r) if short && r.ends_with(" up close") => {
+        Some(r) if short && !room && r.ends_with(" up close") => {
             let (f, rest) = r.split_at(1);
             format!("{}{rest}", f.to_uppercase())
         }
@@ -509,4 +578,157 @@ fn click_close_mic(h: &mut Harness<'_, FlatfieldApp>, side: &str, size: Vec2) {
     } else {
         click(h, &format!("Measure {side} speaker up close"));
     }
+}
+
+/// Owner 2026-12-07: a close-mic sweep the app could not hear, then "Try again", played
+/// the whole spot again (left, right, both) before the close-mic step. It must repeat
+/// only that speaker's close-mic sweep, then carry on.
+#[test]
+fn try_again_after_a_missed_close_mic_sweep_repeats_only_that_sweep() {
+    for (w, hgt) in [(1280.0f32, 800.0f32), (360.0, 800.0)] {
+        let size = Vec2::new(w, hgt);
+        let dir = test_dir();
+        let probe = Arc::new(Probe::default());
+        let (mut h, close) = at_close_mic_probed(size, false, &dir, probe.clone());
+        // A spot plays full sweeps; one close-mic take is under half that long.
+        let spot_stream = probe.take().iter().map(|p| p.played).max().unwrap();
+        close.store(true, Ordering::SeqCst);
+        for (side, channel) in [("left", 0), ("right", 1)] {
+            let who = side[..1].to_uppercase() + &side[1..];
+            probe.deaf_once.store(true, Ordering::SeqCst);
+            click_close_mic(&mut h, side, size);
+            step_until(&mut h, |s| !s.is_measuring());
+            let error = h.state().error_message().expect("the sweep was not heard");
+            println!("{w}px {side}: {error}");
+            assert_eq!(h.state().close_mic_next(), Some(who.clone()));
+            probe.take();
+            h.run_steps(2);
+            let again = h.get_by_label("Try again").rect();
+            assert!(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(again),
+                "Try again {again:?} is whole inside the {w}px window"
+            );
+
+            click(&mut h, "Try again");
+            step_until(&mut h, |s| !s.is_measuring());
+            let played = probe.take();
+            println!("{w}px {side}, after Try again: {played:?}");
+            assert!(!played.is_empty());
+            for p in &played {
+                assert!(
+                    p.channel == channel && p.also.is_empty() && p.played * 2 < spot_stream,
+                    "Try again must replay only the {side} close-mic sweep: {played:?}"
+                );
+            }
+            assert_eq!(h.state().error_message(), None);
+            assert_eq!(h.state().close_mic_curves().len(), channel + 1);
+        }
+        assert_eq!(h.state().close_mic_next(), None, "then on to Review");
+
+        // While the failed close-mic sweep shows, the bar offers only that sweep: no
+        // "Measure this spot again" beside it to press by mistake.
+        let dir2 = test_dir();
+        let probe = Arc::new(Probe::default());
+        let (mut h, close) = at_close_mic_probed(size, false, &dir2, probe.clone());
+        close.store(true, Ordering::SeqCst);
+        probe.deaf_once.store(true, Ordering::SeqCst);
+        click_close_mic(&mut h, "left", size);
+        step_until(&mut h, |s| !s.is_measuring());
+        h.run_steps(2);
+        check_bar(
+            &h,
+            size,
+            "left up close not heard",
+            "Measure left speaker up close",
+            false,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+}
+
+/// The close-mic sweep is for the bass joined onto the ear reading only: the main sweep's
+/// low start up to just past the highest join octave, in under a third of the time, one
+/// sweep per speaker, and it reads what the full sweep reads where they are joined.
+#[test]
+fn the_close_mic_sweep_is_short_and_bass_only() {
+    let dir = test_dir();
+    let probe = Arc::new(Probe::default());
+    let (mut h, close) = at_close_mic_probed(Vec2::new(1280.0, 800.0), false, &dir, probe.clone());
+    probe.take();
+    close.store(true, Ordering::SeqCst);
+    for side in ["left", "right"] {
+        click(&mut h, &format!("Measure {side} speaker up close"));
+        step_until(&mut h, |s| !s.is_measuring());
+        assert_eq!(h.state().error_message(), None);
+    }
+    let plays = probe.take();
+    let seconds: f64 = plays.iter().map(|p| p.recorded as f64 / FS).sum();
+    println!(
+        "close-mic step, both speakers: {} streams, {seconds:.2} s of playing and recording \
+         (countdowns not counted)",
+        plays.len()
+    );
+    while h.state().is_saving_session() {
+        h.step();
+    }
+    let path = h.state().active_session_path().expect("autosaved");
+    let session = flatfield_session::Session::open(path).unwrap().session;
+    let sweeps = |close_mic: bool| -> Vec<_> {
+        session
+            .captures
+            .iter()
+            .filter(|c| c.entry.close_mic == close_mic)
+            .filter_map(|c| Some((c.entry.target_label.clone(), c.entry.stimulus?.sweep)))
+            .collect()
+    };
+    let main = sweeps(false)[0].1;
+    let near = sweeps(true);
+    let mut who: Vec<&str> = near.iter().map(|(l, _)| l.as_str()).collect();
+    who.sort_unstable();
+    assert_eq!(who, ["Left", "Right"], "one sweep per speaker");
+    for (label, s) in &near {
+        let secs = |s: &flatfield_session::SweepSpec| s.len_samples as f64 / s.sample_rate_hz;
+        println!(
+            "{label} up close: {}-{} Hz, {:.2} s; main sweep {}-{} Hz, {:.2} s",
+            s.f1_hz,
+            s.f2_hz,
+            secs(s),
+            main.f1_hz,
+            main.f2_hz,
+            secs(&main)
+        );
+        assert_eq!(s.f1_hz, main.f1_hz, "the main sweep's low start");
+        // The join is at most CLOSE_MIC_MAX_HZ and uses the octave above it.
+        let join_top = 2.0 * flatfield_app::CLOSE_MIC_MAX_HZ;
+        assert!(
+            s.f2_hz >= join_top * 1.2 && s.f2_hz <= join_top * 1.5,
+            "just past the join: {} Hz",
+            s.f2_hz
+        );
+        assert!(s.len_samples * 3 < main.len_samples, "under a third");
+        // The second harmonic lands further ahead of the sound than the 0.1 s the bass
+        // window opens early, so distortion is not read as bass.
+        let h2 = secs(s) * 2f64.ln() / (s.f2_hz / s.f1_hz).ln();
+        assert!(h2 > 0.12, "second harmonic only {h2:.3} s ahead");
+    }
+
+    // The same speaker through the full sweep: the same curve up to the join's top.
+    let n = AtomicU64::new(100);
+    let full = flatfield_audio::measure(
+        &FakeBackend::with_closure(move |p| hear(p, true, n.fetch_add(1, Ordering::SeqCst))),
+        flatfield_audio::MeasureRequest::new("Fake Output", "Fake UMIK-1"),
+    )
+    .unwrap();
+    let full = flatfield_app::plot::MeasuredCurve::from_ir_band(&full.ir, None, main.f1_hz);
+    let short = &h.state().close_mic_curves()[0].curve;
+    let diffs: Vec<f64> = (0..full.freqs_hz.len())
+        .filter(|&i| (300.0..=2.0 * flatfield_app::CLOSE_MIC_MAX_HZ).contains(&full.freqs_hz[i]))
+        .map(|i| short.uncalibrated_db[i] - full.uncalibrated_db[i])
+        .collect();
+    let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+    let worst = diffs.iter().fold(0.0f64, |m, d| m.max((d - mean).abs()));
+    println!("short vs full sweep, 300-2000 Hz: shape differs by at most {worst:.2} dB");
+    assert!(worst < 1.0, "{worst}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

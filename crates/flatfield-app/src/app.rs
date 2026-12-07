@@ -698,6 +698,8 @@ enum Retry {
     Devices,
     Level,
     Measure,
+    /// The close-mic sweep that failed: the next speaker without one, never a spot.
+    CloseMic,
 }
 
 /// Watch `/proc/asound/cards` about once a second and flag device changes
@@ -1608,6 +1610,10 @@ impl FlatfieldApp {
                 self.screen = Screen::Measure;
                 self.start_spot(ctx);
             }
+            Retry::CloseMic => {
+                self.screen = Screen::Measure;
+                self.start_close_mic(ctx);
+            }
         }
     }
 
@@ -2250,8 +2256,8 @@ impl FlatfieldApp {
         &self.close_mic
     }
 
-    /// One plain sweep of the next speaker with the mic about 2 cm in front of it
-    /// ([`Self::close_mic_next`]). It plays [`CLOSE_MIC_QUIETER_DB`] under the spots'
+    /// One short bass sweep ([`SweepPreset::CloseMic`]) of the next speaker with the mic
+    /// about 2 cm in front of it ([`Self::close_mic_next`]). It plays [`CLOSE_MIC_QUIETER_DB`] under the spots'
     /// level, since the mic hears it ~28 dB louder up close (never clip: owner
     /// 2026-12-02), and a clipped take is measured again quieter.
     fn start_close_mic(&mut self, ctx: &egui::Context) {
@@ -2279,7 +2285,7 @@ impl FlatfieldApp {
         let mut base = MeasureRequest::new(output_device, input_device);
         base.level_dbfs = (self.level_dbfs - CLOSE_MIC_QUIETER_DB).max(MIN_LEVEL_DBFS);
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        base.preset = SweepPreset::Laptop;
+        base.preset = SweepPreset::CloseMic;
         base.stop = stop.clone();
         let cal = self.calibration.as_ref().map(|c| c.cal.clone());
         let autosave = self.ensure_autosave();
@@ -2457,7 +2463,12 @@ impl FlatfieldApp {
             Err(err) => {
                 self.show_kept(spot);
                 let msg = self.plain_error(&err);
-                self.show_error(msg, Some(Retry::Measure));
+                let retry = if close.is_some() {
+                    Retry::CloseMic
+                } else {
+                    Retry::Measure
+                };
+                self.show_error(msg, Some(retry));
                 self.spot_status = None;
             }
         }
@@ -2715,19 +2726,26 @@ impl FlatfieldApp {
         ctx.request_repaint();
     }
 
-    /// Whether a step is finished (its rail checkmark).
-    fn step_done(&self, s: Screen) -> bool {
+    /// Whether a step shows its rail checkmark: only once it is finished.
+    #[must_use]
+    pub fn step_ticked(&self, s: Screen) -> bool {
+        // Measuring is finished with nothing playing, every spot measured and no
+        // close-mic sweep still asked for. Review works from the first spot on, but
+        // is never ticked before that.
+        let measured = || {
+            !self.is_measuring()
+                && ((self.opened_from_disk && self.autosave.is_none())
+                    || (self.spots.iter().all(Option::is_some) && self.close_mic_next().is_none()))
+        };
         // A session opened from disk already went through the measurement
         // steps (SPEC §4); a resumed unfinished one still has to finish
         // Measure before it counts as done.
         if self.opened_from_disk {
             return match s {
                 Screen::Home => false,
-                Screen::Review => self.review.solved().is_some(),
+                Screen::Review => measured() && self.review.solved().is_some(),
                 Screen::Export => self.export.has_saved(),
-                Screen::Measure => {
-                    self.autosave.is_none() || self.spots.iter().all(Option::is_some)
-                }
+                Screen::Measure => measured(),
                 Screen::Scenario | Screen::Connect | Screen::Level => true,
             };
         }
@@ -2742,8 +2760,8 @@ impl FlatfieldApp {
                     && self.scenario_confirmed
             }
             Screen::Level => self.level_setting.is_some(),
-            Screen::Measure => self.spots.iter().all(Option::is_some),
-            Screen::Review => self.review.solved().is_some(),
+            Screen::Measure => measured(),
+            Screen::Review => measured() && self.review.solved().is_some(),
             Screen::Export => self.export.has_saved(),
         }
     }
@@ -2869,7 +2887,7 @@ impl FlatfieldApp {
                 for target in Screen::ALL {
                     let label = target.label();
                     let active = target == self.screen;
-                    let completed = self.step_done(target);
+                    let completed = self.step_ticked(target);
                     let text_color = tokens.text;
 
                     // The whole row is the click target, registered up front so
@@ -3188,8 +3206,12 @@ impl FlatfieldApp {
             (120.0, PRIMARY_BTN_MIN_WIDTH)
         };
         let primary = self.primary();
+        // Not beside a close-mic sweep that just failed: the one thing to press there
+        // is that sweep again, never the whole spot.
+        let close_mic_failed = self.error_message.is_some() && self.retry == Some(Retry::CloseMic);
         let again_shown = self.screen == Screen::Measure
             && !self.is_measuring()
+            && !close_mic_failed
             && self.spots[self.current_spot].is_some();
         let again_ready = !self.needs_sub_answer();
         let again_label = "Measure this spot again";
@@ -4010,7 +4032,8 @@ impl FlatfieldApp {
                         "Hold the mic about 2 cm from the {who} speaker — a finger's width — \
                          pointing at the grille, and keep still. If the speaker is underneath, \
                          hold the mic at the front edge on that side and keep the laptop on its \
-                         usual surface. One sweep, about 30 seconds: at your ears this laptop's \
+                         usual surface. One short sweep, about 10 seconds with the countdown: at your \
+                         ears this laptop's \
                          bass is too quiet to measure over the room's noise."
                     ))
                     .text_style(TextStyle::Body)
