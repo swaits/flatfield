@@ -1296,7 +1296,10 @@ pub(crate) fn speaker_card(
                 .color(tokens.text),
         );
     }
-    for g in &sp.gaps {
+    // A card's fixed height is sized for at most four notes (`card_height`); Review
+    // lists at most four (`MAX_GAPS` in review.rs) and no card shows more.
+    debug_assert!(sp.gaps.len() <= 4, "speaker card notes: {}", sp.gaps.len());
+    for g in sp.gaps.iter().take(4) {
         ui.label(
             RichText::new(g)
                 .text_style(egui::TextStyle::Small)

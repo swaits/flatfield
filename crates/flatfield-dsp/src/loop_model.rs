@@ -28,8 +28,8 @@
 //! ([`step_db`]: `c − error / e`), under the same safeguards.
 //!
 //! [`Model::judge`] is the stop rule, band by band: a band is done within tolerance of
-//! the target, and blocked at its proven limit, where the solve's own prediction
-//! already left the error it measured (its filters cannot follow the band), or when
+//! the target, and blocked at its proven limit, where even the ideal per-band solve
+//! already left the error it measured (no correction can follow the band), or when
 //! two rounds brought it no closer. A speaker is finished when every band is done or
 //! blocked, so one band nothing can fix costs no sweeps.
 //!
@@ -66,8 +66,10 @@ pub enum State {
     Within,
     /// Blocked: short of the target with its gain at the lift limit.
     AtLimit,
-    /// Blocked: off the target by what the solve itself predicted it would leave
-    /// (narrower than its filters can follow); another round would play the same.
+    /// Blocked: off the target by what even the ideal per-band solve predicted it
+    /// would leave (no correction can follow the band); another round would play
+    /// the same. A band the ideal can reach but the realized fit left off is not
+    /// this: it stays open.
     Unfollowable,
     /// Blocked: off the target and no closer than two rounds ago.
     Stalled,
@@ -195,6 +197,9 @@ pub struct Model {
     pub m: Vec<f64>,
     /// What each band is doing, as last judged.
     pub state: Vec<State>,
+    /// The last judged round's measured minus target per band, dB (`NaN` before a
+    /// band is judged, or where it was not finite).
+    pub err: Vec<f64>,
     /// How closely two sweeps of the same thing agree, dB: the least robust spread
     /// (1.4826 · median |gap|) any round's gaps showed. Infinite before a round.
     pub repeat_db: f64,
@@ -228,6 +233,7 @@ impl Model {
             c: vec![0.0; n],
             m: raw.to_vec(),
             state: vec![State::Out; n],
+            err: vec![f64::NAN; n],
             repeat_db: f64::INFINITY,
             rounds: 0,
             hist_c: vec![0.0; n * MEMORY],
@@ -383,15 +389,18 @@ impl Model {
     }
 
     /// The stop rule, band by band. Per band: `err`, the last round's measured minus
-    /// target (level matched); `predicted`, the error the solve itself predicted for
-    /// the correction that round played (`NaN`: not known); `c`, the gain it played;
+    /// target (level matched); `predicted`, the error even the ideal per-band solve
+    /// ([`crate::optimize::ideal`]) would leave for the estimate that round played
+    /// from (`NaN`: not known); `c`, the gain it played;
     /// `hi`, the band's lift limit; `chased`, whether the correction aims at the band.
-    /// Sets [`Self::state`] and returns whether the speaker is finished: every chased
-    /// band is done or blocked. A band is done ([`State::Within`]) at
+    /// Sets [`Self::state`] and [`Self::err`] and returns whether the speaker is
+    /// finished: every chased band is done or blocked. A band is done
+    /// ([`State::Within`]) at
     /// [`Self::tolerance_db`] of the target. It is blocked when short with its gain at
-    /// the limit ([`State::AtLimit`]); when it measured what the solve predicted it
-    /// would leave, within tolerance ([`State::Unfollowable`]: the filters cannot
-    /// follow it, and the next solve would leave the same); or when it is no closer
+    /// the limit ([`State::AtLimit`]); when it measured what even the ideal solve
+    /// would leave, within tolerance ([`State::Unfollowable`]: no correction can
+    /// follow it, and the next solve would leave the same — a band the ideal can
+    /// reach but the realized fit left off stays open); or when it is no closer
     /// than two rounds ago by more than the repeatability ([`State::Stalled`], and it
     /// stays so while it is off the target).
     pub fn judge(
@@ -411,6 +420,7 @@ impl Model {
         let mut done = true;
         for i in 0..err.len() {
             let x = err[i];
+            self.err[i] = x;
             let was = self.state[i];
             self.state[i] = if !chased[i] || !x.is_finite() {
                 State::Out
@@ -621,11 +631,12 @@ mod tests {
         let mut m = Model::new(&[0.0; 6]);
         let chased = [true, true, true, true, false, true];
         let hi = [12.0; 6];
-        // What the solve predicted it would leave: nothing, but 2 dB in band 5 (a dip
-        // its filters cannot follow).
+        // What even the ideal solve would leave: nothing, but 2 dB in band 5 (a dip
+        // no correction can follow). Bands 2 and 3 the ideal can reach: left off by
+        // the realized fit, they stay open, never Unfollowable.
         let pred = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
         // Round A: band 0 within, 1 short at its limit, 2 and 3 off, 4 not chased,
-        // 5 off just as the solve predicted: blocked at once, no round spent on it.
+        // 5 off just as even the ideal would leave it: blocked at once.
         let c = [0.0, 12.0, 3.0, 3.0, 0.0, 3.0];
         assert!(!m.judge(&[0.3, -3.0, 2.0, 2.0, 9.0, 2.2], &pred, &c, &hi, &chased));
         assert_eq!(
@@ -640,6 +651,7 @@ mod tests {
             ]
         );
         assert!(m.state[5].blocked() && m.state[1].blocked() && !m.state[0].blocked());
+        assert_eq!(m.err, [0.3, -3.0, 2.0, 2.0, 9.0, 2.2]);
         // A blocked band keeps its gain; an open one is stepped.
         let mut plan = [0.0; 6];
         m.plan(&[0.3, -3.0, 2.0, 2.0, 9.0, 2.2], &mut plan);

@@ -36,7 +36,8 @@ use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::optimize::{
-    Engine, Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize_for, realize_until,
+    Engine, Ideal, LINK_HZ, REPEAT_FLOOR_DB, Realized, Stop, ideal_until, never, realize_for,
+    realize_until, solve_from,
 };
 use flatfield_dsp::push::{self, Limits};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
@@ -1499,22 +1500,7 @@ fn draw_speaker_graph_card(
 ) {
     card_frame(tokens, pad).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        speaker_chart(sp, curve).show(ui, tokens);
-        if !sp.loudness.is_empty() {
-            ui.add_space(SPACE_SM);
-            ui.label(
-                RichText::new(&sp.loudness)
-                    .text_style(TextStyle::Small)
-                    .color(tokens.text),
-            );
-        }
-        for g in &sp.gaps {
-            ui.label(
-                RichText::new(g)
-                    .text_style(TextStyle::Small)
-                    .color(tokens.text_muted),
-            );
-        }
+        crate::chart::speaker_card(ui, tokens, sp, curve, None);
     });
 }
 
@@ -1746,6 +1732,23 @@ pub fn compute_solve_until(
     channels: &[ChannelMeasurements],
     stop: Stop<'_>,
 ) -> Option<SolvedReview> {
+    compute_solve_from_until(decisions, channels, None, REPEAT_FLOOR_DB, stop)
+}
+
+/// [`compute_solve_until`] starting from `previous`, the last round's correction for
+/// these speakers and this output (the Measure loop's solves): it is kept exactly
+/// unless it now passes a limit or the new fit is closer to the curve by more than
+/// `floor_db`, the measured repeatability ([`flatfield_dsp::repeats::floor_db`]; see
+/// [`flatfield_dsp::optimize::solve_from`]). A `previous` for other speakers is
+/// ignored and the solve is cold.
+#[must_use]
+pub fn compute_solve_from_until(
+    decisions: &Decisions,
+    channels: &[ChannelMeasurements],
+    previous: Option<&Realized>,
+    floor_db: f64,
+    stop: Stop<'_>,
+) -> Option<SolvedReview> {
     let freqs = grid();
     let target = decisions.to_target();
     let rules = decisions.rules_for(channels);
@@ -1765,15 +1768,20 @@ pub fn compute_solve_until(
         .cloned()
         .unwrap_or_else(|| flatfield_export::builtin_profiles().remove(0));
     let bank = &primary_profile.constraints;
-    let primary = realize_for(
-        &freqs,
-        &regions,
-        &id,
-        bank,
-        effective_mode(bank, mode),
-        engine_of(&primary_profile),
-        stop,
-    )?;
+    let eff_mode = effective_mode(bank, mode);
+    let engine = engine_of(&primary_profile);
+    let primary = match previous {
+        Some(p)
+            if p.channels.len() == regions.len()
+                && p.correction.channels.len() == regions.len()
+                && p.correction.mode == eff_mode =>
+        {
+            solve_from(
+                p, floor_db, &freqs, &regions, &id, bank, eff_mode, engine, stop,
+            )?
+        }
+        _ => realize_for(&freqs, &regions, &id, bank, eff_mode, engine, stop)?,
+    };
 
     let fs = bank.sample_rate;
 
@@ -2796,6 +2804,35 @@ mod tests {
         assert_stops_at_once("solve", &|stop| {
             compute_solve_until(&d, &channels, stop).is_some()
         });
+    }
+
+    /// The Measure loop's solve: starting from the last round's correction keeps it
+    /// exactly when the measurements moved by less than the repeatability floor
+    /// (here a floor far over the change), even though a cold solve of the changed
+    /// measurements fits something else.
+    #[test]
+    fn solve_from_the_last_correction_keeps_it_under_the_floor() {
+        let (d, channels) = stop_test_channels();
+        let first = compute_solve(&d, &channels);
+        let changed = build_channel_measurements(
+            &two_spots(
+                db_curve(80.0, 300.0, 1.5, 5.5),
+                db_curve(80.0, 3_000.0, 1.0, -4.5),
+            ),
+            &[],
+            Some(&flat_cal()),
+        );
+        let kept = compute_solve_from_until(&d, &changed, Some(&first.primary), 10.0, &never)
+            .expect("solve");
+        assert_eq!(
+            kept.primary.correction, first.primary.correction,
+            "under the floor the last correction is kept exactly"
+        );
+        let cold = compute_solve(&d, &changed);
+        assert_ne!(
+            cold.primary.correction, first.primary.correction,
+            "a cold solve of the changed measurements moves"
+        );
     }
 
     /// Export's fitting (every app's own limits, and the one EQ for both speakers) stops

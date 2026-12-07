@@ -24,9 +24,14 @@
 //! cannot predict leaves it and is stepped from its last measurement alone
 //! ([`LoopView::fallback`]). The stop is band by band (owner: the minimum number of
 //! sweeps): a band is done within tolerance of the curve, and blocked at its lift
-//! limit, where it measured just what the solve predicted it would leave (its filters
-//! cannot follow the band), or when two rounds brought it no closer
-//! ([`LoopView::blocked`]); the spot goes on only while some band is neither. Each
+//! limit, where it measured just what even the ideal per-band solve would leave
+//! (no correction can follow the band), or when two rounds brought it no closer
+//! ([`LoopView::blocked`], which lists only bands off by more than the
+//! repeatability floor); the round in which every chased band is done or blocked
+//! is the last, with no extra round to confirm it. Each solve from the second
+//! starts from the last round's correction, kept unless the new fit beats it by
+//! more than that floor ([`flatfield_dsp::optimize::solve_from`],
+//! [`flatfield_dsp::repeats::floor_db`]). Each
 //! round's measured distance from the curve is [`Chart::measured`].
 //!
 //! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
@@ -51,7 +56,7 @@
 
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
-    Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
+    Decisions, build_channel_measurements, compute_solve_from_until, lower_thread_priority,
     room_free_from_hz, swept_from_hz,
 };
 use crate::safe_level::{self, Ceiling, LevelReading};
@@ -72,9 +77,13 @@ use flatfield_dsp::biquad::Cascade;
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::loop_model::{Model, State};
+use flatfield_dsp::optimize::{REPEAT_FLOOR_DB, Realized};
 use flatfield_dsp::push::{self, Limits as BandLimits};
 use flatfield_dsp::refine::{remove, through};
-use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine_played, played_level_db};
+use flatfield_dsp::repeats::{
+    CombineConfig, PlayedTake, TakeReport, Verdict, band_repeat_db, combine_played, floor_db,
+    played_level_db,
+};
 use flatfield_dsp::stopping::{self, Next, STEADY_DB};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{RefParams, StimulusPlan, TimingError};
@@ -206,9 +215,13 @@ pub struct LoopView {
     /// How closely two sweeps of the same thing agreed at this spot, dB (the largest
     /// of the speakers'); `None` before a round through a correction.
     pub repeat_db: Option<f64>,
-    /// Bands (speaker label, centre Hz, why) that end off the curve with nothing
-    /// another round could do: at the lift limit, narrower than the filters can
-    /// follow, or no closer than two rounds before.
+    /// The repeatability floor the loop's solves start from the last correction
+    /// with, dB ([`flatfield_dsp::repeats::floor_db`] of this spot's rounds so
+    /// far; [`REPEAT_FLOOR_DB`] until two rounds of a speaker can be compared).
+    pub floor_db: Option<f64>,
+    /// Bands (speaker label, centre Hz, why) that end off the curve by more than
+    /// the repeatability floor with nothing another round could do: at the lift
+    /// limit, beyond even the ideal solve, or no closer than two rounds before.
     pub blocked: Vec<(String, f64, State)>,
     /// Each speaker's model as the last round left it (from its first round through
     /// a correction).
@@ -565,13 +578,50 @@ fn with_timing_retakes(
     }
 }
 
+/// The repeatability floor of this spot's rounds so far, dB: per speaker, each kept
+/// round's raw reading (its played correction already divided out in the impulse
+/// response, [`remove`], so the played correction here is none) compared band by
+/// band ([`band_repeat_db`], [`floor_db`]). [`REPEAT_FLOOR_DB`] until a speaker has
+/// two rounds to compare. `spots` is one entry per speaker of one curve per round,
+/// every curve on `freqs`.
+fn repeat_floor(freqs: &[f64], spots: &[Vec<Vec<f64>>]) -> f64 {
+    if freqs.is_empty() {
+        return REPEAT_FLOOR_DB;
+    }
+    let zeros = vec![0.0; freqs.len()];
+    let takes: Vec<Vec<PlayedTake<'_>>> = spots
+        .iter()
+        .map(|s| {
+            s.iter()
+                .filter(|m| m.len() == freqs.len())
+                .map(|m| PlayedTake {
+                    measured_db: m,
+                    played_db: &zeros,
+                })
+                .collect()
+        })
+        .collect();
+    let half = 2f64.powf(1.0 / 12.0);
+    let bands: Vec<(f64, f64)> = (-40..=30)
+        .map(|k| 1000.0 * 2f64.powf(f64::from(k) / 6.0))
+        .map(|c| (c / half, c * half))
+        .collect();
+    floor_db(&band_repeat_db(freqs, &takes, &bands))
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .unwrap_or(REPEAT_FLOOR_DB)
+}
+
 /// Solve on a thread of its own, waiting with Stop checked every 10 ms: Stop is
 /// answered at once, and the solver, which checks the same flag inside its
-/// iterations, ends within milliseconds.
+/// iterations, ends within milliseconds. From the second round the solve starts
+/// from the last round's correction (`previous`, kept unless beaten by more than
+/// `floor_db`; [`flatfield_dsp::optimize::solve_from`]).
 fn solve_stoppable(
     req: &LoopRequest,
     decisions: Decisions,
     channels: Vec<flatfield_dsp::target::ChannelMeasurements>,
+    previous: Option<Realized>,
+    floor_db: f64,
 ) -> Result<crate::review::SolvedReview, MeasureError> {
     let (tx, rx) = mpsc::channel();
     let stop = req.base.stop.clone();
@@ -579,7 +629,13 @@ fn solve_stoppable(
         .name("loop-solve".into())
         .spawn(move || {
             lower_thread_priority();
-            let solved = compute_solve_until(&decisions, &channels, &|| stop.is_stopped());
+            let solved = compute_solve_from_until(
+                &decisions,
+                &channels,
+                previous.as_ref(),
+                floor_db,
+                &|| stop.is_stopped(),
+            );
             let _ = tx.send(solved);
         })
         .map_err(|_| MeasureError::SolveFailed)?;
@@ -880,6 +936,9 @@ pub fn run_spot(
         };
         let mut curves = Vec::new();
         let mut dots = Vec::new();
+        // Each speaker's kept rounds' raw readings, for the repeatability floor.
+        let mut repeat_spots: Vec<Vec<Vec<f64>>> = Vec::new();
+        let mut repeat_freqs: Vec<f64> = Vec::new();
         let mut band_rounds: Vec<Vec<Vec<f64>>> = Vec::new();
         let mut charts = Vec::new();
         let mut spoiled_notes = Vec::new();
@@ -944,6 +1003,21 @@ pub fn run_spot(
                     })
                     .collect(),
             );
+            if li < req.channels.len() {
+                if repeat_freqs.is_empty()
+                    && let Some(c) = per_round.first()
+                {
+                    repeat_freqs.clone_from(&c.freqs_hz);
+                }
+                repeat_spots.push(
+                    per_round
+                        .iter()
+                        .zip(&comb.takes)
+                        .filter(|(_, k)| k.verdict == Verdict::Kept)
+                        .map(|(c, _)| c.uncalibrated_db.clone())
+                        .collect(),
+                );
+            }
             let steady = read_cal(li, &comb.ir);
             let mut chart = Chart {
                 label: label.clone(),
@@ -1003,6 +1077,8 @@ pub fn run_spot(
         // curve it measured through the correction it played.
         let mut now_pending: Option<bool> = None;
         let mut model_open = false;
+        // Speakers whose bands the model judged this round.
+        let mut judged = vec![false; req.channels.len()];
         for (li, ch) in req.channels.iter().enumerate() {
             let (Some((played_b, thd)), Some(t)) = (tests.get(li), takes.get(li)) else {
                 continue;
@@ -1050,17 +1126,36 @@ pub fn run_spot(
                     .map(|(s, c)| if *c { -s } else { f64::NAN })
                     .collect();
                 let cap: Vec<f64> = (0..centres.len()).map(|b| before.try_db(b)).collect();
-                // What the solve itself predicted this round would leave: the estimate
-                // it was given, through the filters it chose.
-                let predicted: Vec<f64> = last
-                    .as_ref()
-                    .and_then(|l| l.curves.iter().find(|c| c.label == ch.label))
-                    .and_then(|c| off_curve(sv, &ch.label, &through_filters(&c.curve, f, fs), cal))
-                    .map_or_else(
-                        || vec![f64::NAN; centres.len()],
-                        |(_, short)| short.iter().map(|s| -s).collect(),
-                    );
+                // What even the ideal per-band solve would leave: the estimate it was
+                // given, plus the ideal's own correction curve for this speaker (on
+                // the same grid). A band is Unfollowable only when the ideal also
+                // cannot reach it; one the realized fit alone left off stays open.
+                let ideal_db = sv
+                    .regions
+                    .iter()
+                    .position(|r| r.name == ch.label)
+                    .and_then(|ci| sv.ideal.curves_db.get(ci));
+                let predicted: Vec<f64> = match (ideal_db, last.as_ref()) {
+                    (Some(ideal_db), Some(l)) => l
+                        .curves
+                        .iter()
+                        .find(|c| c.label == ch.label)
+                        .and_then(|c| {
+                            if ideal_db.len() != c.curve.uncalibrated_db.len() {
+                                return None;
+                            }
+                            let mut p = c.curve.clone();
+                            p.add_db(ideal_db);
+                            off_curve(sv, &ch.label, &p, cal)
+                        })
+                        .map_or_else(
+                            || vec![f64::NAN; centres.len()],
+                            |(_, short)| short.iter().map(|s| -s).collect(),
+                        ),
+                    _ => vec![f64::NAN; centres.len()],
+                };
                 model_open |= !model.judge(&err, &predicted, played_b, &cap, &chased);
+                judged[li] = true;
                 let mut want = vec![0.0; centres.len()];
                 model.plan(&err, &mut want);
                 // A band at its limit, or one the filters cannot follow, is the solve's
@@ -1113,6 +1208,9 @@ pub fn run_spot(
             .map(|m| m.repeat_db)
             .filter(|r| r.is_finite())
             .fold(None, |a: Option<f64>, r| Some(a.map_or(r, |a| a.max(r))));
+        // The repeatability floor this round's solve starts from the last
+        // correction with, and under which a blocked band counts as on the curve.
+        let floor = repeat_floor(&repeat_freqs, &repeat_spots);
         if let Some(p) = now_pending {
             pending = p;
         }
@@ -1151,9 +1249,13 @@ pub fn run_spot(
             }
         };
         // Another round while a band is still being pushed, or is off the curve and
-        // neither done nor blocked.
+        // neither done nor blocked. The round in which every chased band of every
+        // speaker is done or blocked is the last: steadiness alone does not add a
+        // confirmation round after it (a band at its last try limit with a bigger
+        // try now open is still pending, so pushes still run).
+        let model_done = round >= 2 && judged.iter().all(|j| *j) && !model_open;
         let push_more = (pending || model_open) && round < push::MAX_ROUNDS;
-        let more = decision == Next::Continue || push_more;
+        let more = (decision == Next::Continue && !model_done) || push_more;
         for (name, r) in spoiled_notes {
             notes.insert(
                 0,
@@ -1176,6 +1278,9 @@ pub fn run_spot(
                 .collect();
             notes.push(match decision {
                 Next::GaveUp if !unsteady.is_empty() => gave_up_note(round, &unsteady),
+                Next::Continue => format!(
+                    "Done after {round} rounds: every band is on the curve or can come no closer."
+                ),
                 _ => format!(
                     "Steady after {round} rounds: every band agrees to within {STEADY_DB} dB."
                 ),
@@ -1204,6 +1309,9 @@ pub fn run_spot(
             v.notes = notes;
             v.fallback = fallback;
             v.repeat_db = repeat_db;
+            v.floor_db = Some(floor);
+            // Only bands off the curve by more than the repeatability floor: a
+            // blocked band within the floor is as good as on the curve.
             v.blocked = req
                 .channels
                 .iter()
@@ -1212,9 +1320,15 @@ pub fn run_spot(
                 .flat_map(|(ch, m)| {
                     centres
                         .iter()
+                        .enumerate()
                         .zip(&m.state)
-                        .filter(|(_, s)| s.blocked())
-                        .map(|(&hz, s)| (ch.label.clone(), hz, *s))
+                        .filter(|((b, _), s)| {
+                            s.blocked()
+                                && m.err
+                                    .get(*b)
+                                    .is_some_and(|e| e.is_finite() && e.abs() > floor)
+                        })
+                        .map(|((_, &hz), s)| (ch.label.clone(), hz, *s))
                         .collect::<Vec<_>>()
                 })
                 .collect();
@@ -1227,7 +1341,9 @@ pub fn run_spot(
         });
         // Review's solve of every spot so far with this one's estimate: pushing (each
         // band may boost to its next try) while the loop goes on; as Review solves it
-        // once the spot is done.
+        // once the spot is done. From the second solve it starts from the last
+        // round's correction, kept unless beaten by more than the floor.
+        let previous = solved.as_ref().map(|s| s.primary.clone());
         let solve_now = |m: &SpotMeasurement, pushing: bool| {
             let mut spots = req.spots.clone();
             if let Some(s) = spots.get_mut(req.spot) {
@@ -1245,7 +1361,7 @@ pub fn run_spot(
             decisions.set_proven(&proven, pushing);
             decisions.swept_from_hz = swept_from_hz(&spots);
             decisions.room_free_from_hz = room_free_from_hz(&spots);
-            solve_stoppable(req, decisions, channels)
+            solve_stoppable(req, decisions, channels, previous.clone(), floor)
         };
         // Each speaker's error is Review's, from Review's solve.
         let review_errors = |s: &crate::review::SolvedReview, off: &mut [Vec<f64>]| {
