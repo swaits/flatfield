@@ -8,7 +8,7 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
-use flatfield_app::{FlatfieldApp, Screen};
+use flatfield_app::{FlatfieldApp, LOUDER_NOTE, NOT_HEARD, Screen};
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
     Result, StreamConfigDesc,
@@ -16,7 +16,7 @@ use flatfield_audio::{
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::sim::{Rng, SimSystem};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
@@ -41,6 +41,8 @@ struct Play {
     also: Vec<usize>,
     played: usize,
     recorded: usize,
+    /// The loudest sample sent to the speaker, dBFS.
+    peak_dbfs: f64,
 }
 
 /// What the fake played, and a switch that makes it record silence while set (the app
@@ -49,9 +51,13 @@ struct Play {
 struct Probe {
     log: Mutex<Vec<Play>>,
     deaf: AtomicBool,
-    /// Up close the mic hears only ~11 dB more than the sim's textbook 28 dB less
-    /// 20 dB: what the owner's laptop did on 2026-12-07.
+    /// This many more recordings are silent, then the mic hears again.
+    deaf_plays: AtomicUsize,
+    /// Up close the mic gains only 8 dB, not the sim's 28: a speaker the mic cannot get
+    /// close to (under the laptop), so the level check must turn the sweep up.
     faint: AtomicBool,
+    /// While set, nothing plays: the person is still reading the screen.
+    hold: AtomicBool,
 }
 
 impl Probe {
@@ -130,16 +136,30 @@ impl Backend for Laptop {
         Ok(d)
     }
     fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+        while self.probe.hold.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let mut play = Play {
             channel: req.output_channel,
             also: req.also_output_channels.clone(),
             played: req.stimulus.len(),
             recorded: 0,
+            peak_dbfs: 20.0
+                * req
+                    .stimulus
+                    .iter()
+                    .fold(1e-12f64, |m, x| m.max(x.abs()))
+                    .log10(),
         };
         let mut cap = self.measure.play_record(o, i, req)?;
         play.recorded = cap.samples.len();
         self.probe.log.lock().unwrap().push(play);
-        if self.probe.deaf.load(Ordering::SeqCst) {
+        let missed = self
+            .probe
+            .deaf_plays
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if missed || self.probe.deaf.load(Ordering::SeqCst) {
             cap.samples.fill(0.0);
         }
         Ok(cap)
@@ -455,16 +475,22 @@ fn bar_buttons(h: &Harness<'_, FlatfieldApp>, size: Vec2) -> Vec<(String, egui::
 
 /// Every Measure step shows Back and its own primary button whole inside the window,
 /// to the right of the step rail, and no two bar buttons touch. `want` is the primary
-/// button's words; `again` whether "Measure this spot again" sits beside it.
+/// button's words; `again` whether an "again" button for the spot sits beside it.
 fn check_bar(h: &Harness<'_, FlatfieldApp>, size: Vec2, step: &str, want: &str, again: bool) {
     let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     let rail = if size.x < 1100.0 { 64.0 } else { 272.0 };
     let buttons = bar_buttons(h, size);
     let names: Vec<&str> = buttons.iter().map(|(l, _)| l.as_str()).collect();
     // Under about 400 px the two long wordings are the short ones, unless there is room
-    // (no "Measure again" beside the primary button).
+    // (no "again" button beside the primary one).
     let short = size.x < 400.0;
     let room = !again && names.contains(&want);
+    // Under a close-mic card the "again" button names its spot.
+    let (long_again, short_again) = if want.ends_with(" up close") {
+        ("Measure spot 3 again", "Spot 3 again")
+    } else {
+        ("Measure this spot again", "Measure again")
+    };
     let want = match want.strip_prefix("Measure ") {
         Some(r) if short && !room && r.ends_with(" up close") => {
             let (f, rest) = r.split_at(1);
@@ -475,11 +501,11 @@ fn check_bar(h: &Harness<'_, FlatfieldApp>, size: Vec2, step: &str, want: &str, 
     let mut expect = vec!["Back", want.as_str()];
     if again {
         // The long wording where it fits, else the short one.
-        let long = names.contains(&"Measure this spot again");
+        let long = names.contains(&long_again);
         expect.push(if short && !long {
-            "Measure again"
+            short_again
         } else {
-            "Measure this spot again"
+            long_again
         });
     }
     for e in &expect {
@@ -760,8 +786,8 @@ fn the_close_mic_sweep_is_bass_only_with_the_full_sweeps_time_per_octave() {
 
 /// Owner 2026-12-07: one sweep per speaker. The level comes from a short check of what
 /// the mic hears up close, so the first sweep is kept, whether the mic hears the speaker
-/// far louder than at the ears (textbook) or only a little (the owner's laptop, where the
-/// sweep was played, found too quiet and played again). Never louder than the spots'
+/// far louder than at the ears (textbook) or only a little (a speaker the mic cannot get close to, where a
+/// sweep at a guessed level would be too quiet and played again). Never louder than the spots'
 /// level, never into clipping. And the card says how long it takes.
 #[test]
 fn each_speaker_up_close_is_one_check_and_one_sweep_that_is_kept() {
@@ -836,4 +862,292 @@ fn each_speaker_up_close_is_one_check_and_one_sweep_that_is_kept() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The session's recordings as saved now.
+fn saved(h: &mut Harness<'_, FlatfieldApp>) -> Vec<flatfield_session::SessionCapture> {
+    while h.state().is_saving_session() {
+        h.step();
+    }
+    let path = h.state().active_session_path().expect("autosaved");
+    flatfield_session::Session::open(path)
+        .unwrap()
+        .session
+        .captures
+}
+
+/// How strongly the mic heard a recording: its peak over the level it was played at, dB.
+fn heard_db(c: &flatfield_session::SessionCapture) -> f64 {
+    let peak = c.samples.iter().fold(1e-12f32, |m, x| m.max(x.abs()));
+    20.0 * f64::from(peak).log10() - c.entry.stimulus.unwrap().effective_level_dbfs
+}
+
+fn card_says_speaker(h: &Harness<'_, FlatfieldApp>) -> bool {
+    h.query_by_label_contains("Hold the mic about 2 cm")
+        .is_some()
+}
+
+/// Press `button`, then do what the screen says before the first sound: put the mic at the
+/// speaker if the card asks for that, else leave it at the spot. The card must not
+/// change while it records.
+fn press_and_follow_the_card(
+    h: &mut Harness<'_, FlatfieldApp>,
+    probe: &Probe,
+    close: &AtomicBool,
+    button: &str,
+) {
+    probe.hold.store(true, Ordering::SeqCst);
+    click(h, button);
+    h.run_steps(2);
+    assert!(h.state().is_measuring(), "{button} measures");
+    let at_speaker = card_says_speaker(h);
+    close.store(at_speaker, Ordering::SeqCst);
+    probe.hold.store(false, Ordering::SeqCst);
+    while h.state().is_measuring() {
+        assert_eq!(
+            card_says_speaker(h),
+            at_speaker,
+            "{button}: the card changed where the mic goes while recording"
+        );
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    h.run_steps(2);
+}
+
+/// Owner 2026-12-07: a close-mic sweep the app could not hear, then "Try again", recorded a
+/// whole spot while the card still said to hold the mic 2 cm from the left speaker, and
+/// that replaced the spot's takes. Here the person does exactly what the card says before
+/// every sound: no spot is ever recorded at a speaker, a close-mic sweep never touches a
+/// spot's takes, and measuring a spot never touches the close-mic takes.
+#[test]
+fn no_spot_is_recorded_while_the_card_sends_the_mic_to_a_speaker() {
+    for (w, hgt) in [(1280.0f32, 800.0f32), (360.0, 800.0)] {
+        let size = Vec2::new(w, hgt);
+        let dir = test_dir();
+        let probe = Arc::new(Probe::default());
+        let (mut h, close) = at_close_mic_probed(size, false, &dir, probe.clone());
+        let at_ears = saved(&mut h);
+        let ear_db = at_ears
+            .iter()
+            .filter(|c| c.entry.spot_index.is_some())
+            .map(heard_db)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let spot_again = if w < 400.0 {
+            "Spot 3 again"
+        } else {
+            "Measure spot 3 again"
+        };
+        let left = if w < 400.0 {
+            "Left speaker up close"
+        } else {
+            "Measure left speaker up close"
+        };
+        let right = if w < 400.0 {
+            "Right speaker up close"
+        } else {
+            "Measure right speaker up close"
+        };
+        let kinds =
+            |c: &[flatfield_session::SessionCapture], close_mic: bool| -> Vec<(String, Vec<f32>)> {
+                let mut v: Vec<_> = c
+                    .iter()
+                    .filter(|c| c.entry.close_mic == close_mic && c.entry.stimulus.is_some())
+                    .map(|c| (c.entry.file.clone(), c.samples.clone()))
+                    .collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v
+            };
+        let check = |c: &[flatfield_session::SessionCapture], step: &str| {
+            for c in c.iter().filter(|c| c.entry.stimulus.is_some()) {
+                let db = heard_db(c) - ear_db;
+                if c.entry.close_mic {
+                    assert_eq!(c.entry.spot_index, None, "{step}: {}", c.entry.file);
+                    assert!(
+                        db > 15.0,
+                        "{step}: {} at the ears ({db:.0} dB)",
+                        c.entry.file
+                    );
+                } else {
+                    assert!(c.entry.spot_index.is_some(), "{step}: {}", c.entry.file);
+                    assert!(
+                        db < 10.0,
+                        "{w}px {step}: spot take {} was recorded at a speaker ({db:.0} dB over the ears)",
+                        c.entry.file
+                    );
+                }
+            }
+        };
+        check(&at_ears, "the three spots");
+
+        // The owner's sequence: the left speaker up close is not heard, then Try again.
+        probe.deaf.store(true, Ordering::SeqCst);
+        press_and_follow_the_card(&mut h, &probe, &close, left);
+        assert_eq!(h.state().error_message(), Some(NOT_HEARD));
+        probe.deaf.store(false, Ordering::SeqCst);
+        press_and_follow_the_card(&mut h, &probe, &close, "Try again");
+        assert_eq!(h.state().error_message(), None);
+        let now = saved(&mut h);
+        check(&now, "Try again after the left sweep");
+        assert_eq!(
+            kinds(&now, false),
+            kinds(&at_ears, false),
+            "spot takes untouched"
+        );
+        let near = kinds(&now, true);
+        assert_eq!(near.len(), 1);
+
+        // The spot measured again from the close-mic step: the card is that spot's.
+        press_and_follow_the_card(&mut h, &probe, &close, spot_again);
+        assert_eq!(h.state().error_message(), None);
+        let now = saved(&mut h);
+        check(&now, "spot 3 again");
+        assert_eq!(kinds(&now, true), near, "close-mic takes untouched");
+
+        // The same, not heard, then Try again: still the spot's card.
+        probe.deaf.store(true, Ordering::SeqCst);
+        press_and_follow_the_card(&mut h, &probe, &close, spot_again);
+        assert!(h.state().error_message().is_some());
+        assert!(
+            !card_says_speaker(&h),
+            "Try again records the spot, so the card must not send the mic to a speaker"
+        );
+        probe.deaf.store(false, Ordering::SeqCst);
+        press_and_follow_the_card(&mut h, &probe, &close, "Try again");
+        assert_eq!(h.state().error_message(), None);
+        let spots = saved(&mut h);
+        check(&spots, "spot 3, Try again");
+        assert_eq!(kinds(&spots, true), near, "close-mic takes untouched");
+
+        press_and_follow_the_card(&mut h, &probe, &close, right);
+        assert_eq!(h.state().error_message(), None);
+        let now = saved(&mut h);
+        check(&now, "right up close");
+        assert_eq!(
+            kinds(&now, false),
+            kinds(&spots, false),
+            "spot takes untouched"
+        );
+        assert_eq!(kinds(&now, true).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Owner 2026-12-07: a sweep that is not heard is played again louder without asking
+/// anything; the person is asked only after the loudest safe try is not heard either, and
+/// no try is ever louder than that.
+#[test]
+fn a_sweep_not_heard_is_tried_louder_by_itself_and_never_past_the_safe_level() {
+    let size = Vec2::new(1280.0, 800.0);
+    let dir = test_dir();
+    let probe = Arc::new(Probe::default());
+    let (mut h, close) = at_measure_probed(size, false, &dir, probe.clone());
+    // As if the Level step had settled well under the app's hard ceiling.
+    h.state_mut().set_level_dbfs(-28.0);
+    let level = h.state().level_dbfs();
+    let ceiling = flatfield_audio::DEFAULT_CEILING_DBFS;
+    assert!(level < ceiling - 8.0, "room to turn up: {level}");
+    let loudest = |p: &[Play]| p.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.peak_dbfs));
+
+    // Never heard: asked once, after the loudest safe try.
+    probe.take();
+    probe.deaf.store(true, Ordering::SeqCst);
+    click(&mut h, "Measure spot 1");
+    let mut noted = false;
+    while h.state().is_measuring() {
+        assert_eq!(
+            h.state().error_message(),
+            None,
+            "not asked while still trying"
+        );
+        h.step();
+        noted |= h.query_by_label(LOUDER_NOTE).is_some();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    probe.deaf.store(false, Ordering::SeqCst);
+    let plays = probe.take();
+    assert_eq!(h.state().error_message(), Some(NOT_HEARD));
+    assert!(noted, "the status says it is trying louder");
+    println!(
+        "spot never heard: from {level:.1} dBFS, loudest {:.1} dBFS, {} plays",
+        loudest(&plays),
+        plays.len()
+    );
+    assert!(loudest(&plays) > level + 6.0 - 0.1, "it was turned up");
+    assert!(loudest(&plays) <= ceiling + 0.01, "{}", loudest(&plays));
+    assert_eq!(
+        h.state().level_dbfs(),
+        level,
+        "nothing heard, nothing changed"
+    );
+
+    // Heard only louder: measured with no prompt and no extra step. A spot not heard is
+    // tried three times at each level, so these three silent recordings are the first.
+    probe.deaf_plays.store(3, Ordering::SeqCst);
+    click(&mut h, "Try again");
+    step_until(&mut h, |s| !s.is_measuring());
+    let plays = probe.take();
+    assert_eq!(h.state().error_message(), None);
+    assert!(h.state().spot_measurement(0).is_some());
+    let heard_at = h.state().level_dbfs();
+    println!("spot heard on the louder try: {level:.1} -> {heard_at:.1} dBFS");
+    assert!(heard_at > level + 5.9 && heard_at <= ceiling + 0.01);
+    assert!(loudest(&plays) <= ceiling + 0.01);
+
+    // Later spots: never louder than the level the first one proved.
+    click(&mut h, "Next spot");
+    probe.deaf.store(true, Ordering::SeqCst);
+    click(&mut h, "Measure spot 2");
+    step_until(&mut h, |s| !s.is_measuring());
+    probe.deaf.store(false, Ordering::SeqCst);
+    let plays = probe.take();
+    assert_eq!(h.state().error_message(), Some(NOT_HEARD));
+    assert!(loudest(&plays) <= heard_at + 0.01, "{}", loudest(&plays));
+    for spot in 2..=3 {
+        if spot == 3 {
+            click(&mut h, "Next spot");
+        }
+        click(
+            &mut h,
+            if spot == 2 {
+                "Try again"
+            } else {
+                "Measure spot 3"
+            },
+        );
+        step_until(&mut h, |s| !s.is_measuring());
+        assert_eq!(h.state().error_message(), None);
+    }
+    probe.take();
+    close.store(true, Ordering::SeqCst);
+
+    // Up close, never heard: asked once, and never louder than the spots played.
+    probe.deaf.store(true, Ordering::SeqCst);
+    click(&mut h, "Measure left speaker up close");
+    step_until(&mut h, |s| !s.is_measuring());
+    probe.deaf.store(false, Ordering::SeqCst);
+    let plays = probe.take();
+    println!(
+        "close mic never heard: {:?}",
+        plays
+            .iter()
+            .map(|p| p.peak_dbfs.round())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(h.state().error_message(), Some(NOT_HEARD));
+    assert!(
+        (loudest(&plays) - heard_at).abs() < 0.1,
+        "tried the loudest safe level"
+    );
+
+    // The first check and sweep not heard: measured anyway, with nothing to press.
+    probe.deaf_plays.store(2, Ordering::SeqCst);
+    click(&mut h, "Try again");
+    step_until(&mut h, |s| !s.is_measuring());
+    let plays = probe.take();
+    assert_eq!(h.state().error_message(), None);
+    assert_eq!(h.state().close_mic_curves().len(), 1);
+    assert!(plays.len() >= 4, "{plays:?}");
+    assert!(loudest(&plays) <= heard_at + 0.01);
+    let _ = std::fs::remove_dir_all(&dir);
 }

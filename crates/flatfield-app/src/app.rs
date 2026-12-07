@@ -38,7 +38,7 @@ use flatfield_audio::{
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
 use flatfield_dsp::repeats::{TakeReport, Verdict};
-use flatfield_dsp::timing::RefParams;
+use flatfield_dsp::timing::{RefParams, TimingError};
 use flatfield_session::{
     AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
     DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
@@ -215,7 +215,12 @@ struct SpotRun {
     stop: StopHandle,
     events: Receiver<SpotEvent>,
     outcome: Arc<Mutex<Option<Result<SpotMeasurement, MeasureError>>>>,
+    /// The level now being tried, once the run was not heard and is trying louder.
+    louder: Louder,
 }
+
+/// [`SpotRun::louder`].
+type Louder = Arc<Mutex<Option<f64>>>;
 
 /// "Good" means the reading is within this many dB of the target. The drawn
 /// target window and the Good decision both use it (no hysteresis band that
@@ -463,12 +468,57 @@ fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<Loade
     })
 }
 
-/// How much quieter than the spots' plain level the close-mic level check plays, dB: 2 cm
-/// from the speaker the mic can hear it ~28 dB louder than at the ears (inverse distance
-/// from ~50 cm), so even then it does not clip. How much louder it really is depends on
-/// where the speaker and mic are (the owner's laptop, 2026-12-07: only ~11 dB), so the
+/// How much quieter than the spots' plain level the close-mic level check plays, dB. By
+/// inverse distance (6 dB per halving) a small source heard from 2 cm instead of ~50 cm
+/// is up to 20·log10(25) ≈ 28 dB louder; a real laptop gains less, as 2 cm is close to
+/// the driver's own size and the ears' reading includes the desk's reflection. So the
+/// check starts quiet enough to stay under the mic's limit in the usual case, and the
 /// sweep's level comes from what the check hears ([`LevelCheck`]), not from this.
 pub const CLOSE_MIC_QUIETER_DB: f64 = 15.0;
+
+/// How much louder each automatic try plays when a measurement was not heard, dB.
+const LOUDER_STEP_DB: f64 = 6.0;
+
+/// Shown while a measurement that was not heard is played again, louder.
+pub const LOUDER_NOTE: &str = "Couldn't hear that, so trying a bit louder…";
+
+/// Shown only after the loudest safe try was not heard either: the one time the person
+/// has something to do.
+pub const NOT_HEARD: &str = "Couldn't hear the speaker, even at the loudest safe level. \
+     Check that the mic is plugged in and held where the screen shows, and that the \
+     speakers aren't muted, then press Try again.";
+
+/// Whether the recording did not hold the sweep's timing chirps.
+fn not_heard(e: &MeasureError) -> bool {
+    matches!(
+        e,
+        MeasureError::Timing(TimingError::RefNotFound | TimingError::CaptureTooShort)
+    )
+}
+
+/// Run `measure` at `from_dbfs`, and each time it was not heard again [`LOUDER_STEP_DB`]
+/// louder, up to and never past `max_dbfs`, without asking the person anything (owner
+/// 2026-12-07). `louder` holds the level of each louder try.
+fn louder_until_heard<T>(
+    from_dbfs: f64,
+    max_dbfs: f64,
+    stop: &StopHandle,
+    louder: &Mutex<Option<f64>>,
+    mut measure: impl FnMut(f64) -> Result<T, MeasureError>,
+) -> Result<T, MeasureError> {
+    let mut level = from_dbfs.min(max_dbfs);
+    loop {
+        match measure(level) {
+            Err(e) if not_heard(&e) && level < max_dbfs - 1e-9 && !stop.is_stopped() => {
+                level = (level + LOUDER_STEP_DB).min(max_dbfs);
+                if let Ok(mut l) = louder.lock() {
+                    *l = Some(level);
+                }
+            }
+            r => return r,
+        }
+    }
+}
 
 /// A speaker's name for a sentence: "Left", "Right", "Speaker".
 fn speaker_word(label: &str) -> String {
@@ -939,6 +989,11 @@ impl FlatfieldApp {
     /// Seconds of countdown before each spot's first sound.
     pub fn set_countdown_s(&mut self, s: f64) {
         self.countdown_s = s.max(0.0);
+    }
+
+    /// The measuring level, as the Level step would set it (tests).
+    pub fn set_level_dbfs(&mut self, dbfs: f64) {
+        self.level_dbfs = dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
     }
 
     /// Force dark or light theme (used by tests/screenshots and manual toggle).
@@ -2214,8 +2269,36 @@ impl FlatfieldApp {
         let ctx_clone = ctx.clone();
         let (tx, rx) = channel();
         let view_tx = Arc::clone(&view);
+        // How loud a try may be if the spot is not heard. Once a spot has been measured,
+        // its level is the loudest proven here. The first may go up by what the digital
+        // headroom and the ear limit leave on every band.
+        let from = req.base.level_dbfs;
+        let max = if self.spots.iter().all(Option::is_none) && self.safe_ceiling.is_none() {
+            let (room, _) = crate::safe_level::pre_ceiling(req.reading.as_ref(), &req.base);
+            from + room.into_iter().fold(f64::INFINITY, f64::min).max(0.0)
+        } else {
+            from
+        };
+        let louder = Louder::default();
+        let louder_tx = Arc::clone(&louder);
         std::thread::spawn(move || {
-            let res = crate::measure_loop::run_spot(&*backend, &req, &view_tx, &tx, &ctx_clone);
+            let mut req = req;
+            let reading = req.reading.clone();
+            let stop = req.base.stop.clone();
+            let res = louder_until_heard(from, max, &stop, &louder_tx, |level| {
+                if level > req.base.level_dbfs {
+                    req.countdown_s = 0.0;
+                }
+                req.base.level_dbfs = level;
+                // The Level step read the room at the first level: as much louder now.
+                req.reading = reading.clone().map(|mut r| {
+                    for band in &mut r.bands {
+                        band.1 += level - from;
+                    }
+                    r
+                });
+                crate::measure_loop::run_spot(&*backend, &req, &view_tx, &tx, &ctx_clone)
+            });
             if res.is_ok()
                 && let Some((auto, spot_idx, staged)) = commit
             {
@@ -2236,6 +2319,7 @@ impl FlatfieldApp {
             stop,
             events: rx,
             outcome,
+            louder,
         });
         ctx.request_repaint();
     }
@@ -2305,18 +2389,26 @@ impl FlatfieldApp {
         let ctx_clone = ctx.clone();
         let (tx, rx) = channel();
         let who = label.clone();
+        let louder = Louder::default();
+        let louder_tx = Arc::clone(&louder);
         std::thread::spawn(move || {
-            let res = measure_close_mic(&*backend, base.clone(), plain, &ch, countdown, &tx).map(
-                |(m, r)| {
-                    if let Some(auto) = &autosave
-                        && let Ok(mut g) = auto.lock()
-                    {
-                        let q = close_mic_entry(&base, &who, &r);
-                        let _ = g.record_capture(q.entry, &q.samples);
-                    }
-                    SpotMeasurement::from_result(&m, cal.as_ref())
-                },
-            );
+            // Not heard: the level check starts louder, up to the spots' plain level.
+            let mut countdown = countdown;
+            let res = louder_until_heard(base.level_dbfs, plain, &base.stop, &louder_tx, |level| {
+                let mut quiet = base.clone();
+                quiet.level_dbfs = level;
+                let wait = std::mem::take(&mut countdown);
+                measure_close_mic(&*backend, quiet, plain, &ch, wait, &tx)
+            })
+            .map(|(m, r)| {
+                if let Some(auto) = &autosave
+                    && let Ok(mut g) = auto.lock()
+                {
+                    let q = close_mic_entry(&base, &who, &r);
+                    let _ = g.record_capture(q.entry, &q.samples);
+                }
+                SpotMeasurement::from_result(&m, cal.as_ref())
+            });
             if let Ok(mut g) = outcome_tx.lock() {
                 *g = Some(res);
             }
@@ -2328,6 +2420,7 @@ impl FlatfieldApp {
             stop,
             events: rx,
             outcome,
+            louder,
         });
         ctx.request_repaint();
     }
@@ -2389,6 +2482,13 @@ impl FlatfieldApp {
         };
         let spot = run.spot;
         let close = run.close.clone();
+        // A spot only heard louder: that is the measuring level from here on.
+        if res.is_ok()
+            && close.is_none()
+            && let Some(level) = run.louder.lock().ok().and_then(|l| *l)
+        {
+            self.level_dbfs = level;
+        }
         self.spot_run = None;
         let cal = self.calibration.as_ref().map(|c| c.cal.clone());
         let laptop = self.kind == ScenarioKind::Laptop;
@@ -2469,7 +2569,11 @@ impl FlatfieldApp {
             }
             Err(err) => {
                 self.show_kept(spot);
-                let msg = self.plain_error(&err);
+                let msg = if not_heard(&err) {
+                    NOT_HEARD.to_string()
+                } else {
+                    self.plain_error(&err)
+                };
                 let retry = if close.is_some() {
                     Retry::CloseMic
                 } else {
@@ -3221,7 +3325,16 @@ impl FlatfieldApp {
             && !close_mic_failed
             && self.spots[self.current_spot].is_some();
         let again_ready = !self.needs_sub_answer();
-        let again_label = "Measure this spot again";
+        // Under a close-mic card there is no "this spot" on screen: name it.
+        let (again_label, again_short) = if self.close_mic_label().is_some() {
+            let n = self.current_spot + 1;
+            (format!("Measure spot {n} again"), format!("Spot {n} again"))
+        } else {
+            (
+                "Measure this spot again".to_string(),
+                "Measure again".to_string(),
+            )
+        };
         egui::Panel::bottom("bottom_bar")
             .exact_size(BOTTOM_BAR_HEIGHT)
             .resizable(false)
@@ -3240,29 +3353,28 @@ impl FlatfieldApp {
                     Stroke::new(1.0, tokens.border),
                 );
                 ui.horizontal_centered(|ui| {
-                    // Back, the primary button and "Measure this spot again" each wrap
+                    // Back, the primary button and the "again" button each wrap
                     // to two lines (inside the 44 px height) and share the width left
                     // after Back, so all three show whole.
                     let mut widths = (0.0, 0.0);
-                    let mut again_label = again_label;
+                    let mut again_label = again_label.as_str();
                     let mut primary = primary.clone();
                     if tight {
                         ui.spacing_mut().item_spacing.x = SPACE_XS;
                         ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
-                        let labels =
-                            |again: &'static str, primary: &Option<(String, bool, Action)>| {
-                                [
-                                    again_shown.then(|| again.to_string()),
-                                    primary.as_ref().map(|p| p.0.clone()),
-                                ]
-                            };
+                        let labels = |again: &str, primary: &Option<(String, bool, Action)>| {
+                            [
+                                again_shown.then(|| again.to_string()),
+                                primary.as_ref().map(|p| p.0.clone()),
+                            ]
+                        };
                         let gaps = SPACE_XS * (1 + usize::from(again_shown) + 1) as f32;
                         let free = ui.available_width() - back_w - gaps;
                         let mut fit = shared_button_widths(ui, labels(again_label, &primary), free);
                         if !fit.1 {
                             // Too narrow for the whole words on two lines: the shorter
                             // wordings of the same two buttons.
-                            again_label = "Measure again";
+                            again_label = &again_short;
                             if let Some((l, ..)) = primary.as_mut() {
                                 *l = short_primary(l);
                             }
@@ -3982,7 +4094,15 @@ impl FlatfieldApp {
                 tokens.text_muted,
                 rows,
             );
-            let note = view.notes.last().cloned().unwrap_or_default();
+            let louder = self
+                .spot_run
+                .as_ref()
+                .is_some_and(|r| r.louder.lock().is_ok_and(|l| l.is_some()));
+            let note = if louder {
+                LOUDER_NOTE.to_string()
+            } else {
+                view.notes.last().cloned().unwrap_or_default()
+            };
             let w = ui.available_width();
             let mut job = egui::text::LayoutJob::simple(
                 note.clone(),
@@ -4012,12 +4132,18 @@ impl FlatfieldApp {
         ));
     }
 
-    /// The speaker the close-mic bass step is on (being measured, or next), if any.
+    /// The speaker whose close-mic bass step the card and drawing show, if any.
+    ///
+    /// They tell the owner where to hold the mic, so they never send it to a speaker
+    /// while a spot is being recorded, nor while "Try again" would record a spot (owner
+    /// 2026-12-07: a spot re-run under this card was recorded at the left speaker and
+    /// replaced the spot's takes).
     fn close_mic_label(&self) -> Option<String> {
-        self.spot_run
-            .as_ref()
-            .and_then(|r| r.close.clone())
-            .or_else(|| self.close_mic_next())
+        match &self.spot_run {
+            Some(run) => run.close.clone(),
+            None if self.error_message.is_some() && self.retry == Some(Retry::Measure) => None,
+            None => self.close_mic_next(),
+        }
     }
 
     /// The spot card's words: which spot, how to hold the mic, what happens, and
@@ -5168,5 +5294,68 @@ mod tests {
             let inside = level >= lo && level <= hi;
             assert_eq!(good, inside, "{level} dB: good={good} inside={inside}");
         }
+    }
+}
+
+#[cfg(test)]
+mod louder_tests {
+    use super::*;
+
+    /// The levels tried when nothing under `heard_at` dBFS is heard.
+    fn tried(from: f64, max: f64, heard_at: f64) -> (Vec<f64>, bool, Option<f64>) {
+        let (mut levels, louder) = (Vec::new(), Mutex::new(None));
+        let heard = louder_until_heard(from, max, &StopHandle::new(), &louder, |level| {
+            levels.push(level);
+            if level >= heard_at {
+                Ok(())
+            } else {
+                Err(MeasureError::Timing(TimingError::RefNotFound))
+            }
+        })
+        .is_ok();
+        let said = *louder.lock().unwrap();
+        (levels, heard, said)
+    }
+
+    #[test]
+    fn louder_in_6_db_steps_and_never_past_the_safe_level() {
+        // Heard at once: one try, nothing to say.
+        assert_eq!(tried(-28.0, -10.0, -30.0), (vec![-28.0], true, None));
+        // Heard only 6 and 12 dB louder.
+        assert_eq!(
+            tried(-28.0, -10.0, -23.0),
+            (vec![-28.0, -22.0], true, Some(-22.0))
+        );
+        assert_eq!(
+            tried(-28.0, -10.0, -17.0),
+            (vec![-28.0, -22.0, -16.0], true, Some(-16.0))
+        );
+        // Never heard: ends on the safe level itself, and nothing above it.
+        assert_eq!(
+            tried(-28.0, -13.0, 0.0),
+            (vec![-28.0, -22.0, -16.0, -13.0], false, Some(-13.0))
+        );
+        // No room: one try.
+        assert_eq!(tried(-11.0, -11.0, 0.0), (vec![-11.0], false, None));
+    }
+
+    #[test]
+    fn other_errors_and_a_stop_are_not_tried_louder() {
+        let louder = Mutex::new(None);
+        let mut n = 0;
+        let r: Result<(), _> =
+            louder_until_heard(-28.0, -10.0, &StopHandle::new(), &louder, |_| {
+                n += 1;
+                Err(MeasureError::SolveFailed)
+            });
+        assert_eq!((r, n), (Err(MeasureError::SolveFailed), 1));
+        let stop = StopHandle::new();
+        stop.stop();
+        let r: Result<(), _> = louder_until_heard(-28.0, -10.0, &stop, &louder, |_| {
+            n += 1;
+            Err(MeasureError::Timing(TimingError::RefNotFound))
+        });
+        assert!(r.is_err());
+        assert_eq!(n, 2);
     }
 }
