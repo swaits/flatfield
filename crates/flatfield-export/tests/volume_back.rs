@@ -79,7 +79,7 @@ fn full_range_speaker_gets_none() {
 }
 
 /// The preset holds the equalizer, then the high-pass, then the limiter last (−1 dB,
-/// 5 ms lookahead and attack, release within 20–50 ms, stereo-linked, no oversampling,
+/// the searched attack = lookahead and release, stereo-linked, no oversampling,
 /// no threshold boost), and no Loudness; its makeup wins back part of the preamp's cut.
 #[test]
 fn preset_holds_eq_high_pass_then_limiter() {
@@ -105,9 +105,10 @@ fn preset_holds_eq_high_pass_then_limiter() {
     );
     let l = &out["limiter#0"];
     assert_eq!(l["threshold"], -1.0);
-    assert_eq!(l["lookahead"], 5.0);
-    assert_eq!(l["attack"], 5.0);
-    assert!((20.0..=50.0).contains(&l["release"].as_f64().unwrap()));
+    // Time constants are the search's, from what the engine takes (release at most 20 ms).
+    assert_eq!(l["lookahead"], l["attack"]);
+    assert!((1.0..=5.0).contains(&l["attack"].as_f64().unwrap()));
+    assert!((5.0..=20.0).contains(&l["release"].as_f64().unwrap()));
     assert_eq!(l["stereo-link"], 100.0);
     assert_eq!(l["oversampling"], "None");
     assert_eq!(l["gain-boost"], false);
@@ -116,6 +117,17 @@ fn preset_holds_eq_high_pass_then_limiter() {
     assert!(!v.to_string().contains("loudness"));
     let settings = read_volume_back(&files[0]).unwrap().unwrap();
     assert_eq!(settings, volume_back(&corr, &profile, &[180.0, 200.0]));
+    // Golden: what the whole-chain search picks for this correction.
+    println!("chosen: {settings:?}");
+    assert_eq!(
+        (
+            settings.makeup_db,
+            settings.attack_ms,
+            settings.release_ms,
+            settings.lookahead_ms
+        ),
+        (1.2, 1.0, 10.0, 1.0)
+    );
     assert_eq!(settings.high_pass_hz, high_pass_for(&[180.0]));
     assert!(
         settings.makeup_db > 0.0 && settings.makeup_db <= 6.49,

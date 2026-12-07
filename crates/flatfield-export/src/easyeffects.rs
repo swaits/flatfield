@@ -23,8 +23,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flatfield_dsp::biquad::{Cascade, FilterSpec};
+use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
+use flatfield_dsp::volume;
 use serde_json::{Map, Value, json};
 
 use crate::format::{
@@ -400,7 +401,9 @@ pub(crate) fn parse(
 // ------------------------------------------------------------ the "with volume back" preset
 //
 // The same equalizer (and delay), then a high-pass below the speaker's measured low end,
-// then a limiter last whose input gain wins back most of the preamp's cut. Plugins:
+// then a limiter last whose input gain wins back what the whole-chain search
+// (`flatfield_dsp::volume`) finds safe: the limiter all but idle on full-scale programs,
+// no change of the curve's shape, no clipping. Plugins:
 // https://wwmm.github.io/easyeffects/plugins/filter.html,
 // https://wwmm.github.io/easyeffects/plugins/limiter.html.
 
@@ -414,14 +417,6 @@ pub const HIGH_PASS_BELOW_LOW_END: f64 = 2.6;
 pub const NO_HIGH_PASS_AT_OR_BELOW_HZ: f64 = 50.0;
 /// Limiter ceiling, dBFS.
 pub const LIMITER_THRESHOLD_DB: f64 = -1.0;
-/// Limiter lookahead and attack, ms.
-const LIMITER_LOOKAHEAD_MS: f64 = 5.0;
-/// Limiter release, ms.
-const LIMITER_RELEASE_MS: f64 = 20.0;
-/// The largest share of 10 ms blocks of the reference signals (full-scale pink noise and
-/// a music-like beat) whose peak, with the release after it, may reach the limiter.
-const LIMITED_SHARE: f64 = 0.005;
-
 /// What the "with volume back" preset adds after the correction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolumeBack {
@@ -429,6 +424,12 @@ pub struct VolumeBack {
     pub high_pass_hz: Option<f64>,
     /// Limiter input gain, dB (≥ 0, at most the preamp's cut).
     pub makeup_db: f64,
+    /// Limiter attack, ms.
+    pub attack_ms: f64,
+    /// Limiter release, ms.
+    pub release_ms: f64,
+    /// Limiter lookahead, ms.
+    pub lookahead_ms: f64,
 }
 
 /// The high-pass corner for speakers whose measured low ends are `low_end_hz`.
@@ -483,8 +484,8 @@ fn normalize_peak(x: &mut [f64]) {
     }
 }
 
-/// The reference signals the makeup gain is chosen on, at 48 kHz, each peak 1.0 (full
-/// scale): pink noise, and a music-like signal (the same noise under a beat: a hit every
+/// The reference signals the real-engine checks play, each peak 1.0 (full scale; the
+/// makeup itself is chosen on [`flatfield_dsp::volume::programs`]): pink noise, and a music-like signal (the same noise under a beat: a hit every
 /// 0.5 s decaying by 1/e in 120 ms over a floor of 0.15), with a higher crest factor.
 pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
     let n = (6.0 * fs) as usize;
@@ -499,72 +500,67 @@ pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
     [pink, beat]
 }
 
-/// Each 10 ms block's peak (both channels, as the limiter is stereo-linked) of `signal`
-/// through the exact preset (preamp, levels, filters) and the high-pass, before makeup.
-fn block_peaks(q: &Correction, high_pass: Option<f64>, fs: f64, signal: &[f64]) -> Vec<f64> {
-    let block = (0.01 * fs) as usize;
-    let mut peaks = vec![0.0f64; signal.len().div_ceil(block)];
-    let channels = effective_channels(q);
-    for (ch, channel) in channels.iter().enumerate() {
-        let mut specs = if q.channels.is_empty() {
-            q.shared.clone()
+/// The whole-chain search's answer ([`flatfield_dsp::volume::optimize`]) for `correction`
+/// on speakers whose measured low ends are `low_end_hz`, with loudness judged through
+/// `speaker` (the measured responses per spot; `None`: the signal's own loudness, as if
+/// the speaker played everything alike). The chain is this preset's: the equalizer as
+/// written (quantized, with its level trims), the preamp, the high-pass from
+/// [`high_pass_for`], and the limiter at [`LIMITER_THRESHOLD_DB`]; the makeup is at most
+/// the preamp's cut.
+pub fn volume_back_choice(
+    correction: &Correction,
+    profile: &Profile,
+    low_end_hz: &[f64],
+    speaker: Option<&volume::Speaker>,
+) -> volume::Choice {
+    let q = quantize_correction(correction, &profile.constraints);
+    let fs = profile.constraints.sample_rate;
+    let freqs = flatfield_dsp::response::log_grid(10.0, (0.45 * fs).min(22_000.0), 48);
+    let eval = Correction {
+        mode: q.mode,
+        preamp_db: 0.0,
+        shared: q.shared.clone(),
+        channels: effective_channels(&q),
+    };
+    let eq = volume::Eq {
+        gain_db: (0..eval.channels.len())
+            .map(|ch| eval.response_db(ch, fs, &freqs))
+            .collect(),
+        freqs_hz: freqs,
+    };
+    let lowest = low_end_hz.iter().copied().fold(f64::INFINITY, f64::min);
+    let playable = (
+        if lowest.is_finite() {
+            lowest.max(20.0)
         } else {
-            q.filters_for(ch)
-        };
-        specs.extend(high_pass.map(high_pass_spec));
-        let mut y = signal.to_vec();
-        Cascade::from_specs(&specs, fs).process(&mut y);
-        let g = 10f64.powf((q.preamp_db + channel.gain_db) / 20.0);
-        for (i, v) in y.iter().enumerate() {
-            let p = &mut peaks[i / block];
-            *p = p.max((v * g).abs());
-        }
-    }
-    peaks
-}
-
-/// Share of blocks the limiter acts on at `makeup_db`: each block whose peak reaches the
-/// threshold, plus the one before it (lookahead) and the next three (release).
-fn limited_share(peaks: &[f64], makeup_db: f64) -> f64 {
-    let thr = 10f64.powf((LIMITER_THRESHOLD_DB - makeup_db) / 20.0);
-    let mut touched = vec![false; peaks.len()];
-    for (i, p) in peaks.iter().enumerate() {
-        if *p >= thr {
-            for t in touched
-                .iter_mut()
-                .take((i + 4).min(peaks.len()))
-                .skip(i.saturating_sub(1))
-            {
-                *t = true;
-            }
-        }
-    }
-    touched.iter().filter(|t| **t).count() as f64 / peaks.len().max(1) as f64
+            20.0
+        },
+        20_000.0,
+    );
+    let flat = volume::Speaker::flat(eq.gain_db.len());
+    volume::optimize(
+        &eq,
+        q.preamp_db,
+        high_pass_for(low_end_hz),
+        playable,
+        speaker.unwrap_or(&flat),
+        LIMITER_THRESHOLD_DB,
+        q.preamp_db.abs(),
+        &volume::Limits::default(),
+        fs,
+    )
 }
 
 /// The volume-back settings for `correction` on speakers whose measured low ends are
-/// `low_end_hz`: the high-pass from [`high_pass_for`], and the largest makeup (0.1 dB
-/// steps, at most the preamp's cut) at which the limiter acts on at most 0.5% of the
-/// blocks of either reference signal ([`reference_signals`]).
+/// `low_end_hz`: what [`volume_back_choice`] picks without a measured speaker.
 pub fn volume_back(correction: &Correction, profile: &Profile, low_end_hz: &[f64]) -> VolumeBack {
-    let q = quantize_correction(correction, &profile.constraints);
-    let fs = profile.constraints.sample_rate;
-    let high_pass_hz = high_pass_for(low_end_hz);
-    let peaks: Vec<Vec<f64>> = reference_signals(fs)
-        .iter()
-        .map(|s| block_peaks(&q, high_pass_hz, fs, s))
-        .collect();
-    let mut steps = (q.preamp_db.abs() * 10.0 + 1e-9).floor() as i64;
-    while steps > 0
-        && peaks
-            .iter()
-            .any(|p| limited_share(p, steps as f64 / 10.0) > LIMITED_SHARE)
-    {
-        steps -= 1;
-    }
+    let choice = volume_back_choice(correction, profile, low_end_hz, None);
     VolumeBack {
-        high_pass_hz,
-        makeup_db: steps as f64 / 10.0,
+        high_pass_hz: choice.high_pass_hz,
+        makeup_db: choice.limiter.makeup_db,
+        attack_ms: choice.limiter.attack_ms,
+        release_ms: choice.limiter.release_ms,
+        lookahead_ms: choice.limiter.lookahead_ms,
     }
 }
 
@@ -624,6 +620,9 @@ pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, Expor
             .filter(|f| f["type"] == "High-pass" && f["bypass"] != true)
             .and_then(|f| f["frequency"].as_f64()),
         makeup_db: limiter["input-gain"].as_f64().unwrap_or(0.0),
+        attack_ms: limiter["attack"].as_f64().unwrap_or(0.0),
+        release_ms: limiter["release"].as_f64().unwrap_or(0.0),
+        lookahead_ms: limiter["lookahead"].as_f64().unwrap_or(0.0),
     }))
 }
 
@@ -662,16 +661,16 @@ pub(crate) fn add_volume_back(
         "limiter#0".into(),
         json!({
             "alr": false,
-            "attack": LIMITER_LOOKAHEAD_MS,
+            "attack": settings.attack_ms,
             "bypass": false,
             "dithering": "None",
             "gain-boost": false,
             "input-gain": settings.makeup_db,
-            "lookahead": LIMITER_LOOKAHEAD_MS,
+            "lookahead": settings.lookahead_ms,
             "mode": "Herm Thin",
             "output-gain": 0.0,
             "oversampling": "None",
-            "release": LIMITER_RELEASE_MS,
+            "release": settings.release_ms,
             "sidechain-preamp": 0.0,
             "sidechain-type": "Internal",
             "stereo-link": 100.0,
