@@ -566,9 +566,19 @@ impl SpotMeasurement {
                 continue;
             }
             let combined = repeats::combine_played(&irs, &levels, &CombineConfig::default());
+            let mut curve = MeasuredCurve::from_ir_band(&combined.ir, cal, f_lo);
+            // What the Measure loop's model added to this speaker's estimate, as saved
+            // with its last sweep: the same curve the loop's correction was solved from.
+            if let Some(adjust) = takes
+                .iter()
+                .rev()
+                .find_map(|cap| cap.entry.model_adjust_db.as_ref())
+            {
+                curve.adjust(adjust);
+            }
             curves.push(SpeakerCurve {
                 label: label.clone(),
-                curve: MeasuredCurve::from_ir_band(&combined.ir, cal, f_lo),
+                curve,
                 ir: Some(Arc::new(combined.ir)),
             });
             targets.push(TargetDots {
@@ -729,7 +739,10 @@ impl SpotMeasurement {
         }
         for sc in &mut self.curves {
             let Some(ir) = &sc.ir else { continue };
+            // The Measure loop's adjustment stays with the curve through the re-read.
+            let adjust = std::mem::take(&mut sc.curve.adjust_db);
             sc.curve = setup_curve(ir, &sc.label, sc.curve.f_lo, laptop, close, cal);
+            sc.curve.adjust(&adjust);
         }
         self
     }
@@ -898,6 +911,7 @@ mod tests {
             f_lo: crate::plot::NEARFIELD_F1_HZ,
             quiet: Vec::new(),
             room_free_from_hz: None,
+            adjust_db: Vec::new(),
         };
         let mut spots: Vec<Option<SpotMeasurement>> = (0..LAPTOP_SPOTS.len())
             .map(|_| {

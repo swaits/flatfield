@@ -318,9 +318,42 @@ fn table(ran: &Ran) -> Vec<(usize, String, f64)> {
     rows
 }
 
+/// Per round and band from 2.5 kHz up (where the fake compresses and its filters are
+/// off), the Left speaker's model: gain asked (over the rest of the sweep), level
+/// delivered over the plain sweep, the share delivered as the model has it, the gap
+/// between measured and predicted, and what the band is doing.
+fn trace(ran: &Ran) {
+    let centres = push::centres();
+    for (r, v) in ran.ended.iter().enumerate() {
+        let Some((_, m)) = v.models.iter().find(|(l, _)| l == "Left") else {
+            continue;
+        };
+        println!(
+            "round {}: Left, band: asked / delivered / share / gap / state",
+            r + 1
+        );
+        for (b, hz) in centres.iter().enumerate().filter(|(_, hz)| **hz >= 2_400.0) {
+            println!(
+                "  {hz:>7.0} Hz: {:+6.2} / {:+6.2} / {:.2} / {:+5.2} / {:?}{}",
+                m.c[b],
+                m.m[b] - m.raw[b],
+                m.e[b],
+                m.gap[b],
+                m.state[b],
+                if m.fallback[b] {
+                    " (measured-only)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+}
+
 #[test]
 fn loop_reaches_the_noise_floor_on_a_speaker_that_compresses() {
     let ran = run(speaker(None));
+    trace(&ran);
     let rows = table(&ran);
     let view = &ran.view;
     println!("rounds: {}", view.rounds);
@@ -362,6 +395,20 @@ fn loop_reaches_the_noise_floor_on_a_speaker_that_compresses() {
             "{label}: the loop measured {:?}",
             own.measured
         );
+    }
+    // No bounce: no round measures further from the curve than the one before, by
+    // more than two sweeps of the same thing differ.
+    let repeat = view.repeat_db.expect("a measured repeatability");
+    for label in ["Left", "Right"] {
+        let of: Vec<f64> = rows.iter().filter(|r| r.1 == label).map(|r| r.2).collect();
+        for w in of.windows(2) {
+            assert!(
+                w[1] <= w[0] + repeat,
+                "{label}: bounced from {:.3} to {:.3} dB (repeatability {repeat:.3}): {of:.3?}",
+                w[0],
+                w[1]
+            );
+        }
     }
     // It stops once there: no sweeps spent after the floor is reached and confirmed.
     assert!(view.rounds <= ROUNDS + 1, "{} rounds", view.rounds);

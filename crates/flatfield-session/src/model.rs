@@ -614,6 +614,11 @@ pub struct CaptureEntry {
     /// reopening divides out exactly what was played (SPEC §4 step 5, §5.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_through: Option<PlayedCorrection>,
+    /// On a speaker's last sweep at a spot: what the Measure loop's model added to the
+    /// speaker's estimate there, dB per 1/3-octave band 20 Hz-20 kHz (`None`: nothing),
+    /// so reopening solves from the curve the loop converged on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_adjust_db: Option<Vec<f64>>,
     /// A close-mic bass sweep (the mic about 2 cm in front of one speaker, no spot): its
     /// bass is joined onto every spot's ear-position reading of that speaker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -709,6 +714,7 @@ impl CaptureEntry {
             spoiled_reason: None,
             recorded_at: Some(now_utc_iso8601()),
             played_through: None,
+            model_adjust_db: None,
             close_mic: false,
         }
     }
@@ -736,6 +742,7 @@ impl CaptureEntry {
             spoiled_reason: None,
             recorded_at: Some(now_utc_iso8601()),
             played_through: None,
+            model_adjust_db: None,
             close_mic: false,
         }
     }

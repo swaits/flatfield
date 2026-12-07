@@ -2404,6 +2404,7 @@ mod tests {
             f_lo: NEARFIELD_F1_HZ,
             quiet: Vec::new(),
             room_free_from_hz: None,
+            adjust_db: Vec::new(),
         }
     }
 
