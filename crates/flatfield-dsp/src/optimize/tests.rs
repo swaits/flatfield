@@ -2434,3 +2434,59 @@ fn realized_lines_up_with_the_ideal_on_fake_speakers() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// [`solve_from`]: the same measurements give back the previous correction exactly; a
+/// speaker that really changed (4 dB more around 1.5 kHz at every spot) gets a new one,
+/// as close to the curve as a solve with no previous correction.
+#[test]
+fn solve_from_keeps_what_still_fits_and_replaces_what_does_not() {
+    let freqs = grid();
+    let c = typical();
+    let mode = ChannelMode::PerChannel;
+    let solve = |chans: &[ChannelMeasurements], previous: Option<&Realized>| {
+        let regs = prepare(&freqs, chans, &Target::nearfield(), &Rules::nearfield());
+        let id = ideal(&freqs, &regs);
+        match previous {
+            None => realize(&freqs, &regs, &id, &c, mode),
+            Some(p) => solve_from(
+                p,
+                REPEAT_FLOOR_DB,
+                &freqs,
+                &regs,
+                &id,
+                &c,
+                mode,
+                Engine::Textbook,
+                &never,
+            )
+            .unwrap(),
+        }
+    };
+    let base = laptop_chans();
+    let first = solve(&base, None);
+    let again = solve(&base, Some(&first));
+    assert_eq!(
+        again.correction, first.correction,
+        "the same measurements gave another correction"
+    );
+    let bump = curve(&[pk(1_500.0, 4.0, 2.0)], &freqs);
+    let changed: Vec<ChannelMeasurements> = base
+        .iter()
+        .map(|ch| ChannelMeasurements {
+            positions: ch.positions.iter().map(|p| add(p, &bump)).collect(),
+            ..ch.clone()
+        })
+        .collect();
+    let (fresh, next) = (solve(&changed, None), solve(&changed, Some(&first)));
+    assert_ne!(
+        next.correction, first.correction,
+        "a changed speaker kept its old correction"
+    );
+    for (a, b) in next.channels.iter().zip(&fresh.channels) {
+        eprintln!(
+            "{}: {:.3} dB from the curve with a previous correction, {:.3} dB without",
+            a.name, a.error_vs_target_db, b.error_vs_target_db
+        );
+        assert!(a.error_vs_target_db <= b.error_vs_target_db + REPEAT_FLOOR_DB);
+    }
+}
