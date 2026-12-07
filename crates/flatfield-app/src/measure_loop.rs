@@ -26,9 +26,8 @@
 //! so a desk or head reflection that moves from spot to spot never steers the solve,
 //! the boost limits or the stop rule. Each speaker's error is Review's own number, from
 //! the same solve on the same spots ([`Chart::errors`]), and Measure draws Review's own
-//! chart from that solve ([`LoopView::solve`]).
+//! chart from that solve ([`LoopView::solve`], drawn by [`crate::chart::speaker_cards`]).
 
-use crate::chart::{FrequencyChart, Line};
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
     Decisions, build_channel_measurements, compute_solve_until, lower_thread_priority,
@@ -37,7 +36,7 @@ use crate::review::{
 use crate::safe_level::{self, Ceiling, LevelReading};
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, setup_curve, speaker_name};
 use crate::theme::Tokens;
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use egui::{Color32, Rect, RichText, Sense, vec2};
 use flatfield_audio::measure::{analyze_batch, batch_tail_samples, play_takes};
 use flatfield_audio::spot::{
     FIRST_TAIL_LATENCY_S, MAX_DROPOUT_RETAKES, Phase, SpotChannel, SpotEvent, SpotRequest,
@@ -1720,138 +1719,6 @@ pub fn mic_meter(ui: &mut egui::Ui, tokens: &Tokens, peak_dbfs: Option<f64>, wid
             );
         },
     );
-}
-
-/// Measure's charts: Review's own chart for each speaker ([`crate::review::speaker_chart`]),
-/// from the loop's latest solve ([`LoopView::solve`]), one card per speaker: side by
-/// side when `wide`, stacked otherwise. Every card has the same fixed height for the
-/// width (the tallest header the chart can have), and before the first solve an empty
-/// card of that height says when the chart comes, so nothing moves as rounds land.
-/// Returns the rect the cards fill.
-pub fn draw_charts(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    view: &LoopView,
-    labels: &[String],
-    wide: bool,
-) -> Rect {
-    let speakers: Vec<&String> = labels.iter().filter(|l| *l != TOGETHER_LABEL).collect();
-    let n = speakers.len().max(1);
-    let gap = 8.0;
-    let width = ui.available_width();
-    let wide = wide && n > 1;
-    let card_w = if wide {
-        (width - gap * (n - 1) as f32) / n as f32
-    } else {
-        width
-    };
-    let card_h = card_height(ui, tokens, card_w);
-    let size = if wide {
-        vec2(width, card_h)
-    } else {
-        vec2(width, card_h * n as f32 + gap * (n - 1) as f32)
-    };
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let curve = view.solve.as_ref().map(|s| s.curve().name());
-    for (i, label) in speakers.iter().enumerate() {
-        let step = if wide {
-            vec2(i as f32 * (card_w + gap), 0.0)
-        } else {
-            vec2(0.0, i as f32 * (card_h + gap))
-        };
-        let r = Rect::from_min_size(rect.min + step, vec2(card_w, card_h));
-        let plot = view
-            .solve
-            .as_ref()
-            .and_then(|s| s.speaker_plots.iter().find(|p| &&p.name == label));
-        let mut card = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(r)
-                .id_salt(("measure-card", label.as_str()))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        chart_card(&mut card, tokens, r, |ui| match (plot, curve) {
-            (Some(sp), Some(curve)) => {
-                let id = format!("measure:{}", sp.name);
-                let mut chart = crate::review::speaker_chart(sp, curve);
-                chart.id = &id;
-                chart.show(ui, tokens);
-            }
-            _ => {
-                ui.label(
-                    RichText::new(crate::review::speaker_title(label))
-                        .text_style(crate::theme::heading_style())
-                        .color(tokens.text),
-                );
-                ui.label(
-                    RichText::new("The chart appears after the first round.")
-                        .text_style(egui::TextStyle::Small)
-                        .color(tokens.text_muted),
-                );
-            }
-        });
-    }
-    rect
-}
-
-/// Inner padding of a Measure chart card, px.
-const CARD_PAD: f32 = 12.0;
-
-/// A card of exactly `r` with `add` inside it.
-fn chart_card(ui: &mut egui::Ui, tokens: &Tokens, r: Rect, add: impl FnOnce(&mut egui::Ui)) {
-    ui.painter().rect_filled(r, 8.0, tokens.surface_card);
-    ui.painter()
-        .rect_stroke(r, 8.0, Stroke::new(1.0, tokens.border), StrokeKind::Inside);
-    let inner = r.shrink(CARD_PAD);
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    child.set_clip_rect(r.intersect(ui.clip_rect()));
-    add(&mut child);
-}
-
-/// A Measure card's height at `card_w`: Review's chart with the tallest header it can
-/// have (every chip, wide numbers), laid out once per width and kept.
-fn card_height(ui: &mut egui::Ui, tokens: &Tokens, card_w: f32) -> f32 {
-    let key = egui::Id::unique(("measure-card-h", card_w.round() as i32));
-    if let Some(h) = ui.data(|d| d.get_temp::<f32>(key)) {
-        return h;
-    }
-    let pts = [PlotPoint::new(1.7, 0.0), PlotPoint::new(4.3, 0.0)];
-    let chart = FrequencyChart {
-        id: "measure:sizing",
-        f_lo: 50.0,
-        low_end: Some(450.0),
-        broad_above: Some(10_000.0),
-        lines: vec![(Line::Before, &pts[..]), (Line::After, &pts[..])],
-        correction: Some(&pts[..]),
-        header: Some(crate::chart::Header {
-            title: "Right speaker",
-            curve: "Harman room",
-            before_db: 88.8,
-            after_db: 88.8,
-            range: (4_440.0, 18_800.0),
-            cut: (-18.8, 18_800.0),
-            lift: Some((18.8, 18_800.0)),
-            cant_help_below: Some(4_440.0),
-        }),
-        ..FrequencyChart::default()
-    };
-    let mut sizing = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(card_w - 2.0 * CARD_PAD, 10_000.0),
-            ))
-            .sizing_pass()
-            .invisible(),
-    );
-    chart.show(&mut sizing, tokens);
-    let h = sizing.min_rect().height().ceil() + 2.0 * CARD_PAD;
-    ui.data_mut(|d| d.insert_temp(key, h));
-    h
 }
 
 #[cfg(test)]
