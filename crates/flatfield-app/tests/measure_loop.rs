@@ -1091,19 +1091,31 @@ fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push:
     (view, found)
 }
 
-/// The measure-loop-fix check: with sweeps played at the volume-back level under the
-/// safe ceiling, the loop finds both hidden limits to within 1 dB, and the error
-/// against the curve comes down.
+/// The hidden limits are how loud a band may be driven (the fake rattles past a level,
+/// whatever the shape of the sweep), so they are the safe ceiling's to find: the probe
+/// before the first round finds both to within 1 dB (its last clean step and the step
+/// that distorted), and the loop never drives a band past it
+/// ([`no_sweep_drives_past_the_safe_ceiling_in_any_band`]). A lift over the rest of the
+/// sweep is a different thing since weak-correction-lifts (owner 2026-12-07): it is
+/// tried in full with the whole sweep turned down under that ceiling, where this speaker
+/// plays it clean, so the loop's own limits ([`LoopView::proven`]) hold no failed lift
+/// here. This test used to read the hidden limits from those, from when a lift was
+/// always played louder. The error against the curve comes down.
 #[test]
 fn loop_finds_hidden_limits_within_1_db() {
     let (view, found) = run_hidden_limits();
-    for (label, hz, want, b) in found {
+    for (label, hz, want, _) in found {
+        let c = view.ceiling.iter().find(|c| c.label == label).unwrap();
+        let b = c.probe.bands[c.probe.band_of(hz)];
         assert!(
             (b.clean_db - want).abs() <= 1.0,
             "{label} {hz} Hz: found {:.2} dB, the limit is {want} dB",
             b.clean_db
         );
-        assert!(b.bad_db.is_some(), "{label} {hz} Hz: no failed boost");
+        assert!(
+            b.bad_db.is_some_and(|bad| bad > want),
+            "{label} {hz} Hz: no failed level over the limit: {b:?}"
+        );
         assert_eq!(b.why, flatfield_dsp::push::Why::Distorts, "{label} {hz} Hz");
     }
     for c in view
