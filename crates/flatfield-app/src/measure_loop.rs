@@ -15,11 +15,15 @@
 //! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
 //! solve may boost each band up to its next try, the next round plays it, and the band
 //! keeps the boost only if the response rose by most of it (over the rest of the sweep)
-//! and its distortion stayed under the limit. Each sweep through a correction plays at
-//! the volume its "with volume back" preset plays it (louder by the preamp's cut), but
-//! no band ever louder than the session's safe ceiling ([`crate::safe_level`]): the
-//! first spot starts with a stepped probe that sets it, and the probe's findings are
-//! each band's starting limits.
+//! and the harder drive did not make it distort. Each sweep through a correction plays
+//! at the volume its "with volume back" preset plays it (louder by the preamp's cut),
+//! but no band ever louder than the session's safe ceiling ([`crate::safe_level`]): the
+//! first spot starts with a stepped probe that sets it. The ceiling holds down how loud
+//! a sweep plays, never how far a band is boosted over the rest: with no room above the
+//! measuring level the same boosts are tested with the whole sweep quieter (owner
+//! 2026-12-07: a Level step that ended 1 dB under the output ceiling had capped every
+//! lift at +1 dB). A level the probe played clean is a boost proven clean, so those
+//! are each band's starting point.
 //!
 //! Every reading the loop works from is the one Review corrects from
 //! ([`crate::spots::setup_curve`]): for a laptop the room-free reading (owner 2026-12-05),
@@ -645,11 +649,24 @@ pub fn run_spot(
         }
         out
     };
+    // How much harder than the plain sweep each band may be driven: the ceiling, and
+    // where the probe saw the speaker strain, the last level it played clean.
     let ceiling_of = |label: &str| -> Vec<f64> {
-        ceiling
-            .iter()
-            .find(|c| c.label == label)
-            .map_or_else(|| vec![0.0; push::centres().len()], |c| c.db.clone())
+        ceiling.iter().find(|c| c.label == label).map_or_else(
+            || vec![0.0; push::centres().len()],
+            |c| {
+                c.db.iter()
+                    .zip(&c.probe.bands)
+                    .map(|(&db, p)| {
+                        if p.bad_db.is_some() {
+                            db.min(p.clean_db)
+                        } else {
+                            db
+                        }
+                    })
+                    .collect()
+            },
+        )
     };
     // The lowest of every speaker's ceilings, for the sweep they all play.
     let together_ceiling: Vec<f64> = (0..push::centres().len())
@@ -664,11 +681,10 @@ pub fn run_spot(
         .channels
         .iter()
         .map(|c| {
-            let mut l = match ceiling.iter().find(|x| x.label == c.label) {
-                Some(x) if probed => x.probe.clone(),
+            let l = match ceiling.iter().find(|x| x.label == c.label) {
+                Some(x) if probed => boosts_from_probe(&x.probe),
                 _ => req.decisions.limits_for(&c.label),
             };
-            l.set_ceiling(&ceiling_of(&c.label));
             (c.label.clone(), l)
         })
         .collect();
@@ -701,9 +717,10 @@ pub fn run_spot(
         sh.update(|v| v.work = Work::Sweeping);
         let filters = correction.as_ref().map(|c| sweep_filters(c, &req.channels));
         let together = correction.as_ref().map(together_filter);
-        // Per speaker this round: the boost played per band (from round 2) and the
-        // distortion measured per band.
-        let mut tests: Vec<(Option<Vec<f64>>, Vec<f64>)> = Vec::new();
+        // Per speaker this round: the boost played per band and how much harder than
+        // the plain sweep each band was driven (from round 2), and the distortion
+        // measured per band.
+        let mut tests: Vec<(Option<(Vec<f64>, Vec<f64>)>, Vec<f64>)> = Vec::new();
 
         // Every sweep of the round: each speaker, then all together.
         let mut pending_takes: Vec<Pending> = Vec::new();
@@ -732,17 +749,17 @@ pub fn run_spot(
                     m.clone(),
                     f.map(|f| played(base, f)),
                 ));
-                // Each band's boost counts as tried only as loud as it played: when the
-                // ceiling holds the sweep under the volume-back level, that much less.
+                // The boost is tried in full however loud the sweep played; when the
+                // ceiling holds the sweep under the volume-back level, each band is
+                // driven that much less hard.
                 let under = f.map_or(0.0, |f| {
                     played_base.level_dbfs - base.level_dbfs.min(base.ceiling_dbfs) + f.gain_db
                 });
                 tests.push((
                     f.map(|f| {
-                        played_db(played_base, f, &centres)
-                            .into_iter()
-                            .map(|d| d + under.min(0.0))
-                            .collect()
+                        let boost = played_db(played_base, f, &centres);
+                        let drive = boost.iter().map(|d| d + under.min(0.0)).collect();
+                        (boost, drive)
                     }),
                     push::band_thd(&m.ir, &m.full, &thd_sweep, &centres),
                 ));
@@ -931,7 +948,7 @@ pub fn run_spot(
                 thd_plain[li].clone_from(thd);
                 continue;
             }
-            let (Some(sv), Some(first), Some((f, meas)), Some(played_b)) = (
+            let (Some(sv), Some(first), Some((f, meas)), Some((played_b, drive_b))) = (
                 &solved,
                 t.first(),
                 t.last().and_then(|k| {
@@ -944,7 +961,9 @@ pub fn run_spot(
             let plain = first.raw_curve(&*readers[li], cal);
             let short = short_db(&plain, &meas, &f.filters, fs, &centres);
             let before = proven[li].1.clone();
-            proven[li].1.learn(played_b, &short, thd, &thd_plain[li]);
+            proven[li]
+                .1
+                .learn_at(played_b, drive_b, &short, thd, &thd_plain[li]);
             notes.extend(limit_notes(
                 &speaker_name(&ch.label),
                 &before,
@@ -1167,6 +1186,22 @@ pub fn run_spot(
         correction = Some(corr);
         solved = Some(s);
     }
+}
+
+/// Each band's starting boost limits from the safe-level probe `p`: a level the probe
+/// played clean is a boost proven clean (the band driven that much harder than the plain
+/// sweep). Where the probe saw strain it was the level that failed, not a boost: a boost
+/// over the rest is played with the band at or under its last clean level
+/// ([`safe_level::lift_db`]), so nothing is held against it.
+fn boosts_from_probe(p: &BandLimits) -> BandLimits {
+    let mut l = BandLimits::new();
+    for (x, from) in l.bands.iter_mut().zip(&p.bands) {
+        x.clean_db = from.clean_db.clamp(0.0, push::CEILING_DB);
+        if x.clean_db >= push::CEILING_DB - 0.25 {
+            x.why = push::Why::Ceiling;
+        }
+    }
+    l
 }
 
 /// The boost a sweep through `f` gave each 1/3-octave band around `centres` over the

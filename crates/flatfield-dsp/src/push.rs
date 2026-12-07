@@ -4,20 +4,24 @@
 //! from limits we picked").
 //!
 //! Per speaker and 1/3-octave band, [`Limits`] keeps two numbers: the largest boost
-//! measured clean (`clean_db`) and the smallest boost measured to fail (`bad_db`). Each
-//! round the solve may boost a band up to its next try ([`Limits::try_db`]; a boost is
-//! the band raised over the rest of the sweep, played at the volume the "with volume
-//! back" preset plays it): first [`FIRST_TRY_DB`] (today's fixed limit), then
-//! [`STEP_DB`] more each time a try is clean, up to [`CEILING_DB`] or the band's safe
-//! ceiling ([`Limits::set_ceiling`]), whichever is lower; once a try fails, halfway
-//! between clean and failed, until the two are within [`RESOLUTION_DB`]. A try is judged from the round played through it
-//! ([`Limits::learn`]): it fails when the response did not rise by most of the boost
+//! measured clean (`clean_db`) and the smallest boost measured to fail (`bad_db`). A
+//! boost is the band raised over the rest of the sweep: a shape, not a loudness. How
+//! loud a sweep through it may play is a separate question, answered by the session's
+//! safe ceiling; a sweep the ceiling holds down tests the same boost with everything
+//! quieter, as the exact preset (whose preamp keeps every band at or under the level it
+//! had) plays it. Each round the solve may boost a band up to its next try
+//! ([`Limits::try_db`]): first [`FIRST_TRY_DB`], then [`STEP_DB`] more each time a try is
+//! clean, up to [`CEILING_DB`]; once a try fails, halfway between clean and failed, until
+//! the two are within [`RESOLUTION_DB`]. A try is judged from the round played through it
+//! ([`Limits::learn_at`]): it fails when the response did not rise by most of the boost
 //! played (the speaker compresses or cannot move that much air), or when its distortion
-//! went over [`thd_limit`] and rose over the speaker's own distortion with the plain sweep.
+//! went over [`thd_limit`] and the harder drive made it so.
 //! Rationale and sources: docs/dsp-rationale.md, "Measure loop: pushing toward the curve".
 //!
-//! Everything here is plain data; the solve reads the limits through
-//! [`Limits::grid_caps`].
+//! Only a measured failure holds a band under [`CEILING_DB`] (owner 2026-12-07: "We can
+//! lift up to +12 dB when we know it won't clip and the audio science works out for
+//! it"): a band nothing failed in may be lifted that far, measured through or not
+//! ([`Limits::grid`]). Everything here is plain data.
 
 use crate::deconv::{FullIr, Ir, harmonic_irs, linear_arrival, thd_vs_freq};
 use crate::noise;
@@ -26,7 +30,7 @@ use crate::stopping::band_centres;
 use crate::sweep::Sweep;
 use crate::target::BoostLimits;
 
-/// The first boost tried in a band: the fixed limit every correction used before.
+/// The first boost tried in a band.
 pub const FIRST_TRY_DB: f64 = 6.0;
 /// Each clean try is followed by one this much larger, dB.
 pub const STEP_DB: f64 = 3.0;
@@ -46,6 +50,9 @@ pub const UNUSED_DB: f64 = 1.0;
 /// boost, if larger): the boost did not show up, dB. Same as the loop's "not as
 /// predicted" threshold.
 pub const NO_RISE_DB: f64 = 1.5;
+/// A band driven this much harder than the plain sweep distorts at least √2 times as
+/// much (distortion grows at least dB for dB with drive), dB: `20·log10(√2)`.
+pub const SURE_RISE_DB: f64 = 3.010_299_956_639_812;
 /// Most rounds per spot while bands are still being pushed.
 pub const MAX_ROUNDS: usize = 8;
 
@@ -89,8 +96,9 @@ pub struct Band {
     /// boost already known, or [`UNUSED_DB`] under the boost offered. Pushing further
     /// shows nothing.
     pub stalled: bool,
-    /// The most any try may be, dB: [`CEILING_DB`], or the session's safe ceiling for
-    /// this band ([`Limits::set_ceiling`]), whichever is lower.
+    /// The most any try may be, dB: [`CEILING_DB`], or less where
+    /// [`Limits::set_ceiling`] holds it (the safe-level probe, whose tries are levels
+    /// over the plain sweep).
     pub max_db: f64,
 }
 
@@ -157,13 +165,38 @@ impl Limits {
         self.try_db(b) > self.bands[b].clean_db + NEW_DB
     }
 
-    /// Learn from one round played through a correction. Per band: `played_db`, the
-    /// boost played over the rest of the sweep; `short_db`, how much less the response
-    /// rose than that; `thd` and `thd_plain`, distortion (ratio) measured through the
-    /// correction and with the plain sweep (`NaN`: not measurable, shows nothing). A
-    /// response that rose more than [`NO_RISE_DB`] over the boost did not follow what
-    /// was played (room noise rather than the speaker): it proves nothing either way.
+    /// [`Self::learn_at`] for a round played at the volume-back level, where each band
+    /// is driven harder than the plain sweep by exactly its boost.
     pub fn learn(&mut self, played_db: &[f64], short_db: &[f64], thd: &[f64], thd_plain: &[f64]) {
+        self.learn_at(played_db, played_db, short_db, thd, thd_plain);
+    }
+
+    /// Learn from one round played through a correction. Per band: `played_db`, the
+    /// boost played over the rest of the sweep; `drive_db`, how much harder than the
+    /// plain sweep the band was driven (the boost, less however far the whole sweep was
+    /// turned down to stay under the safe ceiling); `short_db`, how much less the
+    /// response rose than the boost; `thd` and `thd_plain`, distortion (ratio) measured
+    /// through the correction and with the plain sweep (`NaN`: not measurable, shows
+    /// nothing). A response that rose more than [`NO_RISE_DB`] over the boost did not
+    /// follow what was played (room noise rather than the speaker): it proves nothing
+    /// either way.
+    ///
+    /// Distortion is held against a boost only when the harder drive made it (owner
+    /// 2026-12-05: "You can't decide something is one or the other unless you have
+    /// extreme confidence"): over [`thd_limit`], the band driven harder than the plain
+    /// sweep, and risen by √2 over the plain sweep's. Where the plain sweep's was not
+    /// measurable, that rise is shown only by a drive at least 3 dB harder: distortion
+    /// grows at least dB for dB with drive (2nd harmonic), so only from there is it
+    /// surely √2 over whatever the plain sweep's was. A band driven no harder than the
+    /// plain sweep keeps whatever distortion it has there: the boost did not make it.
+    pub fn learn_at(
+        &mut self,
+        played_db: &[f64],
+        drive_db: &[f64],
+        short_db: &[f64],
+        thd: &[f64],
+        thd_plain: &[f64],
+    ) {
         let offered: Vec<f64> = (0..self.bands.len()).map(|b| self.try_db(b)).collect();
         for (b, x) in self.bands.iter_mut().enumerate() {
             let d = played_db[b];
@@ -181,13 +214,12 @@ impl Limits {
                 continue;
             }
             let no_rise = short_db[b] > NO_RISE_DB.max(d / 3.0);
-            // No distortion measurable with the plain sweep: any measured now is new.
-            let plain = if thd_plain[b].is_finite() {
-                thd_plain[b]
+            let rose = if thd_plain[b].is_finite() {
+                drive_db[b] > NEW_DB && thd[b] > thd_plain[b] * std::f64::consts::SQRT_2
             } else {
-                0.0
+                drive_db[b] >= SURE_RISE_DB
             };
-            let distorts = thd[b] > thd_limit(x.hz) && thd[b] > plain * std::f64::consts::SQRT_2;
+            let distorts = thd[b] > thd_limit(x.hz) && rose;
             if no_rise || distorts {
                 if x.bad_db.is_none_or(|bad| d < bad) {
                     x.bad_db = Some(d);
@@ -211,10 +243,10 @@ impl Limits {
     }
 
     /// The limits on the grid `freqs`. `trying` (the Measure loop): each band's next try,
-    /// counted toward the low end too, since the next round measures it. Otherwise from
-    /// what was measured alone: a band measured through a boost keeps its largest clean
-    /// boost; one never measured keeps [`FIRST_TRY_DB`] (the fixed limit used before
-    /// anything was measured) but adds nothing to the low end.
+    /// counted toward the low end too, since the next round measures it. Otherwise only
+    /// a measured failure holds a band down: a band with a boost measured to fail keeps
+    /// its largest clean boost; any other may be lifted to the most a try may be
+    /// ([`CEILING_DB`]). Only a boost measured clean counts toward the low end.
     #[must_use]
     pub fn grid(&self, freqs: &[f64], trying: bool) -> BoostLimits {
         let (mut cap_db, mut reach_db) = (Vec::new(), Vec::new());
@@ -223,10 +255,10 @@ impl Limits {
             let x = &self.bands[b];
             let (cap, reach) = if trying {
                 (self.try_db(b), self.try_db(b))
-            } else if x.clean_db > 0.0 || x.bad_db.is_some() {
+            } else if x.bad_db.is_some() {
                 (x.clean_db, x.clean_db)
             } else {
-                (FIRST_TRY_DB, 0.0)
+                (x.max_db, x.clean_db)
             };
             cap_db.push(cap);
             reach_db.push(reach);
@@ -472,6 +504,49 @@ mod tests {
         l.learn(&played, &vec![0.0; n], &none, &none);
         assert!(!l.bands[b].stalled);
         assert!(l.pending(&short));
+    }
+
+    /// A boost played with the whole sweep turned down (no room to play louder): the
+    /// band is driven no harder than the plain sweep, so the boost is learned in full
+    /// and the speaker's own distortion there is not held against it.
+    #[test]
+    fn a_boost_played_quieter_is_still_learned() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(6_300.0);
+        let (mut played, mut drive) = (vec![0.0; n], vec![-6.5; n]);
+        played[b] = 6.0;
+        drive[b] = -0.5;
+        // 5 % measured in the band, none measurable with the plain sweep.
+        let mut thd = vec![f64::NAN; n];
+        thd[b] = 0.05;
+        l.learn_at(&played, &drive, &vec![0.0; n], &thd, &vec![f64::NAN; n]);
+        assert_eq!((l.bands[b].clean_db, l.bands[b].bad_db), (6.0, None));
+        assert_eq!(l.try_db(b), 9.0);
+        // Driven 3 dB harder than the plain sweep or more, the same reading is the
+        // boost's doing.
+        played[b] = 9.0;
+        drive[b] = 2.9;
+        l.learn_at(&played, &drive, &vec![0.0; n], &thd, &vec![f64::NAN; n]);
+        assert_eq!((l.bands[b].clean_db, l.bands[b].bad_db), (9.0, None));
+        played[b] = 12.0;
+        drive[b] = 3.1;
+        l.learn_at(&played, &drive, &vec![0.0; n], &thd, &vec![f64::NAN; n]);
+        assert_eq!(l.bands[b].bad_db, Some(12.0));
+        assert_eq!(l.bands[b].why, Why::Distorts);
+    }
+
+    /// Only a measured failure holds a band under the ceiling.
+    #[test]
+    fn only_a_failure_caps_a_band() {
+        let mut l = Limits::new();
+        let (clean, failed) = (l.band_of(1_000.0), l.band_of(100.0));
+        l.bands[clean].clean_db = 6.0;
+        l.bands[failed].clean_db = 3.0;
+        l.bands[failed].bad_db = Some(4.0);
+        let g = l.grid(&[100.0, 1_000.0, 8_000.0], false);
+        assert_eq!(g.cap_db, vec![3.0, CEILING_DB, CEILING_DB]);
+        assert_eq!(g.reach_db, vec![3.0, 6.0, 0.0]);
     }
 
     #[test]

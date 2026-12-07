@@ -1,0 +1,1049 @@
+//! The free-parameter fit: every filter's frequency, gain and Q moved so the output's
+//! correction lines up with the ideal curve, then with the measurements themselves.
+//!
+//! Per independent part of the bank ([`Part`]) several candidates are fitted and the one
+//! with the lowest cost against the measurements (the exact evaluator, limits held
+//! stiffly) is kept, the closest to the ideal curve among any that tie ([`TIE_DB`]):
+//!
+//! - greedy: each next filter placed on the largest remaining lobe of the difference from
+//!   the ideal curve, all fitted together after each;
+//! - the output's fixed bank ([`super::layout`]), its gains read off the ideal curve;
+//! - the previous solution, if there is one ([`super::solve_from`]);
+//! - a seeded global search (`heuropt`, CMA-ES) around the best of those.
+//!
+//! Each is fitted to the ideal curve by bounded Levenberg–Marquardt (a smooth problem
+//! with one clear answer; the measurements' own cost has many near-equal minima between
+//! its limits): with soft limits, then stiff ones, last with the limits held on the
+//! dense grid. With a previous solution the result is that solution, unchanged, unless
+//! the best candidate beats it by more than the repeatability floor: a change in the
+//! measurements below what a repeated sweep shows moves nothing at all. Every step is
+//! deterministic: the search's seed is fixed and candidates are evaluated by a pure
+//! function, in order, so the answer is bit-identical whatever the number of threads.
+//!
+//! The cost is one pure function over flat precomputed arrays ([`Evaluator::cost`]): no
+//! allocation once its scratch has grown, so it can be profiled alone.
+
+use std::sync::OnceLock;
+
+use heuropt::prelude::{
+    CmaEs, CmaEsConfig, Evaluation, Objective, ObjectiveSpace, Optimizer, Problem, RealBounds,
+};
+
+use super::{Engine, Filt, Kind, LIMIT_SLACK_DB, Owner, REG_GAIN, Region, SOFT, STIFF, Stop};
+use crate::biquad::{Biquad, FilterSpec};
+
+/// The sharpest filter the fit may place (a sixth of an octave wide): narrower ones
+/// follow one microphone spot's detail, not the speaker.
+pub const FIT_Q_MAX: f64 = 8.65;
+/// The widest peaking filter the fit may place (about three octaves).
+pub const FIT_Q_MIN: f64 = 0.4;
+/// EasyEffects rounds very low, sharp bells by level (20 Hz at Q 12: ±0.1 dB): a filter
+/// placed below this frequency, Hz, stays below it with its Q at or under
+/// [`LOW_BAND_Q_MAX`]; one placed above stays above, its Q free.
+pub const LOW_BAND_HZ: f64 = 40.0;
+pub const LOW_BAND_Q_MAX: f64 = 4.0;
+/// Candidates whose error against the measurements is within this of the lowest, dB RMS
+/// (far under any measured repeatability), are as good: the one closest to the ideal
+/// curve is kept.
+pub const TIE_DB: f64 = 0.01;
+/// Seed of the global search (any fixed number: the result must not depend on a clock).
+pub const SEARCH_SEED: u64 = 0x00F1_A7F1_E1D0;
+/// The global search's population and generations (CMA-ES).
+const SEARCH_POP: usize = 16;
+const SEARCH_GENS: usize = 40;
+/// One unit of the search's coordinates, per parameter: octaves of frequency, dB of
+/// gain, octaves of Q.
+const UNIT: [f64; 3] = [0.25, 2.0, 0.5];
+/// The search box, in units either side of its start.
+const BOX: f64 = 6.0;
+/// Levenberg–Marquardt steps, at most: all filters together after each greedy
+/// placement, then with soft limits, with stiff ones, and with the limits on the dense
+/// grid at the end.
+const GREEDY_ITERS: usize = 2;
+const CURVE_ITERS: usize = 150;
+const POLISH_ITERS: usize = 60;
+const DENSE_ITERS: usize = 20;
+/// Weight of a point outside the correction range in the fit to the ideal curve
+/// (inside: 1).
+pub(super) const OUTSIDE_WEIGHT: f64 = 0.1;
+
+/// One fit's data, flat: the grid, each region's error moments and limits per point, and
+/// which filters each region passes. Parameters are three per filter:
+/// `[log2(f0 Hz), gain dB, log2(Q)]`.
+pub struct Evaluator {
+    fs: f64,
+    /// Per point: `u = e^{−jω} − 1` and `u²`, as `[u.re, u.im, u².re, u².im]`.
+    u: Vec<[f64; 4]>,
+    /// Per region, per point: `[b, v, lo, hi]` (see [`Region`]).
+    regions: Vec<Vec<[f64; 4]>>,
+    /// Per region: the filters it passes.
+    applies: Vec<Vec<usize>>,
+    kinds: Vec<Kind>,
+    /// `Σ a` over every region and point: the cost of no correction at all.
+    base: f64,
+    /// `Σ v` over every region and point: the cost over it is a mean squared error, dB².
+    weight: f64,
+    /// Whose filter arithmetic the cost predicts with.
+    engine: Engine,
+}
+
+/// A filter's six polynomial sums (see [`super::filt_mag2`]).
+type Coef = [f64; 6];
+
+impl Evaluator {
+    fn new(freqs: &[f64], fs: f64, regions: &[&Region], fl: &[Filt], who: &[usize]) -> Self {
+        let u = freqs
+            .iter()
+            .map(|&f| {
+                let w = 2.0 * std::f64::consts::PI * f / fs;
+                let (r, i) = (-2.0 * (0.5 * w).sin().powi(2), -w.sin());
+                [r, i, r * r - i * i, 2.0 * r * i]
+            })
+            .collect();
+        Evaluator {
+            fs,
+            u,
+            regions: regions
+                .iter()
+                .map(|r| {
+                    (0..freqs.len())
+                        .map(|i| [r.b[i], r.v[i], r.lo[i], r.hi[i]])
+                        .collect()
+                })
+                .collect(),
+            applies: who
+                .iter()
+                .map(|&r| (0..fl.len()).filter(|&k| fl[k].applies(r)).collect())
+                .collect(),
+            kinds: fl.iter().map(|f| f.kind).collect(),
+            base: regions.iter().map(|r| r.a.iter().sum::<f64>()).sum(),
+            weight: regions.iter().map(|r| r.v.iter().sum::<f64>()).sum(),
+            engine: Engine::Textbook,
+        }
+    }
+
+    /// A made-up fit of `filters` peaking filters on `points` grid points, and a
+    /// parameter vector for it: for benchmarks of [`Evaluator::cost`].
+    #[must_use]
+    pub fn synthetic(filters: usize, points: usize) -> (Self, Vec<f64>) {
+        let freqs: Vec<f64> = (0..points)
+            .map(|i| 20.0 * 1000f64.powf(i as f64 / points.max(2) as f64))
+            .collect();
+        let reg = Region {
+            a: freqs
+                .iter()
+                .map(|f| (f.log2().sin() * 4.0).powi(2))
+                .collect(),
+            b: freqs.iter().map(|f| f.log2().sin() * 4.0).collect(),
+            v: vec![1.0; points],
+            lo: vec![-12.0; points],
+            hi: vec![6.0; points],
+        };
+        let fl: Vec<Filt> = (0..filters)
+            .map(|k| {
+                let f0 = 25.0 * 700f64.powf(k as f64 / filters.max(2) as f64);
+                super::bank_filt(super::Owner::Shared, Kind::Peak, f0, 2.0, -24.0, 24.0)
+            })
+            .collect();
+        let x = fl
+            .iter()
+            .enumerate()
+            .flat_map(|(k, f)| [f.v[0].log2(), (k % 5) as f64 - 2.0, 1.0])
+            .collect();
+        (Evaluator::new(&freqs, 48_000.0, &[&reg], &fl, &[0]), x)
+    }
+
+    /// Filter `k`'s polynomial sums for parameters `x` (its three), as `engine` computes
+    /// its coefficients.
+    fn coef(&self, k: usize, x: &[f64], engine: Engine) -> Coef {
+        let (f0, gain_db, q) = (x[0].exp2(), x[1], x[2].exp2());
+        let spec = match self.kinds[k] {
+            Kind::Peak => FilterSpec::Peaking { f0, q, gain_db },
+            Kind::LowShelf => FilterSpec::LowShelf { f0, q, gain_db },
+            Kind::HighShelf => FilterSpec::HighShelf { f0, q, gain_db },
+        };
+        let b = match engine {
+            Engine::Textbook => Biquad::new(spec, self.fs),
+            Engine::EasyEffects => crate::engine_model::engine_section(spec, self.fs)
+                .unwrap_or_else(|_| Biquad::new(spec, self.fs)),
+        };
+        [
+            b.b0 + b.b1 + b.b2,
+            b.b1 + 2.0 * b.b2,
+            b.b2,
+            1.0 + b.a1 + b.a2,
+            b.a1 + 2.0 * b.a2,
+            b.a2,
+        ]
+    }
+
+    /// The cost of parameters `x`: over every region and point, the weighted squared
+    /// error of the corrected spots against the target plus `pen` times the squared
+    /// distance past a limit, plus [`REG_GAIN`] on each gain. `scratch` is reused
+    /// between calls (no allocation once it holds one entry per filter).
+    pub fn cost(&self, x: &[f64], pen: f64, scratch: &mut Vec<Coef>) -> f64 {
+        scratch.clear();
+        scratch
+            .extend((0..self.kinds.len()).map(|k| self.coef(k, &x[3 * k..3 * k + 3], self.engine)));
+        let mut total = self.base;
+        for (pts, idx) in self.regions.iter().zip(&self.applies) {
+            for (p, u) in pts.iter().zip(&self.u) {
+                let (mut num, mut den) = (1.0f64, 1.0f64);
+                for &k in idx {
+                    let c = &scratch[k];
+                    let (nr, ni) = (c[0] + c[1] * u[0] + c[2] * u[2], c[1] * u[1] + c[2] * u[3]);
+                    let (dr, di) = (c[3] + c[4] * u[0] + c[5] * u[2], c[4] * u[1] + c[5] * u[3]);
+                    num *= nr * nr + ni * ni;
+                    den *= dr * dr + di * di;
+                }
+                let c = 10.0 * (num / den).log10();
+                let [b, v, lo, hi] = *p;
+                let viol = (c - hi).max(0.0) + (c - lo).min(0.0);
+                total += (2.0 * b + v * c) * c + pen * viol * viol;
+            }
+        }
+        total + REG_GAIN * x.iter().skip(1).step_by(3).map(|g| g * g).sum::<f64>()
+    }
+
+    /// Each region's correction at every point, dB (textbook arithmetic).
+    fn curves(&self, x: &[f64]) -> Vec<Vec<f64>> {
+        let n = self.u.len();
+        let mut db = vec![0.0; n];
+        self.applies
+            .iter()
+            .map(|idx| {
+                let mut c = vec![0.0; n];
+                for &k in idx {
+                    self.filter_db(k, &x[3 * k..3 * k + 3], &mut db);
+                    for (ci, d) in c.iter_mut().zip(&db) {
+                        *ci += d;
+                    }
+                }
+                c
+            })
+            .collect()
+    }
+
+    /// How far past a limit the correction sits at its worst point, dB (0 if nowhere).
+    fn violation(&self, x: &[f64]) -> f64 {
+        let mut worst = 0.0f64;
+        for (c, pts) in self.curves(x).iter().zip(&self.regions) {
+            for (c, p) in c.iter().zip(pts) {
+                worst = worst.max(c - p[3]).max(p[2] - c);
+            }
+        }
+        worst
+    }
+
+    /// RMS error of `x` against what this evaluator aims at, dB (no limit penalty).
+    fn rms(&self, x: &[f64]) -> f64 {
+        (self.cost(x, 0.0, &mut Vec::new()).max(0.0) / self.weight.max(1e-12)).sqrt()
+    }
+
+    /// Filter `k`'s dB response at every point, for parameters `x` (its three), by the
+    /// textbook arithmetic whatever the engine: the polish differences it for its
+    /// Jacobian, and an engine that rounds its coefficients to single precision has no
+    /// usable difference at that step (its cost still decides every step taken).
+    fn filter_db(&self, k: usize, x: &[f64], out: &mut [f64]) {
+        let c = self.coef(k, x, Engine::Textbook);
+        for (o, u) in out.iter_mut().zip(&self.u) {
+            let (nr, ni) = (c[0] + c[1] * u[0] + c[2] * u[2], c[1] * u[1] + c[2] * u[3]);
+            let (dr, di) = (c[3] + c[4] * u[0] + c[5] * u[2], c[4] * u[1] + c[5] * u[3]);
+            *o = 10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di)).log10();
+        }
+    }
+}
+
+/// Bounded Levenberg–Marquardt on `x` (Marquardt 1963; bounds by projection, a parameter
+/// at a bound whose descent points outward held): the Jacobian of each filter's dB
+/// response by forward differences (a filter's response depends on its own three
+/// parameters alone). Never accepts a step that raises the cost. `None` if stopped.
+fn polish(
+    ev: &Evaluator,
+    x: &mut [f64],
+    lo: &[f64],
+    hi: &[f64],
+    pen: f64,
+    iters: usize,
+    stop: Stop<'_>,
+) -> Option<f64> {
+    const H: f64 = 1e-6;
+    let (np, n) = (x.len(), ev.u.len());
+    let nf = np / 3;
+    let mut scratch = Vec::new();
+    let mut now = ev.cost(x, pen, &mut scratch);
+    let mut lambda = 1e-2;
+    let (mut db, mut jac) = (vec![0.0; nf * n], vec![0.0; np * n]);
+    let (mut tmp, mut hj, mut c) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let (mut hv, mut gv) = (vec![0.0; n], vec![0.0; n]);
+    let (mut a, mut grad) = (vec![0.0; np * np], vec![0.0; np]);
+    for _ in 0..iters {
+        if stop() {
+            return None;
+        }
+        for k in 0..nf {
+            let xk = [x[3 * k], x[3 * k + 1], x[3 * k + 2]];
+            ev.filter_db(k, &xk, &mut db[k * n..(k + 1) * n]);
+            for j in 0..3 {
+                let p = 3 * k + j;
+                let col = &mut jac[p * n..(p + 1) * n];
+                if hi[p] <= lo[p] {
+                    col.fill(0.0);
+                    continue;
+                }
+                let mut y = xk;
+                y[j] += H;
+                ev.filter_db(k, &y, &mut tmp);
+                for ((o, t), d) in col.iter_mut().zip(&tmp).zip(&db[k * n..(k + 1) * n]) {
+                    *o = (t - d) / H;
+                }
+            }
+        }
+        a.fill(0.0);
+        grad.fill(0.0);
+        for (pts, idx) in ev.regions.iter().zip(&ev.applies) {
+            c.fill(0.0);
+            for &k in idx {
+                for (ci, d) in c.iter_mut().zip(&db[k * n..(k + 1) * n]) {
+                    *ci += d;
+                }
+            }
+            for i in 0..n {
+                let [b, v, l, h] = pts[i];
+                let viol = (c[i] - h).max(0.0) + (c[i] - l).min(0.0);
+                hv[i] = v + if viol == 0.0 { 0.0 } else { pen };
+                gv[i] = b + v * c[i] + pen * viol;
+            }
+            let cols: Vec<usize> = idx
+                .iter()
+                .flat_map(|&k| (3 * k..3 * k + 3).filter(|&p| hi[p] > lo[p]))
+                .collect();
+            for (q, &p) in cols.iter().enumerate() {
+                let jp = &jac[p * n..(p + 1) * n];
+                grad[p] += super::dot4(jp, &gv);
+                for ((o, j), h) in hj.iter_mut().zip(jp).zip(&hv) {
+                    *o = j * h;
+                }
+                for &m in &cols[q..] {
+                    let v = super::dot4(&hj, &jac[m * n..(m + 1) * n]);
+                    a[p * np + m] += v;
+                    if m != p {
+                        a[m * np + p] += v;
+                    }
+                }
+            }
+        }
+        for k in 0..nf {
+            let p = 3 * k + 1;
+            a[p * np + p] += REG_GAIN;
+            grad[p] += REG_GAIN * x[p];
+        }
+        let held: Vec<bool> = (0..np)
+            .map(|p| {
+                hi[p] <= lo[p]
+                    || (x[p] <= lo[p] && grad[p] > 0.0)
+                    || (x[p] >= hi[p] && grad[p] < 0.0)
+            })
+            .collect();
+        let mut accepted = None;
+        for _ in 0..12 {
+            let mut m = a.clone();
+            let mut rhs: Vec<f64> = grad.iter().map(|g| -g).collect();
+            for p in 0..np {
+                if held[p] {
+                    for q in 0..np {
+                        m[p * np + q] = 0.0;
+                        m[q * np + p] = 0.0;
+                    }
+                    m[p * np + p] = 1.0;
+                    rhs[p] = 0.0;
+                } else {
+                    m[p * np + p] += lambda * (a[p * np + p] + 1e-9);
+                }
+            }
+            if let Some(step) = super::cholesky_solve(&mut m, &rhs, np) {
+                let trial: Vec<f64> = (0..np)
+                    .map(|p| (x[p] + step[p]).clamp(lo[p], hi[p]))
+                    .collect();
+                let tc = ev.cost(&trial, pen, &mut scratch);
+                if tc < now {
+                    accepted = Some((trial, tc));
+                    lambda = (lambda / 3.0).max(1e-9);
+                    break;
+                }
+            }
+            lambda *= 4.0;
+        }
+        let Some((trial, tc)) = accepted else {
+            break;
+        };
+        let gain = now - tc;
+        x.copy_from_slice(&trial);
+        now = tc;
+        // Under a hundred-thousandth of the cost a step: converged.
+        if gain < 1e-5 * now + 1e-10 {
+            break;
+        }
+    }
+    Some(now)
+}
+
+/// The global search as a `heuropt` problem: decision `z`, parameters
+/// `start + z·UNIT` clamped to their bounds.
+struct Around<'a> {
+    ev: &'a Evaluator,
+    start: &'a [f64],
+    lo: &'a [f64],
+    hi: &'a [f64],
+    stop: Stop<'a>,
+}
+
+impl Around<'_> {
+    fn params(&self, z: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        out.extend(
+            (0..z.len())
+                .map(|p| (self.start[p] + z[p] * UNIT[p % 3]).clamp(self.lo[p], self.hi[p])),
+        );
+    }
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<Coef>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+impl Problem for Around<'_> {
+    type Decision = Vec<f64>;
+
+    fn objectives(&self) -> ObjectiveSpace {
+        ObjectiveSpace::new(vec![Objective::minimize("squared error")])
+    }
+
+    fn evaluate(&self, z: &Vec<f64>) -> Evaluation {
+        // A stopped solve's result is thrown away: answer at once.
+        if (self.stop)() {
+            return Evaluation::new(vec![f64::MAX]);
+        }
+        SCRATCH.with_borrow_mut(|(x, coef)| {
+            self.params(z, x);
+            Evaluation::new(vec![self.ev.cost(x, SOFT, coef)])
+        })
+    }
+}
+
+/// CMA-ES around `x` (Hansen & Ostermeier 2001); `x` moves only to a point that costs
+/// less.
+fn search(ev: &Evaluator, x: &mut [f64], lo: &[f64], hi: &[f64], stop: Stop<'_>) {
+    let start = x.to_vec();
+    let problem = Around {
+        ev,
+        start: &start,
+        lo,
+        hi,
+        stop,
+    };
+    let best = CmaEs::new(
+        CmaEsConfig {
+            population_size: SEARCH_POP,
+            generations: SEARCH_GENS,
+            initial_sigma: 0.3,
+            eigen_decomposition_period: 4,
+            initial_mean: Some(vec![0.0; x.len()]),
+            seed: SEARCH_SEED,
+        },
+        RealBounds::new(vec![(-BOX, BOX); x.len()]),
+    )
+    .run(&problem)
+    .best;
+    let Some(best) = best else { return };
+    let (mut y, mut scratch) = (Vec::new(), Vec::new());
+    problem.params(&best.decision, &mut y);
+    if ev.cost(&y, SOFT, &mut scratch) < ev.cost(x, SOFT, &mut scratch) {
+        x.copy_from_slice(&y);
+    }
+}
+
+/// The one pool every fit in the process runs on, however many solves run at once: one
+/// thread fewer than the machine's cores (fewer still if `RAYON_NUM_THREADS` says so), at
+/// a lower priority than the rest of the program (on Linux, nice +10), so whatever draws
+/// the screen always runs first. `None` if the pool cannot start (the fit then runs on
+/// the caller's thread).
+fn pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let asked = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(usize::MAX);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.saturating_sub(1).clamp(1, asked))
+            .thread_name(|i| format!("flatfield-fit-{i}"))
+            .start_handler(|_| lower_priority())
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+fn lower_priority() {
+    // SAFETY: plain system calls on the calling thread's own id; a failure (which only
+    // leaves the priority as it was) is ignored.
+    unsafe {
+        let tid = libc::gettid();
+        libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, 10);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lower_priority() {}
+
+/// Points between the top of the grid and the Nyquist frequency where the limits hold.
+const GUARD_POINTS: usize = 16;
+
+/// `r` with `extra` unweighted points after its last, under the last point's limits.
+fn guarded(r: &Region, extra: usize) -> Region {
+    let ext = |v: &[f64], x: f64| -> Vec<f64> {
+        v.iter()
+            .copied()
+            .chain(std::iter::repeat_n(x, extra))
+            .collect()
+    };
+    let last = r.lo.len() - 1;
+    Region {
+        a: ext(&r.a, 0.0),
+        b: ext(&r.b, 0.0),
+        v: ext(&r.v, 0.0),
+        lo: ext(&r.lo, r.lo[last]),
+        hi: ext(&r.hi, r.hi[last]),
+    }
+}
+
+/// One independent part of a fit: the regions it scores and the filters it moves
+/// (indices into the whole bank).
+pub(super) struct Part {
+    pub regions: Vec<usize>,
+    pub filters: Vec<usize>,
+}
+
+/// What [`refine`] works on.
+pub(super) struct Job<'a> {
+    /// The solve's grid; the dense one ([`super::dense_points`]), `on_grid[i]` the dense
+    /// index of grid point `i`.
+    pub grid: &'a [f64],
+    pub dense: &'a [f64],
+    pub on_grid: &'a [usize],
+    pub fs: f64,
+    /// Each channel's error against the measurements and its limits, on the dense grid.
+    pub regions: &'a [Region],
+    /// Each channel's ideal curve as an aim, on the solve's grid: the squared distance
+    /// from it, under the channel's limits.
+    pub aims: &'a [Region],
+    /// Frequencies stay within this, Hz, and peaking filters' Qs within `q_range` (a
+    /// shelf's Q is held); gains within each filter's own bounds.
+    pub f_range: (f64, f64),
+    pub q_range: (f64, f64),
+    pub engine: Engine,
+    /// The previous solution's filters and the repeatability floor, dB RMS: the fit
+    /// must beat them by more than the floor to replace them.
+    pub previous: Option<(&'a [Filt], f64)>,
+}
+
+/// Where a candidate starts: each of the part's filters as `[f0 Hz, gain dB, Q]`, and
+/// whether it is placed (one that is not is placed greedily, see [`Fit::fill`]).
+#[derive(Clone)]
+struct Seed {
+    vals: Vec<[f64; 3]>,
+    placed: Vec<bool>,
+}
+
+impl Seed {
+    /// Nothing placed but the shelves, at 0 dB.
+    fn greedy(slots: &[Filt]) -> Self {
+        Seed {
+            vals: slots.iter().map(|f| [f.v[0], 0.0, f.v[2]]).collect(),
+            placed: slots.iter().map(|f| f.kind != Kind::Peak).collect(),
+        }
+    }
+
+    /// The previous solution's filters, each in a free place of its owner and kind;
+    /// `None` if they do not fit the bank.
+    fn previous(slots: &[Filt], prev: &[Filt]) -> Option<Self> {
+        let mut s = Seed {
+            vals: slots.iter().map(|f| [f.v[0], 0.0, f.v[2]]).collect(),
+            placed: vec![false; slots.len()],
+        };
+        for p in prev
+            .iter()
+            .filter(|p| slots.iter().any(|f| f.owner == p.owner))
+        {
+            let k = (0..slots.len())
+                .find(|&k| !s.placed[k] && slots[k].owner == p.owner && slots[k].kind == p.kind)?;
+            (s.vals[k], s.placed[k]) = (p.v, true);
+        }
+        for (placed, f) in s.placed.iter_mut().zip(slots) {
+            *placed |= f.kind != Kind::Peak;
+        }
+        Some(s)
+    }
+
+    /// The seed exactly as it is, as parameters (a filter not placed at 0 dB).
+    fn params(&self) -> Vec<f64> {
+        self.vals
+            .iter()
+            .zip(&self.placed)
+            .flat_map(|(v, &p)| [v[0].log2(), if p { v[1] } else { 0.0 }, v[2].log2()])
+            .collect()
+    }
+}
+
+/// A fitted candidate: its cost on the dense grid against the measurements, limits held
+/// stiffly, and its parameters and their bounds.
+struct Cand {
+    cost: f64,
+    x: Vec<f64>,
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+}
+
+/// One part's fit: its filters as the bank holds them, and the three costs.
+struct Fit<'a> {
+    job: &'a Job<'a>,
+    slots: &'a [Filt],
+    /// Distance from the ideal curves, on the solve's grid; and with the limits held on
+    /// the dense one.
+    aim: Evaluator,
+    aim_dense: Evaluator,
+    /// Error against the measurements, on the dense grid: what a candidate is judged by.
+    dense: Evaluator,
+}
+
+impl Fit<'_> {
+    /// The output's fixed bank, each peaking filter's gain read off the ideal curve at
+    /// its centre (the mean over the channels it serves; a per-channel trim beside
+    /// shared filters starts at 0 dB), less what its neighbours add there.
+    fn bank(&self) -> Seed {
+        /// Neighbours [`super::OUTPUT_BW_SPACINGS`] spacings wide add about this much.
+        const OVERLAP: f64 = 1.8;
+        let grid = self.job.grid;
+        let shared = self.slots.iter().any(|f| f.owner == Owner::Shared);
+        let gain = |k: usize, f: &Filt| -> f64 {
+            if f.kind != Kind::Peak || (shared && f.owner != Owner::Shared) {
+                return 0.0;
+            }
+            let i = grid.partition_point(|&g| g < f.v[0]).min(grid.len() - 1);
+            let (mut t, mut w) = (0.0, 0.0);
+            for (r, pts) in self.aim.regions.iter().enumerate() {
+                if self.aim.applies[r].contains(&k) {
+                    t -= pts[i][0];
+                    w += pts[i][1];
+                }
+            }
+            if w > 0.0 { t / w / OVERLAP } else { 0.0 }
+        };
+        Seed {
+            vals: self
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(k, f)| [f.v[0], gain(k, f), f.v[2]])
+                .collect(),
+            placed: vec![true; self.slots.len()],
+        }
+    }
+
+    /// Bounds of filter `k`'s parameters once it sits at `f0` Hz.
+    fn bounds(&self, k: usize, f0: f64) -> ([f64; 3], [f64; 3]) {
+        let s = &self.slots[k];
+        let (mut f_lo, mut f_hi) = self.job.f_range;
+        let (q_lo, mut q_hi) = self.job.q_range;
+        if s.kind != Kind::Peak {
+            let q = s.v[2].log2();
+            return ([f_lo.log2(), s.lo[1], q], [f_hi.log2(), s.hi[1], q]);
+        }
+        if self.job.engine == Engine::EasyEffects && f_lo < LOW_BAND_HZ {
+            if f0 < LOW_BAND_HZ {
+                f_hi = f_hi.min(LOW_BAND_HZ);
+                q_hi = q_hi.min(LOW_BAND_Q_MAX);
+            } else {
+                f_lo = LOW_BAND_HZ.min(f_hi);
+            }
+        }
+        let q_lo = q_lo.min(q_hi);
+        (
+            [f_lo.log2(), s.lo[1], q_lo.log2()],
+            [f_hi.log2(), s.hi[1], q_hi.log2()],
+        )
+    }
+
+    /// `seed` as parameters within their bounds; a filter not placed is held at 0 dB.
+    fn start(&self, seed: &Seed) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (mut x, mut lo, mut hi) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, (v, &placed)) in seed.vals.iter().zip(&seed.placed).enumerate() {
+            let p = [v[0].log2(), v[1], v[2].log2()];
+            if placed {
+                let (l, h) = self.bounds(k, v[0]);
+                x.extend((0..3).map(|j| p[j].clamp(l[j], h[j])));
+                lo.extend(l);
+                hi.extend(h);
+            } else {
+                let held = [p[0], 0.0, p[2]];
+                x.extend(held);
+                lo.extend(held);
+                hi.extend(held);
+            }
+        }
+        (x, lo, hi)
+    }
+
+    /// Place every filter not yet placed, one at a time: on the lobe (a stretch of one
+    /// sign) of the remaining difference from the ideal curve that holds the most squared
+    /// error, at its largest point, with that point's gain and the lobe's width; then all
+    /// placed filters are fitted together for a few steps. A filter left with nothing to
+    /// do stays at 0 dB.
+    fn fill(
+        &self,
+        mut placed: Vec<bool>,
+        x: &mut [f64],
+        lo: &mut [f64],
+        hi: &mut [f64],
+        stop: Stop<'_>,
+    ) -> Option<()> {
+        let grid = self.job.grid;
+        let n = grid.len();
+        let (f_lo, f_hi) = self.job.f_range;
+        let oct: Vec<f64> = grid.iter().map(|f| f.log2()).collect();
+        let width = |i: usize| 0.5 * (oct[(i + 1).min(n - 1)] - oct[i.saturating_sub(1)]);
+        for k in 0..self.slots.len() {
+            if placed[k] {
+                continue;
+            }
+            if stop() {
+                return None;
+            }
+            let (g_lo, g_hi) = (self.slots[k].lo[1].min(0.0), self.slots[k].hi[1].max(0.0));
+            let curves = self.aim.curves(x);
+            // The weighted mean, over the regions this filter passes, of what is left.
+            let (mut res, mut w) = (vec![0.0; n], vec![0.0; n]);
+            for (r, c) in curves.iter().enumerate() {
+                if !self.aim.applies[r].contains(&k) {
+                    continue;
+                }
+                for i in 0..n {
+                    let [b, v, _, _] = self.aim.regions[r][i];
+                    res[i] += -b - v * c[i];
+                    w[i] += v;
+                }
+            }
+            for i in 0..n {
+                let inside = grid[i] >= f_lo && grid[i] <= f_hi && w[i] > 0.0;
+                res[i] = if inside {
+                    (res[i] / w[i]).clamp(g_lo, g_hi)
+                } else {
+                    0.0
+                };
+            }
+            // The lobe with the most squared error: (error, from, to).
+            let mut best: Option<(f64, usize, usize)> = None;
+            let mut i = 0;
+            while i < n {
+                if res[i] == 0.0 {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                while j < n && res[j] * res[i] > 0.0 {
+                    j += 1;
+                }
+                let e: f64 = (i..j).map(|p| w[p] * res[p] * res[p] * width(p)).sum();
+                if best.is_none_or(|b| e > b.0) {
+                    best = Some((e, i, j));
+                }
+                i = j;
+            }
+            let Some((e, a, b)) = best else { break };
+            if e < 1e-9 {
+                break;
+            }
+            let top = (a..b)
+                .max_by(|&p, &q| res[p].abs().total_cmp(&res[q].abs()))
+                .unwrap_or(a);
+            let area: f64 = (a..b).map(|p| res[p].abs() * width(p)).sum();
+            let bw = (area / res[top].abs()).clamp(0.05, 4.0);
+            let (l, h) = self.bounds(k, grid[top]);
+            let p = [oct[top], res[top], super::q_of_bw(bw).log2()];
+            for j in 0..3 {
+                x[3 * k + j] = p[j].clamp(l[j], h[j]);
+                lo[3 * k + j] = l[j];
+                hi[3 * k + j] = h[j];
+            }
+            placed[k] = true;
+            polish(&self.aim, x, lo, hi, SOFT, GREEDY_ITERS, stop)?;
+        }
+        Some(())
+    }
+
+    /// The candidate grown from `seed`: filled, then fitted to the ideal curve.
+    fn run(&self, seed: &Seed, stop: Stop<'_>) -> Option<Cand> {
+        let (mut x, mut lo, mut hi) = self.start(seed);
+        self.fill(seed.placed.clone(), &mut x, &mut lo, &mut hi, stop)?;
+        polish(&self.aim, &mut x, &lo, &hi, SOFT, CURVE_ITERS, stop)?;
+        self.finish(x, lo, hi, stop)
+    }
+
+    /// `x` fitted to the ideal curve with stiff limits: on the solve's grid, then with
+    /// the limits held on the dense one.
+    fn finish(&self, mut x: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, stop: Stop<'_>) -> Option<Cand> {
+        polish(&self.aim, &mut x, &lo, &hi, STIFF, POLISH_ITERS, stop)?;
+        polish(&self.aim_dense, &mut x, &lo, &hi, STIFF, DENSE_ITERS, stop)?;
+        Some(self.scored(x, lo, hi))
+    }
+
+    fn scored(&self, x: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>) -> Cand {
+        Cand {
+            cost: self.dense.cost(&x, STIFF, &mut Vec::new()),
+            x,
+            lo,
+            hi,
+        }
+    }
+}
+
+/// Fit every filter of `fl` (frequency, gain, Q), each part on its own (see the module
+/// text); `fl` holds the output's bank (its gains are not read) and ends as the fit.
+/// Returns, per part, whether the previous solution was kept (its filters are then in
+/// `fl` exactly as they were, the bank's other places at 0 dB); `None` if stopped.
+pub(super) fn refine(
+    job: &Job<'_>,
+    fl: &mut [Filt],
+    parts: &[Part],
+    stop: Stop<'_>,
+) -> Option<Vec<bool>> {
+    use rayon::prelude::*;
+    // Past the top of the grid, up to the output's Nyquist frequency, nothing is
+    // measured: the limits of the grid's last point hold there, so no filter stacks a
+    // peak the preamp would then have to take off everything else.
+    let top = job.grid[job.grid.len() - 1];
+    let guard: Vec<f64> = (1..=GUARD_POINTS)
+        .map(|k| top * (0.499 * job.fs / top).powf(k as f64 / GUARD_POINTS as f64))
+        .filter(|&f| f > top)
+        .collect();
+    let trace = std::env::var_os("FLATFIELD_FIT_TRACE").is_some();
+    let bank: &[Filt] = fl;
+    let one = |part: &Part| -> Option<(Vec<[f64; 3]>, bool)> {
+        let started = std::time::Instant::now();
+        let slots: Vec<Filt> = part.filters.iter().map(|&k| bank[k]).collect();
+        let on = |f: &[f64], r: Vec<Region>| Evaluator {
+            engine: job.engine,
+            ..Evaluator::new(
+                &f.iter().chain(&guard).copied().collect::<Vec<_>>(),
+                job.fs,
+                &r.iter().collect::<Vec<_>>(),
+                &slots,
+                &part.regions,
+            )
+        };
+        let each = |f: &dyn Fn(usize) -> Region| -> Vec<Region> {
+            part.regions.iter().map(|&r| f(r)).collect()
+        };
+        // The aim on the dense grid: the curve where the solve's grid has it, the limits
+        // everywhere.
+        let aim_dense = |r: usize| {
+            let (aim, d) = (&job.aims[r], &job.regions[r]);
+            let spread = |v: &[f64]| {
+                let mut out = vec![0.0; d.lo.len()];
+                for (&k, x) in job.on_grid.iter().zip(v) {
+                    out[k] = *x;
+                }
+                out
+            };
+            let all = Region {
+                a: spread(&aim.a),
+                b: spread(&aim.b),
+                v: spread(&aim.v),
+                lo: d.lo.clone(),
+                hi: d.hi.clone(),
+            };
+            guarded(&all, guard.len())
+        };
+        let fit = Fit {
+            job,
+            slots: &slots,
+            aim: on(job.grid, each(&|r| guarded(&job.aims[r], guard.len()))),
+            aim_dense: on(job.dense, each(&aim_dense)),
+            dense: on(job.dense, each(&|r| guarded(&job.regions[r], guard.len()))),
+        };
+        let previous = job
+            .previous
+            .and_then(|(p, floor)| Some((Seed::previous(&slots, p)?, floor)));
+        let mut seeds = vec![("greedy", Seed::greedy(&slots)), ("bank", fit.bank())];
+        seeds.extend(previous.iter().map(|(s, _)| ("previous", s.clone())));
+        let mut cands: Vec<Cand> = seeds
+            .par_iter()
+            .map(|(_, s)| fit.run(s, stop))
+            .collect::<Option<_>>()?;
+        let mut names: Vec<&str> = seeds.iter().map(|s| s.0).collect();
+        // The lowest cost against the measurements; among those within [`TIE_DB`] of
+        // it, the one closest to the ideal curve.
+        let lowest = |cands: &[Cand]| {
+            let err = |c: &Cand| (c.cost.max(0.0) / fit.dense.weight.max(1e-12)).sqrt();
+            let best = cands.iter().map(err).fold(f64::INFINITY, f64::min);
+            (0..cands.len())
+                .filter(|&i| err(&cands[i]) <= best + TIE_DB)
+                .min_by(|&a, &b| {
+                    fit.aim
+                        .rms(&cands[a].x)
+                        .total_cmp(&fit.aim.rms(&cands[b].x))
+                })
+                .unwrap_or(0)
+        };
+        // The global search, around the best so far.
+        let b = &cands[lowest(&cands)];
+        let mut y = b.x.clone();
+        search(&fit.aim, &mut y, &b.lo, &b.hi, stop);
+        if y != b.x {
+            let c = fit.finish(y, b.lo.clone(), b.hi.clone(), stop)?;
+            cands.push(c);
+            names.push("search");
+        }
+        let best = lowest(&cands);
+        if trace {
+            let all: Vec<String> = names
+                .iter()
+                .zip(&cands)
+                .map(|(n, c)| {
+                    format!(
+                        "{n} {:.3} ({:.3} from the ideal, cost {:.1})",
+                        fit.dense.rms(&c.x),
+                        fit.aim.rms(&c.x),
+                        c.cost
+                    )
+                })
+                .collect();
+            eprintln!(
+                "fit, {} filters, dB RMS: {}; kept {}; {:.0} ms",
+                slots.len(),
+                all.join(", "),
+                names[best],
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let x = cands.swap_remove(best).x;
+        // Hysteresis: the previous solution stays, exactly, unless it now passes a limit
+        // or the fit is better by more than the repeatability floor.
+        if let Some((seed, floor)) = &previous {
+            let was = seed.params();
+            let (before, after) = (fit.dense.rms(&was), fit.dense.rms(&x));
+            let within = fit.dense.violation(&was) <= LIMIT_SLACK_DB + floor;
+            if trace {
+                eprintln!(
+                    "fit: previous {before:.3} dB RMS, new {after:.3}, floor {floor:.3}, \
+                     previous within limits: {within}"
+                );
+            }
+            if within && before - after <= *floor {
+                let vals = seed.vals.iter().zip(&seed.placed);
+                return Some((
+                    vals.map(|(v, &p)| [v[0], if p { v[1] } else { 0.0 }, v[2]])
+                        .collect(),
+                    true,
+                ));
+            }
+        }
+        if stop() {
+            return None;
+        }
+        Some((
+            x.chunks(3)
+                .map(|p| [p[0].exp2(), p[1], p[2].exp2()])
+                .collect(),
+            false,
+        ))
+    };
+    let run = || -> Vec<Option<(Vec<[f64; 3]>, bool)>> { parts.par_iter().map(one).collect() };
+    let fitted = match pool() {
+        Some(p) => p.install(run),
+        None => run(),
+    };
+    let mut kept = Vec::with_capacity(parts.len());
+    for (part, values) in parts.iter().zip(fitted) {
+        let (values, same) = values?;
+        for (&k, v) in part.filters.iter().zip(values) {
+            fl[k].v = v;
+        }
+        kept.push(same);
+    }
+    (!stop()).then_some(kept)
+}
+
+/// Evaluations per second of [`Evaluator::cost`] on a made-up fit of 32 filters on 480
+/// points: on one thread, and on the fit's own threads together.
+#[must_use]
+pub fn evals_per_second() -> (f64, f64) {
+    use rayon::prelude::*;
+    const N: usize = 4_000;
+    let (ev, x) = Evaluator::synthetic(32, 480);
+    let batch = |n: usize| {
+        let mut scratch = Vec::new();
+        (0..n).map(|_| ev.cost(&x, SOFT, &mut scratch)).sum::<f64>()
+    };
+    let t = std::time::Instant::now();
+    std::hint::black_box(batch(N));
+    let single = N as f64 / t.elapsed().as_secs_f64();
+    let Some(p) = pool() else {
+        return (single, single);
+    };
+    let threads = p.current_num_threads();
+    let t = std::time::Instant::now();
+    p.install(|| (0..threads).into_par_iter().map(|_| batch(N)).sum::<f64>());
+    (single, (threads * N) as f64 / t.elapsed().as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    /// Two solves at once share the one pool: together they never run on more threads
+    /// than it has, and none of them is a caller's thread.
+    #[test]
+    fn concurrent_fits_share_one_pool() {
+        let p = pool().expect("the fit's pool starts");
+        let size = p.current_num_threads();
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        assert!(size <= cores.saturating_sub(1).max(1), "{size} of {cores}");
+        let seen: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
+        let (ev, x) = Evaluator::synthetic(32, 480);
+        let work = || {
+            assert!(std::ptr::eq(pool().expect("pool"), p), "a second pool");
+            p.install(|| {
+                (0..400).into_par_iter().for_each(|_| {
+                    seen.lock().unwrap().insert(std::thread::current().id());
+                    std::hint::black_box(ev.cost(&x, SOFT, &mut Vec::new()));
+                });
+            });
+        };
+        let callers: Vec<std::thread::ThreadId> = std::thread::scope(|s| {
+            let hs = [
+                s.spawn(|| (work(), std::thread::current().id()).1),
+                s.spawn(|| (work(), std::thread::current().id()).1),
+            ];
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let seen = seen.into_inner().unwrap();
+        assert!(
+            seen.len() <= size,
+            "{} threads on a pool of {size}",
+            seen.len()
+        );
+        assert!(
+            callers.iter().all(|c| !seen.contains(c)),
+            "a fit ran on its caller's thread"
+        );
+    }
+}

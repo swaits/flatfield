@@ -35,7 +35,9 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
-use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize_until};
+use flatfield_dsp::optimize::{
+    Engine, Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize_for, realize_until,
+};
 use flatfield_dsp::push::{self, Limits};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
 use flatfield_export::Profile;
@@ -280,7 +282,7 @@ pub struct Decisions {
     /// Channel mode selection (`Linked` by default for stereo).
     pub channel_mode: ChannelModeChoice,
     /// Each speaker's boost limits as the Measure loop measured them (empty: none
-    /// measured; the fixed [`push::FIRST_TRY_DB`] limit applies). `max_boost_db` turns
+    /// measured; every band may be lifted to [`push::CEILING_DB`]). `max_boost_db` turns
     /// them down.
     pub proven: Vec<ProvenSpeaker>,
     /// The Measure loop is solving: each band may boost to its next try, not only to
@@ -303,8 +305,20 @@ pub struct Decisions {
 pub struct ProvenSpeaker {
     /// Engine label ("Left", "Right").
     pub label: String,
+    /// What the bands' numbers mean ([`PROVEN_VERSION`]); 0 in files saved before it.
+    #[serde(default)]
+    pub version: u32,
     pub bands: Vec<ProvenBand>,
 }
+
+/// [`ProvenSpeaker::version`] of limits that are boosts over the rest of the sweep
+/// ([`push`]). Files saved before it (version 0) kept levels over the plain sweep, held
+/// by the room above the measuring level: the owner's session of 2026-12-07, measured
+/// 1 dB under the output ceiling, saved "clean to +1.0 dB" for every band, and "distorts"
+/// where a sweep 1 dB louder read distortion the plain sweep's noise had hidden. Neither
+/// says anything about a lift played with the rest turned down, so such limits are
+/// dropped when read.
+pub const PROVEN_VERSION: u32 = 2;
 
 /// One band of [`ProvenSpeaker`] (see [`push::Band`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,6 +370,7 @@ impl ProvenSpeaker {
     pub fn from_limits(label: &str, l: &Limits) -> Self {
         Self {
             label: label.to_string(),
+            version: PROVEN_VERSION,
             bands: l
                 .bands
                 .iter()
@@ -435,9 +450,19 @@ impl<'de> Deserialize<'de> for Decisions {
                 raw.treble_tilt_db_per_oct
             },
             max_boost_db: raw.max_boost_db,
-            correct_up_to_hz: raw.correct_up_to_hz,
+            // 10 kHz was the default every session saved before 2026-12-07, never a
+            // choice: it reads as the full range.
+            correct_up_to_hz: if raw.correct_up_to_hz == 10_000.0 {
+                FULL_RANGE_HZ
+            } else {
+                raw.correct_up_to_hz
+            },
             channel_mode: raw.channel_mode,
-            proven: raw.proven,
+            proven: raw
+                .proven
+                .into_iter()
+                .filter(|p| p.version >= PROVEN_VERSION)
+                .collect(),
             pushing: false,
             swept_from_hz: 0.0,
             room_free_from_hz: None,
@@ -451,18 +476,20 @@ impl Default for Decisions {
     }
 }
 
+/// "Correct up to" at its default: the top of the range, Hz.
+pub const FULL_RANGE_HZ: f64 = 20_000.0;
+
 impl Decisions {
     /// The starting point for a scenario: its default curve, both knobs at zero.
     #[must_use]
     pub fn for_scenario(scenario: ScenarioKind) -> Self {
-        let r = Rules::nearfield();
         Self {
             target: TargetPreset::from_curve(default_curve(scenario)),
             bass_db: 0.0,
             treble_tilt_db_per_oct: 0.0,
-            // As far as each speaker proves it can go; the fixed limit holds until it does.
+            // As far as each speaker proves it can go.
             max_boost_db: push::CEILING_DB,
-            correct_up_to_hz: r.upper_limit_hz.unwrap_or(10_000.0),
+            correct_up_to_hz: FULL_RANGE_HZ,
             channel_mode: ChannelModeChoice::Linked,
             proven: Vec::new(),
             pushing: false,
@@ -480,22 +507,28 @@ impl Decisions {
         }
     }
 
-    /// The rules without measured limits: the fixed [`push::FIRST_TRY_DB`] limit, turned
-    /// down by `max_boost_db`.
+    /// The rules without measured limits: every band may be lifted to `max_boost_db`
+    /// ([`push::CEILING_DB`] unless the person turned it down). No smaller number stands
+    /// in for a measurement (owner 2026-12-07); the preamp keeps the exact preset under
+    /// full scale and the loudness line says what the lift costs.
     #[must_use]
     pub fn to_rules(&self) -> Rules {
         Rules {
-            boost_cap_db: self.max_boost_db.min(push::FIRST_TRY_DB),
+            boost_cap_db: self.max_boost_db.min(push::CEILING_DB),
             low_limit_hz: self.swept_from_hz.max(NEARFIELD_F1_HZ),
+            // The whole range the speaker plays unless the person turned it down: up to
+            // the top of the grid, less only what measured too quiet to trust (owner
+            // 2026-12-07). Nothing is "broad only".
             upper_limit_hz: Some(self.correct_up_to_hz),
+            broad_above_limit: false,
             room_free_from_hz: self.room_free_from_hz,
             ..Rules::nearfield()
         }
     }
 
     /// The rules for `channels`: with measured limits, each band's own limit (its next
-    /// try while the Measure loop is [`Self::pushing`]; a band never measured keeps the
-    /// fixed limit), all turned down by `max_boost_db`.
+    /// try while the Measure loop is [`Self::pushing`]; a band nothing failed in may be
+    /// lifted to [`push::CEILING_DB`]), all turned down by `max_boost_db`.
     #[must_use]
     pub fn rules_for(&self, channels: &[ChannelMeasurements]) -> Rules {
         let mut r = self.to_rules();
@@ -1316,7 +1349,7 @@ impl ReviewState {
             changed |= up_resp.changed();
             dragging |= up_resp.dragged();
             ui.label(
-                RichText::new("Full correction below this; only broad balance above.")
+                RichText::new("Nothing above this is corrected.")
                     .text_style(TextStyle::Small)
                     .color(tokens.text_muted),
             );
@@ -1690,6 +1723,16 @@ fn mix_word(h: &mut u64, word: u64) {
 /// realization under the PipeWire profile's limits, which is what Review shows.
 /// (Other apps' limits are realized on demand by [`realize_profiles`].)
 #[must_use]
+/// Whose filter arithmetic `profile`'s fit predicts with: EasyEffects' own for its
+/// presets, the textbook sections for every other format.
+fn engine_of(profile: &Profile) -> Engine {
+    if profile.format == flatfield_export::FormatId::Easyeffects {
+        Engine::EasyEffects
+    } else {
+        Engine::Textbook
+    }
+}
+
 pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) -> SolvedReview {
     compute_solve_until(decisions, channels, &never).expect("a solve that never stops ends")
 }
@@ -1722,12 +1765,13 @@ pub fn compute_solve_until(
         .cloned()
         .unwrap_or_else(|| flatfield_export::builtin_profiles().remove(0));
     let bank = &primary_profile.constraints;
-    let primary = realize_until(
+    let primary = realize_for(
         &freqs,
         &regions,
         &id,
         bank,
         effective_mode(bank, mode),
+        engine_of(&primary_profile),
         stop,
     )?;
 
@@ -1872,12 +1916,13 @@ pub fn realize_profiles_until(
         let realized = match found {
             Some(r) => r,
             None => {
-                let r = realize_until(
+                let r = realize_for(
                     &solved.freqs,
                     &solved.regions,
                     &solved.ideal,
                     &prof.constraints,
                     mode,
+                    engine_of(prof),
                     stop,
                 )?;
                 cache.push((prof.constraints.clone(), mode, r.clone()));
@@ -1992,6 +2037,8 @@ fn build_speaker_plot(
     error_after_db: f64,
 ) -> SpeakerReviewPlot {
     let n = freqs.len();
+    // The numbers and the range end where the speaker stops playing.
+    let upper_limit_hz = upper_limit_hz.min(reg.hf_cutoff_hz);
     // Each position's level-normalized response: `target_db + deviation_db[p]`,
     // except above `upper_limit_hz` where `prepare` octave-smoothed `deviation_db`;
     // reconstruct directly from `ch.positions` normalized to `reg.anchor_db` so the
@@ -2165,35 +2212,37 @@ fn with_gaps(
         if off.is_nan() || off.abs() <= GAP_DB {
             continue;
         }
-        if b.hz <= reg.lf_cutoff_hz {
-            // One line for everything below the low end, never a dB figure there.
+        if b.hz / edge <= reg.lf_cutoff_hz {
+            // One line for everything below the low end (a band that reaches below it
+            // too), never a dB figure there.
             below |= off < 0.0;
             continue;
         }
         let w = idx.iter().map(|&i| reg.weight[i]).sum::<f64>() / idx.len() as f64;
-        let measured = b.clean_db > 0.0 || b.bad_db.is_some();
+        // The most the correction lifts anywhere in the band.
+        let lifted = idx
+            .iter()
+            .map(|&i| sp.correction[i - skip].y)
+            .fold(f64::NEG_INFINITY, f64::max);
         let why = if off > 0.0 {
             "louder than the curve; the filters can't follow it closer".to_string()
+        } else if b.hz < 2.0 * reg.lf_cutoff_hz && lifted > 0.0 {
+            // The excursion guard ([`flatfield_dsp::target::EXCURSION_DB_PER_OCT`]).
+            "close to the speaker's low end, where a bigger lift would overdrive it".to_string()
         } else if w < 0.3 {
             "moves with your head, so it is left alone".to_string()
-        } else if decisions.max_boost_db < b.clean_db.max(push::FIRST_TRY_DB) - 0.25
-            && (measured || decisions.max_boost_db < push::FIRST_TRY_DB)
-        {
+        } else if b.bad_db.is_none() && decisions.max_boost_db < push::CEILING_DB - 0.25 {
             format!("your boost limit (+{:.0} dB)", decisions.max_boost_db)
         } else {
             match (b.why, b.bad_db) {
                 (push::Why::Distorts, Some(bad)) => format!("distorts above +{bad:.1} dB"),
                 (push::Why::NoRise, Some(bad)) => format!("gets no louder above +{bad:.1} dB"),
-                (push::Why::Ceiling, _) => {
+                _ if lifted >= push::CEILING_DB - 0.5 => {
                     format!(
                         "already +{:.0} dB, the most Flatfield boosts",
                         push::CEILING_DB
                     )
                 }
-                _ if !measured => format!(
-                    "boost held at +{:.0} dB until a measurement proves more",
-                    push::FIRST_TRY_DB
-                ),
                 _ => "the filters can't follow it closer".to_string(),
             }
         };

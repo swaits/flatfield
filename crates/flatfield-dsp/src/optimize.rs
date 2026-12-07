@@ -7,22 +7,32 @@
 //! (`Σv·d²`, `Σv·d`, `Σv`), which is exact. The §7.2 limits on the combined correction
 //! (`min_db ≤ C ≤ max_db` per frequency) are enforced by a stiff quadratic penalty.
 //!
-//! Algorithm: every solve is a fixed bank of peaking filters whose gains alone are
-//! solved, as a bounded, regularized least-squares problem ([`solve_gains`]; Eilers &
-//! Marx 1996 for the difference penalty). No step chooses which filters to place, so the
-//! answer moves continuously with the data (fault #17). [`ideal`] solves a fine bank
-//! (1/6 octave, at [`IDEAL_FS`]): the theoretical best, for display and the
-//! "vs ideal" report. [`realize`] re-solves under each output's own limits: a bank of
-//! exactly the output's filter count, spaced over the correction range by the scenario's
-//! fixed density table ([`crate::target::Rules::bank_density`]) with Q matched to the local
-//! spacing (as a graphic EQ), fitted to the per-spot data, then rounded to the output's
-//! decimals. Rationale and references: `docs/dsp-rationale.md`, "Correction
+//! Algorithm: [`ideal`] is a fine fixed bank of peaking filters (1/6 octave, at
+//! [`IDEAL_FS`]) whose gains alone are solved, as a bounded, regularized least-squares
+//! problem ([`solve_gains`]; Eilers & Marx 1996 for the difference penalty): the
+//! theoretical best under the limits, one answer that moves continuously with the data
+//! (fault #17). [`realize`] then fits an output's own filters (exactly its count; every
+//! frequency, gain and Q free within what the output stores) to that ideal curve under
+//! the same limits ([`fit`]: several starts, the best against the measurements kept),
+//! rounds them to the output's decimals and holds the limits exactly
+//! ([`enforce_limits`]). [`solve_from`] keeps a previous correction unless the new one
+//! beats it by more than the measured repeatability, so a closed measure loop does not
+//! chase noise. Rationale and references: `docs/dsp-rationale.md`, "Correction
 //! optimizer".
 
 use crate::biquad::{Biquad, FilterSpec};
 use crate::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 use crate::response::log_grid;
 use crate::target::{BankDensity, ChannelRegion, WEIGHT_FLOOR};
+
+/// Whose filter arithmetic a format's fit predicts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// The cookbook sections in double precision ([`Biquad::new`]).
+    Textbook,
+    /// EasyEffects' own ([`crate::engine_model`]): the same sections in single precision.
+    EasyEffects,
+}
 
 /// Asked inside the solver's iteration loops whether to give up: a solve nobody waits
 /// for (Stop, a stale knob change) then ends within milliseconds and returns nothing.
@@ -51,27 +61,6 @@ pub const REG_DIFF: f64 = 0.1;
 pub const PREAMP_MARGIN_DB: f64 = 0.5;
 /// Default link frequency for [`ChannelMode::LinkedHf`], Hz (near Schroeder).
 pub const LINK_HZ: f64 = 500.0;
-/// Linked-HF unties the channels where their boost limits differ: fully tied up to
-/// [`UNTIE_FROM_DB`] of difference, fully free from [`UNTIE_TO_DB`], smoothly between.
-pub const UNTIE_FROM_DB: f64 = 2.0;
-pub const UNTIE_TO_DB: f64 = 3.0;
-/// The limits' difference counts this far either side of a point, octaves.
-pub const UNTIE_REACH_OCT: f64 = 0.5;
-
-/// Weight in `[0, 1]` of the Linked-HF tie at a point where the channels' boost limits
-/// span `spread` dB. One shared curve must stay under every channel's boost limit, so where
-/// one channel's spots disagree (a low limit) the tie would cap the other channel's boost
-/// too, though its own spots agree. Where the limits differ by more than
-/// [`UNTIE_TO_DB`] each channel follows its own data under its own limit; the weight
-/// falls smoothly (cubic smoothstep) so the solve moves continuously with the data.
-pub fn tie_weight(spread: f64) -> f64 {
-    if spread.is_nan() || spread >= UNTIE_TO_DB {
-        return 0.0;
-    }
-    let t = ((spread - UNTIE_FROM_DB) / (UNTIE_TO_DB - UNTIE_FROM_DB)).clamp(0.0, 1.0);
-    1.0 - t * t * (3.0 - 2.0 * t)
-}
-
 /// Gain bound of the per-channel trims in [`ChannelMode::GlobalResidual`], dB.
 pub const RESIDUAL_GAIN_DB: f64 = 3.0;
 
@@ -116,7 +105,7 @@ fn dense_points(freqs: &[f64], split: &[bool]) -> (Vec<Pt>, Vec<f64>) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Peak,
     LowShelf,
     HighShelf,
@@ -227,22 +216,16 @@ fn filt_mag2(spec: FilterSpec, g: &Grid, out: &mut [f64]) {
 
 /// One channel's error as per-frequency moments: cost at `f` for correction `c` is
 /// `a + 2·b·c + v·c²` plus the limit penalty. `v` and `a`, `b` carry the frequency weight.
-/// Where `tie` is non-zero (Linked-HF above the link), this channel's filters must add up
-/// to the same curve as every other tied channel's filters, held by the same penalty as
-/// the limits times the tie weight, so the channels' corrections there are identical
-/// (§7.5.1) except where their boost limits differ (see [`tie_weight`]).
 struct Region {
     a: Vec<f64>,
     b: Vec<f64>,
     v: Vec<f64>,
     lo: Vec<f64>,
     hi: Vec<f64>,
-    /// Empty, or one tie weight in `[0, 1]` per point.
-    tie: Vec<f64>,
 }
 
 impl Region {
-    fn from_channel(ch: &ChannelRegion) -> Self {
+    fn from_channel(freqs: &[f64], ch: &ChannelRegion) -> Self {
         let n = ch.weight.len();
         let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
         for (d, &v) in ch.deviation_db.iter().zip(&ch.position_weights) {
@@ -254,20 +237,14 @@ impl Region {
         // Below the weight floor the missing weight holds the correction at 0 dB: there
         // the data say little, so the answer must not float on side effects.
         let floor = WEIGHT_FLOOR;
+        let (lo, hi) = crate::target::toward_limits(freqs, ch);
         let v = ch
             .weight
             .iter()
             .zip(&ch.in_range)
             .map(|(&w, &inr)| if inr { w.max(floor) } else { w })
             .collect();
-        Region {
-            a,
-            b,
-            v,
-            lo: ch.min_db.clone(),
-            hi: ch.max_db.clone(),
-            tie: Vec::new(),
-        }
+        Region { a, b, v, lo, hi }
     }
 
     /// This region on the points `pts` of a denser grid (see [`dense_points`]): the error
@@ -286,7 +263,6 @@ impl Region {
             v: vec![0.0; m],
             lo: vec![0.0; m],
             hi: vec![0.0; m],
-            tie: Vec::new(),
         };
         for (k, p) in pts.iter().enumerate() {
             let near = match *p {
@@ -305,6 +281,23 @@ impl Region {
             r.hi[k] = self.hi[near].iter().copied().fold(f64::MAX, f64::min);
         }
         r
+    }
+
+    /// This region with each point under the tighter limit of its neighbours too: what
+    /// [`Self::densify`] holds an output's curve to at the grid points, so the ideal is
+    /// the best under the very limits an output is held to (along a limit's ramp an
+    /// output could otherwise never follow the ideal closer than one grid step).
+    fn tightened(mut self) -> Self {
+        let n = self.v.len();
+        let near = |i: usize| i.saturating_sub(1)..=(i + 1).min(n - 1);
+        let lo = (0..n)
+            .map(|i| self.lo[near(i)].iter().copied().fold(f64::MIN, f64::max))
+            .collect();
+        let hi = (0..n)
+            .map(|i| self.hi[near(i)].iter().copied().fold(f64::MAX, f64::min))
+            .collect();
+        (self.lo, self.hi) = (lo, hi);
+        self
     }
 
     fn violation(&self, i: usize, c: f64) -> f64 {
@@ -459,7 +452,7 @@ fn bank_filt(owner: Owner, kind: Kind, f0: f64, q: f64, lo: f64, hi: f64) -> Fil
 const BANK_GAIN_DB: f64 = 60.0;
 
 /// The gains of `fl` alone, centres and Qs held, minimizing the regions' error, limits and
-/// ties plus `rg·Σg²` and `rd·Σ(g_{k+1} − g_k)²` along each of `chains`, the limits by
+/// plus `rg·Σg²` and `rd·Σ(g_{k+1} − g_k)²` along each of `chains`, the limits by
 /// the penalty (soft, then stiff). Sequential linearization: each filter's dB response is
 /// linearized in its gain around the current gains; that model (a bounded, regularized
 /// least squares with a piecewise-quadratic limit penalty: strictly convex) is minimized
@@ -486,21 +479,6 @@ fn solve_gains(
         .map(|r| (0..nf).filter(|&k| fl[k].applies(r)).collect())
         .collect();
     let (lo, hi): (Vec<f64>, Vec<f64>) = fl.iter().map(|f| (f.lo[1], f.hi[1])).unzip();
-    // The tied channels (each owns every filter that applies to it) and the tie weight
-    // `w` at each point (the same for all of them).
-    let tied_r: Vec<usize> = (0..regions.len())
-        .filter(|&r| !regions[r].tie.is_empty())
-        .collect();
-    for &r in &tied_r {
-        assert!(
-            applies[r].iter().all(|&k| fl[k].owner == Owner::Channel(r)),
-            "a tied channel owns all its filters"
-        );
-    }
-    let nt = tied_r.len() as f64;
-    let w: Vec<f64> = tied_r
-        .first()
-        .map_or(vec![0.0; n], |&r| regions[r].tie.clone());
     let sum = |db: &[Vec<f64>], idx: &[usize]| -> Vec<f64> {
         let mut c = vec![0.0; n];
         for &k in idx {
@@ -510,22 +488,6 @@ fn solve_gains(
         }
         c
     };
-    // The tie: each tied channel's curve minus the tied channels' mean curve. Its square,
-    // times the penalty and `w`, is the tie's cost.
-    let tie_residuals = |db: &[Vec<f64>]| -> Vec<Vec<f64>> {
-        let os: Vec<Vec<f64>> = tied_r.iter().map(|&r| sum(db, &applies[r])).collect();
-        os.iter()
-            .map(|o| {
-                (0..n)
-                    .map(|i| o[i] - os.iter().map(|p| p[i]).sum::<f64>() / nt)
-                    .collect()
-            })
-            .collect()
-    };
-    // The first point the tie weighs (the cross terms are summed from there).
-    let w0 = w.iter().position(|&x| x > 0.0).unwrap_or(n);
-    // Position of region `r` among the tied ones.
-    let tied_at = |r: usize| tied_r.iter().position(|&t| t == r);
     // Cost of per-filter dB responses `db` (true or modelled) at gains `x`.
     let cost = |db: &[Vec<f64>], x: &[f64], pen: f64| -> f64 {
         let d: f64 = chains
@@ -537,11 +499,7 @@ fn solve_gains(
             let c = sum(db, &applies[r]);
             t += (0..n).map(|i| reg.cost_at(i, c[i], pen)).sum::<f64>();
         }
-        t + pen
-            * tie_residuals(db)
-                .iter()
-                .map(|e| e.iter().zip(&w).map(|(e, w)| w * e * e).sum::<f64>())
-                .sum::<f64>()
+        t
     };
     let db_of = |x: &[f64]| -> Vec<Vec<f64>> {
         fl.iter()
@@ -593,11 +551,6 @@ fn solve_gains(
                     curv[k] += (0..n).map(|i| gv[i] * d2(k, i)).sum::<f64>();
                 }
             }
-            for (p, e) in tie_residuals(&db).iter().enumerate() {
-                for &k in &applies[tied_r[p]] {
-                    curv[k] += pen * (0..n).map(|i| w[i] * e[i] * d2(k, i)).sum::<f64>();
-                }
-            }
             for v in &mut curv {
                 *v = v.max(0.0);
             }
@@ -641,39 +594,11 @@ fn solve_gains(
                         }
                     }
                 };
-                // The tie: residual `e_s` of channel `s` moves with filter `k` of channel
-                // `s` as `(δ_rs − 1/T)·J_k` in every `e_r`, so (as `Σ_r e_r = 0`) the
-                // half-gradient is `pen·Σ w·J_k·e_s` and the curvature between `k` of `s`
-                // and `m` of `t` is `pen·(δ_st − 1/T)·Σ w·J_k·J_m`. A tied channel owns
-                // all its filters, so its own (`s = t`) part joins the channel's error
-                // terms point by point; only the cross terms need their own pass.
-                let es = tie_residuals(&mdb);
                 for (r, reg) in regions.iter().enumerate() {
                     let c = sum(&mdb, &applies[r]);
-                    let (mut hv, mut gv): (Vec<f64>, Vec<f64>) =
+                    let (hv, gv): (Vec<f64>, Vec<f64>) =
                         (0..n).map(|i| reg.normal_at(i, c[i], pen)).unzip();
-                    if let Some(p) = tied_at(r) {
-                        for i in 0..n {
-                            hv[i] += pen * (1.0 - 1.0 / nt) * w[i];
-                            gv[i] += pen * w[i] * es[p][i];
-                        }
-                    }
                     add(&applies[r], &hv, &gv);
-                }
-                for (p, &s) in tied_r.iter().enumerate() {
-                    for &k in &applies[s] {
-                        let jk = &jac[k * n..(k + 1) * n];
-                        for ((o, j), wi) in hj.iter_mut().zip(jk).zip(&w) {
-                            *o = -pen / nt * j * wi;
-                        }
-                        for &t in &tied_r[p + 1..] {
-                            for &m in &applies[t] {
-                                let v = dot4(&hj[w0..], &jac[m * n + w0..(m + 1) * n]);
-                                a[k * nf + m] += v;
-                                a[m * nf + k] += v;
-                            }
-                        }
-                    }
                 }
                 for k in 0..nf {
                     a[k * nf + k] += rg + curv[k];
@@ -780,7 +705,7 @@ pub fn ideal_until(freqs: &[f64], channels: &[ChannelRegion], stop: Stop<'_>) ->
     let g = Grid::new(freqs, IDEAL_FS);
     let (centres, q) = bank(freqs);
     let one = |ch: &ChannelRegion| {
-        let reg = Region::from_channel(ch);
+        let reg = Region::from_channel(freqs, ch).tightened();
         let mut fl: Vec<Filt> = centres
             .iter()
             .map(|&f0| {
@@ -1107,9 +1032,9 @@ fn layout(
 }
 
 /// Realize the correction for one output (§7.5 steps 2–4) in one channel mode (§7.5.1):
-/// the output's own bank ([`layout`] over [`bank_range`]) solved against every channel's per-spot data
-/// under the §7.2 limits, rounded as the output stores it. `ideal` is only the reference
-/// of the "vs ideal" report.
+/// the output's own filters fitted to every channel's ideal curve under the §7.2 limits
+/// ([`fit`]; [`layout`] over [`bank_range`] is one of its starts), rounded as the output
+/// stores it.
 ///
 /// # Panics
 ///
@@ -1135,11 +1060,101 @@ pub fn realize_until(
     mode: ChannelMode,
     stop: Stop<'_>,
 ) -> Option<Realized> {
-    realize_with(freqs, channels, ideal, c, mode, true, stop)
+    realize_with(
+        freqs,
+        channels,
+        ideal,
+        c,
+        mode,
+        true,
+        Engine::Textbook,
+        None,
+        stop,
+    )
+}
+
+/// [`realize_until`] for an output whose filters `engine` runs.
+#[must_use]
+pub fn realize_for(
+    freqs: &[f64],
+    channels: &[ChannelRegion],
+    ideal: &Ideal,
+    c: &Constraints,
+    mode: ChannelMode,
+    engine: Engine,
+    stop: Stop<'_>,
+) -> Option<Realized> {
+    realize_with(freqs, channels, ideal, c, mode, true, engine, None, stop)
+}
+
+/// The repeatability floor to pass to [`solve_from`] when none was measured, dB RMS:
+/// the least a repeated sweep at one spot differs by, band means compared
+/// ([`crate::repeats::floor_db`]).
+pub const REPEAT_FLOOR_DB: f64 = 0.1;
+
+/// [`realize_for`] with `previous`, the correction solved for nearly the same
+/// measurements (the measure loop's last filter set): it is returned exactly as it was,
+/// unless it now passes a limit or the new solve is closer to the curve by more than
+/// `floor_db` (dB RMS, the measured repeatability: what a repeated sweep moves by with
+/// nothing changed). So a change in the measurements below what repeats moves nothing
+/// at all, and a real one replaces the correction with the best fit of the new data. A
+/// loop that measures through its own correction must call this from its second round
+/// on. `previous` must be for the same output, channels and mode.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_from(
+    previous: &Realized,
+    floor_db: f64,
+    freqs: &[f64],
+    channels: &[ChannelRegion],
+    ideal: &Ideal,
+    c: &Constraints,
+    mode: ChannelMode,
+    engine: Engine,
+    stop: Stop<'_>,
+) -> Option<Realized> {
+    let seed = Some((&previous.correction, floor_db));
+    realize_with(freqs, channels, ideal, c, mode, true, engine, seed, stop)
+}
+
+/// `previous`' filters as the bank holds them: values as they are, gains free within
+/// the output's range (a per-channel trim beside shared filters within
+/// [`RESIDUAL_GAIN_DB`]).
+fn bank_of(previous: &Correction, c: &Constraints) -> Vec<Filt> {
+    let trims = !previous.shared.is_empty();
+    let filt = |owner: Owner, s: &FilterSpec| -> Option<Filt> {
+        let kind = match s {
+            FilterSpec::Peaking { .. } => Kind::Peak,
+            FilterSpec::LowShelf { .. } => Kind::LowShelf,
+            FilterSpec::HighShelf { .. } => Kind::HighShelf,
+            _ => return None,
+        };
+        let lim = if trims && owner != Owner::Shared {
+            RESIDUAL_GAIN_DB
+        } else {
+            f64::INFINITY
+        };
+        let (f0, q) = s.f0_q();
+        let (lo, hi) = (c.gain_min_db.max(-lim), c.gain_max_db.min(lim));
+        let mut f = bank_filt(owner, kind, f0, q, lo, hi);
+        f.v[1] = s.gain_db();
+        Some(f)
+    };
+    let shared = previous
+        .shared
+        .iter()
+        .filter_map(|s| filt(Owner::Shared, s));
+    let own = previous.channels.iter().enumerate().flat_map(|(ci, ch)| {
+        ch.filters
+            .iter()
+            .filter_map(move |s| filt(Owner::Channel(ci), s))
+    });
+    shared.chain(own).collect()
 }
 
 /// [`realize`], rounding to the output's decimals only if `round` (unrounded, the
 /// correction shows the solve's own sensitivity to the data).
+#[allow(clippy::too_many_arguments)]
 fn realize_with(
     freqs: &[f64],
     channels: &[ChannelRegion],
@@ -1147,6 +1162,8 @@ fn realize_with(
     c: &Constraints,
     mode: ChannelMode,
     round: bool,
+    engine: Engine,
+    previous: Option<(&Correction, f64)>,
     stop: Stop<'_>,
 ) -> Option<Realized> {
     let nch = channels.len();
@@ -1159,20 +1176,14 @@ fn realize_with(
     let n = c.max_filters;
     let density = channels.first().map_or(&[][..], |ch| ch.bank_density);
     let dips = dip_protection(freqs, channels);
-    // Every filter of the bank, and one chain (neighbours in frequency) per owner.
+    // Every filter of the bank.
     let mut fl: Vec<Filt> = Vec::new();
-    let mut chains: Vec<Vec<usize>> = Vec::new();
-    // The difference penalty runs along the peaking filters only.
     let mut add = |owner: Owner, bank: &[Member], lim: f64| {
         let (glo, ghi) = (c.gain_min_db.max(-lim), c.gain_max_db.min(lim));
-        let mut chain = Vec::new();
-        for &(kind, f0, q) in bank {
-            fl.push(bank_filt(owner, kind, f0, q, glo, ghi));
-            if kind == Kind::Peak {
-                chain.push(fl.len() - 1);
-            }
-        }
-        chains.push(chain);
+        fl.extend(
+            bank.iter()
+                .map(|&(kind, f0, q)| bank_filt(owner, kind, f0, q, glo, ghi)),
+        );
     };
     let open = f64::INFINITY;
     match mode {
@@ -1187,8 +1198,9 @@ fn realize_with(
             &layout(lo, hi, n, c.shelves, density, &dips, c),
             open,
         ),
-        // Each channel its own bank, tied to the same curve above the link (see
-        // [`tie_weight`]), so every channel passes exactly `n` filters.
+        // Each channel its own bank, fitted to the same house curve (no tie above the
+        // link: owner's session 2026-12-07, each speaker within the check of the curve
+        // keeps the image).
         ChannelMode::LinkedHf { .. } => {
             let bank = layout(lo, hi, n, c.shelves, density, &dips, c);
             for ci in 0..nch {
@@ -1209,58 +1221,92 @@ fn realize_with(
             }
         }
     }
-    let tie_hz = match mode {
-        ChannelMode::LinkedHf { link_hz } => Some(link_hz),
-        _ => None,
-    };
     let (pts, f) = dense_points(freqs, &vec![true; freqs.len().saturating_sub(1)]);
-    let mut regions: Vec<Region> = channels
+    let regions: Vec<Region> = channels
         .iter()
-        .map(|ch| Region::from_channel(ch).densify(&pts))
+        .map(|ch| Region::from_channel(freqs, ch).densify(&pts))
         .collect();
-    if let Some(link) = tie_hz {
-        // The boost limits' spread at each point, then its largest value within
-        // `UNTIE_REACH_OCT` either side: a bank filter is about that wide, so a narrower
-        // gap in the tie could not be used (the tie on both sides holds the filters).
-        let spread: Vec<f64> = (0..f.len())
-            .map(|k| {
-                let his = regions.iter().map(|r| r.hi[k]);
-                his.clone().fold(f64::MIN, f64::max) - his.fold(f64::MAX, f64::min)
+    // The bank is one seed of the fit, in which every filter's frequency, gain and Q
+    // move (see [`fit`]). Channels that share no filter are fitted each on their own.
+    let all =
+        |owner: Owner| -> Vec<usize> { (0..fl.len()).filter(|&k| fl[k].owner == owner).collect() };
+    let parts: Vec<fit::Part> = if fl.iter().any(|f| f.owner == Owner::Shared) {
+        vec![fit::Part {
+            regions: (0..nch).collect(),
+            filters: (0..fl.len()).collect(),
+        }]
+    } else {
+        (0..nch)
+            .map(|ci| fit::Part {
+                regions: vec![ci],
+                filters: all(Owner::Channel(ci)),
             })
-            .collect();
-        let reach = 2f64.powf(UNTIE_REACH_OCT);
-        let tie: Vec<f64> = (0..f.len())
-            .map(|k| {
-                if f[k] <= link {
-                    return 0.0;
+            .collect()
+    };
+    let on_grid: Vec<usize> = (0..pts.len())
+        .filter(|&k| matches!(pts[k], Pt::Grid(_)))
+        .collect();
+    // Each channel's ideal curve as the fit's first aim, under the channel's limits.
+    let aims: Vec<Region> = (0..nch)
+        .map(|ci| {
+            let w = |i: usize| {
+                if channels[ci].in_range[i] {
+                    1.0
+                } else {
+                    fit::OUTSIDE_WEIGHT
                 }
-                let (a, b) = (
-                    f.partition_point(|&x| x < f[k] / reach),
-                    f.partition_point(|&x| x <= f[k] * reach),
-                );
-                tie_weight(spread[a..b].iter().copied().fold(f64::MIN, f64::max))
-            })
-            .collect();
-        for r in &mut regions {
-            r.tie.clone_from(&tie);
+            };
+            let t = &ideal.curves_db[ci];
+            Region {
+                a: (0..freqs.len()).map(|i| w(i) * t[i] * t[i]).collect(),
+                b: (0..freqs.len()).map(|i| -w(i) * t[i]).collect(),
+                v: (0..freqs.len()).map(w).collect(),
+                lo: on_grid.iter().map(|&k| regions[ci].lo[k]).collect(),
+                hi: on_grid.iter().map(|&k| regions[ci].hi[k]).collect(),
+            }
+        })
+        .collect();
+    let before = previous.map(|(p, floor)| (bank_of(p, c), floor));
+    let kept = fit::refine(
+        &fit::Job {
+            grid: freqs,
+            dense: &f,
+            on_grid: &on_grid,
+            fs: c.sample_rate,
+            regions: &regions,
+            aims: &aims,
+            f_range: (lo, hi),
+            q_range: (c.q_min.max(fit::FIT_Q_MIN), c.q_max.min(fit::FIT_Q_MAX)),
+            engine,
+            previous: before.as_ref().map(|(b, floor)| (&b[..], *floor)),
+        },
+        &mut fl,
+        &parts,
+        stop,
+    )?;
+    // A channel whose previous filters were kept: nothing below touches them.
+    let mut fixed = vec![false; nch];
+    let mut fixed_filter = vec![false; fl.len()];
+    for (part, &same) in parts.iter().zip(&kept) {
+        for &r in &part.regions {
+            fixed[r] = same;
+        }
+        for &k in &part.filters {
+            fixed_filter[k] = same;
         }
     }
-    let g = Grid::new(&f, c.sample_rate);
-    if !solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF, stop) {
-        return None;
-    }
     if round {
-        for fi in &mut fl {
+        for (fi, _) in fl.iter_mut().zip(&fixed_filter).filter(|(_, same)| !**same) {
             let s = c.quantize(fi.spec());
             let (f0, q) = s.f0_q();
             fi.v = [f0, s.gain_db(), q];
         }
     }
-    enforce_limits(freqs, channels, c, &mut fl, stop);
+    enforce_limits(freqs, channels, c, &mut fl, &fixed, stop);
     if stop() {
         return None;
     }
-    if round {
+    if round || fixed.contains(&true) {
         // A 0 dB peaking filter is no filter at all.
         fl.retain(|fi| fi.v[1] != 0.0);
     }
@@ -1280,11 +1326,13 @@ const LIMIT_SLACK_DB: f64 = 0.04;
 /// tighter of their limits holds), while any channel's combined filters pass a limit, the
 /// filter pushing furthest past it at the worst point is moved toward 0 dB, by at least
 /// one rounding step. Only the filters' gains change, never toward a larger magnitude.
+/// A channel marked in `fixed` is left as it is.
 fn enforce_limits(
     freqs: &[f64],
     channels: &[ChannelRegion],
     c: &Constraints,
     fl: &mut [Filt],
+    fixed: &[bool],
     stop: Stop<'_>,
 ) {
     if freqs.len() < 2 || fl.is_empty() {
@@ -1310,13 +1358,9 @@ fn enforce_limits(
     let lim: Vec<(Vec<f64>, Vec<f64>)> = channels
         .iter()
         .map(|ch| {
+            let (lo, hi) = crate::target::toward_limits(freqs, ch);
             near.iter()
-                .map(|&(a, b)| {
-                    (
-                        ch.min_db[a].max(ch.min_db[b]),
-                        ch.max_db[a].min(ch.max_db[b]),
-                    )
-                })
+                .map(|&(a, b)| (lo[a].max(lo[b]), hi[a].min(hi[b])))
                 .unzip()
         })
         .collect();
@@ -1331,6 +1375,9 @@ fn enforce_limits(
         // The worst violation: (amount, channel, point, too high).
         let mut worst: Option<(f64, usize, usize, bool)> = None;
         for (ci, (lo, hi)) in lim.iter().enumerate() {
+            if fixed[ci] {
+                continue;
+            }
             let mut total = vec![0.0; n];
             for (fi, d) in fl.iter().zip(&db) {
                 if fi.applies(ci) {
@@ -1503,5 +1550,6 @@ pub fn preamp_db(corr: &Correction, fs: f64, f_lo: f64) -> f64 {
     -peak - PREAMP_MARGIN_DB
 }
 
+pub mod fit;
 #[cfg(test)]
 mod tests;

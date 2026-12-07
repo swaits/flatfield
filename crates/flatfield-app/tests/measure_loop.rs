@@ -1202,11 +1202,15 @@ fn fragile_speaker_gets_a_low_ceiling() {
         .filter(|x| x.1 > READ_SLACK_DB)
         .collect();
     assert!(over.is_empty(), "past the ceiling: {over:?}");
+    // The ceiling holds how loud a sweep plays (checked above: no sweep went past it),
+    // not how far a band is lifted over the rest: a lift is tried with the whole sweep
+    // turned down, so a proven lift may be larger than its band's ceiling, up to the
+    // most any band is lifted.
     for (label, l) in &view.proven {
-        let c = view.ceiling.iter().find(|c| &c.label == label).unwrap();
-        for (b, x) in l.bands.iter().enumerate() {
+        for x in &l.bands {
             assert!(
-                x.clean_db <= c.db[b] + 1e-9,
+                x.clean_db <= flatfield_dsp::push::CEILING_DB + 1e-9
+                    && x.max_db == flatfield_dsp::push::CEILING_DB,
                 "{label} {:.0} Hz: {x:?}",
                 x.hz
             );

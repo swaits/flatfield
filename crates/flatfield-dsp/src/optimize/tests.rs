@@ -1,7 +1,9 @@
 use super::*;
 use crate::biquad::{Cascade, FilterSpec};
 use crate::response::db;
-use crate::target::{ChannelMeasurements, Rules, Target, grid, prepare};
+use crate::target::{
+    BoostLimits, ChannelMeasurements, Rules, Target, grid, prepare, toward_limits,
+};
 
 /// dB response of a cascade on `freqs` at 192 kHz (stands in for an acoustic response).
 fn curve(specs: &[FilterSpec], freqs: &[f64]) -> Vec<f64> {
@@ -292,7 +294,8 @@ fn joint_leaves_moving_dip_alone_where_pre_averaged_boosts() {
     let dips = [250.0, 300.0, 360.0, 430.0];
     let pos: Vec<Vec<f64>> = dips
         .iter()
-        .map(|&f| curve(&[pk(f, -12.0, 4.0)], &freqs))
+        // Q 8 (a sixth of an octave; was Q 4): narrow against the half-octave window.
+        .map(|&f| curve(&[pk(f, -12.0, 8.0)], &freqs))
         .collect();
     let avg: Vec<f64> = (0..freqs.len())
         .map(|i| 10.0 * (pos.iter().map(|p| 10f64.powf(p[i] / 10.0)).sum::<f64>() / 4.0).log10())
@@ -372,7 +375,9 @@ fn narrow_dip_not_filled() {
     let freqs = grid();
     let pos: Vec<Vec<f64>> = [-14.0, -6.0]
         .iter()
-        .map(|&g| curve(&[pk(2_500.0, g, 10.0)], &freqs))
+        // Q 16 (a tenth of an octave; was Q 10): narrow against the half-octave window
+        // that separates a moving dip from a level difference.
+        .map(|&g| curve(&[pk(2_500.0, g, 16.0)], &freqs))
         .collect();
     let rules = Rules {
         upper_limit_hz: None,
@@ -541,12 +546,14 @@ fn jitter(chans: &[ChannelMeasurements], seed: u64, amp: f64) -> Vec<ChannelMeas
         .collect()
 }
 
-/// Fault #17 acceptance test: moving every measured value by up to ±0.02 dB (far below a
+/// Fault #17 acceptance test, for a solve given the previous round's correction
+/// ([`solve_from`], what the closed measure loop runs; a cold solve fits afresh and gives
+/// no such promise): moving every measured value by up to ±0.02 dB (far below a
 /// mic's repeatability) must move the unrounded realized correction by under 0.1 dB
 /// everywhere in the correction band, and the rounded one (as the output stores it) by
-/// no more than that plus one gain step of the output. The multi-start optimizer moved
-/// 1.4–4.4 dB; round 2's filter placement 0.27 dB; the fixed bank solved for its gains
-/// alone moves far less (`cargo test --release -p flatfield-dsp
+/// no more than that plus one gain step of the output. The previous correction stays
+/// unless the new fit beats it by more than the repeatability floor, so it moves by
+/// nothing at all (`cargo test --release -p flatfield-dsp
 /// solve_is_stable_under_jitter -- --nocapture`).
 #[test]
 fn solve_is_stable_under_jitter() {
@@ -554,11 +561,28 @@ fn solve_is_stable_under_jitter() {
     let base = laptop_chans();
     let c = typical();
     let mode = ChannelMode::LinkedHf { link_hz: LINK_HZ };
+    // The measure loop's previous round: a cold solve of the unjittered measurements.
+    // Every solve under test starts from its filter set ([`solve_from`]'s path).
+    let previous = {
+        let regs = prepare(&freqs, &base, &Target::nearfield(), &Rules::nearfield());
+        realize(&freqs, &regs, &ideal(&freqs, &regs), &c, mode).correction
+    };
     let solve = |chans: &[ChannelMeasurements]| {
         let regs = prepare(&freqs, chans, &Target::nearfield(), &Rules::nearfield());
         let id = ideal(&freqs, &regs);
         let curves = |round: bool| -> Vec<Vec<f64>> {
-            let r = realize_with(&freqs, &regs, &id, &c, mode, round, &never).unwrap();
+            let r = realize_with(
+                &freqs,
+                &regs,
+                &id,
+                &c,
+                mode,
+                round,
+                Engine::Textbook,
+                Some((&previous, REPEAT_FLOOR_DB)),
+                &never,
+            )
+            .unwrap();
             (0..2)
                 .map(|ci| session_analysis::corr_curve(&r, ci, c.sample_rate, &freqs))
                 .collect()
@@ -784,8 +808,9 @@ fn laptop_speed() {
     assert!(total.as_secs_f64() < 20.0, "{total:?}");
 }
 
-/// §7.5.1: in Linked-HF the emitted correction is identical for both channels above the
-/// link frequency (trims removed) wherever the channels' boost limits agree.
+/// Linked-HF ties nothing (lead decision 2026-12-07): each speaker is fitted to the same
+/// house curve, exactly as on its own, so each is as close to the curve as it can get
+/// and the image holds because both land on one curve.
 #[test]
 fn linked_hf_identical_above_link() {
     let (freqs, regions) = laptop();
@@ -798,46 +823,21 @@ fn linked_hf_identical_above_link() {
         &c,
         ChannelMode::LinkedHf { link_hz: LINK_HZ },
     );
-    let dense: Vec<f64> = log_grid(20.0, 20_000.0, 192)
-        .into_iter()
-        .filter(|&f| f > LINK_HZ)
-        .collect();
-    let without_trim = |ch: usize| -> Vec<f64> {
-        let g = r.correction.channels[ch].gain_db;
-        r.correction
-            .response_db(ch, c.sample_rate, &dense)
-            .iter()
-            .map(|x| x - g)
-            .collect()
-    };
-    let (l, rr) = (without_trim(0), without_trim(1));
-    // Only where the tie holds fully: the channels' boost limits within `UNTIE_FROM_DB`
-    // over the tie's reach (and a grid point more, as the solve takes neighbours' limits).
-    let reach = 2f64.powf(UNTIE_REACH_OCT);
-    let tied = |f: f64| -> bool {
-        let a = freqs.partition_point(|&g| g < f / reach).saturating_sub(1);
-        let b = freqs
-            .partition_point(|&g| g <= f * reach)
-            .min(freqs.len() - 1);
-        (a..=b).all(|i| (regions[0].max_db[i] - regions[1].max_db[i]).abs() <= UNTIE_FROM_DB)
-    };
-    let pairs: Vec<(f64, f64)> = dense
-        .iter()
-        .zip(l.iter().zip(&rr))
-        .filter(|(f, _)| tied(**f))
-        .map(|(_, (a, b))| (*a, *b))
-        .collect();
-    assert!(
-        pairs.len() * 10 >= dense.len(),
-        "fixture lost its point: almost all untied"
-    );
-    let worst = pairs.iter().map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    eprintln!(
-        "worst |L − R| above {LINK_HZ} Hz where tied ({} of {} points): {worst:.4} dB",
-        pairs.len(),
-        dense.len()
-    );
-    assert!(worst < 0.05, "L and R differ by {worst} dB above the link");
+    let per = realize(&freqs, &regions, &id, &c, ChannelMode::PerChannel);
+    assert!(r.correction.shared.is_empty());
+    for (linked, alone) in r.channels.iter().zip(&per.channels) {
+        eprintln!(
+            "{}: {:.3} dB from the curve linked, {:.3} dB alone",
+            linked.name, linked.error_vs_target_db, alone.error_vs_target_db
+        );
+        assert!(
+            (linked.error_vs_target_db - alone.error_vs_target_db).abs() < 1e-9,
+            "{}: linked {} dB, alone {} dB",
+            linked.name,
+            linked.error_vs_target_db,
+            alone.error_vs_target_db
+        );
+    }
 }
 
 /// The exact peak of a correction over DC..Nyquist (both ends included), dB, preamp
@@ -957,8 +957,8 @@ fn emitted_correction_respects_limits_all_modes() {
 /// 8 dB short above 7 kHz; Left's two spots agree there, Right's disagree (±3 dB at
 /// 8 kHz), so Right's boost limit is small and Left's is the full cap. In Linked-HF one
 /// shared curve had to stay under both limits, so Right's limit capped Left too. Each
-/// channel must reach its own limit, Right must stay under its own, and where the limits
-/// agree the two channels' corrections must still be the same curve.
+/// channel must reach its own limit and Right must stay under its own (nothing ties the
+/// channels now).
 #[test]
 fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
     let freqs = grid();
@@ -974,7 +974,8 @@ fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
         [1.0, -1.0]
             .iter()
             .map(|s| {
-                let d = curve(&[pk(8_000.0, s * disagree, 1.5)], &freqs);
+                // Q 12 (was Q 6): narrow against the half-octave window.
+                let d = curve(&[pk(8_000.0, s * disagree, 12.0)], &freqs);
                 shortfall
                     .iter()
                     .zip(&d)
@@ -1033,20 +1034,6 @@ fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
         r8 <= r_hi + 0.05,
         "Right over its own limit: {r8:.2} > {r_hi:.2}"
     );
-    let mid = |v: &[f64]| -> Vec<f64> {
-        freqs
-            .iter()
-            .zip(v)
-            .filter(|(f, _)| **f >= 1_000.0 && **f <= 2_000.0)
-            .map(|(_, x)| *x)
-            .collect()
-    };
-    let worst = mid(&l)
-        .iter()
-        .zip(mid(&rr))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f64::max);
-    assert!(worst < 0.05, "channels differ by {worst:.3} dB at 1-2 kHz");
 }
 
 /// A laptop measured around both ears: every spot differs from the others by ~5 dB at
@@ -1735,7 +1722,7 @@ mod session_analysis {
                 .zip(curves.iter().chain(&id.curves_db))
                 .chain(regs.iter().zip(&id.curves_db))
                 .map(|(rg, cv)| {
-                    let reg = Region::from_channel(rg);
+                    let reg = Region::from_channel(&freqs, rg);
                     let t: Vec<f64> = (0..freqs.len())
                         .map(|i| {
                             if reg.v[i] > 0.0 {
@@ -1843,7 +1830,7 @@ mod session_analysis {
             for (i, f) in freqs.iter().enumerate() {
                 write!(t, "{f:.2}").unwrap();
                 for (ci, r) in full.iter().enumerate() {
-                    let reg = Region::from_channel(r);
+                    let reg = Region::from_channel(&freqs, r);
                     let cs = if reg.v[i] > 0.0 {
                         -reg.b[i] / reg.v[i]
                     } else {
@@ -1951,7 +1938,18 @@ mod session_analysis {
                 let curves: Vec<Vec<f64>> = (0..full.len())
                     .map(|ci| corr_curve(&r, ci, c.sample_rate, &freqs))
                     .collect();
-                let ru = realize_with(&freqs, &regs, &id, &c, mode, false, &never).unwrap();
+                let ru = realize_with(
+                    &freqs,
+                    &regs,
+                    &id,
+                    &c,
+                    mode,
+                    false,
+                    Engine::Textbook,
+                    None,
+                    &never,
+                )
+                .unwrap();
                 let unrounded: Vec<Vec<f64>> = (0..full.len())
                     .map(|ci| corr_curve(&ru, ci, c.sample_rate, &freqs))
                     .collect();
@@ -2193,5 +2191,302 @@ fn bank_follows_ideal_beside_protected_notch() {
             worst <= 0.5,
             "{n} filters: realized bank {worst:.2} dB from the ideal on the notch's shoulders"
         );
+    }
+}
+
+/// Speakers with known truth, for [`realized_lines_up_with_the_ideal_on_fake_speakers`]:
+/// each a name, two spots' measurements and the rules they are solved under.
+fn fake_speakers() -> Vec<(&'static str, Vec<ChannelMeasurements>, Rules)> {
+    let freqs = grid();
+    let rules = || Rules {
+        boost_cap_db: 12.0,
+        upper_limit_hz: Some(20_000.0),
+        broad_above_limit: false,
+        ..Rules::nearfield()
+    };
+    let shelf = |f0: f64, gain_db: f64| FilterSpec::HighShelf {
+        f0,
+        q: 0.7,
+        gain_db,
+    };
+    // A small speaker: no bass, a few broad bumps, a treble droop.
+    let small = [
+        FilterSpec::Highpass { f0: 220.0, q: 0.8 },
+        pk(450.0, 3.0, 1.2),
+        pk(1_300.0, -2.5, 0.9),
+        pk(3_200.0, 3.5, 1.5),
+        shelf(7_000.0, -7.0),
+    ];
+    let with = |more: &[FilterSpec]| -> Vec<f64> {
+        let all: Vec<FilterSpec> = small.iter().chain(more).copied().collect();
+        curve(&all, &freqs).iter().map(|x| x - 30.0).collect()
+    };
+    let spots = |base: &[f64], each: &dyn Fn(usize, usize) -> f64| -> Vec<ChannelMeasurements> {
+        vec![ChannelMeasurements {
+            name: "Left".into(),
+            positions: (0..2)
+                .map(|p| (0..freqs.len()).map(|i| base[i] + each(p, i)).collect())
+                .collect(),
+            weights: vec![1.0; 2],
+        }]
+    };
+    let same = |_: usize, _: usize| 0.0;
+    // Narrow dips: two every spot shows, one that sits elsewhere at each spot.
+    let dips = with(&[pk(700.0, -6.0, 12.0), pk(2_100.0, -5.0, 10.0)]);
+    let moving: Vec<Vec<f64>> = [4_300.0, 4_900.0]
+        .iter()
+        .map(|&f| curve(&[pk(f, -9.0, 9.0)], &freqs))
+        .collect();
+    // A band the speaker compresses in: lifts there proven clean to 3 dB only.
+    let squeezed = with(&[pk(3_000.0, -8.0, 1.0)]);
+    let proven = BoostLimits {
+        cap_db: freqs
+            .iter()
+            .map(|&f| {
+                if (2_000.0..=4_500.0).contains(&f) {
+                    3.0
+                } else {
+                    12.0
+                }
+            })
+            .collect(),
+        reach_db: vec![0.0; freqs.len()],
+    };
+    // Measurement noise: each spot's own, about ±0.5 dB, a twelfth of an octave smooth.
+    let mut rng = Rng::new(42);
+    let noise: Vec<Vec<f64>> = (0..2)
+        .map(|_| {
+            let raw: Vec<f64> = freqs.iter().map(|_| 2.0 * (rng.unit() - 0.5)).collect();
+            (0..freqs.len())
+                .map(|i| {
+                    let (a, b) = (i.saturating_sub(2), (i + 3).min(freqs.len()));
+                    raw[a..b].iter().sum::<f64>() / (b - a) as f64
+                })
+                .collect()
+        })
+        .collect();
+    vec![
+        ("smooth", spots(&with(&[]), &same), rules()),
+        ("narrow dips", spots(&dips, &|p, i| moving[p][i]), rules()),
+        (
+            "hard treble roll-off",
+            spots(
+                &with(&[shelf(11_000.0, -30.0), shelf(13_000.0, -30.0)]),
+                &same,
+            ),
+            rules(),
+        ),
+        (
+            "compressing band",
+            spots(&squeezed, &same),
+            Rules {
+                boost_db: Some(vec![proven]),
+                ..rules()
+            },
+        ),
+        ("noise", spots(&with(&[]), &|p, i| noise[p][i]), rules()),
+    ]
+}
+
+/// The output EasyEffects loads (`flatfield-export`'s profile): 32 filters per speaker.
+fn easyeffects() -> Constraints {
+    Constraints {
+        max_filters: 32,
+        shelves: true,
+        q_min: 0.1,
+        q_max: 20.0,
+        gain_min_db: -24.0,
+        gain_max_db: 24.0,
+        freq_min_hz: 10.0,
+        freq_max_hz: 22_000.0,
+        freq_decimals: Some(2),
+        gain_decimals: Some(2),
+        q_decimals: Some(3),
+        sample_rate: 48_000.0,
+        per_channel: true,
+        delay: true,
+    }
+}
+
+/// One 1/6-octave band of a fake speaker's result: its centre and, as means over the
+/// band, how far the spots' mean is off the curve, the realized and the ideal
+/// correction, and the lift and cut limits, dB.
+struct FakeBand {
+    hz: f64,
+    off: f64,
+    got: f64,
+    ideal: f64,
+    lift_limit: f64,
+    cut_limit: f64,
+}
+
+/// The bands of `reg` from its low end to the top of what it plays.
+fn fake_bands(freqs: &[f64], reg: &ChannelRegion, got: &[f64], ideal: &[f64]) -> Vec<FakeBand> {
+    let (lo, hi) = toward_limits(freqs, reg);
+    let half = 2f64.powf(1.0 / 12.0);
+    (-40..=30)
+        .map(|k| 1000.0 * 2f64.powf(f64::from(k) / 6.0))
+        .filter(|&hz| hz / half > reg.lf_cutoff_hz && hz * half <= reg.hf_cutoff_hz)
+        .filter_map(|hz| {
+            let idx: Vec<usize> = (0..freqs.len())
+                .filter(|&i| reg.in_range[i] && freqs[i] >= hz / half && freqs[i] < hz * half)
+                .collect();
+            if idx.is_empty() {
+                return None;
+            }
+            let mean = |f: &dyn Fn(usize) -> f64| {
+                idx.iter().map(|&i| f(i)).sum::<f64>() / idx.len() as f64
+            };
+            Some(FakeBand {
+                hz,
+                off: mean(&|i| {
+                    reg.deviation_db
+                        .iter()
+                        .zip(&reg.position_weights)
+                        .map(|(d, w)| w * d[i])
+                        .sum()
+                }),
+                got: mean(&|i| got[i]),
+                ideal: mean(&|i| ideal[i]),
+                lift_limit: mean(&|i| hi[i]),
+                cut_limit: mean(&|i| lo[i]),
+            })
+        })
+        .collect()
+}
+
+/// Acceptance (owner 2026-12-07, "never leave any performance on the table"): on
+/// speakers with known truth the realized 32-filter correction ends within 0.10 dB RMSE
+/// of the ideal (1/6-octave bands, over everything the speaker plays), no band is more
+/// than 0.2 dB short of the smaller of its limit and the curve unless the ideal is too,
+/// and nothing passes a limit.
+#[test]
+fn realized_lines_up_with_the_ideal_on_fake_speakers() {
+    let freqs = grid();
+    let c = easyeffects();
+    let mut failures = Vec::new();
+    for (name, chans, rules) in fake_speakers() {
+        let regs = prepare(&freqs, &chans, &Target::flat(), &rules);
+        let id = ideal(&freqs, &regs);
+        let t = std::time::Instant::now();
+        let r = realize_for(
+            &freqs,
+            &regs,
+            &id,
+            &c,
+            ChannelMode::PerChannel,
+            Engine::EasyEffects,
+            &never,
+        )
+        .unwrap();
+        let took = t.elapsed().as_secs_f64();
+        let (reg, got) = (
+            &regs[0],
+            session_analysis::corr_curve(&r, 0, c.sample_rate, &freqs),
+        );
+        let bands = fake_bands(&freqs, reg, &got, &id.curves_db[0]);
+        let rmse = |f: &dyn Fn(&FakeBand) -> f64| {
+            (bands.iter().map(|b| f(b).powi(2)).sum::<f64>() / bands.len() as f64).sqrt()
+        };
+        let (was, now, best) = (
+            rmse(&|b| b.off),
+            rmse(&|b| b.off + b.got),
+            rmse(&|b| b.off + b.ideal),
+        );
+        eprintln!(
+            "{name}: {} bands {:.0}-{:.0} Hz, RMSE {was:.3} -> {now:.3} dB, the ideal \
+             {best:.3} dB; {} filters, {took:.2} s",
+            bands.len(),
+            reg.lf_cutoff_hz,
+            reg.hf_cutoff_hz,
+            r.correction.filters_for(0).len()
+        );
+        assert!(bands.len() >= 20, "{name}: only {} bands", bands.len());
+        if now > best + 0.10 {
+            failures.push(format!("{name}: RMSE {now:.3} dB, the ideal {best:.3} dB"));
+        }
+        for b in &bands {
+            // What the band wants, held to its limits; short of it by more than the
+            // ideal is performance left unused.
+            let want = (-b.off).clamp(b.cut_limit, b.lift_limit);
+            let short = if want >= 0.0 {
+                want.min(b.ideal) - b.got
+            } else {
+                b.got - want.max(b.ideal)
+            };
+            if short > 0.2 {
+                failures.push(format!(
+                    "{name} {:.0} Hz: {:+.2} dB off, corrected {:+.2} dB, ideal {:+.2} dB, \
+                     limits {:+.2}..{:+.2} dB: {short:.2} dB short",
+                    b.hz, b.off, b.got, b.ideal, b.cut_limit, b.lift_limit
+                ));
+            }
+        }
+        let (lo, hi) = toward_limits(&freqs, reg);
+        for i in 0..freqs.len() {
+            if got[i] > hi[i] + 0.05 || got[i] < lo[i] - 0.05 {
+                failures.push(format!(
+                    "{name} {:.0} Hz: {:+.2} dB outside its limits {:+.2}..{:+.2} dB",
+                    freqs[i], got[i], lo[i], hi[i]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// [`solve_from`]: the same measurements give back the previous correction exactly; a
+/// speaker that really changed (4 dB more around 1.5 kHz at every spot) gets a new one,
+/// as close to the curve as a solve with no previous correction.
+#[test]
+fn solve_from_keeps_what_still_fits_and_replaces_what_does_not() {
+    let freqs = grid();
+    let c = typical();
+    let mode = ChannelMode::PerChannel;
+    let solve = |chans: &[ChannelMeasurements], previous: Option<&Realized>| {
+        let regs = prepare(&freqs, chans, &Target::nearfield(), &Rules::nearfield());
+        let id = ideal(&freqs, &regs);
+        match previous {
+            None => realize(&freqs, &regs, &id, &c, mode),
+            Some(p) => solve_from(
+                p,
+                REPEAT_FLOOR_DB,
+                &freqs,
+                &regs,
+                &id,
+                &c,
+                mode,
+                Engine::Textbook,
+                &never,
+            )
+            .unwrap(),
+        }
+    };
+    let base = laptop_chans();
+    let first = solve(&base, None);
+    let again = solve(&base, Some(&first));
+    assert_eq!(
+        again.correction, first.correction,
+        "the same measurements gave another correction"
+    );
+    let bump = curve(&[pk(1_500.0, 4.0, 2.0)], &freqs);
+    let changed: Vec<ChannelMeasurements> = base
+        .iter()
+        .map(|ch| ChannelMeasurements {
+            positions: ch.positions.iter().map(|p| add(p, &bump)).collect(),
+            ..ch.clone()
+        })
+        .collect();
+    let (fresh, next) = (solve(&changed, None), solve(&changed, Some(&first)));
+    assert_ne!(
+        next.correction, first.correction,
+        "a changed speaker kept its old correction"
+    );
+    for (a, b) in next.channels.iter().zip(&fresh.channels) {
+        eprintln!(
+            "{}: {:.3} dB from the curve with a previous correction, {:.3} dB without",
+            a.name, a.error_vs_target_db, b.error_vs_target_db
+        );
+        assert!(a.error_vs_target_db <= b.error_vs_target_db + REPEAT_FLOOR_DB);
     }
 }
