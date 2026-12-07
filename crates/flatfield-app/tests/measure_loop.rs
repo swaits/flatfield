@@ -1177,7 +1177,7 @@ fn over_ceiling(
 /// Owner 2026-12-05: louder, but never past the safe ceiling the Level step's reading
 /// and the probe set. Every sweep of every round (probe included), read sample by sample
 /// against its speaker's ceiling, on the hidden-limit laptop and the plain fake; and the
-/// boosted sweeps do play louder than the plain one (the volume-back level).
+/// boosted sweeps do play louder than the plain one (the louder level).
 #[test]
 fn no_sweep_drives_past_the_safe_ceiling_in_any_band() {
     for (name, fake, decisions) in [

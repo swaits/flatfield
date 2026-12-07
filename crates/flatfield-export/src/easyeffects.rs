@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::format::{
     all_channels_identical, effective_channels, quantize_correction, round_to, write_text,
 };
+use crate::names::{EXACT, Label};
 use crate::{ExportError, Profile};
 
 /// Bands per channel in the EasyEffects equalizer ("from 1 to 32 bands").
@@ -237,14 +238,11 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let content = render(correction, profile)?;
-    // EasyEffects names a preset after its file: "Flatfield – Laptop".
-    let path = out_dir.join(match name {
-        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
-        None => "flatfield.json".to_string(),
-    });
+    // EasyEffects names a preset after its file.
+    let path = out_dir.join(label.file(&[EXACT], "json"));
     Ok(vec![write_text(&path, &content)?])
 }
 
@@ -397,7 +395,7 @@ pub(crate) fn parse(
     })
 }
 
-// ------------------------------------------------------------ the "with volume back" preset
+// ------------------------------------------------------------ the "louder" preset
 //
 // The same equalizer (and delay), then a high-pass below the speaker's measured low end,
 // then a limiter last whose input gain wins back most of the preamp's cut. Plugins:
@@ -422,7 +420,7 @@ const LIMITER_RELEASE_MS: f64 = 20.0;
 /// a music-like beat) whose peak, with the release after it, may reach the limiter.
 const LIMITED_SHARE: f64 = 0.005;
 
-/// What the "with volume back" preset adds after the correction.
+/// What the "louder" preset adds after the correction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolumeBack {
     /// High-pass corner, Hz (2nd-order Butterworth); `None` for a full-range speaker.
@@ -542,7 +540,7 @@ fn limited_share(peaks: &[f64], makeup_db: f64) -> f64 {
     touched.iter().filter(|t| **t).count() as f64 / peaks.len().max(1) as f64
 }
 
-/// The volume-back settings for `correction` on speakers whose measured low ends are
+/// The louder settings for `correction` on speakers whose measured low ends are
 /// `low_end_hz`: the high-pass from [`high_pass_for`], and the largest makeup (0.1 dB
 /// steps, at most the preamp's cut) at which the limiter acts on at most 0.5% of the
 /// blocks of either reference signal ([`reference_signals`]).
@@ -568,7 +566,7 @@ pub fn volume_back(correction: &Correction, profile: &Profile, low_end_hz: &[f64
     }
 }
 
-/// The "with volume back" preset: the exact preset, a high-pass, and the limiter.
+/// The "louder" preset: the exact preset, a high-pass, and the limiter.
 pub(crate) fn render_volume_back(
     correction: &Correction,
     profile: &Profile,
@@ -583,26 +581,23 @@ pub(crate) fn render_volume_back(
     to_text(&output, profile)
 }
 
-/// Write the "with volume back" preset beside the exact one: "Flatfield – Laptop (with
-/// volume back).json".
+/// Write the preset to use, with the volume turned back up, beside the exact one:
+/// `<name>.json` next to `<name> – exact, quieter.json`.
 pub(crate) fn write_volume_back(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
     low_end_hz: &[f64],
 ) -> Result<Vec<PathBuf>, ExportError> {
     let settings = volume_back(correction, profile, low_end_hz);
     let content = render_volume_back(correction, profile, settings)?;
-    let exact = match name {
-        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
-        None => "flatfield.json".to_string(),
-    };
-    let path = out_dir.join(crate::volume_back_file_name(&exact));
+    // The preset to use has the plain name.
+    let path = out_dir.join(label.file(&[], "json"));
     Ok(vec![write_text(&path, &content)?])
 }
 
-/// What a "with volume back" preset adds, read from its file: `None` for a preset without
+/// What a "louder" preset adds, read from its file: `None` for a preset without
 /// a limiter (the exact one).
 pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
     let text = fs::read_to_string(path).map_err(|e| ExportError::ReadFailed {
@@ -627,7 +622,7 @@ pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, Expor
     }))
 }
 
-/// Add the "with volume back" plugins (high-pass when `settings` has one, then the
+/// Add the "louder" plugins (high-pass when `settings` has one, then the
 /// limiter with its makeup) after whatever `order` already plays.
 pub(crate) fn add_volume_back(
     output: &mut Map<String, Value>,

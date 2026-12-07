@@ -88,7 +88,7 @@ fn easyeffects_and_apo_sheets_say_what_to_use_in_easyeffects() {
             "importing the per-speaker Equalizer APO file into EasyEffects loses the separate Left and Right filters",
         ) && md.contains("use the EasyEffects preset (best, it keeps both speakers exact)")
             && md.contains(
-                "if an app only has one EQ, use the file marked \"(one EQ for both speakers)\"",
+                "if an app only has one EQ, use the file marked \"same EQ both speakers\"",
             );
         match profile.format {
             FormatId::Easyeffects | FormatId::EqualizerApo => {
@@ -116,12 +116,18 @@ fn generic_steps_name_the_one_eq_file_for_single_eq_apps() {
     let md = sheet(&profile, &correction(-1.25));
     assert!(
         md.contains(
-            "if your app has only one EQ, use the file marked \"(one EQ for both speakers)\" instead"
+            "if your app has only one EQ, use the file marked \"same EQ both speakers\" instead"
         ),
         "{md}"
     );
-    assert!(!md.contains("ALL_peq.txt"), "{md}");
+    assert!(
+        !md.contains("same EQ both speakers, EQ filter list.txt"),
+        "{md}"
+    );
 }
+
+const LEFT: &str = "`Flatfield – left speaker, EQ filter list.txt`";
+const RIGHT: &str = "`Flatfield – right speaker, EQ filter list.txt`";
 
 #[test]
 fn generic_filter_text_names_each_files_own_preamp() {
@@ -131,27 +137,27 @@ fn generic_filter_text_names_each_files_own_preamp() {
         .expect("generic PEQ profile");
     let md = sheet(&profile, &correction(-1.25));
     assert!(
-        md.contains("`Left_peq.txt`: -6.49 dB") && md.contains("`Right_peq.txt`: -7.74 dB"),
+        md.contains(&format!("{LEFT}: -6.49 dB")) && md.contains(&format!("{RIGHT}: -7.74 dB")),
         "each file's own Preamp value: {md}"
     );
     // Equal levels: one value for both files.
     let md = sheet(&profile, &correction(0.0));
     assert!(
-        md.contains("`Left_peq.txt`: -6.49 dB") && md.contains("`Right_peq.txt`: -6.49 dB"),
+        md.contains(&format!("{LEFT}: -6.49 dB")) && md.contains(&format!("{RIGHT}: -6.49 dB")),
         "{md}"
     );
 }
 
 /// Only the EasyEffects sheets (its equalizer preset, and the convolver files' EasyEffects
-/// preset) end with the optional way to win back volume (the "with
-/// volume back" preset; Loudness only as a taste option; back to the exact preset before
-/// Verify), in the README's Markdown and on its web page alike. They name a high-pass
+/// preset) load the plain-named preset, which turns the volume back up, and end by saying
+/// what the "exact, quieter" one beside it is for (Loudness only as a taste option), in
+/// the README's Markdown and on its web page alike. They name a high-pass
 /// only where the preset beside them has one: not with no low end to protect (a
 /// subwoofer) and not on speakers that play near full range.
 #[test]
 fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
     let corr = correction(-1.25);
-    let root = std::env::temp_dir().join(format!("flatfield-volume-back-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("flatfield-louder-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let cases: [(&[f64], bool); 3] = [
         (&[120.0, 125.0], true),
@@ -166,7 +172,7 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let written = export(&corr, &profile, &dir).expect("export");
-        export_volume_back(&corr, &profile, &dir, None, low_ends).expect("volume back");
+        export_volume_back(&corr, &profile, &dir, None, low_ends).expect("louder preset");
         let sheet = site::sheet(&corr, &profile, &written, None);
         let md = sheet.to_markdown();
         site::write(
@@ -193,7 +199,9 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
         let page = fs::read_to_string(root.join(site::page_path(&profile.id))).expect("page");
 
         for (kind, text) in [("README", &md), ("web page", &page)] {
-            let at = text.find("Optional: get the volume back");
+            let at = text
+                .find("preset:</strong>")
+                .or_else(|| text.find("\" preset:**"));
             let offers = matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver);
             if !offers {
                 assert!(
@@ -207,18 +215,27 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
             let verify = text.find("run Verify").expect("Verify step");
             assert!(verify < at, "{kind}: comes after the install steps: {text}");
             let section = &text[at..];
+            let (exact, louder) = if profile.format == FormatId::Convolver {
+                (
+                    "Flatfield – convolver, exact, quieter",
+                    "Flatfield – convolver",
+                )
+            } else {
+                ("Flatfield – exact, quieter", "Flatfield")
+            };
+            // The steps before it load the preset with the plain name.
+            assert!(
+                text[..at].contains(&format!("{louder}.json")),
+                "{kind}: the install steps use the plain-named preset: {text}"
+            );
             for says in [
                 "turns everything down by about",
                 "6.49 dB",
-                if profile.format == FormatId::Convolver {
-                    "Flatfield – EasyEffects convolver (with volume back)"
-                } else {
-                    "flatfield (with volume back)"
-                },
+                exact,
+                louder,
                 "same correction",
-                "Limiter",
-                "switch back to the exact preset",
-                "before you run Verify",
+                "without turning the volume back up",
+                "for measuring, or for chaining your own limiter",
                 "Loudness",
                 "moves the sound away from the curve you chose",
                 "Keep the EasyEffects window closed",
@@ -256,5 +273,5 @@ fn no_volume_back_section_without_a_preamp() {
     let mut corr = correction(0.0);
     corr.preamp_db = 0.0;
     let md = sheet(&profile, &corr);
-    assert!(!md.contains("get the volume back"), "{md}");
+    assert!(!md.contains("preset:**"), "{md}");
 }

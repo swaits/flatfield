@@ -71,7 +71,12 @@ pub struct SavedProfileSuccess {
 /// Everything the background save needs, copied off the UI thread.
 struct SaveJob {
     root: PathBuf,
-    readme_head: String,
+    /// The device every file is named for.
+    device: String,
+    /// The README's opening, up to where the recommended file is named, and the list of
+    /// sounds after it.
+    readme_intro: String,
+    readme_sounds: String,
     apps: Vec<AppJob>,
     delay: Duration,
 }
@@ -86,7 +91,7 @@ struct AppJob {
     /// [`flatfield_export::export_one_eq`]).
     one_eq: BTreeMap<HouseCurve, Correction>,
     /// Each speaker's measured low end per house curve (the solver's), for the
-    /// EasyEffects "with volume back" preset's high-pass
+    /// EasyEffects "louder" preset's high-pass
     /// ([`flatfield_export::export_volume_back`]).
     low_ends: BTreeMap<HouseCurve, Vec<f64>>,
     closeness: String,
@@ -673,14 +678,15 @@ impl ExportState {
             .collect();
         let order = self.export_order(solved);
         let recommended = order.first().copied().unwrap_or_else(|| solved.curve());
-        let mut curves_md = format!(
+        let curves_intro = format!(
             "## Which sound to pick\n\nEvery app's folder has a file (or preset) for each \
              sound, named after it. Start with **{}**: it is the one recommended for your {}. \
              Switching later is just loading another of the files the same way, nothing \
-             to measure again.\n\n",
+             to measure again.",
             recommended.name(),
             self.kind.title().to_lowercase(),
         );
+        let mut curves_md = String::new();
         for c in &order {
             let tag = if *c == recommended {
                 " (recommended)"
@@ -691,15 +697,15 @@ impl ExportState {
         }
         let sub_md = if self.has_subwoofer {
             "You have a subwoofer: keep it on, at the volume it was measured at. The \
-             \"with volume back\" presets have **no high-pass filter** here, so the \
+             presets that turn the volume back up have **no high-pass filter** here, so the \
              subwoofer's bass is never cut.\n\n"
         } else {
             ""
         };
-        let readme_head = format!(
+        let readme_intro = format!(
             "# Flatfield correction: {}\n\nMade on {} for your {} ({}), from {}.\n\n{}\n\n\
              Every app below gets the same correction, fitted to what that app can do. \
-             Pick the one you use, open its folder and follow its steps.\n\n{sub_md}{curves_md}",
+             Pick the one you use, open its folder and follow its steps.\n\n{sub_md}{curves_intro}",
             clean_name(&self.name_text),
             today_ymd(),
             self.kind.title().to_lowercase(),
@@ -711,9 +717,16 @@ impl ExportState {
             },
             solved.summary_sentence,
         );
+        let mut device = flatfield_export::device_name(&self.name_text);
+        if device.is_empty() {
+            // A name that is only a date.
+            device = self.kind.title().to_string();
+        }
         SaveJob {
             root: self.folder(),
-            readme_head,
+            device,
+            readme_intro,
+            readme_sounds: curves_md,
             apps,
             delay: self.save_delay,
         }
@@ -1163,12 +1176,13 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     let mut problems = Vec::new();
     let mut listed = remove_previous_files(&root, &mut problems);
     let mut results = Vec::with_capacity(job.apps.len());
-    let mut readme = job.readme_head.clone();
-    let mut pages = site::Site {
-        readme_head: &job.readme_head,
-        sounds: Vec::new(),
-        apps: Vec::with_capacity(job.apps.len()),
-    };
+    // One section per app, put after the opening once it is known what saved.
+    let mut readme = String::new();
+    let mut sounds: Vec<site::Sound> = Vec::new();
+    let mut page_apps: Vec<site::App> = Vec::with_capacity(job.apps.len());
+    // The recommended sound, and the EasyEffects preset to load for it.
+    let mut recommended: Option<&str> = None;
+    let mut recommended_preset: Option<String> = None;
 
     for app in job.apps {
         let dir = root.join(&app.folder_name);
@@ -1191,27 +1205,36 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         let mut both_kinds = false;
         for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
             let name = curve.name();
-            if !pages.sounds.iter().any(|s| s.name == name) {
-                pages.sounds.push(site::Sound {
+            let file_name = flatfield_export::export_name(&job.device, name);
+            if !sounds.iter().any(|s| s.name == name) {
+                sounds.push(site::Sound {
                     name: name.to_string(),
                     sounds_like: curve.sounds_like().to_string(),
                 });
             }
-            match flatfield_export::export_named(correction, &app.profile, &dir, Some(name)) {
+            match flatfield_export::export_named(correction, &app.profile, &dir, Some(&file_name)) {
                 Ok(written) => {
+                    // Named at the top only once a file of it is really there.
+                    if idx == 0 {
+                        recommended.get_or_insert(name);
+                    }
                     let verification = flatfield_export::verify(correction, &app.profile, &written)
                         .map_err(|e| e.to_string());
                     // The one-EQ file beside it, checked the same way (its steps are not
                     // the per-speaker file's: `written` stays the per-speaker files).
                     let mut one_eq_files = Vec::new();
                     if let Some(one) = app.one_eq.get(curve) {
-                        let check =
-                            flatfield_export::export_one_eq(one, &app.profile, &dir, Some(name))
-                                .and_then(|files| {
-                                    one_eq_files = files;
-                                    flatfield_export::verify(one, &app.profile, &one_eq_files)
-                                })
-                                .map_err(|e| e.to_string());
+                        let check = flatfield_export::export_one_eq(
+                            one,
+                            &app.profile,
+                            &dir,
+                            Some(&file_name),
+                        )
+                        .and_then(|files| {
+                            one_eq_files = files;
+                            flatfield_export::verify(one, &app.profile, &one_eq_files)
+                        })
+                        .map_err(|e| e.to_string());
                         match check {
                             Ok(r) => reports.push(r),
                             Err(e) => {
@@ -1219,7 +1242,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             }
                         }
                     }
-                    // EasyEffects' "with volume back" preset beside it: its equalizer is
+                    // EasyEffects' "louder" preset beside it: its equalizer is
                     // checked the same way.
                     let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
                     let mut volume_files = Vec::new();
@@ -1227,7 +1250,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         correction,
                         &app.profile,
                         &dir,
-                        Some(name),
+                        Some(&file_name),
                         low_ends,
                     )
                     .and_then(|files| {
@@ -1244,25 +1267,39 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             check_problem.get_or_insert(e);
                         }
                     }
-                    // After the "with volume back" preset: the steps read it.
+                    // After the "louder" preset: the steps read it.
                     if steps.is_none() {
-                        steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));
+                        steps = Some(site::sheet(
+                            correction,
+                            &app.profile,
+                            &written,
+                            Some(&file_name),
+                        ));
                         steps_curve = Some((name.to_string(), idx == 0));
                     }
                     both_kinds |= !one_eq_files.is_empty();
-                    one_eq_files.extend(volume_files);
+                    if idx == 0 && app.profile.format == FormatId::Easyeffects {
+                        recommended_preset = volume_files
+                            .first()
+                            .and_then(|f| f.file_name())
+                            .map(|f| format!("{}/{}", app.folder_name, f.to_string_lossy()));
+                    }
+                    // The preset to use is listed before the exact one.
+                    let listing: Vec<&PathBuf> = volume_files
+                        .iter()
+                        .chain(&written)
+                        .chain(&one_eq_files)
+                        .collect();
                     page_files.push((
                         name.to_string(),
-                        written
+                        listing
                             .iter()
-                            .chain(&one_eq_files)
                             .filter_map(|f| f.file_name())
                             .map(|f| f.to_string_lossy().into_owned())
                             .collect(),
                     ));
-                    let rels: Vec<String> = written
+                    let rels: Vec<String> = listing
                         .iter()
-                        .chain(&one_eq_files)
                         .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
                         .collect();
                     curve_lines.push_str(&format!(
@@ -1287,6 +1324,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     }
                     files.extend(written);
                     files.extend(one_eq_files);
+                    files.extend(volume_files);
                 }
                 Err(e) => {
                     let reason = match e {
@@ -1376,7 +1414,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                 Err(refusal.clone())
             }
         };
-        pages.apps.push(site::App {
+        page_apps.push(site::App {
             folder: app.folder_name.clone(),
             format: app.profile.format,
             what_it_is: plain_profile_description(&app.profile).to_string(),
@@ -1391,6 +1429,31 @@ fn run_save(job: SaveJob) -> SaveOutcome {
             outcome,
         });
     }
+
+    let mut head = job.readme_intro;
+    if let Some(sound) = recommended {
+        let start = flatfield_export::export_name(&job.device, sound);
+        head.push_str(&format!(
+            " Its files are the ones whose names start with `{start}`."
+        ));
+        if let Some(preset) = recommended_preset
+            .as_deref()
+            .and_then(|p| p.split_once('/'))
+        {
+            head.push_str(&format!(
+                " With EasyEffects, load `{}` from the {} folder.",
+                preset.1, preset.0
+            ));
+        }
+    }
+    head.push_str("\n\n");
+    head.push_str(&job.readme_sounds);
+    readme.insert_str(0, &head);
+    let pages = site::Site {
+        readme_head: &head,
+        sounds,
+        apps: page_apps,
+    };
 
     // The apps' pages are Flatfield's own files too: listed, so the next save removes them.
     for app in pages.apps.iter().filter(|a| a.saved.is_ok()) {
@@ -1762,8 +1825,8 @@ pub fn plain_profile_name(profile: &Profile) -> &str {
         FormatId::Easyeffects => "EasyEffects",
         FormatId::EqualizerApo => "Equalizer APO",
         FormatId::Camilladsp => "CamillaDSP",
-        FormatId::GenericPeq => "Generic EQ list",
-        FormatId::GraphicEq => "GraphicEQ",
+        FormatId::GenericPeq => "Other equalizer apps (text list)",
+        FormatId::GraphicEq => "Graphic EQ (Wavelet, Poweramp)",
         FormatId::Convolver => "Convolver",
     }
 }
@@ -1862,7 +1925,7 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
-/// The low end a "with volume back" preset may put its high-pass under, for one speaker
+/// The low end a "louder" preset may put its high-pass under, for one speaker
 /// (`None`: no high-pass). The high-pass takes away bass, so it needs evidence (owner
 /// 2026-12-05; the v3 export's corner at 170.8 Hz cut 9.8 dB at 100 Hz from a low end
 /// "measured" in room noise and bought nothing back,
@@ -1954,7 +2017,9 @@ mod tests {
         // it; Curve 1 (Flat) has 0 dB diff and saves cleanly.
         let job = SaveJob {
             root: root.clone(),
-            readme_head: "# Test\n".to_string(),
+            device: "Test".to_string(),
+            readme_intro: "# Test\n".to_string(),
+            readme_sounds: String::new(),
             apps: vec![AppJob {
                 profile,
                 folder_name: "EasyEffects".to_string(),
@@ -1971,6 +2036,9 @@ mod tests {
 
         let outcome = run_save(job);
         let _ = std::fs::remove_dir_all(&root);
+        let ex_readme = outcome.readme.clone();
+        let outcome_head_names_a_file =
+            |r: &str| r.contains("names start with") || r.contains("With EasyEffects, load");
 
         // README must name Flat (not claim "the recommended sound") and must flag Laptop.
         assert!(
@@ -1995,6 +2063,10 @@ mod tests {
             .outcome
             .as_ref()
             .expect("Flat still saved");
+        assert!(
+            !outcome_head_names_a_file(&ex_readme),
+            "the refused recommended sound has no file to name:\n{ex_readme}"
+        );
         assert_eq!(ok.steps_curve, "Flat");
         assert_eq!(ok.refused_curves.len(), 1);
         assert_eq!(ok.refused_curves[0].0, "Laptop");
@@ -2023,7 +2095,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_ok);
         let outcome_ok = run_save(SaveJob {
             root: root_ok.clone(),
-            readme_head: "# Test\n".to_string(),
+            device: "Test".to_string(),
+            readme_intro: "# Test\n".to_string(),
+            readme_sounds: String::new(),
             apps: vec![AppJob {
                 profile,
                 folder_name: "EasyEffects".to_string(),
@@ -2043,6 +2117,13 @@ mod tests {
                 .readme
                 .contains("The steps below use **Laptop** (recommended)"),
             "README must name Laptop when recommended succeeds:\n{}",
+            outcome_ok.readme
+        );
+        assert!(
+            outcome_ok.readme.contains(
+                "With EasyEffects, load `Test – Laptop sound.json` from the EasyEffects folder."
+            ),
+            "{}",
             outcome_ok.readme
         );
         let mut ex_ok = ExportState::new(ScenarioKind::Laptop);
@@ -2112,7 +2193,7 @@ mod tests {
             let name = ex.name().to_string();
             assert!(name.contains(want), "{kind:?}: default name {name:?}");
             assert!(!name.contains(never), "{kind:?}: default name {name:?}");
-            let readme = ex.save_job(solved).readme_head;
+            let readme = ex.save_job(solved).readme_intro;
             let word = want.to_lowercase();
             assert!(
                 readme.contains(&format!("for your {word}")),
@@ -2160,7 +2241,7 @@ mod tests {
         assert!(after <= 6, "{after} checks after the stop");
     }
 
-    /// Owner 2026-12-05: the volume-back high-pass only from clean data, and only when the
+    /// Owner 2026-12-05: the louder preset's high-pass only from clean data, and only when the
     /// speaker needs protecting. A laptop rolling off at 450 Hz: with its bass too quiet to
     /// measure, no high-pass even though it distorts; measured clean and distorting at the
     /// drive the limiter gives back, one; clean but not distorting, none.

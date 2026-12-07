@@ -18,10 +18,19 @@ use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 
 use crate::format::{
-    all_channels_identical, effective_channels, fmt_delay_ms, fmt_num, named_file,
-    quantize_correction, write_text,
+    all_channels_identical, effective_channels, fmt_delay_ms, fmt_num, quantize_correction,
+    write_text,
 };
+use crate::names::Label;
 use crate::{ExportError, Profile};
+
+/// The configuration's `title`, which CamillaDSP's tools show.
+pub(crate) fn title_line(title: &str) -> String {
+    format!(
+        "title: \"{}\"\n",
+        title.replace('\\', "\\\\").replace('"', "\\\"")
+    )
+}
 
 fn write_biquad_filter(out: &mut String, name: &str, spec: FilterSpec, constraints: &Constraints) {
     let (kind, f0, q, gain_db) = match spec {
@@ -169,10 +178,13 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let path = out_dir.join(named_file("camilladsp", name, "yml"));
-    let content = render(correction, profile);
+    let path = out_dir.join(label.file(&["for CamillaDSP"], "yml"));
+    let mut content = render(correction, profile);
+    if let Some(shown) = label.shown() {
+        content = content.replacen("---\n", &format!("---\n{}", title_line(&shown)), 1);
+    }
     Ok(vec![write_text(&path, &content)?])
 }
 

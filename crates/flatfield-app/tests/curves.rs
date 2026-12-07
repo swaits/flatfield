@@ -548,7 +548,7 @@ fn export_writes_every_curve_for_every_app() {
     assert!(readme.contains("- **Laptop** (recommended)"));
     let ee = tmp.join("Curves").join("EasyEffects");
     for c in &curves {
-        let f = ee.join(format!("Flatfield – {}.json", c.name()));
+        let f = ee.join(format!("Curves – {} sound.json", c.name()));
         assert!(f.exists(), "missing {}", f.display());
     }
     let _ = std::fs::remove_dir_all(&tmp);

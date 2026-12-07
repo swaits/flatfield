@@ -1,7 +1,7 @@
 //! The subwoofer (owner 2026-12-04: "Just need to make sure people include their sub
 //! when they measure and don't try to do a sub only and non sub only measurement."):
 //! the setup question, the reminder, the check that a declared subwoofer really played,
-//! old session files, and the EasyEffects "with volume back" preset's high-pass. Every
+//! old session files, and the EasyEffects "louder" preset's high-pass. Every
 //! path drives the real app on a fake speaker whose bass the test switches, over a room
 //! with steady noise.
 
@@ -522,7 +522,7 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the export says about one app's "with volume back" preset: the high-pass in the
+/// What the export says about one app's "louder" preset: the high-pass in the
 /// preset itself, and every text that offers it (the app's steps and its web page).
 struct VolumeBackExport {
     app: &'static str,
@@ -532,7 +532,7 @@ struct VolumeBackExport {
 }
 
 /// Save every format of the session open in `h` and return what EasyEffects and the
-/// convolver files say about their "with volume back" presets, and the README.
+/// convolver files say about their "louder" presets, and the README.
 fn export_volume_back(
     h: &mut Harness<'_, FlatfieldApp>,
     dir: &Path,
@@ -561,14 +561,15 @@ fn export_volume_back(
         let presets: Vec<PathBuf> = std::fs::read_dir(&result.dir)
             .expect("app folder")
             .map(|e| e.expect("entry").path())
-            .filter(|f| f.to_string_lossy().ends_with("(with volume back).json"))
+            .filter(|f| f.extension().is_some_and(|e| e == "json"))
+            .filter(|f| matches!(flatfield_export::read_volume_back(f), Ok(Some(_))))
             .collect();
-        assert!(!presets.is_empty(), "{app}: volume-back presets saved");
+        assert!(!presets.is_empty(), "{app}: louder presets saved");
         let page = std::fs::read_to_string(result.dir.join("index.html")).expect("page");
         for preset in presets {
             let high_pass = flatfield_export::read_volume_back(&preset)
                 .expect("read")
-                .expect("a volume-back preset")
+                .expect("a louder preset")
                 .high_pass_hz;
             apps.push(VolumeBackExport {
                 app,
@@ -581,7 +582,7 @@ fn export_volume_back(
     (apps, state.readme().to_string())
 }
 
-/// Open `file` and save every format; check that both apps' "with volume back" presets
+/// Open `file` and save every format; check that both apps' "louder" presets
 /// have a high-pass exactly when `high_pass`, that every text says so, and that the
 /// README notes the subwoofer's missing high-pass exactly when `sub`. Returns the
 /// high-pass corners and the measured low ends of the speakers.
@@ -606,25 +607,29 @@ fn check_volume_back(
             a.high_pass
         );
         for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
-            assert!(text.contains("get the volume back"), "{name}, {app} {kind}");
+            assert!(text.contains("exact, quieter"), "{name}, {app} {kind}");
             assert_eq!(
                 text.contains("high-pass"),
                 high_pass,
                 "{name}, {app} {kind}: {text}"
             );
         }
+        // The labels are in `<span class="kind">`; the step text repeats the sentence,
+        // so check the label spans, not the whole page.
+        let high_pass_label = "<span class=\"kind\">Use this one. Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.</span>";
+        let plain_label = "<span class=\"kind\">Use this one. Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.</span>";
         assert_eq!(
-            a.page.contains("(a high-pass and a limiter added)"),
+            a.page.contains(high_pass_label),
             high_pass,
             "{name}, {app}: page label"
         );
         assert_eq!(
-            a.page.contains("(a limiter added)"),
+            a.page.contains(plain_label),
             !high_pass,
             "{name}, {app}: page label"
         );
     }
-    let note = "The \"with volume back\" presets have **no high-pass filter** here";
+    let note = "presets that turn the volume back up have **no high-pass filter** here";
     assert_eq!(readme.contains(note), sub, "{name}: {readme}");
     // With a subwoofer the note saying there is none is the only mention.
     if sub {
@@ -650,7 +655,7 @@ fn check_volume_back(
     (corners, low_ends)
 }
 
-/// The "with volume back" presets' high-pass (owner 2026-12-05: only from clean data,
+/// The "louder" presets' high-pass (owner 2026-12-05: only from clean data,
 /// and only when the speaker needs protecting): never with a subwoofer, even on
 /// speakers that strain; none without one on clean speakers; one on speakers that
 /// strain in the bass, its corner placed from their measured low end.

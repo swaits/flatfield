@@ -3,8 +3,9 @@
 //! Format documentation:
 //! https://www.roomeqwizard.com/help/help_en-GB/html/eqfilters.html
 //!
-//! Emits one file per channel (`Left_peq.txt`, `Right_peq.txt`) in per-channel / linked /
-//! residual modes, or `ALL_peq.txt` in Global mode (SPEC §7.5.1). Uses `Preamp:` for the
+//! Emits one file per speaker ("… – left speaker, EQ filter list.txt") in per-channel /
+//! linked / residual modes, or one "… – same EQ both speakers, EQ filter list.txt" in
+//! Global mode (SPEC §7.5.1). Uses `Preamp:` for the
 //! combined clip-safe preamp + channel level trim and `Filter <n>: ON <PK|LSQ|HSQ> Fc ... Hz
 //! Gain ... dB Q ...` lines.
 
@@ -17,10 +18,14 @@ use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Cor
 
 use crate::equalizer_apo::parse_filter_line;
 use crate::format::{
-    all_channels_identical, effective_channels, fmt_delay_ms, fmt_num, is_file_for, prefixed,
-    quantize_correction, safe_channel_stem, shared_file_prefix, write_text,
+    all_channels_identical, effective_channels, fmt_delay_ms, fmt_num, quantize_correction,
+    write_text,
 };
+use crate::names::{Label, is_one_same_eq_file, speaker_file, speaker_variant};
 use crate::{ExportError, Profile};
+
+/// What these files are, as their names say it.
+const KIND: &str = "EQ filter list";
 
 fn format_rew_filter(idx: usize, spec: FilterSpec, constraints: &Constraints) -> Option<String> {
     let (kind, f0, q, gain_db) = match spec {
@@ -78,7 +83,7 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
@@ -87,13 +92,17 @@ pub(crate) fn write(
         let first_gain = channels.first().map(|c| c.gain_db).unwrap_or(0.0);
         let first_delay = channels.first().map(|c| c.delay_ms).unwrap_or(0.0);
         let content = render_channel_file(
-            "ALL",
+            "all speakers",
             q.preamp_db + first_gain,
             first_delay,
             &q.shared,
             profile,
         );
-        let path = out_dir.join(prefixed("ALL_peq.txt", name));
+        let label = Label {
+            same_eq: channels.len() > 1,
+            ..label
+        };
+        let path = out_dir.join(label.file(&[KIND], "txt"));
         return Ok(vec![write_text(&path, &content)?]);
     }
 
@@ -107,7 +116,12 @@ pub(crate) fn write(
             &filters,
             profile,
         );
-        let filename = prefixed(&format!("{}_peq.txt", safe_channel_stem(&ch.name)), name);
+        let speaker = speaker_variant(&ch.name);
+        let filename = if channels.len() > 1 {
+            label.file(&[&speaker, KIND], "txt")
+        } else {
+            label.file(&[KIND], "txt")
+        };
         written.push(write_text(&out_dir.join(filename), &content)?);
     }
     Ok(written)
@@ -148,8 +162,7 @@ fn parse_one_file(path: &Path) -> Result<(f64, Vec<FilterSpec>), ExportError> {
     Ok((preamp_db, filters))
 }
 
-/// Parse one (`ALL_peq.txt`) or per-channel (`<Channel>_peq.txt`) Generic PEQ files back into a
-/// [`Correction`] for round-trip verification.
+/// Parse one same-EQ or per-speaker Generic PEQ files back into a [`Correction`] for round-trip verification.
 pub(crate) fn parse(
     paths: &[PathBuf],
     expected_channel_names: &[String],
@@ -162,13 +175,7 @@ pub(crate) fn parse(
         });
     }
 
-    if paths.len() == 1
-        && paths[0]
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.replace(crate::ONE_EQ_SUFFIX, ""))
-            .is_some_and(|n| n == "ALL_peq.txt" || n.ends_with("_ALL_peq.txt"))
-    {
+    if is_one_same_eq_file(paths) {
         let (preamp_db, filters) = parse_one_file(&paths[0])?;
         let channels = expected_channel_names
             .iter()
@@ -187,21 +194,14 @@ pub(crate) fn parse(
         });
     }
 
-    let expected_files: Vec<String> = expected_channel_names
-        .iter()
-        .map(|ch_name| format!("{}_peq.txt", safe_channel_stem(ch_name)))
-        .collect();
-    let prefix = shared_file_prefix(paths, &expected_files);
-
-    let mut channels = Vec::with_capacity(expected_channel_names.len());
-    for (ch_name, expected_file) in expected_channel_names.iter().zip(&expected_files) {
-        let path = paths
-            .iter()
-            .find(|p| is_file_for(p, prefix, expected_file))
-            .ok_or_else(|| ExportError::ParseFailed {
+    let speakers = expected_channel_names.len();
+    let mut channels = Vec::with_capacity(speakers);
+    for ch_name in expected_channel_names {
+        let path =
+            speaker_file(paths, ch_name, speakers).ok_or_else(|| ExportError::ParseFailed {
                 format: "Generic PEQ text".into(),
-                path: PathBuf::from(expected_file),
-                reason: format!("missing file '{expected_file}' for channel '{ch_name}'"),
+                path: PathBuf::new(),
+                reason: format!("missing the file for channel '{ch_name}'"),
             })?;
         let (gain_db, filters) = parse_one_file(path)?;
         channels.push(ChannelCorrection {
