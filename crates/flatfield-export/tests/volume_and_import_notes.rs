@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Correction};
-use flatfield_export::{FormatId, Profile, builtin_profiles, export, export_volume_back, site};
+use flatfield_export::{FormatId, Profile, builtin_profiles, export, export_preset, site};
 
 fn correction(right_trim_db: f64) -> Correction {
     let channel = |name: &str, gain_db: f64, f0: f64| ChannelCorrection {
@@ -165,8 +165,7 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
         let dir = root.join(&profile.id);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
-        let written = export(&corr, &profile, &dir).expect("export");
-        export_volume_back(&corr, &profile, &dir, None, low_ends).expect("volume back");
+        let written = export_preset(&corr, &profile, &dir, None, low_ends, None).expect("export");
         let sheet = site::sheet(&corr, &profile, &written, None);
         let md = sheet.to_markdown();
         site::write(
@@ -193,7 +192,7 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
         let page = fs::read_to_string(root.join(site::page_path(&profile.id))).expect("page");
 
         for (kind, text) in [("README", &md), ("web page", &page)] {
-            let at = text.find("Optional: get the volume back");
+            let at = text.find("About the volume");
             let offers = matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver);
             if !offers {
                 assert!(
@@ -208,17 +207,10 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
             assert!(verify < at, "{kind}: comes after the install steps: {text}");
             let section = &text[at..];
             for says in [
-                "turns everything down by about",
-                "6.49 dB",
-                if profile.format == FormatId::Convolver {
-                    "Flatfield – EasyEffects convolver (with volume back)"
-                } else {
-                    "flatfield (with volume back)"
-                },
-                "same correction",
+                "turns the level down",
+                "already turns it back up as far as is safe",
                 "Limiter",
-                "switch back to the exact preset",
-                "before you run Verify",
+                "Leave it on",
                 "Loudness",
                 "moves the sound away from the curve you chose",
                 "Keep the EasyEffects window closed",

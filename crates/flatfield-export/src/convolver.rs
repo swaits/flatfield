@@ -124,6 +124,8 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
     name: Option<&str>,
+    low_end_hz: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let speakers = effective_channels(&q).len();
@@ -147,7 +149,14 @@ pub(crate) fn write(
         })?;
         written.push(irs);
         let path = out_dir.join(easyeffects_name(name));
-        written.push(write_text(&path, &easyeffects_text(&wav48, None))?);
+        // The one EasyEffects preset: the filter, then the same high-pass, limiter and
+        // makeup as the equalizer preset's.
+        let settings =
+            crate::easyeffects::volume_back_through(correction, profile, low_end_hz, speaker);
+        written.push(write_text(
+            &path,
+            &easyeffects_text(&wav48, Some(settings)),
+        )?);
     }
     let apo = out_dir.join(format!("{} – Equalizer APO.txt", base(name)));
     written.push(write_text(&apo, &apo_text(name))?);
@@ -156,24 +165,6 @@ pub(crate) fn write(
     let cdsp = out_dir.join(format!("{} – CamillaDSP.yml", base(name)));
     written.push(write_text(&cdsp, &camilladsp_text(name, speakers))?);
     Ok(written)
-}
-
-/// The EasyEffects "with volume back" convolver preset beside the exact one.
-pub(crate) fn write_volume_back(
-    out_dir: &Path,
-    name: Option<&str>,
-    speakers: usize,
-    settings: VolumeBack,
-) -> Result<Vec<PathBuf>, ExportError> {
-    if speakers != 2 {
-        return Ok(Vec::new());
-    }
-    let wav48 = wav_name(name, RATES[0], SIZES[0]);
-    let path = out_dir.join(crate::volume_back_file_name(&easyeffects_name(name)));
-    Ok(vec![write_text(
-        &path,
-        &easyeffects_text(&wav48, Some(settings)),
-    )?])
 }
 
 /// The EasyEffects preset: its convolver plays `wav` (by its name without the extension,

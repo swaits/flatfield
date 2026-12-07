@@ -64,28 +64,26 @@ pub(crate) fn raise_volume_note(amount: &str) -> String {
     )
 }
 
-/// Whether the "with volume back" preset at `path` holds a high-pass. It holds none with a
+/// Whether the EasyEffects preset at `path` holds a high-pass. It holds none with a
 /// subwoofer or on speakers that play near full range, and the text must not claim one;
 /// nor where there is no preset to read.
 pub(crate) fn has_high_pass(path: &Path) -> bool {
     matches!(crate::read_volume_back(path), Ok(Some(v)) if v.high_pass_hz.is_some())
 }
 
-/// The optional last part of the EasyEffects steps: the "with volume back" preset
-/// (`preset`, its name in EasyEffects) wins back most of the `cut` dB the preamp takes
-/// away, with a limiter behind it (and a high-pass before the limiter when the preset
-/// has one). It is a [`Step`] so that the README and the web page both show it.
-fn volume_back_step(cut: &str, preset: &str, high_pass: bool) -> Step {
+/// The last part of the EasyEffects steps: what the one preset does about the volume
+/// (the limiter and makeup it carries, and a high-pass before the limiter when it has
+/// one). It is a [`Step`] so that the README and the web page both show it.
+fn volume_step(high_pass: bool) -> Step {
     let high_pass = if high_pass {
         "a gentle high-pass filter well below the lowest bass your speakers play, then "
     } else {
         ""
     };
     let mut step = Step::new(format!(
-        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win most of that back: load `{preset}` instead (copy it into the same folder). It is the same correction, then {high_pass}a **Limiter** that turns the level back up and only catches the rare loud peak just under 0 dB."
+        "**About the volume.** The correction turns the level down so boosted frequencies never clip. This preset already turns it back up as far as is safe: after the correction comes {high_pass}a **Limiter** that only catches the rare loud peak just under 0 dB. Leave it on."
     ));
     step.points = [
-        "Before you run Verify, switch back to the exact preset (or turn the extra effects off), so Verify measures the correction alone.".to_string(),
         "If you want more bass and loudness at low volume, you can add EasyEffects' **Loudness** effect, but it moves the sound away from the curve you chose; that is a matter of taste.".to_string(),
         "Keep the EasyEffects window closed when you're not adjusting it: drawing its meters uses noticeable CPU, while the sound processing itself is light.".to_string(),
     ]
@@ -405,14 +403,12 @@ pub(crate) fn sheet(
         FormatId::Easyeffects => Some(primary),
         _ => None,
     };
-    if let (Some(exact), Some(cut)) = (exact, volume_raise_db.as_deref()) {
-        let file = crate::volume_back_file_name(exact);
+    if let Some(exact) = exact {
         let high_pass = written_files
             .first()
             .and_then(|p| p.parent())
-            .is_some_and(|dir| has_high_pass(&dir.join(&file)));
-        let preset = file.strip_suffix(".json").unwrap_or(&file);
-        steps.push(volume_back_step(cut, preset, high_pass));
+            .is_some_and(|dir| has_high_pass(&dir.join(exact)));
+        steps.push(volume_step(high_pass));
     }
 
     Sheet {

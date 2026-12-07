@@ -181,16 +181,37 @@ pub fn export_named(
     out_dir: &Path,
     name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    export_preset(correction, profile, out_dir, name, &[], None)
+}
+
+/// [`export_named`] with what was measured: each speaker's low end (`low_end_hz`; empty
+/// for none) and the speakers' responses per spot (`speaker`). There is one preset per
+/// sound and format: where the format has a limiter (EasyEffects, and the convolver
+/// files' EasyEffects preset) it carries the limiter in true-peak mode, a high-pass below
+/// a measured low end ([`high_pass_for`]) and the largest makeup the volume search allows
+/// ([`volume_back_choice`]), with loudness judged through `speaker`.
+pub fn export_preset(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+    low_end_hz: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Result<Vec<PathBuf>, ExportError> {
     format::validate_correction(correction, profile)?;
 
     match profile.format {
         FormatId::Pipewire => pipewire::write(correction, profile, out_dir, name),
-        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir, name),
+        FormatId::Easyeffects => {
+            easyeffects::write(correction, profile, out_dir, name, low_end_hz, speaker)
+        }
         FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir, name),
         FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, name),
         FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, name),
         FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, name),
-        FormatId::Convolver => convolver::write(correction, profile, out_dir, name),
+        FormatId::Convolver => {
+            convolver::write(correction, profile, out_dir, name, low_end_hz, speaker)
+        }
     }
 }
 
@@ -212,45 +233,17 @@ pub fn volume_back_file_name(file: &str) -> String {
     }
 }
 
-/// Write the EasyEffects "with volume back" preset beside the exact one [`export_named`]
-/// writes for the same `name`: the same equalizer, a high-pass below the speakers'
-/// measured low ends (`low_end_hz`, one per channel; none for a full-range speaker, see
-/// [`high_pass_for`]) and a limiter last that turns the level back up (see
-/// [`volume_back`]). Other formats write nothing (an empty list).
+/// Writes nothing: there is no separate "with volume back" preset any more. The one
+/// preset [`export_preset`] writes carries the limiter and the makeup.
+#[deprecated = "the one preset carries the limiter: use export_preset"]
 pub fn export_volume_back(
-    correction: &Correction,
-    profile: &Profile,
-    out_dir: &Path,
-    name: Option<&str>,
-    low_end_hz: &[f64],
+    _correction: &Correction,
+    _profile: &Profile,
+    _out_dir: &Path,
+    _name: Option<&str>,
+    _low_end_hz: &[f64],
 ) -> Result<Vec<PathBuf>, ExportError> {
-    export_volume_back_through(correction, profile, out_dir, name, low_end_hz, None)
-}
-
-/// [`export_volume_back`] with the loudness to win back judged through the measured
-/// `speaker` (each spot's response per speaker), so the makeup stops where the corrected
-/// speaker is as loud as the uncorrected one.
-pub fn export_volume_back_through(
-    correction: &Correction,
-    profile: &Profile,
-    out_dir: &Path,
-    name: Option<&str>,
-    low_end_hz: &[f64],
-    speaker: Option<&flatfield_dsp::volume::Speaker>,
-) -> Result<Vec<PathBuf>, ExportError> {
-    format::validate_correction(correction, profile)?;
-    match profile.format {
-        FormatId::Easyeffects => {
-            easyeffects::write_volume_back(correction, profile, out_dir, name, low_end_hz, speaker)
-        }
-        FormatId::Convolver => convolver::write_volume_back(
-            out_dir,
-            name,
-            format::effective_channels(correction).len(),
-            volume_back_through(correction, profile, low_end_hz, speaker),
-        ),
-        _ => Ok(Vec::new()),
-    }
+    Ok(Vec::new())
 }
 
 /// What an EasyEffects "with volume back" preset adds after the correction, read from its

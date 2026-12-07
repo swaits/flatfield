@@ -4,8 +4,8 @@
 use flatfield_dsp::biquad::{Biquad, FilterSpec};
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Correction};
 use flatfield_export::{
-    FormatId, builtin_profiles, export_volume_back, high_pass_for, high_pass_spec,
-    read_volume_back, volume_back,
+    FormatId, builtin_profiles, export_preset, high_pass_for, high_pass_spec, read_volume_back,
+    volume_back,
 };
 
 fn cut_db(hp: f64, f: f64) -> f64 {
@@ -90,11 +90,11 @@ fn preset_holds_eq_high_pass_then_limiter() {
     let dir = std::env::temp_dir().join(format!("flatfield-vb-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let corr = correction();
-    let files =
-        export_volume_back(&corr, &profile, &dir, Some("Laptop"), &[180.0, 200.0]).expect("export");
+    let files = export_preset(&corr, &profile, &dir, Some("Laptop"), &[180.0, 200.0], None)
+        .expect("export");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
-        "Flatfield – Laptop (with volume back).json"
+        "Flatfield – Laptop.json"
     );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
@@ -133,21 +133,32 @@ fn preset_holds_eq_high_pass_then_limiter() {
         settings.makeup_db > 0.0 && settings.makeup_db <= 6.49,
         "{settings:?}"
     );
-    // The exact preset is no volume-back preset.
-    let exact = flatfield_export::export_named(&corr, &profile, &dir, Some("Laptop")).unwrap();
-    assert_eq!(read_volume_back(&exact[0]).unwrap(), None);
-    // Other apps get no such preset, but for the convolver files' EasyEffects preset,
-    // which carries the very same high-pass and makeup.
+    // Without a measured low end the one preset still carries the limiter, and no
+    // high-pass.
+    let plain = flatfield_export::export_named(&corr, &profile, &dir, Some("Laptop")).unwrap();
+    let v = read_volume_back(&plain[0]).unwrap().expect("a limiter");
+    assert_eq!(v.high_pass_hz, None);
+    // The convolver files' EasyEffects preset carries the same kind of chain; no other
+    // app gets a limiter.
     for p in builtin_profiles()
         .iter()
         .filter(|p| p.format != FormatId::Easyeffects)
     {
-        let files = export_volume_back(&corr, p, &dir, Some("Laptop"), &[180.0]).unwrap();
+        let files = export_preset(&corr, p, &dir, Some("Laptop"), &[180.0], None).unwrap();
+        let presets: Vec<_> = files
+            .iter()
+            .filter(|f| f.extension().is_some_and(|e| e == "json"))
+            .collect();
         if p.format == FormatId::Convolver {
-            assert_eq!(files.len(), 1, "{files:?}");
-            assert_eq!(read_volume_back(&files[0]).unwrap(), Some(settings));
+            assert_eq!(presets.len(), 1, "{files:?}");
+            assert_eq!(
+                read_volume_back(presets[0]).unwrap(),
+                Some(volume_back(&corr, p, &[180.0]))
+            );
         } else {
-            assert!(files.is_empty(), "{}: {files:?}", p.id);
+            for f in presets {
+                assert_eq!(read_volume_back(f).ok().flatten(), None, "{}", p.id);
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

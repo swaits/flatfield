@@ -1211,7 +1211,15 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     sounds_like: curve.sounds_like().to_string(),
                 });
             }
-            match flatfield_export::export_named(correction, &app.profile, &dir, Some(name)) {
+            let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
+            match flatfield_export::export_preset(
+                correction,
+                &app.profile,
+                &dir,
+                Some(name),
+                low_ends,
+                app.speakers.get(curve),
+            ) {
                 Ok(written) => {
                     let verification = flatfield_export::verify(correction, &app.profile, &written)
                         .map_err(|e| e.to_string());
@@ -1233,32 +1241,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             }
                         }
                     }
-                    // EasyEffects' "with volume back" preset beside it: its equalizer is
-                    // checked the same way.
-                    let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
-                    let mut volume_files = Vec::new();
-                    let check = flatfield_export::export_volume_back_through(
-                        correction,
-                        &app.profile,
-                        &dir,
-                        Some(name),
-                        low_ends,
-                        app.speakers.get(curve),
-                    )
-                    .and_then(|files| {
-                        let report = (!files.is_empty())
-                            .then(|| flatfield_export::verify(correction, &app.profile, &files))
-                            .transpose()?;
-                        volume_files = files;
-                        Ok(report)
-                    })
-                    .map_err(|e| e.to_string());
-                    match check {
-                        Ok(r) => reports.extend(r),
-                        Err(e) => {
-                            check_problem.get_or_insert(e);
-                        }
-                    }
+                    let volume_files: Vec<PathBuf> = Vec::new();
                     // After the "with volume back" preset: the steps read it.
                     if steps.is_none() {
                         steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));

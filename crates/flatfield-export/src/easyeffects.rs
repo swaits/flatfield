@@ -123,10 +123,6 @@ fn build_channel_bands(
     Value::Object(map)
 }
 
-pub(crate) fn render(correction: &Correction, profile: &Profile) -> Result<String, ExportError> {
-    to_text(&render_output(correction, profile)?, profile)
-}
-
 fn to_text(output: &Map<String, Value>, profile: &Profile) -> Result<String, ExportError> {
     let root = json!({ "output": Value::Object(output.clone()) });
     let mut rendered =
@@ -234,13 +230,19 @@ fn render_output(
     Ok(output_obj)
 }
 
+/// The one preset per sound: the equalizer, the high-pass where the speakers' measured
+/// low ends (`low_end_hz`) allow one, and the limiter last with the largest makeup the
+/// volume search allows (loudness judged through `speaker` when measured).
 pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
     name: Option<&str>,
+    low_end_hz: &[f64],
+    speaker: Option<&volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let content = render(correction, profile)?;
+    let settings = volume_back_through(correction, profile, low_end_hz, speaker);
+    let content = render_volume_back(correction, profile, settings)?;
     // EasyEffects names a preset after its file: "Flatfield – Laptop".
     let path = out_dir.join(match name {
         Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
@@ -621,26 +623,6 @@ pub(crate) fn render_volume_back(
     add_volume_back(&mut output, &mut order, settings);
     output.insert("plugins_order".into(), Value::Array(order));
     to_text(&output, profile)
-}
-
-/// Write the "with volume back" preset beside the exact one: "Flatfield – Laptop (with
-/// volume back).json".
-pub(crate) fn write_volume_back(
-    correction: &Correction,
-    profile: &Profile,
-    out_dir: &Path,
-    name: Option<&str>,
-    low_end_hz: &[f64],
-    speaker: Option<&volume::Speaker>,
-) -> Result<Vec<PathBuf>, ExportError> {
-    let settings = volume_back_through(correction, profile, low_end_hz, speaker);
-    let content = render_volume_back(correction, profile, settings)?;
-    let exact = match name {
-        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
-        None => "flatfield.json".to_string(),
-    };
-    let path = out_dir.join(crate::volume_back_file_name(&exact));
-    Ok(vec![write_text(&path, &content)?])
 }
 
 /// What a "with volume back" preset adds, read from its file: `None` for a preset without
