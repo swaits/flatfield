@@ -5,14 +5,9 @@
 
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::response::log_grid;
-use flatfield_dsp::volume::{
-    Chain, Choice, Eq, LEVELS_DB, Limiter, Limits, Row, Speaker, Spot, evaluate, high_pass_cut_db,
-    mean_delta_v, optimize,
-};
+use flatfield_dsp::volume::{Eq, STEP_DB, Speaker, Spot, output_gain, work};
 
 const FS: f64 = 48_000.0;
-const PREAMP_DB: f64 = -6.5;
-const PLAYABLE: (f64, f64) = (180.0, 20_000.0);
 const HIGH_PASS_HZ: f64 = 69.2;
 const THRESHOLD_DB: f64 = -1.0;
 
@@ -98,166 +93,93 @@ fn speaker() -> Speaker {
     }
 }
 
-fn choose(max_makeup_db: f64) -> Choice {
-    optimize(
-        &eq(),
-        PREAMP_DB,
-        Some(HIGH_PASS_HZ),
-        PLAYABLE,
-        &speaker(),
-        THRESHOLD_DB,
-        max_makeup_db,
-        &Limits::default(),
-        FS,
-    )
-}
-
-fn table(title: &str, rows: &[Row]) {
-    println!("{title}");
+/// The fixture's gain: the largest that keeps the rule (one step of 0.1 dB more breaks
+/// it on some program), nothing clips with or without the limiter, and what it costs in
+/// loudness. The numbers are asserted literally (golden), so a change to the model, the
+/// test programs or the rule shows up here and is made on purpose.
+#[test]
+fn the_gain_is_the_largest_that_keeps_the_rule() {
+    let (eq, speaker) = (eq(), speaker());
+    // The test programs are built once per process; the time is one sound's.
+    flatfield_dsp::volume::programs(FS);
+    let started = std::time::Instant::now();
+    let g = output_gain(&eq, Some(HIGH_PASS_HZ), &speaker, THRESHOLD_DB, FS);
     println!(
-        "  program                    level  limited   max GR   shape   modulation  true peak   ΔV"
+        "TIME to compute the gain for one sound: {:.3} s",
+        started.elapsed().as_secs_f64()
     );
-    for r in rows {
+    println!(
+        "gain {:+.2} dB with the limiter (stopped by {}), {:+.2} dB without; ΔV {:+.2} LU \
+         (per speaker {:.2?}) / {:+.2} LU",
+        g.limited_db,
+        g.limited_by,
+        g.unlimited_db,
+        g.delta_v.sound_lu,
+        g.delta_v.per_speaker_lu,
+        g.unlimited_delta_v.sound_lu
+    );
+    for p in &g.programs {
         println!(
-            "  {:<25} {:>4.0} dB {:>7.3}% {:>6.2} dB {:>5.3} dB {:>8.1} dB {:>7.2} dBTP {:>+6.2} LU",
-            r.signal,
-            r.level_db,
-            100.0 * r.active_share,
-            r.max_reduction_db,
-            r.shape_change_db,
-            r.modulation_db,
-            r.true_peak_db,
-            r.delta_v.sound_lu
+            "  {:<26} in {:+.2} dBTP, limited {:.3}% of samples, deepest {:.2} dB, out \
+             {:+.2} dBTP, ΔV {:+.2} LU | no limiter: {:+.2} dBTP, ΔV {:+.2} LU",
+            p.work.signal,
+            p.work.input_peak_db,
+            100.0 * p.work.active_share,
+            p.work.max_reduction_db,
+            p.true_peak_db,
+            p.delta_v.sound_lu,
+            p.unlimited_true_peak_db,
+            p.unlimited_delta_v.sound_lu
         );
-    }
-}
-
-/// The golden: the fixture's chosen limiter settings, makeup and ΔV.
-#[test]
-fn golden_fixture_choice() {
-    let c = choose(-PREAMP_DB);
-    table("fixture, chosen settings", &c.rows);
-    println!(
-        "chosen {:?}, high-pass {:?}, ΔV {:?}, limited by {}",
-        c.limiter, c.high_pass_hz, c.delta_v, c.limited_by
-    );
-    assert_eq!(
-        c.limiter,
-        Limiter {
-            threshold_db: -1.0,
-            attack_ms: 1.0,
-            release_ms: 20.0,
-            lookahead_ms: 1.0,
-            makeup_db: 1.3
-        }
-    );
-    assert_eq!(c.high_pass_hz, Some(HIGH_PASS_HZ));
-    assert!(c.within_limits);
-    assert_eq!(c.limited_by, "limiter activity");
-    let r2 = |x: f64| (x * 100.0).round() / 100.0;
-    assert_eq!(r2(c.delta_v.sound_lu), -5.18);
-    assert_eq!(
-        c.delta_v
-            .per_speaker_lu
-            .iter()
-            .map(|v| r2(*v))
-            .collect::<Vec<_>>(),
-        [-5.17, -5.19]
-    );
-    // Every limit holds against the no-makeup baseline on every program at every level.
-    assert_eq!(c.rows.len(), 4 * LEVELS_DB.len());
-    let limits = Limits::default();
-    for (r, b) in c.rows.iter().zip(&c.baseline) {
-        assert_eq!(limits.broken_against(r, b), None, "{r:?}");
-        assert!(r.active_share - b.active_share <= 0.01 && r.max_reduction_db <= 3.0);
-    }
-    // Under full scale the limiter is idle: nothing changes but the level.
-    for r in c.rows.iter().filter(|r| r.level_db <= -12.0) {
-        assert_eq!(
-            (r.active_share, r.max_reduction_db, r.shape_change_db),
-            (0.0, 0.0, 0.0)
-        );
-    }
-}
-
-/// Without a limiter ΔV is the linear chain's and the same at every level; a chain that
-/// only turns down by 6.5 dB reads −6.50 LU.
-#[test]
-fn delta_v_of_the_exact_chain() {
-    let flat = Eq {
-        freqs_hz: vec![20.0, 20_000.0],
-        gain_db: vec![vec![0.0; 2]; 2],
-    };
-    let chain = Chain {
-        eq: flat,
-        preamp_db: PREAMP_DB,
-        high_pass_hz: None,
-        limiter: None,
-    };
-    for r in evaluate(&chain, PLAYABLE, &speaker(), FS) {
-        assert!((r.delta_v.sound_lu - PREAMP_DB).abs() < 0.005, "{r:?}");
+        assert!(p.work.within_rule(), "{:?}", p.work);
+        assert!(p.true_peak_db < 0.0, "{}: {}", p.work.signal, p.true_peak_db);
         assert!(
-            r.delta_v
-                .per_speaker_lu
-                .iter()
-                .all(|v| (v - PREAMP_DB).abs() < 0.005)
+            p.unlimited_true_peak_db < 0.0,
+            "{}: {} dBTP with no limiter",
+            p.work.signal,
+            p.unlimited_true_peak_db
         );
-        assert_eq!(r.active_share, 0.0);
     }
+    // The largest: the rule holds at the gain and breaks 0.05 and 0.1 dB above it.
+    let at = |gain: f64| work(&eq, Some(HIGH_PASS_HZ), gain, THRESHOLD_DB, FS);
+    assert!(at(g.limited_db).iter().all(|w| w.within_rule()));
+    for more in [STEP_DB, 0.1] {
+        let over = at(g.limited_db + more);
+        assert!(
+            over.iter().any(|w| !w.within_rule()),
+            "+{more} dB still keeps the rule: {over:?}"
+        );
+    }
+    assert!(g.unlimited_db <= g.limited_db);
+    // Asked again, the answer is the stored one.
+    let again = output_gain(&eq, Some(HIGH_PASS_HZ), &speaker, THRESHOLD_DB, FS);
+    assert!(std::sync::Arc::ptr_eq(&g, &again));
+    assert!(
+        (g.limited_db - GOLDEN.0).abs() < 1e-9 && (g.unlimited_db - GOLDEN.1).abs() < 1e-9,
+        "the fixture's gains changed: {} / {}",
+        g.limited_db,
+        g.unlimited_db
+    );
 }
 
-/// What the search protects against: the whole preamp given back as makeup (the old
-/// habit) drives full-scale programs into the limiter far past the limits, and the
-/// model shows it; the same makeup on quiet programs is harmless.
-#[test]
-fn full_makeup_breaks_the_limits() {
-    let limiter = Limiter {
-        threshold_db: -1.0,
-        attack_ms: 5.0,
-        release_ms: 20.0,
-        lookahead_ms: 5.0,
-        makeup_db: -PREAMP_DB,
-    };
-    let chain = Chain {
-        eq: eq(),
-        preamp_db: PREAMP_DB,
-        high_pass_hz: Some(HIGH_PASS_HZ),
-        limiter: Some(limiter),
-    };
-    let rows = evaluate(&chain, PLAYABLE, &speaker(), FS);
-    table("fixture, whole preamp as makeup", &rows);
-    let limits = Limits::default();
-    let top: Vec<&Row> = rows.iter().filter(|r| r.level_db == 0.0).collect();
-    assert!(
-        top.iter().any(|r| limits.broken(r).is_some()),
-        "full scale must break a limit"
-    );
-    assert!(top.iter().any(|r| r.active_share > 0.01));
-    assert!(
-        rows.iter()
-            .filter(|r| r.level_db <= -18.0)
-            .all(|r| limits.broken(r).is_none())
-    );
-    // Louder than the chosen settings, but bought with limiting: the search refuses it.
-    assert!(mean_delta_v(&rows).sound_lu > choose(-PREAMP_DB).delta_v.sound_lu);
-}
+/// (with the limiter, without), dB.
+const GOLDEN: (f64, f64) = (-6.0, -6.0);
 
-/// The makeup limit is kept, and a high-pass that would cut the playable range is left out.
+/// More gain never gives the limiter less to do: the search's bisection rests on it.
 #[test]
-fn makeup_limit_and_high_pass_rule() {
-    let c = choose(0.3);
-    assert!(c.limiter.makeup_db <= 0.3 + 1e-9, "{:?}", c.limiter);
-    assert!(high_pass_cut_db(HIGH_PASS_HZ, PLAYABLE.0) <= 0.1);
-    let cutting = optimize(
-        &eq(),
-        PREAMP_DB,
-        Some(150.0),
-        PLAYABLE,
-        &speaker(),
-        THRESHOLD_DB,
-        0.0,
-        &Limits::default(),
-        FS,
-    );
-    assert_eq!(cutting.high_pass_hz, None);
+fn limiter_work_grows_with_the_gain() {
+    let eq = eq();
+    let mut last: Option<Vec<(f64, f64)>> = None;
+    for k in -24..=0 {
+        let now: Vec<(f64, f64)> = work(&eq, None, f64::from(k) * 0.5, THRESHOLD_DB, FS)
+            .iter()
+            .map(|w| (w.active_share, w.max_reduction_db))
+            .collect();
+        if let Some(last) = &last {
+            for (a, b) in last.iter().zip(&now) {
+                assert!(b.0 >= a.0 && b.1 >= a.1 - 1e-9, "{a:?} then {b:?} at {k}");
+            }
+        }
+        last = Some(now);
+    }
 }

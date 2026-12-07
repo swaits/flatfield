@@ -4,7 +4,7 @@
 //! loads them. Formats and sources: `docs/export-formats.md`.
 //!
 //! - EasyEffects Convolver preset (`convolver#0`, `kernel-name`), and a "with volume back"
-//!   preset with the same high-pass, makeup and limiter as the equalizer preset's:
+//!   preset with the same high-pass, limiter and output gain as the equalizer preset's:
 //!   https://wwmm.github.io/easyeffects/plugins/convolver.html
 //! - Equalizer APO `Convolution:` (the file's rate must match the device's; `If:
 //!   sampleRate == …` picks the file):
@@ -22,7 +22,7 @@ use flatfield_dsp::correction::Correction;
 use serde_json::{Map, Value, json};
 
 use crate::format::{effective_channels, quantize_correction, write_text};
-use crate::{ExportError, Profile, VolumeBack, fir};
+use crate::{ExportError, Limiting, Profile, fir};
 
 /// The sample rates a filter file is written at: a convolver that does not convert rates
 /// (Equalizer APO, CamillaDSP, most DAW plugins) needs the one its audio runs at.
@@ -77,8 +77,7 @@ pub fn irs_name(name: Option<&str>) -> String {
     wav_name(name, RATES[0], SIZES[0]).replace(".wav", ".irs")
 }
 
-/// The EasyEffects convolver preset's file name (its exact form; the "with volume back"
-/// one has [`crate::VOLUME_BACK_SUFFIX`] before the extension).
+/// The EasyEffects convolver preset's file name.
 pub fn easyeffects_name(name: Option<&str>) -> String {
     format!("{} – EasyEffects convolver.json", base(name))
 }
@@ -149,10 +148,9 @@ pub(crate) fn write(
         })?;
         written.push(irs);
         let path = out_dir.join(easyeffects_name(name));
-        // The one EasyEffects preset: the filter, then the same high-pass, limiter and
-        // makeup as the equalizer preset's.
-        let settings =
-            crate::easyeffects::volume_back_through(correction, profile, low_end_hz, speaker);
+        // The one EasyEffects preset: the filter (it holds the preamp), then the same
+        // high-pass and limiter as the equalizer preset's, at the same output gain.
+        let settings = crate::easyeffects::limiting(correction, profile, low_end_hz, speaker);
         written.push(write_text(
             &path,
             &easyeffects_text(&wav48, Some(settings)),
@@ -169,7 +167,7 @@ pub(crate) fn write(
 
 /// The EasyEffects preset: its convolver plays `wav` (by its name without the extension,
 /// from EasyEffects' impulse folder) as is: no automatic gain, all wet.
-fn easyeffects_text(wav: &str, volume_back: Option<VolumeBack>) -> String {
+fn easyeffects_text(wav: &str, limiting: Option<Limiting>) -> String {
     let kernel = wav.strip_suffix(".wav").unwrap_or(wav);
     let mut output = Map::new();
     output.insert("blocklist".into(), json!([]));
@@ -187,8 +185,8 @@ fn easyeffects_text(wav: &str, volume_back: Option<VolumeBack>) -> String {
         }),
     );
     let mut order = vec![Value::String("convolver#0".into())];
-    if let Some(v) = volume_back {
-        crate::easyeffects::add_volume_back(&mut output, &mut order, v);
+    if let Some(v) = limiting {
+        crate::easyeffects::add_limiting(&mut output, &mut order, v);
     }
     output.insert("plugins_order".into(), Value::Array(order));
     let mut text = serde_json::to_string_pretty(&json!({ "output": Value::Object(output) }))

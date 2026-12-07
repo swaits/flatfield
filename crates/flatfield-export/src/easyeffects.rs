@@ -231,8 +231,9 @@ fn render_output(
 }
 
 /// The one preset per sound: the equalizer, the high-pass where the speakers' measured
-/// low ends (`low_end_hz`) allow one, and the limiter last with the largest makeup the
-/// volume search allows (loudness judged through `speaker` when measured).
+/// low ends (`low_end_hz`) allow one, and the limiter last. Whatever preamp `correction`
+/// carries, what reaches the limiter is at the sound's output gain ([`output_gain`]): the
+/// limiter's input gain makes up the difference (none after [`crate::with_output_gain`]).
 pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
@@ -241,8 +242,14 @@ pub(crate) fn write(
     low_end_hz: &[f64],
     speaker: Option<&volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let settings = volume_back_through(correction, profile, low_end_hz, speaker);
-    let content = render_volume_back(correction, profile, settings)?;
+    let settings = limiting(correction, profile, low_end_hz, speaker);
+    let mut output = render_output(correction, profile)?;
+    let Some(Value::Array(mut order)) = output.remove("plugins_order") else {
+        unreachable!("render_output writes plugins_order");
+    };
+    add_limiting(&mut output, &mut order, settings);
+    output.insert("plugins_order".into(), Value::Array(order));
+    let content = to_text(&output, profile)?;
     // EasyEffects names a preset after its file: "Flatfield – Laptop".
     let path = out_dir.join(match name {
         Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
@@ -400,12 +407,13 @@ pub(crate) fn parse(
     })
 }
 
-// ------------------------------------------------------------ the "with volume back" preset
+// ------------------------------------------------- after the correction: the limiter
 //
-// The same equalizer (and delay), then a high-pass below the speaker's measured low end,
-// then a limiter last whose input gain wins back what the whole-chain search
-// (`flatfield_dsp::volume`) finds safe: the limiter all but idle on full-scale programs,
-// no change of the curve's shape, no clipping. Plugins:
+// After the equalizer (and delay) comes a high-pass below the speaker's measured low end,
+// where there is evidence for one, and last a limiter. The level going into the limiter
+// is the sound's one output gain (`flatfield_dsp::volume::output_gain`): the largest at
+// which the limiter stays all but idle on every full-scale test program, so it cannot
+// change the curve's shape and nothing clips. Plugins:
 // https://wwmm.github.io/easyeffects/plugins/filter.html,
 // https://wwmm.github.io/easyeffects/plugins/limiter.html.
 
@@ -419,13 +427,20 @@ pub const HIGH_PASS_BELOW_LOW_END: f64 = 2.6;
 pub const NO_HIGH_PASS_AT_OR_BELOW_HZ: f64 = 50.0;
 /// Limiter ceiling, dBFS.
 pub const LIMITER_THRESHOLD_DB: f64 = -1.0;
-/// What the "with volume back" preset adds after the correction.
+/// The limiter's oversampling mode, as EasyEffects names it (the string is in the
+/// installed EasyEffects 8.3.3's own list of modes; the real engine reads it back in
+/// `easyeffects_limiter` in crates/flatfield-app/tests/export_qc.rs). Measured on the real
+/// plugin (flatfield-dsp tests/limiter_real.rs): the only kind of mode that keeps loud
+/// masters under 0 dBTP at this ceiling.
+pub const LIMITER_OVERSAMPLING: &str = "True Peak/24 bit";
+/// What the preset plays after the correction.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VolumeBack {
+pub struct Limiting {
     /// High-pass corner, Hz (2nd-order Butterworth); `None` for a full-range speaker.
     pub high_pass_hz: Option<f64>,
-    /// Limiter input gain, dB (≥ 0, at most the preamp's cut).
-    pub makeup_db: f64,
+    /// Limiter input gain, dB: the sound's output gain less the preamp the preset's
+    /// correction already carries (0 when that preamp is the output gain).
+    pub input_gain_db: f64,
     /// Limiter attack, ms.
     pub attack_ms: f64,
     /// Limiter release, ms.
@@ -443,7 +458,7 @@ pub fn high_pass_for(low_end_hz: &[f64]) -> Option<f64> {
 
 /// The high-pass as a filter spec (EasyEffects' `BWC (BT)` x1 high-pass: a 2nd-order
 /// Butterworth, the same as RBJ's with Q = 1/√2; proven in the real engine by
-/// `easyeffects_volume_back`).
+/// `easyeffects_limiter`).
 pub fn high_pass_spec(f0: f64) -> FilterSpec {
     FilterSpec::Highpass {
         f0,
@@ -487,7 +502,7 @@ fn normalize_peak(x: &mut [f64]) {
 }
 
 /// The reference signals the real-engine checks play, each peak 1.0 (full scale; the
-/// makeup itself is chosen on [`flatfield_dsp::volume::programs`]): pink noise, and a music-like signal (the same noise under a beat: a hit every
+/// output gain itself is chosen on [`flatfield_dsp::volume::programs`]): pink noise, and a music-like signal (the same noise under a beat: a hit every
 /// 0.5 s decaying by 1/e in 120 ms over a floor of 0.15), with a higher crest factor.
 pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
     let n = (6.0 * fs) as usize;
@@ -502,132 +517,66 @@ pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
     [pink, beat]
 }
 
-/// The chain this preset plays, for the model: the equalizer as written (quantized, with
-/// its level trims), the preamp, the high-pass from [`high_pass_for`], the playable range
-/// (from the lowest measured low end, else 20 Hz, to 20 kHz) and the sample rate.
-fn chain_parts(
+/// The sample rate and frequencies the output gain is judged at: the same for every
+/// format, so a sound's gain is computed once.
+const GAIN_FS: f64 = 48_000.0;
+
+/// The sound's one output gain ([`flatfield_dsp::volume::output_gain`]) for `correction`
+/// on speakers whose measured low ends are `low_end_hz`, with loudness judged through
+/// `speaker` (the measured responses per spot; `None`: the signal's own loudness, as if
+/// the speaker played everything alike). It depends on the correction's filters and level
+/// trims only, not on its preamp: the gain replaces the preamp
+/// ([`crate::with_output_gain`]). Computed once per sound and kept.
+pub fn output_gain(
     correction: &Correction,
-    profile: &Profile,
     low_end_hz: &[f64],
-) -> (volume::Eq, f64, Option<f64>, (f64, f64), f64) {
-    let q = quantize_correction(correction, &profile.constraints);
-    let fs = profile.constraints.sample_rate;
-    let freqs = flatfield_dsp::response::log_grid(10.0, (0.45 * fs).min(22_000.0), 48);
+    speaker: Option<&volume::Speaker>,
+) -> std::sync::Arc<volume::OutputGain> {
+    let freqs = flatfield_dsp::response::log_grid(10.0, 21_600.0, 48);
     let eval = Correction {
-        mode: q.mode,
+        mode: correction.mode,
         preamp_db: 0.0,
-        shared: q.shared.clone(),
-        channels: effective_channels(&q),
+        shared: correction.shared.clone(),
+        channels: effective_channels(correction),
     };
     let eq = volume::Eq {
         gain_db: (0..eval.channels.len())
-            .map(|ch| eval.response_db(ch, fs, &freqs))
+            .map(|ch| eval.response_db(ch, GAIN_FS, &freqs))
             .collect(),
         freqs_hz: freqs,
     };
-    let lowest = low_end_hz.iter().copied().fold(f64::INFINITY, f64::min);
-    let low = if lowest.is_finite() {
-        lowest.max(20.0)
-    } else {
-        20.0
-    };
-    (
-        eq,
-        q.preamp_db,
-        high_pass_for(low_end_hz),
-        (low, 20_000.0),
-        fs,
-    )
-}
-
-/// The whole-chain search's answer ([`flatfield_dsp::volume::optimize`]) for `correction`
-/// on speakers whose measured low ends are `low_end_hz`, with loudness judged through
-/// `speaker` (the measured responses per spot; `None`: the signal's own loudness, as if
-/// the speaker played everything alike). The limiter's ceiling is
-/// [`LIMITER_THRESHOLD_DB`]; the makeup is at most the preamp's cut.
-pub fn volume_back_choice(
-    correction: &Correction,
-    profile: &Profile,
-    low_end_hz: &[f64],
-    speaker: Option<&volume::Speaker>,
-) -> volume::Choice {
-    let (eq, preamp_db, high_pass_hz, playable, fs) = chain_parts(correction, profile, low_end_hz);
     let flat = volume::Speaker::flat(eq.gain_db.len());
-    volume::optimize(
+    volume::output_gain(
         &eq,
-        preamp_db,
-        high_pass_hz,
-        playable,
+        high_pass_for(low_end_hz),
         speaker.unwrap_or(&flat),
         LIMITER_THRESHOLD_DB,
-        preamp_db.abs(),
-        &volume::Limits::default(),
-        fs,
+        GAIN_FS,
     )
 }
 
-/// Every test program at every level through this preset's chain with `limiter` (`None`:
-/// the exact preset), judged through `speaker`: what [`volume_back_choice`] reports for
-/// its own choice, for any other limiter setting.
-pub fn volume_back_rows(
+/// What the preset for `correction` plays after it: the high-pass for `low_end_hz` and
+/// the limiter, its input gain bringing the level to the sound's [`output_gain`].
+pub fn limiting(
     correction: &Correction,
     profile: &Profile,
     low_end_hz: &[f64],
     speaker: Option<&volume::Speaker>,
-    limiter: Option<volume::Limiter>,
-) -> Vec<volume::Row> {
-    let (eq, preamp_db, high_pass_hz, playable, fs) = chain_parts(correction, profile, low_end_hz);
-    let flat = volume::Speaker::flat(eq.gain_db.len());
-    let chain = volume::Chain {
-        eq,
-        preamp_db,
-        high_pass_hz,
-        limiter,
-    };
-    volume::evaluate(&chain, playable, speaker.unwrap_or(&flat), fs)
-}
-
-/// The volume-back settings for `correction` on speakers whose measured low ends are
-/// `low_end_hz`: what [`volume_back_choice`] picks without a measured speaker.
-pub fn volume_back(correction: &Correction, profile: &Profile, low_end_hz: &[f64]) -> VolumeBack {
-    volume_back_through(correction, profile, low_end_hz, None)
-}
-
-/// [`volume_back`] with loudness judged through the measured `speaker`.
-pub fn volume_back_through(
-    correction: &Correction,
-    profile: &Profile,
-    low_end_hz: &[f64],
-    speaker: Option<&volume::Speaker>,
-) -> VolumeBack {
-    let choice = volume_back_choice(correction, profile, low_end_hz, speaker);
-    VolumeBack {
-        high_pass_hz: choice.high_pass_hz,
-        makeup_db: choice.limiter.makeup_db,
-        attack_ms: choice.limiter.attack_ms,
-        release_ms: choice.limiter.release_ms,
-        lookahead_ms: choice.limiter.lookahead_ms,
+) -> Limiting {
+    let gain = output_gain(correction, low_end_hz, speaker);
+    let preamp = quantize_correction(correction, &profile.constraints).preamp_db;
+    Limiting {
+        high_pass_hz: high_pass_for(low_end_hz),
+        input_gain_db: round_to(gain.limited_db - preamp, Some(2)) + 0.0,
+        attack_ms: volume::ATTACK_MS,
+        release_ms: volume::RELEASE_MS,
+        lookahead_ms: volume::ATTACK_MS,
     }
 }
 
-/// The "with volume back" preset: the exact preset, a high-pass, and the limiter.
-pub(crate) fn render_volume_back(
-    correction: &Correction,
-    profile: &Profile,
-    settings: VolumeBack,
-) -> Result<String, ExportError> {
-    let mut output = render_output(correction, profile)?;
-    let Some(Value::Array(mut order)) = output.remove("plugins_order") else {
-        unreachable!("render_output writes plugins_order");
-    };
-    add_volume_back(&mut output, &mut order, settings);
-    output.insert("plugins_order".into(), Value::Array(order));
-    to_text(&output, profile)
-}
-
-/// What a "with volume back" preset adds, read from its file: `None` for a preset without
-/// a limiter (the exact one).
-pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
+/// What a preset plays after its correction, read from its file: `None` for a file
+/// without a limiter.
+pub(crate) fn parse_limiting(path: &Path) -> Result<Option<Limiting>, ExportError> {
     let text = fs::read_to_string(path).map_err(|e| ExportError::ReadFailed {
         path: path.to_path_buf(),
         reason: e.to_string(),
@@ -641,24 +590,24 @@ pub(crate) fn parse_volume_back(path: &Path) -> Result<Option<VolumeBack>, Expor
     let Some(limiter) = output.get("limiter#0") else {
         return Ok(None);
     };
-    Ok(Some(VolumeBack {
+    Ok(Some(Limiting {
         high_pass_hz: output
             .get("filter#0")
             .filter(|f| f["type"] == "High-pass" && f["bypass"] != true)
             .and_then(|f| f["frequency"].as_f64()),
-        makeup_db: limiter["input-gain"].as_f64().unwrap_or(0.0),
+        input_gain_db: limiter["input-gain"].as_f64().unwrap_or(0.0),
         attack_ms: limiter["attack"].as_f64().unwrap_or(0.0),
         release_ms: limiter["release"].as_f64().unwrap_or(0.0),
         lookahead_ms: limiter["lookahead"].as_f64().unwrap_or(0.0),
     }))
 }
 
-/// Add the "with volume back" plugins (high-pass when `settings` has one, then the
-/// limiter with its makeup) after whatever `order` already plays.
-pub(crate) fn add_volume_back(
+/// Add the high-pass (when `settings` has one) and the limiter after whatever `order`
+/// already plays.
+pub(crate) fn add_limiting(
     output: &mut Map<String, Value>,
     order: &mut Vec<Value>,
-    settings: VolumeBack,
+    settings: Limiting,
 ) {
     if settings.high_pass_hz.is_some() {
         order.push(Value::String("filter#0".into()));
@@ -692,13 +641,11 @@ pub(crate) fn add_volume_back(
             "bypass": false,
             "dithering": "None",
             "gain-boost": false,
-            "input-gain": settings.makeup_db,
+            "input-gain": settings.input_gain_db,
             "lookahead": settings.lookahead_ms,
             "mode": "Herm Thin",
             "output-gain": 0.0,
-            // Measured on the real plugin (flatfield-dsp tests/limiter_real.rs): the only
-            // kind of mode that keeps loud masters under 0 dBTP at this ceiling.
-            "oversampling": "True Peak/24 bit",
+            "oversampling": LIMITER_OVERSAMPLING,
             "release": settings.release_ms,
             "sidechain-preamp": 0.0,
             "sidechain-type": "Internal",

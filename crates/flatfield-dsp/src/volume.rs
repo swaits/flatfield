@@ -1,49 +1,34 @@
-//! The whole playback chain as a pure model, and the search that turns the volume back
-//! up safely: equalizer (a magnitude response, taken as minimum phase, which is what an
-//! IIR equalizer and the convolver files are) → preamp → optional high-pass (2nd-order
-//! Butterworth) → stereo-linked look-ahead limiter (the LSP/EasyEffects "Herm Thin"
-//! limiter: input gain as makeup, threshold, attack, release, lookahead; in its "True
+//! The playback chain as a pure model, and the one volume setting it allows: equalizer (a
+//! magnitude response, taken as minimum phase, which is what an IIR equalizer and the
+//! convolver files are) → output gain → optional high-pass (2nd-order Butterworth) →
+//! stereo-linked look-ahead limiter (the LSP/EasyEffects "Herm Thin" limiter in its "True
 //! Peak" oversampling mode, which on the real plugin keeps every test program under
 //! 0 dBTP at a −1 dB ceiling where no oversampling let a loud master out at +1.2 dBTP:
 //! `tests/limiter_real.rs`).
 //!
-//! The chain is played, in the model, over fixed test programs ([`programs`]) at program
-//! levels from full scale down ([`LEVELS_DB`]). EasyEffects sits before the system volume,
-//! so its limiter sees the music's digital level, and music is mastered to full scale:
-//! "normal level" here is therefore **0 dBFS peaks**, and every limit below holds at every
-//! level up to it. What is measured:
+//! The chain is played, in the model, over fixed test programs ([`programs`]) at full
+//! scale. EasyEffects sits before the system volume, so its limiter sees the music's
+//! digital level, and music is mastered to full scale: 0 dBFS peaks are the normal case,
+//! and a quieter program only gives the limiter less to do.
 //!
-//! - **ΔV**: BS.1770 loudness ([`crate::lufs`]) of the program through chain and speaker,
-//!   minus through the speaker alone, per measurement spot (weighted), per speaker and for
-//!   the sound (all speakers);
-//! - **limiter activity**: share of samples turned down more than 0.1 dB, and the largest
-//!   reduction;
-//! - **shape change**: the long-term spectrum (1/6 octave over the playable range) against
-//!   the same chain without the limiter, level-matched;
-//! - **gain modulation**: the part of the limiter's gain that moves within one cycle of
-//!   the lowest playable frequency, as signal energy relative to the program. Gain moving
-//!   slower than a bass cycle is a level change; faster, it is distortion;
-//! - **true peak** (4× oversampled).
-//!
-//! [`optimize`] picks the makeup and the limiter's time constants under [`Limits`], closest
-//! to ΔV = 0 and never above it. A broadband linked limiter scales all frequencies
-//! together, so it cannot bend the curve; its risk is distortion while its gain moves, and
-//! the real plugin's gain dips and returns within twice the attack time (the release
-//! setting does nothing in this mode), inside a bass cycle. So safety comes from the
-//! limiter staying idle, not from its time constants: see [`Limits`].
+//! One knob: the output gain ([`output_gain`]). A broadband linked limiter scales all
+//! frequencies together, so it cannot bend the curve; its risk is distortion while its
+//! gain moves. So it must stay all but idle: the gain is the largest at which, on every
+//! program, the limiter turns down fewer than 1% of samples and none by more than 3 dB.
+//! What that costs in loudness is ΔV: BS.1770 loudness ([`crate::lufs`]) of the program
+//! through chain and speaker, minus through the speaker alone, per measurement spot
+//! (weighted). A chain with no limiter gets the same gain or, if lower, the gain that
+//! keeps every program's true peak (4× oversampled) under 0 dBTP.
 
 use std::sync::{Arc, Mutex};
 
 use num_complex::Complex64;
 
 use crate::biquad::{Cascade, FilterSpec};
-use crate::fft::{irfft, rfft};
 use crate::lufs;
 
-/// Program levels simulated: the program's peak, dBFS (covers −40…0 in 6 dB steps).
-pub const LEVELS_DB: [f64; 8] = [0.0, -6.0, -12.0, -18.0, -24.0, -30.0, -36.0, -42.0];
-/// Samples per test program (5.5 s at 48 kHz).
-const N: usize = 1 << 18;
+/// Samples per test program (2.7 s at 48 kHz).
+const N: usize = 1 << 17;
 /// A sample counts as limited when the limiter turns it down more than this, dB.
 pub const ACTIVE_OVER_DB: f64 = 0.1;
 
@@ -58,7 +43,7 @@ pub struct Limiter {
     pub release_ms: f64,
     /// How far the limiter sees ahead, ms.
     pub lookahead_ms: f64,
-    /// Input gain: the makeup, dB.
+    /// Input gain, dB.
     pub makeup_db: f64,
 }
 
@@ -68,17 +53,6 @@ pub struct Limiter {
 pub struct Eq {
     pub freqs_hz: Vec<f64>,
     pub gain_db: Vec<Vec<f64>>,
-}
-
-/// The whole chain.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Chain {
-    pub eq: Eq,
-    pub preamp_db: f64,
-    /// 2nd-order Butterworth high-pass corner, Hz.
-    pub high_pass_hz: Option<f64>,
-    /// `None`: no limiter (the exact preset).
-    pub limiter: Option<Limiter>,
 }
 
 /// One measurement spot: its weight and each speaker's measured response there, dB at the
@@ -119,97 +93,41 @@ pub struct DeltaV {
     pub per_speaker_lu: Vec<f64>,
 }
 
-/// One test program at one level through the chain.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub signal: &'static str,
-    /// The program's peak, dBFS.
-    pub level_db: f64,
-    /// Share of samples the limiter turns down more than [`ACTIVE_OVER_DB`].
-    pub active_share: f64,
-    /// Largest gain reduction, dB.
-    pub max_reduction_db: f64,
-    /// Largest 1/6-octave change of the long-term spectrum the limiter makes, dB.
-    pub shape_change_db: f64,
-    /// Gain modulation within a bass cycle, dB relative to the program (−∞ when idle).
-    pub modulation_db: f64,
-    /// True peak of the output, dBTP.
-    pub true_peak_db: f64,
-    pub delta_v: DeltaV,
+/// The FFT plans this module uses, made once per length ([`crate::fft`] plans anew on
+/// every call, which costs more than the transform at these lengths).
+fn plans() -> std::sync::MutexGuard<'static, realfft::RealFftPlanner<f64>> {
+    static PLANS: std::sync::OnceLock<Mutex<realfft::RealFftPlanner<f64>>> =
+        std::sync::OnceLock::new();
+    PLANS
+        .get_or_init(|| Mutex::new(realfft::RealFftPlanner::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
-/// The hard limits a chain must keep on every program at every level. The limiter's
-/// ceiling is a sample peak (−1 dBFS as exported); the true-peak limit is "under 0 dBTP":
-/// no inter-sample clipping, with no further margin asked of it (lead decision 12-07).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Limits {
-    /// Largest share of samples the makeup may add to the limiter's work, beyond what
-    /// the equalizer alone already gives it on the same program: 1% (lead rule 12-07).
-    pub active_share: f64,
-    /// Largest reduction, dB. 3 dB on a lone transient: over a 5 ms attack that is a
-    /// gain slope no steeper than a snare's own decay, and the peak it shortens is
-    /// masked by the transient itself. More would be heard as ducking.
-    pub max_reduction_db: f64,
-    /// Largest long-term spectrum change per 1/6-octave band, dB.
-    pub shape_change_db: f64,
-    /// Largest gain modulation within a bass cycle, dB relative to the program: −40 dB
-    /// is 1%, the level at which distortion on music starts to be detectable.
-    pub modulation_db: f64,
-    /// The output's true peak stays below this, dBTP: never clip.
-    pub true_peak_db: f64,
+/// [`crate::fft::rfft`] with a kept plan.
+fn rfft(x: &[f64], n: usize) -> Vec<Complex64> {
+    let plan = plans().plan_fft_forward(n);
+    let mut input = vec![0.0; n];
+    let m = x.len().min(n);
+    input[..m].copy_from_slice(&x[..m]);
+    let mut out = plan.make_output_vec();
+    plan.process(&mut input, &mut out)
+        .expect("rfft: buffer sizes are set by the plan");
+    out
 }
 
-impl Default for Limits {
-    fn default() -> Self {
-        Limits {
-            active_share: 0.01,
-            max_reduction_db: 3.0,
-            shape_change_db: 0.1,
-            modulation_db: -40.0,
-            true_peak_db: 0.0,
-        }
-    }
-}
-
-impl Limits {
-    /// The first limit `row` breaks, by name.
-    pub fn broken(&self, row: &Row) -> Option<&'static str> {
-        if row.active_share > self.active_share {
-            Some("limiter activity")
-        } else if row.max_reduction_db > self.max_reduction_db {
-            Some("limiter reduction")
-        } else if row.modulation_db > self.modulation_db {
-            Some("gain modulation")
-        } else if row.shape_change_db > self.shape_change_db {
-            Some("shape change")
-        } else if row.true_peak_db >= self.true_peak_db {
-            Some("true peak")
-        } else {
-            None
-        }
-    }
-
-    /// The first limit the makeup breaks in `row`, judged against `base`: the same
-    /// program at the same level through the same limiter with no makeup. What the
-    /// equalizer alone already drives into the limiter (a loud, already-limited master
-    /// does that) is not the makeup's doing: activity, shape change and modulation count
-    /// as what the makeup adds, the largest reduction stays bounded outright, and the
-    /// true peak must stay under the limit or not rise.
-    pub fn broken_against(&self, row: &Row, base: &Row) -> Option<&'static str> {
-        if row.active_share - base.active_share > self.active_share {
-            Some("limiter activity")
-        } else if row.max_reduction_db > self.max_reduction_db.max(base.max_reduction_db) {
-            Some("limiter reduction")
-        } else if row.modulation_db > self.modulation_db.max(base.modulation_db + 1.0) {
-            Some("gain modulation")
-        } else if row.shape_change_db - base.shape_change_db > self.shape_change_db {
-            Some("shape change")
-        } else if row.true_peak_db >= self.true_peak_db.max(base.true_peak_db + 0.05) {
-            Some("true peak")
-        } else {
-            None
-        }
-    }
+/// [`crate::fft::irfft`] with a kept plan.
+fn irfft(spec: &[Complex64], n: usize) -> Vec<f64> {
+    let plan = plans().plan_fft_inverse(n);
+    let mut input = spec.to_vec();
+    input[0].im = 0.0;
+    input[n / 2].im = 0.0;
+    let mut out = plan.make_output_vec();
+    plan.process(&mut input, &mut out)
+        .expect("irfft: buffer sizes are set by the plan");
+    let scale = 1.0 / n as f64;
+    out.iter_mut().for_each(|v| *v *= scale);
+    out
 }
 
 fn lin(db: f64) -> f64 {
@@ -396,24 +314,20 @@ fn min_phase(db_bins: &[f64]) -> Vec<Complex64> {
     rfft(&c, N).iter().map(|v| v.exp()).collect()
 }
 
-/// One program through the chain's linear part (equalizer, preamp, high-pass), at a
-/// program level of 0 dBFS and no makeup: each speaker's signal, and the limiter's
-/// side-chain (the largest of them, sample by sample).
+/// One program at full scale through the chain's linear part (equalizer, high-pass) at
+/// an output gain of 0 dB: each speaker's signal, and the limiter's side-chain (the
+/// largest of them, sample by sample, true peaks included).
 struct Linear {
     channels: Vec<Vec<f64>>,
     side: Vec<f64>,
     peak: f64,
 }
 
-fn linear(p: &Programs, eq: &Eq, preamp_db: f64, high_pass_hz: Option<f64>) -> Vec<Linear> {
+fn linear(p: &Programs, eq: &Eq, high_pass_hz: Option<f64>) -> Vec<Linear> {
     let responses: Vec<Vec<Complex64>> = eq
         .gain_db
         .iter()
-        .map(|g| {
-            let mut bins = at_bins(&eq.freqs_hz, g, p.fs);
-            bins.iter_mut().for_each(|v| *v += preamp_db);
-            min_phase(&bins)
-        })
+        .map(|g| min_phase(&at_bins(&eq.freqs_hz, g, p.fs)))
         .collect();
     let hp = high_pass_hz.map(|f0| {
         Cascade::from_specs(
@@ -424,39 +338,49 @@ fn linear(p: &Programs, eq: &Eq, preamp_db: f64, high_pass_hz: Option<f64>) -> V
             p.fs,
         )
     });
-    p.programs
-        .iter()
-        .map(|program| {
-            let channels: Vec<Vec<f64>> = responses
-                .iter()
-                .map(|h| {
-                    let spec: Vec<Complex64> =
-                        program.spectrum.iter().zip(h).map(|(x, h)| x * h).collect();
-                    let mut y = irfft(&spec, N);
-                    if let Some(hp) = &hp {
-                        hp.process(&mut y);
-                    }
-                    y
-                })
-                .collect();
-            // The limiter runs in the plugin's true-peak mode: it sees the peaks between
-            // the samples too (4× oversampled, each sample with the half-steps around it).
-            let mut side = vec![0.0f64; N];
-            for c in &channels {
-                let up = oversampled(c);
-                for (i, s) in side.iter_mut().enumerate() {
-                    let around = (4 * i).saturating_sub(2)..(4 * i + 3).min(4 * N);
-                    *s = up[around].iter().fold(*s, |a, v| a.max(v.abs()));
+    let one = |program: &Program| {
+        let channels: Vec<Vec<f64>> = responses
+            .iter()
+            .map(|h| {
+                let spec: Vec<Complex64> =
+                    program.spectrum.iter().zip(h).map(|(x, h)| x * h).collect();
+                let mut y = irfft(&spec, N);
+                if let Some(hp) = &hp {
+                    hp.process(&mut y);
                 }
+                y
+            })
+            .collect();
+        // The limiter runs in the plugin's true-peak mode: it sees the peaks between
+        // the samples too (4× oversampled, each sample with the half-steps around it).
+        let mut side = vec![0.0f64; N];
+        for c in &channels {
+            let up = oversampled(c);
+            for (i, s) in side.iter_mut().enumerate() {
+                let around = (4 * i).saturating_sub(2)..(4 * i + 3).min(4 * N);
+                *s = up[around].iter().fold(*s, |a, v| a.max(v.abs()));
             }
-            let peak = side.iter().fold(0.0f64, |a, v| a.max(*v));
-            Linear {
-                channels,
-                side,
-                peak,
-            }
-        })
-        .collect()
+        }
+        let peak = side.iter().fold(0.0f64, |a, v| a.max(*v));
+        Linear {
+            channels,
+            side,
+            peak,
+        }
+    };
+    // One thread per program: they share nothing.
+    std::thread::scope(|scope| {
+        let one = &one;
+        let handles: Vec<_> = p
+            .programs
+            .iter()
+            .map(|program| scope.spawn(move || one(program)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a test program's chain"))
+            .collect()
+    })
 }
 
 // --------------------------------------------------------------------------- limiter
@@ -519,38 +443,6 @@ pub fn limiter_gain(side: &[f64], scale: f64, lim: &Limiter, fs: f64) -> Option<
         }
     }
     gain
-}
-
-/// What the limiter did: (share of samples limited, largest reduction dB, gain
-/// modulation within `cycle` samples in dB relative to the program).
-fn activity(gain: &[f64], channels: &[Vec<f64>], cycle: usize) -> (f64, f64, f64) {
-    let n = gain.len();
-    let active = lin(-ACTIVE_OVER_DB);
-    let share = gain.iter().filter(|g| **g < active).count() as f64 / n as f64;
-    let deepest = gain.iter().fold(1.0f64, |a, g| a.min(*g));
-    // The gain averaged over one bass cycle is the slow part; the rest moves inside it.
-    let half = (cycle / 2).max(1);
-    let mut acc = Vec::with_capacity(n + 1);
-    acc.push(0.0);
-    let mut s = 0.0;
-    for g in gain {
-        s += g;
-        acc.push(s);
-    }
-    let (mut fast, mut total) = (0.0, 0.0);
-    for i in 0..n {
-        let (a, b) = (i.saturating_sub(half), (i + half + 1).min(n));
-        let slow = (acc[b] - acc[a]) / (b - a) as f64;
-        for c in channels {
-            fast += ((gain[i] - slow) * c[i]).powi(2);
-            total += (gain[i] * c[i]).powi(2);
-        }
-    }
-    (
-        share,
-        -db(deepest),
-        10.0 * (fast / total.max(1e-300)).max(1e-30).log10(),
-    )
 }
 
 /// True peak of `x` (4× oversampled, band-limited; `x` is one test program long), linear.
@@ -661,291 +553,288 @@ fn shifted(d: &DeltaV, by: f64) -> DeltaV {
     }
 }
 
-// ----------------------------------------------------------------------- evaluation
+// ------------------------------------------------------------------ the output gain
 
-/// The chain's linear part over the test programs, with what does not depend on level
-/// or makeup while the limiter is idle.
-struct Prepared {
-    programs: Arc<Programs>,
-    linear: Vec<Linear>,
-    spots: Vec<(f64, Vec<Vec<f64>>)>,
-    /// Per program, limiter idle and no makeup: ΔV and true peak (linear).
-    idle: Vec<(DeltaV, f64)>,
+/// The limiter's attack (and lookahead), ms: fixed, not searched. On the real plugin
+/// (`tests/limiter_real.rs`) the gain dips and is back within twice the attack whatever the
+/// release says, so the attack is the only time constant there is; 5 ms is the longest
+/// tried there, the gentlest gain slope, and the whole dip (10 ms) still ends inside one
+/// cycle of any bass under 100 Hz. Shorter attacks only steepen the slope: with the
+/// limiter held under 1% of samples they buy no loudness worth their distortion.
+pub const ATTACK_MS: f64 = 5.0;
+/// The limiter's release setting, ms (the engine's longest; inert in "Herm Thin").
+pub const RELEASE_MS: f64 = 20.0;
+/// The output gain is found to this step, dB.
+pub const STEP_DB: f64 = 0.05;
+/// The rule: on every test program at full scale the limiter turns down fewer than this
+/// share of samples (by more than [`ACTIVE_OVER_DB`])…
+pub const MAX_ACTIVE_SHARE: f64 = 0.01;
+/// …and never by more than this, dB.
+pub const MAX_REDUCTION_DB: f64 = 3.0;
+/// Without a limiter the true peak stays this far under 0 dBTP, dB: room for a format's
+/// rounding of the filters it is given.
+pub const UNLIMITED_MARGIN_DB: f64 = 0.1;
+
+/// What the limiter does on one test program at full scale, at one output gain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Work {
+    pub signal: &'static str,
+    /// True peak going into the limiter, dBTP.
+    pub input_peak_db: f64,
+    /// Share of samples turned down more than [`ACTIVE_OVER_DB`].
+    pub active_share: f64,
+    /// Largest gain reduction, dB.
+    pub max_reduction_db: f64,
 }
 
-fn prepare(
-    eq: &Eq,
-    preamp_db: f64,
-    high_pass_hz: Option<f64>,
-    speaker: &Speaker,
+impl Work {
+    /// Whether this program keeps the rule ([`MAX_ACTIVE_SHARE`], [`MAX_REDUCTION_DB`]).
+    pub fn within_rule(&self) -> bool {
+        self.active_share < MAX_ACTIVE_SHARE && self.max_reduction_db <= MAX_REDUCTION_DB
+    }
+}
+
+/// One test program at full scale at the chosen output gains.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgramResult {
+    /// The limiter's work at [`OutputGain::limited_db`].
+    pub work: Work,
+    /// True peak after the limiter, dBTP.
+    pub true_peak_db: f64,
+    /// ΔV with the limiter at [`OutputGain::limited_db`].
+    pub delta_v: DeltaV,
+    /// True peak with no limiter at [`OutputGain::unlimited_db`], dBTP.
+    pub unlimited_true_peak_db: f64,
+    /// ΔV with no limiter at [`OutputGain::unlimited_db`].
+    pub unlimited_delta_v: DeltaV,
+}
+
+/// The one volume setting of a sound: the gain after the equalizer (its preamp).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputGain {
+    /// For a chain that ends in the limiter: the largest gain (to [`STEP_DB`]) at which
+    /// every test program keeps the rule.
+    pub limited_db: f64,
+    /// For a chain with no limiter: the largest gain that also keeps every program's true
+    /// peak [`UNLIMITED_MARGIN_DB`] under 0 dBTP (never above `limited_db`).
+    pub unlimited_db: f64,
+    /// The program that stops `limited_db` from going higher.
+    pub limited_by: &'static str,
+    pub programs: Vec<ProgramResult>,
+    /// ΔV averaged over the programs, with the limiter and without.
+    pub delta_v: DeltaV,
+    pub unlimited_delta_v: DeltaV,
+}
+
+fn limiter_at(threshold_db: f64, gain_db: f64) -> Limiter {
+    Limiter {
+        threshold_db,
+        attack_ms: ATTACK_MS,
+        release_ms: RELEASE_MS,
+        lookahead_ms: ATTACK_MS,
+        makeup_db: gain_db,
+    }
+}
+
+/// The limiter's gain and work on one equalized program at `gain_db`.
+fn work_of(
+    name: &'static str,
+    l: &Linear,
+    gain_db: f64,
+    threshold_db: f64,
     fs: f64,
-) -> Prepared {
+) -> (Work, Option<Vec<f64>>) {
+    let gain = limiter_gain(&l.side, lin(gain_db), &limiter_at(threshold_db, gain_db), fs);
+    let (active_share, max_reduction_db) = gain.as_ref().map_or((0.0, 0.0), |g| {
+        let active = lin(-ACTIVE_OVER_DB);
+        (
+            g.iter().filter(|g| **g < active).count() as f64 / g.len() as f64,
+            -db(g.iter().fold(1.0f64, |a, g| a.min(*g))),
+        )
+    });
+    let work = Work {
+        signal: name,
+        input_peak_db: db(l.peak) + gain_db,
+        active_share,
+        max_reduction_db,
+    };
+    (work, gain)
+}
+
+/// Whether the program keeps the rule at `gain_db`. The two cheap bounds first: a peak
+/// more than [`MAX_REDUCTION_DB`] over the ceiling is turned down at least that much, and
+/// every sample more than [`ACTIVE_OVER_DB`] over the ceiling is an active one.
+fn keeps_rule(l: &Linear, gain_db: f64, threshold_db: f64, fs: f64) -> bool {
+    if db(l.peak) + gain_db - threshold_db > MAX_REDUCTION_DB {
+        return false;
+    }
+    let over = lin(threshold_db + ACTIVE_OVER_DB - gain_db);
+    let n_over = l.side.iter().filter(|s| **s > over).count();
+    if n_over as f64 >= MAX_ACTIVE_SHARE * l.side.len() as f64 {
+        return false;
+    }
+    work_of("", l, gain_db, threshold_db, fs).0.within_rule()
+}
+
+/// What the limiter does on every test program at full scale with the equalizer `eq`,
+/// `high_pass_hz` and the output gain `gain_db` in front of it.
+pub fn work(
+    eq: &Eq,
+    high_pass_hz: Option<f64>,
+    gain_db: f64,
+    threshold_db: f64,
+    fs: f64,
+) -> Vec<Work> {
     let programs = programs(fs);
-    let linear = linear(&programs, eq, preamp_db, high_pass_hz);
-    let spots = spot_gains(speaker, eq.gain_db.len(), fs);
-    let idle = programs
-        .programs
+    linear(&programs, eq, high_pass_hz)
         .iter()
-        .zip(&linear)
-        .map(|(p, l)| {
-            let tp = l.peak;
-            (delta_v(p, 1.0, &l.channels, &spots, fs), tp)
-        })
-        .collect();
-    Prepared {
-        programs,
-        linear,
-        spots,
-        idle,
-    }
+        .zip(&programs.programs)
+        .map(|(l, p)| work_of(p.name, l, gain_db, threshold_db, fs).0)
+        .collect()
 }
 
-impl Prepared {
-    /// Program `i` at `level_db` through `limiter`.
-    fn row(&self, i: usize, level_db: f64, limiter: Option<&Limiter>, playable: (f64, f64)) -> Row {
-        let (program, l, fs) = (
-            &self.programs.programs[i],
-            &self.linear[i],
-            self.programs.fs,
-        );
-        let makeup = limiter.map_or(0.0, |m| m.makeup_db);
-        let scale = lin(level_db + makeup);
-        let (idle_dv, idle_tp) = &self.idle[i];
-        let mut row = Row {
-            signal: program.name,
-            level_db,
-            active_share: 0.0,
-            max_reduction_db: 0.0,
-            shape_change_db: 0.0,
-            modulation_db: f64::NEG_INFINITY,
-            true_peak_db: db(idle_tp * scale),
-            delta_v: shifted(idle_dv, makeup),
-        };
-        let Some(gain) = limiter.and_then(|m| limiter_gain(&l.side, scale, m, fs)) else {
-            return row;
-        };
-        let cycle = (fs / playable.0).round() as usize;
-        (row.active_share, row.max_reduction_db, row.modulation_db) =
-            activity(&gain, &l.channels, cycle);
-        let out: Vec<Vec<f64>> = l
-            .channels
-            .iter()
-            .map(|c| c.iter().zip(&gain).map(|(x, g)| x * g * scale).collect())
-            .collect();
-        row.shape_change_db = out
-            .iter()
-            .zip(&l.channels)
-            .fold(0.0f64, |a, (y, x)| a.max(shape_change(y, x, fs, playable)));
-        row.true_peak_db = db(out.iter().fold(0.0f64, |a, y| a.max(true_peak(y))));
-        row.delta_v = delta_v(program, lin(level_db), &out, &self.spots, fs);
-        row
-    }
-
-    fn rows(&self, limiter: Option<&Limiter>, playable: (f64, f64)) -> Vec<Row> {
-        (0..self.linear.len())
-            .flat_map(|i| LEVELS_DB.map(|level| self.row(i, level, limiter, playable)))
-            .collect()
-    }
-
-    /// Per program at full scale: (share limited, largest reduction, modulation), or
-    /// zeros when the limiter is idle.
-    fn work(&self, limiter: &Limiter, playable: (f64, f64)) -> Vec<(f64, f64, f64)> {
-        let fs = self.programs.fs;
-        let scale = lin(limiter.makeup_db);
-        self.linear
-            .iter()
-            .map(|l| match limiter_gain(&l.side, scale, limiter, fs) {
-                Some(gain) => activity(&gain, &l.channels, (fs / playable.0).round() as usize),
-                None => (0.0, 0.0, f64::NEG_INFINITY),
-            })
-            .collect()
-    }
-
-    /// Whether the cheap limits (activity, reduction, modulation) hold on every program
-    /// at full scale, where the limiter works hardest, against `base` (no makeup).
-    fn quick_ok(
-        &self,
-        limiter: &Limiter,
-        limits: &Limits,
-        playable: (f64, f64),
-        base: &[(f64, f64, f64)],
-    ) -> bool {
-        self.work(limiter, playable).iter().zip(base).all(|(w, b)| {
-            w.0 - b.0 <= limits.active_share
-                && w.1 <= limits.max_reduction_db.max(b.1)
-                && w.2 <= limits.modulation_db.max(b.2 + 1.0)
-        })
-    }
-}
-
-/// Every test program at every level through `chain`, judged through `speaker` over the
-/// `playable` range (Hz) at `fs`: 4 programs × [`LEVELS_DB`], in that order.
-pub fn evaluate(chain: &Chain, playable: (f64, f64), speaker: &Speaker, fs: f64) -> Vec<Row> {
-    prepare(&chain.eq, chain.preamp_db, chain.high_pass_hz, speaker, fs)
-        .rows(chain.limiter.as_ref(), playable)
-}
-
-/// ΔV of `rows` at full scale, averaged over the programs.
-pub fn mean_delta_v(rows: &[Row]) -> DeltaV {
-    let top: Vec<&Row> = rows.iter().filter(|r| r.level_db == LEVELS_DB[0]).collect();
-    let n = top.len().max(1) as f64;
+fn mean(of: &[&DeltaV]) -> DeltaV {
+    let n = of.len().max(1) as f64;
     DeltaV {
-        sound_lu: top.iter().map(|r| r.delta_v.sound_lu).sum::<f64>() / n,
-        per_speaker_lu: (0..top.first().map_or(0, |r| r.delta_v.per_speaker_lu.len()))
-            .map(|ch| {
-                top.iter()
-                    .map(|r| r.delta_v.per_speaker_lu[ch])
-                    .sum::<f64>()
-                    / n
-            })
+        sound_lu: of.iter().map(|d| d.sound_lu).sum::<f64>() / n,
+        per_speaker_lu: (0..of.first().map_or(0, |d| d.per_speaker_lu.len()))
+            .map(|ch| of.iter().map(|d| d.per_speaker_lu[ch]).sum::<f64>() / n)
             .collect(),
     }
 }
 
-// ------------------------------------------------------------------------ the search
-
-/// What the search may choose from. The threshold is fixed at the ceiling; attack equals
-/// lookahead (a shorter attack than the lookahead only steepens the gain's slope).
-pub const RELEASES_MS: [f64; 1] = [20.0];
-pub const ATTACKS_MS: [f64; 3] = [5.0, 2.5, 1.0];
-/// Faster time constants are taken whenever they win back more than this, dB: nothing
-/// the limits allow is left unused (owner 2026-12-07); only exact ties go to the gentler.
-pub const TIE_DB: f64 = 0.0;
-
-/// What [`optimize`] chose and what it does.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Choice {
-    pub limiter: Limiter,
-    /// The high-pass, kept only if it changes nothing in the playable range by more than
-    /// 0.1 dB.
-    pub high_pass_hz: Option<f64>,
-    /// ΔV at full scale, averaged over the test programs.
-    pub delta_v: DeltaV,
-    /// What stops ΔV short of 0: "nothing: ΔV is 0", "limiter activity", "limiter
-    /// reduction", "gain modulation", "shape change", "true peak", or "makeup limit".
-    pub limited_by: &'static str,
-    /// Whether the makeup keeps every limit against the no-makeup baseline
-    /// ([`Limits::broken_against`]).
-    pub within_limits: bool,
-    /// The same chain with no makeup: what the equalizer alone gives the limiter to do.
-    pub baseline: Vec<Row>,
-    /// Every program at every level with the chosen settings.
-    pub rows: Vec<Row>,
+fn key(eq: &Eq, high_pass_hz: Option<f64>, speaker: &Speaker, threshold_db: f64, fs: f64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut put = |v: &[f64]| {
+        v.len().hash(&mut h);
+        v.iter().for_each(|x| x.to_bits().hash(&mut h));
+    };
+    put(&eq.freqs_hz);
+    eq.gain_db.iter().for_each(|g| put(g));
+    put(&[high_pass_hz.unwrap_or(-1.0), threshold_db, fs]);
+    put(&speaker.freqs_hz);
+    for spot in &speaker.spots {
+        put(&[spot.weight]);
+        spot.response_db.iter().for_each(|r| put(r));
+    }
+    h.finish()
 }
 
-/// A 2nd-order Butterworth high-pass's cut at `f`, dB (≥ 0).
-pub fn high_pass_cut_db(corner_hz: f64, f: f64) -> f64 {
-    10.0 * (1.0 + (corner_hz / f).powi(4)).log10()
-}
-
-/// The makeup and limiter time constants for the equalizer `eq` with `preamp_db`, under
-/// `limits`, each judged against the same chain with no makeup
-/// ([`Limits::broken_against`]): strictly first no limit broken on any test program at any level, then ΔV
-/// (through `speaker`) as close to 0 as that allows and never above it; makeup in 0.1 dB
-/// steps from 0 to `max_makeup_db`. Among time constants that allow the same makeup
-/// (within [`TIE_DB`]), the longest release, then the longest attack (the gentlest gain
-/// moves). `high_pass_hz` is
-/// used if it cuts at most 0.1 dB at the bottom of `playable` (Hz). The threshold is
-/// `threshold_db`.
-#[allow(clippy::too_many_arguments)] // one call site per export; each is a distinct fact
-pub fn optimize(
+/// The output gain for the equalizer `eq` (and `high_pass_hz`, when the speakers have
+/// one) in front of a limiter with its ceiling at `threshold_db`, with loudness judged
+/// through `speaker`, at `fs`.
+///
+/// One knob, one rule: [`OutputGain::limited_db`] is the largest gain at which every test
+/// program at full scale keeps the limiter under [`MAX_ACTIVE_SHARE`] of samples and
+/// [`MAX_REDUCTION_DB`]. The limiter's work only grows with the gain, so the gain is
+/// bisected (to [`STEP_DB`]) between "limiter idle on every program" and 3 dB above the
+/// loudest peak reaching the ceiling, where the rule is surely broken. Computed once per
+/// sound: the answer is kept, and asking again for the same inputs returns it.
+pub fn output_gain(
     eq: &Eq,
-    preamp_db: f64,
     high_pass_hz: Option<f64>,
-    playable: (f64, f64),
     speaker: &Speaker,
     threshold_db: f64,
-    max_makeup_db: f64,
-    limits: &Limits,
     fs: f64,
-) -> Choice {
-    let high_pass_hz = high_pass_hz.filter(|hp| high_pass_cut_db(*hp, playable.0) <= 0.1);
-    let prepared = prepare(eq, preamp_db, high_pass_hz, speaker, fs);
-    let limiter = |release_ms: f64, attack_ms: f64, steps: i64| Limiter {
-        threshold_db,
-        attack_ms,
-        release_ms,
-        lookahead_ms: attack_ms,
-        makeup_db: steps as f64 / 10.0,
-    };
-    // Loudness to win back: ΔV with the limiter idle and no makeup.
-    let n = prepared.idle.len() as f64;
-    let behind = -prepared.idle.iter().map(|(d, _)| d.sound_lu).sum::<f64>() / n;
-    let wanted = (behind * 10.0).round() as i64;
-    let cap = wanted
-        .min((max_makeup_db * 10.0 + 1e-9).floor() as i64)
-        .max(0);
-    // Up to here the limiter never moves on any program: always within the cheap limits.
-    let loudest = prepared.linear.iter().fold(0.0f64, |a, l| a.max(l.peak));
-    let idle_steps = (((threshold_db - db(loudest)) * 10.0).floor() as i64).clamp(0, cap);
-    let mut found = vec![(RELEASES_MS[0], ATTACKS_MS[0], idle_steps)];
-    for release in RELEASES_MS {
-        for attack in ATTACKS_MS {
-            let base = prepared.work(&limiter(release, attack, 0), playable);
-            let ok =
-                |s: i64| prepared.quick_ok(&limiter(release, attack, s), limits, playable, &base);
-            let (mut lo, mut hi) = (idle_steps, cap + 1);
-            if !ok(lo) {
-                continue;
-            }
-            while hi - lo > 1 {
-                let mid = (lo + hi) / 2;
-                if ok(mid) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            found.push((release, attack, lo));
-        }
+) -> Arc<OutputGain> {
+    static CACHE: Mutex<Vec<(u64, Arc<OutputGain>)>> = Mutex::new(Vec::new());
+    let key = key(eq, high_pass_hz, speaker, threshold_db, fs);
+    let cached = |c: &Vec<(u64, Arc<OutputGain>)>| c.iter().find(|e| e.0 == key).map(|e| e.1.clone());
+    if let Some(hit) = cached(&CACHE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return hit;
     }
-    // The largest makeup wins; among time constants within TIE_DB of it the gentlest
-    // (listed first).
-    let most = found.iter().map(|f| f.2).max().unwrap_or(idle_steps);
-    let tie = (TIE_DB * 10.0).round() as i64;
-    let mut best = *found
-        .iter()
-        .find(|f| f.2 + tie >= most)
-        .unwrap_or(&found[0]);
-    // The full check (shape, true peak, every level); step down while it fails.
-    let mut limited_by = if best.2 == wanted {
-        "nothing: ΔV is 0"
-    } else if best.2 == cap {
-        "makeup limit"
-    } else {
-        "limiter activity"
-    };
-    let base = prepared.rows(Some(&limiter(best.0, best.1, 0)), playable);
-    let judge = |rows: &[Row]| {
-        rows.iter()
-            .zip(&base)
-            .find_map(|(r, b)| limits.broken_against(r, b))
-    };
-    if best.2 < cap {
-        let over = prepared.rows(Some(&limiter(best.0, best.1, best.2 + 1)), playable);
-        limited_by = judge(&over).unwrap_or(limited_by);
-    }
-    loop {
-        let chosen = limiter(best.0, best.1, best.2);
-        let rows = prepared.rows(Some(&chosen), playable);
-        let broken = judge(&rows);
-        if let Some(what) = broken
-            && best.2 > 0
+    let programs = programs(fs);
+    let linear = linear(&programs, eq, high_pass_hz);
+    let loudest = linear.iter().fold(0.0f64, |a, l| a.max(l.peak));
+    // In steps of STEP_DB: at `idle` no program reaches the ceiling.
+    let step = |k: i64| k as f64 * STEP_DB;
+    let idle = ((threshold_db - db(loudest)) / STEP_DB).floor() as i64;
+    let (mut lo, mut hi) = (idle, idle + (MAX_REDUCTION_DB / STEP_DB).ceil() as i64 + 2);
+    let mut limited_by = "";
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        match linear
+            .iter()
+            .position(|l| !keeps_rule(l, step(mid), threshold_db, fs))
         {
-            limited_by = what;
-            best.2 -= 1;
-            continue;
+            None => lo = mid,
+            Some(i) => {
+                hi = mid;
+                limited_by = programs.programs[i].name;
+            }
         }
-        return Choice {
-            limiter: chosen,
-            high_pass_hz,
-            delta_v: mean_delta_v(&rows),
-            limited_by: broken.unwrap_or(limited_by),
-            within_limits: broken.is_none(),
-            rows,
-            baseline: base.clone(),
-        };
     }
+    if limited_by.is_empty() {
+        // Never failed below the top of the bracket: the loudest program's peak stops it.
+        limited_by = linear
+            .iter()
+            .zip(&programs.programs)
+            .find(|(l, _)| l.peak == loudest)
+            .map_or("", |(_, p)| p.name);
+    }
+    let limited_db = step(lo);
+    let peak_room = -UNLIMITED_MARGIN_DB - db(loudest);
+    let unlimited_db = step(((peak_room / STEP_DB).floor() as i64).min(lo));
+
+    let spots = spot_gains(speaker, eq.gain_db.len(), fs);
+    let results: Vec<ProgramResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = programs
+            .programs
+            .iter()
+            .zip(&linear)
+            .map(|(p, l)| {
+                let spots = &spots;
+                scope.spawn(move || {
+                    let idle_dv = delta_v(p, 1.0, &l.channels, spots, fs);
+                    let (work, gain) = work_of(p.name, l, limited_db, threshold_db, fs);
+                    let (true_peak_db, dv) = match gain {
+                        None => (db(l.peak) + limited_db, shifted(&idle_dv, limited_db)),
+                        Some(gain) => {
+                            let scale = lin(limited_db);
+                            let out: Vec<Vec<f64>> = l
+                                .channels
+                                .iter()
+                                .map(|c| c.iter().zip(&gain).map(|(x, g)| x * g * scale).collect())
+                                .collect();
+                            (
+                                db(out.iter().fold(0.0f64, |a, y| a.max(true_peak(y)))),
+                                delta_v(p, 1.0, &out, spots, fs),
+                            )
+                        }
+                    };
+                    ProgramResult {
+                        work,
+                        true_peak_db,
+                        delta_v: dv,
+                        unlimited_true_peak_db: db(l.peak) + unlimited_db,
+                        unlimited_delta_v: shifted(&idle_dv, unlimited_db),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a test program's evaluation"))
+            .collect()
+    });
+    let answer = Arc::new(OutputGain {
+        limited_db,
+        unlimited_db,
+        limited_by,
+        delta_v: mean(&results.iter().map(|r| &r.delta_v).collect::<Vec<_>>()),
+        unlimited_delta_v: mean(&results.iter().map(|r| &r.unlimited_delta_v).collect::<Vec<_>>()),
+        programs: results,
+    });
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cached(&cache) {
+        return hit;
+    }
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.push((key, answer.clone()));
+    answer
 }
 
 #[cfg(test)]

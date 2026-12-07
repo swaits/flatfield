@@ -186,10 +186,12 @@ pub fn export_named(
 
 /// [`export_named`] with what was measured: each speaker's low end (`low_end_hz`; empty
 /// for none) and the speakers' responses per spot (`speaker`). There is one preset per
-/// sound and format: where the format has a limiter (EasyEffects, and the convolver
-/// files' EasyEffects preset) it carries the limiter in true-peak mode, a high-pass below
-/// a measured low end ([`high_pass_for`]) and the largest makeup the volume search allows
-/// ([`volume_back_choice`]), with loudness judged through `speaker`.
+/// sound and format. It is written at the preamp `correction` carries: give it the sound's
+/// output gain first ([`with_output_gain`]). Where the format has a limiter (EasyEffects,
+/// and the convolver files' EasyEffects preset) the preset carries the limiter in
+/// true-peak mode and a high-pass below a measured low end ([`high_pass_for`]), and the
+/// limiter's input gain brings whatever preamp was given to the output gain
+/// ([`limiting`]), with loudness judged through `speaker`.
 pub fn export_preset(
     correction: &Correction,
     profile: &Profile,
@@ -215,41 +217,44 @@ pub fn export_preset(
     }
 }
 
-/// What goes into the EasyEffects "with volume back" preset's name, right before its
-/// extension: `Flatfield – Laptop.json` → `Flatfield – Laptop (with volume back).json`.
-pub const VOLUME_BACK_SUFFIX: &str = " (with volume back)";
-
 pub use easyeffects::{
-    HIGH_PASS_BELOW_LOW_END, LIMITER_THRESHOLD_DB, NO_HIGH_PASS_AT_OR_BELOW_HZ, VolumeBack,
-    high_pass_for, high_pass_spec, reference_signals, volume_back, volume_back_choice,
-    volume_back_rows, volume_back_through,
+    HIGH_PASS_BELOW_LOW_END, LIMITER_OVERSAMPLING, LIMITER_THRESHOLD_DB, Limiting,
+    NO_HIGH_PASS_AT_OR_BELOW_HZ, high_pass_for, high_pass_spec, limiting, output_gain,
+    reference_signals,
 };
 
-/// `file` with [`VOLUME_BACK_SUFFIX`] inserted right before its extension.
-pub fn volume_back_file_name(file: &str) -> String {
-    match file.rfind('.').filter(|&i| i > 0) {
-        Some(i) => format!("{}{VOLUME_BACK_SUFFIX}{}", &file[..i], &file[i..]),
-        None => format!("{file}{VOLUME_BACK_SUFFIX}"),
+/// Whether `format`'s preset ends in a limiter (EasyEffects). The convolver files are
+/// played by apps without one too, so they count as having none; their EasyEffects
+/// preset's limiter takes up the difference.
+pub fn has_limiter(format: FormatId) -> bool {
+    format == FormatId::Easyeffects
+}
+
+/// `correction` at the sound's one volume setting: its preamp replaced by the output
+/// gain ([`output_gain`]) for `profile`'s format, the largest that keeps the limiter all
+/// but idle on every test program and, in a format without a limiter, every program's
+/// true peak under 0 dBTP as well. This is what Save writes for every format.
+pub fn with_output_gain(
+    correction: &Correction,
+    profile: &Profile,
+    low_end_hz: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Correction {
+    let gain = output_gain(correction, low_end_hz, speaker);
+    Correction {
+        preamp_db: if has_limiter(profile.format) {
+            gain.limited_db
+        } else {
+            gain.unlimited_db
+        },
+        ..correction.clone()
     }
 }
 
-/// Writes nothing: there is no separate "with volume back" preset any more. The one
-/// preset [`export_preset`] writes carries the limiter and the makeup.
-#[deprecated = "the one preset carries the limiter: use export_preset"]
-pub fn export_volume_back(
-    _correction: &Correction,
-    _profile: &Profile,
-    _out_dir: &Path,
-    _name: Option<&str>,
-    _low_end_hz: &[f64],
-) -> Result<Vec<PathBuf>, ExportError> {
-    Ok(Vec::new())
-}
-
-/// What an EasyEffects "with volume back" preset adds after the correction, read from its
-/// file; `None` for any other file.
-pub fn read_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
-    easyeffects::parse_volume_back(path)
+/// What an EasyEffects preset plays after its correction (the high-pass and the
+/// limiter), read from its file; `None` for any other file.
+pub fn read_limiting(path: &Path) -> Result<Option<Limiting>, ExportError> {
+    easyeffects::parse_limiting(path)
 }
 
 /// Whether `format` gets a one-EQ file beside its per-speaker one: not EasyEffects, whose
@@ -514,11 +519,11 @@ pub fn read_back_response_db(
         }
         FormatId::Pipewire => pipewire::parse(first, channel_names)?,
         FormatId::Easyeffects => {
-            // A "with volume back" preset plays its high-pass and makeup too (below the
-            // limiter's threshold).
+            // The preset plays its high-pass and the limiter's input gain too (below
+            // the limiter's threshold).
             let mut c = easyeffects::parse(first, channel_names)?;
-            if let Some(v) = easyeffects::parse_volume_back(first)? {
-                c.preamp_db += v.makeup_db;
+            if let Some(v) = easyeffects::parse_limiting(first)? {
+                c.preamp_db += v.input_gain_db;
                 for ch in &mut c.channels {
                     ch.filters.extend(v.high_pass_hz.map(high_pass_spec));
                 }
