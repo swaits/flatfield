@@ -313,8 +313,15 @@ pub struct ChannelRegion {
     pub name: String,
     /// Measured mid-band level, dB (position-weighted mean over [`MID_BAND_HZ`]).
     pub anchor_db: f64,
-    /// Natural LF −6 dB point (Hz); no boost below it.
+    /// Natural LF −6 dB point (Hz, with the boost measured clean counted toward it): the
+    /// excursion guard's anchor. Below it a lift is allowed only up to the boost measured
+    /// clean there ([`BoostLimits::reach_db`]); above it the guard rises from 0 at
+    /// [`EXCURSION_DB_PER_OCT`].
     pub lf_cutoff_hz: f64,
+    /// The playable low edge (Hz, at most `lf_cutoff_hz`): the 20 dB evidence point, where
+    /// the measured response falls [`OUT_OF_BOUNDS_DB`] under the mid-band level. Below it
+    /// nothing is aimed at, lifted or reported; from it up the speaker's output counts.
+    pub playable_low_hz: f64,
     /// The top of the range the speaker plays ([`high_end_hz`]), Hz.
     pub hf_cutoff_hz: f64,
     /// Target in dB at each grid point.
@@ -328,8 +335,13 @@ pub struct ChannelRegion {
     /// Lowest and highest allowed correction at each grid point, dB.
     pub min_db: Vec<f64>,
     pub max_db: Vec<f64>,
-    /// Inside the correction range (low limit to upper limit): counts in error reports.
+    /// Inside the correction range (the playable low edge to the upper limit): aimed at
+    /// and counted in error reports.
     pub in_range: Vec<bool>,
+    /// The rules' correction range (low limit to upper limit, measured points): where the
+    /// solve holds the correction at 0 dB unless something pulls it, and the span of an
+    /// output's bank. Below the playable low edge it is held, not aimed at.
+    pub held: Vec<bool>,
     /// Too quiet to measure at some position ([`crate::noise`]): not aimed at, not
     /// corrected, and not evidence for anything built on the response (a high-pass).
     pub quiet: Vec<bool>,
@@ -690,6 +702,11 @@ fn prepare_channel(
         .map(|i| third_db[i] + proven.map_or(0.0, |c| c.reach_db[i]))
         .collect();
     let lf_cutoff = low_end_hz(freqs, &reach_db, anchor, target.low_end_drop_db(rules));
+    // The playable low edge: where the measured response itself is OUT_OF_BOUNDS_DB down.
+    let playable_low = low_end_hz(freqs, &third_db, anchor, OUT_OF_BOUNDS_DB).min(lf_cutoff);
+    // Lift between the playable edge and the LF cutoff: only the boost measured clean
+    // there; none where none was measured. Never extrapolated from elsewhere.
+    let clean_at = |i: usize| proven.map_or(0.0, |c| c.reach_db[i].min(c.cap_db[i]));
     // The top of what the speaker plays: nothing above it is aimed at, lifted or cut.
     let hf_cutoff = high_end_hz(freqs, &third_db, anchor);
 
@@ -775,16 +792,16 @@ fn prepare_channel(
     }
 
     // Target: the curve exactly as defined, anchored to the mid band, at every frequency
-    // (Flat is horizontal). Below the speaker's low end the solver does not chase it: no
+    // (Flat is horizontal). Below the playable low edge the solver does not chase it: no
     // weight and no boost there (below), so the correction leaves what the speaker cannot
-    // play alone; its pull blends in over [`LOW_END_BLEND_OCT`] octaves above the low end.
+    // play alone; its pull blends in over [`LOW_END_BLEND_OCT`] octaves above that edge.
     let shape: Vec<f64> = freqs.iter().map(|&f| target.shape_db(f)).collect();
     let shape_mid = mid_band_mean(freqs, &shape);
     let target_db: Vec<f64> = shape.iter().map(|s| anchor + s - shape_mid).collect();
-    if lf_cutoff > freqs[0] {
+    if playable_low > freqs[0] {
         for i in 0..n {
-            let t = ((freqs[i] / lf_cutoff).log2() / LOW_END_BLEND_OCT).clamp(0.0, 1.0);
-            weight[i] *= if freqs[i] <= lf_cutoff {
+            let t = ((freqs[i] / playable_low).log2() / LOW_END_BLEND_OCT).clamp(0.0, 1.0);
+            weight[i] *= if freqs[i] <= playable_low {
                 0.0
             } else {
                 t * t * (3.0 - 2.0 * t)
@@ -797,8 +814,10 @@ fn prepare_channel(
     for i in 0..n {
         let f = freqs[i];
         let masked = rules.no_boost.as_ref().is_some_and(|m| m[i]);
-        if f < lf_cutoff || masked {
+        if f < playable_low || masked {
             max_db[i] = 0.0;
+        } else if f < lf_cutoff {
+            max_db[i] = max_db[i].min(clean_at(i));
         }
         // Below the sweep's low edge nothing was measured, and a point too quiet to
         // measure is not known: no boost and no cut.
@@ -816,7 +835,8 @@ fn prepare_channel(
             max_db[i] = max_db[i].min(cap_at(i) * weight[i].max(WEIGHT_FLOOR));
         }
     }
-    // Excursion guard: the lift limit rises from the low end at EXCURSION_DB_PER_OCT.
+    // Excursion guard: the lift limit rises from the LF cutoff (never the playable edge
+    // below it) at EXCURSION_DB_PER_OCT.
     if lf_cutoff > freqs[0] {
         for i in 0..n {
             if freqs[i] >= lf_cutoff {
@@ -841,6 +861,7 @@ fn prepare_channel(
         name: ch.name.clone(),
         anchor_db: anchor,
         lf_cutoff_hz: lf_cutoff,
+        playable_low_hz: playable_low,
         hf_cutoff_hz: hf_cutoff,
         // A quiet point's stand-in level is not a deviation anyone measured.
         deviation_db: x
@@ -859,6 +880,13 @@ fn prepare_channel(
         min_db,
         max_db,
         in_range: freqs
+            .iter()
+            .zip(&quiet)
+            .map(|(&f, &q)| {
+                f >= rules.low_limit_hz.max(playable_low) && f <= upper.min(hf_cutoff) && !q
+            })
+            .collect(),
+        held: freqs
             .iter()
             .zip(&quiet)
             .map(|(&f, &q)| f >= rules.low_limit_hz && f <= upper.min(hf_cutoff) && !q)
@@ -1261,10 +1289,11 @@ mod tests {
                             "Flat at {f} Hz"
                         );
                     }
-                    if f <= r.lf_cutoff_hz {
+                    if f <= r.playable_low_hz {
                         assert_eq!(r.weight[i], 0.0, "{curve:?} {f} Hz");
                     }
                     if f < r.lf_cutoff_hz {
+                        // Nothing was measured clean here: no lift.
                         assert_eq!(r.max_db[i], 0.0, "{curve:?} {f} Hz");
                     }
                 }

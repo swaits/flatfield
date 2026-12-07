@@ -623,7 +623,8 @@ pub struct SpeakerReviewPlot {
     pub quiet: Vec<(f64, f64)>,
     /// The correction's filters without preamp and trim (`f >= 50 Hz`).
     pub correction: Vec<PlotPoint>,
-    /// Natural LF -6 dB roll-off cutoff, Hz.
+    /// The speaker's playable low edge (its 20 dB evidence point), Hz: the corrected range
+    /// starts here.
     pub lf_cutoff_hz: f64,
     /// Upper frequency limit of full correction, Hz.
     pub upper_limit_hz: f64,
@@ -2138,7 +2139,7 @@ fn build_speaker_plot(
 
     // The header's numbers: unweighted RMS distance from the target over the corrected
     // range, on the solve's grid.
-    let low = reg.lf_cutoff_hz.max(from);
+    let low = reg.playable_low_hz.max(from);
     let rms = |curve: &[f64]| -> f64 {
         let d: Vec<f64> = (0..n)
             .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz && !quiet_at(i))
@@ -2160,7 +2161,7 @@ fn build_speaker_plot(
         spread_min,
         spread_max,
         correction: to_pts(&corr_db),
-        lf_cutoff_hz: reg.lf_cutoff_hz,
+        lf_cutoff_hz: reg.playable_low_hz,
         upper_limit_hz,
         error_before_db,
         error_after_db,
@@ -2220,7 +2221,7 @@ fn with_gaps(
         if off.is_nan() || off.abs() <= GAP_DB {
             continue;
         }
-        if b.hz / edge <= reg.lf_cutoff_hz {
+        if b.hz / edge <= reg.playable_low_hz {
             // One line for everything below the low end (a band that reaches below it
             // too), never a dB figure there.
             below |= off < 0.0;
@@ -2234,6 +2235,9 @@ fn with_gaps(
             .fold(f64::NEG_INFINITY, f64::max);
         let why = if off > 0.0 {
             "louder than the curve; the filters can't follow it closer".to_string()
+        } else if b.hz < reg.lf_cutoff_hz {
+            // Below the LF cutoff only a boost measured clean is played.
+            "close to the speaker's low end, lifted only as far as it measured clean".to_string()
         } else if b.hz < 2.0 * reg.lf_cutoff_hz && lifted > 0.0 {
             // The excursion guard ([`flatfield_dsp::target::EXCURSION_DB_PER_OCT`]).
             "close to the speaker's low end, where a bigger lift would overdrive it".to_string()
@@ -2269,7 +2273,7 @@ fn with_gaps(
     let low_end = below.then(|| {
         format!(
             "Below {} — speaker can't play this low",
-            crate::measure_loop::hz_words(reg.lf_cutoff_hz)
+            crate::measure_loop::hz_words(reg.playable_low_hz)
         )
     });
     let quiet = sp.quiet.first().map(|&(lo, hi)| {

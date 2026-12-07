@@ -676,12 +676,18 @@ fn quantized_report_matches_emitted_filters() {
             rep.name, rep.error_vs_target_db, rep.error_vs_ideal_db
         );
         assert!((recomputed - rep.error_vs_target_db).abs() < 1e-9);
-        // A 32-filter output gets close to the ideal and far below no correction.
-        let uncorrected = reg.rms_error_db(&vec![0.0; freqs.len()]);
+        // A 32-filter output gets close to the ideal and, above the LF cutoff (below it
+        // nothing here was measured clean, so nothing is lifted), far below no correction.
         let best = reg.rms_error_db(&id.curves_db[ch]);
+        let above = above_cutoff(&freqs, reg);
+        let corrected: Vec<f64> = resp.iter().map(|x| x - off).collect();
+        let (now, uncorrected) = (
+            above.rms_error_db(&corrected),
+            above.rms_error_db(&vec![0.0; freqs.len()]),
+        );
         assert!(
-            rep.error_vs_target_db < best + 0.3 && rep.error_vs_target_db < 0.6 * uncorrected,
-            "{} dB; ideal {best} dB, uncorrected {uncorrected} dB",
+            rep.error_vs_target_db < best + 0.3 && now < 0.6 * uncorrected,
+            "{} dB; ideal {best} dB; above the cutoff {now} dB, uncorrected {uncorrected} dB",
             rep.error_vs_target_db
         );
     }
@@ -763,8 +769,32 @@ fn channel_modes() {
             .flat_map(|c| &c.filters)
             .all(|s| s.gain_db().abs() <= RESIDUAL_GAIN_DB)
     );
-    let sum = |r: &Realized| r.channels.iter().map(|c| c.error_vs_target_db).sum::<f64>();
+    // Above the LF cutoff: below it nothing here was measured clean, so every mode
+    // leaves it alone and its fixed miss hides the difference.
+    let sum = |r: &Realized| {
+        (0..2)
+            .map(|ch| {
+                let off = r.correction.preamp_db + r.correction.channels[ch].gain_db;
+                let corr: Vec<f64> = r
+                    .correction
+                    .response_db(ch, c.sample_rate, &freqs)
+                    .iter()
+                    .map(|x| x - off)
+                    .collect();
+                above_cutoff(&freqs, &regions[ch]).rms_error_db(&corr)
+            })
+            .sum::<f64>()
+    };
     assert!(sum(&glob) > sum(&per), "global should cost accuracy here");
+}
+
+/// `reg` counting only its range above the LF cutoff.
+fn above_cutoff(freqs: &[f64], reg: &ChannelRegion) -> ChannelRegion {
+    let mut r = reg.clone();
+    for (inr, &f) in r.in_range.iter_mut().zip(freqs) {
+        *inr &= f > reg.lf_cutoff_hz;
+    }
+    r
 }
 
 #[test]
@@ -2320,13 +2350,13 @@ struct FakeBand {
     cut_limit: f64,
 }
 
-/// The bands of `reg` from its low end to the top of what it plays.
+/// The bands of `reg` from its playable low edge to the top of what it plays.
 fn fake_bands(freqs: &[f64], reg: &ChannelRegion, got: &[f64], ideal: &[f64]) -> Vec<FakeBand> {
     let (lo, hi) = toward_limits(freqs, reg);
     let half = 2f64.powf(1.0 / 12.0);
     (-40..=30)
         .map(|k| 1000.0 * 2f64.powf(f64::from(k) / 6.0))
-        .filter(|&hz| hz / half > reg.lf_cutoff_hz && hz * half <= reg.hf_cutoff_hz)
+        .filter(|&hz| hz / half > reg.playable_low_hz && hz * half <= reg.hf_cutoff_hz)
         .filter_map(|hz| {
             let idx: Vec<usize> = (0..freqs.len())
                 .filter(|&i| reg.in_range[i] && freqs[i] >= hz / half && freqs[i] < hz * half)
@@ -2397,7 +2427,7 @@ fn realized_lines_up_with_the_ideal_on_fake_speakers() {
             "{name}: {} bands {:.0}-{:.0} Hz, RMSE {was:.3} -> {now:.3} dB, the ideal \
              {best:.3} dB; {} filters, {took:.2} s",
             bands.len(),
-            reg.lf_cutoff_hz,
+            reg.playable_low_hz,
             reg.hf_cutoff_hz,
             r.correction.filters_for(0).len()
         );
@@ -2490,3 +2520,5 @@ fn solve_from_keeps_what_still_fits_and_replaces_what_does_not() {
         assert!(a.error_vs_target_db <= b.error_vs_target_db + REPEAT_FLOOR_DB);
     }
 }
+
+mod low_end_report;

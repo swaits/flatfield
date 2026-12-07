@@ -241,8 +241,8 @@ impl Region {
         let v = ch
             .weight
             .iter()
-            .zip(&ch.in_range)
-            .map(|(&w, &inr)| if inr { w.max(floor) } else { w })
+            .zip(&ch.held)
+            .map(|(&w, &held)| if held { w.max(floor) } else { w })
             .collect();
         Region { a, b, v, lo, hi }
     }
@@ -788,7 +788,7 @@ fn q_of_bw(bw: f64) -> f64 {
 /// channel's correction range (set by the rules, never by the measured data), within what
 /// the output can place.
 fn bank_range(freqs: &[f64], channels: &[ChannelRegion], c: &Constraints) -> (f64, f64) {
-    let used = |i: &usize| channels.iter().any(|ch| ch.in_range[*i]);
+    let used = |i: &usize| channels.iter().any(|ch| ch.held[*i]);
     let first = (0..freqs.len()).find(used).unwrap_or(0);
     let last = (0..freqs.len()).rev().find(used).unwrap_or(freqs.len() - 1);
     let top = c.freq_max_hz.min(0.49 * c.sample_rate);
