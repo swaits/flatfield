@@ -280,7 +280,7 @@ pub struct Decisions {
     /// Channel mode selection (`Linked` by default for stereo).
     pub channel_mode: ChannelModeChoice,
     /// Each speaker's boost limits as the Measure loop measured them (empty: none
-    /// measured; the fixed [`push::FIRST_TRY_DB`] limit applies). `max_boost_db` turns
+    /// measured; every band may be lifted to [`push::CEILING_DB`]). `max_boost_db` turns
     /// them down.
     pub proven: Vec<ProvenSpeaker>,
     /// The Measure loop is solving: each band may boost to its next try, not only to
@@ -303,8 +303,20 @@ pub struct Decisions {
 pub struct ProvenSpeaker {
     /// Engine label ("Left", "Right").
     pub label: String,
+    /// What the bands' numbers mean ([`PROVEN_VERSION`]); 0 in files saved before it.
+    #[serde(default)]
+    pub version: u32,
     pub bands: Vec<ProvenBand>,
 }
+
+/// [`ProvenSpeaker::version`] of limits that are boosts over the rest of the sweep
+/// ([`push`]). Files saved before it (version 0) kept levels over the plain sweep, held
+/// by the room above the measuring level: the owner's session of 2026-12-07, measured
+/// 1 dB under the output ceiling, saved "clean to +1.0 dB" for every band, and "distorts"
+/// where a sweep 1 dB louder read distortion the plain sweep's noise had hidden. Neither
+/// says anything about a lift played with the rest turned down, so such limits are
+/// dropped when read.
+pub const PROVEN_VERSION: u32 = 2;
 
 /// One band of [`ProvenSpeaker`] (see [`push::Band`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,6 +368,7 @@ impl ProvenSpeaker {
     pub fn from_limits(label: &str, l: &Limits) -> Self {
         Self {
             label: label.to_string(),
+            version: PROVEN_VERSION,
             bands: l
                 .bands
                 .iter()
@@ -437,7 +450,11 @@ impl<'de> Deserialize<'de> for Decisions {
             max_boost_db: raw.max_boost_db,
             correct_up_to_hz: raw.correct_up_to_hz,
             channel_mode: raw.channel_mode,
-            proven: raw.proven,
+            proven: raw
+                .proven
+                .into_iter()
+                .filter(|p| p.version >= PROVEN_VERSION)
+                .collect(),
             pushing: false,
             swept_from_hz: 0.0,
             room_free_from_hz: None,
@@ -460,7 +477,7 @@ impl Decisions {
             target: TargetPreset::from_curve(default_curve(scenario)),
             bass_db: 0.0,
             treble_tilt_db_per_oct: 0.0,
-            // As far as each speaker proves it can go; the fixed limit holds until it does.
+            // As far as each speaker proves it can go.
             max_boost_db: push::CEILING_DB,
             correct_up_to_hz: r.upper_limit_hz.unwrap_or(10_000.0),
             channel_mode: ChannelModeChoice::Linked,
@@ -480,12 +497,14 @@ impl Decisions {
         }
     }
 
-    /// The rules without measured limits: the fixed [`push::FIRST_TRY_DB`] limit, turned
-    /// down by `max_boost_db`.
+    /// The rules without measured limits: every band may be lifted to `max_boost_db`
+    /// ([`push::CEILING_DB`] unless the person turned it down). No smaller number stands
+    /// in for a measurement (owner 2026-12-07); the preamp keeps the exact preset under
+    /// full scale and the loudness line says what the lift costs.
     #[must_use]
     pub fn to_rules(&self) -> Rules {
         Rules {
-            boost_cap_db: self.max_boost_db.min(push::FIRST_TRY_DB),
+            boost_cap_db: self.max_boost_db.min(push::CEILING_DB),
             low_limit_hz: self.swept_from_hz.max(NEARFIELD_F1_HZ),
             upper_limit_hz: Some(self.correct_up_to_hz),
             room_free_from_hz: self.room_free_from_hz,
@@ -494,8 +513,8 @@ impl Decisions {
     }
 
     /// The rules for `channels`: with measured limits, each band's own limit (its next
-    /// try while the Measure loop is [`Self::pushing`]; a band never measured keeps the
-    /// fixed limit), all turned down by `max_boost_db`.
+    /// try while the Measure loop is [`Self::pushing`]; a band nothing failed in may be
+    /// lifted to [`push::CEILING_DB`]), all turned down by `max_boost_db`.
     #[must_use]
     pub fn rules_for(&self, channels: &[ChannelMeasurements]) -> Rules {
         let mut r = self.to_rules();
@@ -2171,29 +2190,27 @@ fn with_gaps(
             continue;
         }
         let w = idx.iter().map(|&i| reg.weight[i]).sum::<f64>() / idx.len() as f64;
-        let measured = b.clean_db > 0.0 || b.bad_db.is_some();
+        // The most the correction lifts anywhere in the band.
+        let lifted = idx
+            .iter()
+            .map(|&i| sp.correction[i - skip].y)
+            .fold(f64::NEG_INFINITY, f64::max);
         let why = if off > 0.0 {
             "louder than the curve; the filters can't follow it closer".to_string()
         } else if w < 0.3 {
             "moves with your head, so it is left alone".to_string()
-        } else if decisions.max_boost_db < b.clean_db.max(push::FIRST_TRY_DB) - 0.25
-            && (measured || decisions.max_boost_db < push::FIRST_TRY_DB)
-        {
+        } else if b.bad_db.is_none() && decisions.max_boost_db < push::CEILING_DB - 0.25 {
             format!("your boost limit (+{:.0} dB)", decisions.max_boost_db)
         } else {
             match (b.why, b.bad_db) {
                 (push::Why::Distorts, Some(bad)) => format!("distorts above +{bad:.1} dB"),
                 (push::Why::NoRise, Some(bad)) => format!("gets no louder above +{bad:.1} dB"),
-                (push::Why::Ceiling, _) => {
+                _ if lifted >= push::CEILING_DB - 0.5 => {
                     format!(
                         "already +{:.0} dB, the most Flatfield boosts",
                         push::CEILING_DB
                     )
                 }
-                _ if !measured => format!(
-                    "boost held at +{:.0} dB until a measurement proves more",
-                    push::FIRST_TRY_DB
-                ),
                 _ => "the filters can't follow it closer".to_string(),
             }
         };
