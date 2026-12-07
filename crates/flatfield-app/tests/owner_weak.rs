@@ -284,6 +284,181 @@ fn check(s: &SolvedReview) -> Vec<String> {
     failures
 }
 
+/// 1/6-octave band centres above `lo` up to `hi`, Hz.
+fn sixth_centres(lo: f64, hi: f64) -> Vec<f64> {
+    (-40..=30)
+        .map(|k| 1000.0 * 2f64.powf(f64::from(k) / 6.0))
+        .filter(|f| *f > lo && *f <= hi)
+        .collect()
+}
+
+/// Each speaker's repeatability on the solve's grid: at each frequency the spread
+/// (highest minus lowest) of the stored sweeps of one spot, the median over its spots.
+fn repeatability(
+    captures: &[flatfield_session::SessionCapture],
+    freqs: &[f64],
+) -> std::collections::BTreeMap<String, Vec<f64>> {
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+    use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+    let mut takes: std::collections::BTreeMap<(String, Option<usize>), Vec<Vec<f64>>> =
+        std::collections::BTreeMap::new();
+    for cap in captures {
+        if cap.entry.kind != flatfield_session::CaptureKind::ChannelSweep {
+            continue;
+        }
+        let Some(stim) = cap.entry.stimulus else {
+            continue;
+        };
+        let sweep = Sweep::new(SweepParams::from(stim.sweep));
+        let rp = RefParams::from(stim.timing_ref);
+        let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, stim.tail_s);
+        let start = cap.entry.playback_start_sample.min(cap.samples.len());
+        let x: Vec<f64> = cap.samples[start..].iter().map(|&v| f64::from(v)).collect();
+        let Ok(a) = timing::analyze(&x, &plan, &sweep, &rp.signal(), &TimingConfig::default())
+        else {
+            continue;
+        };
+        let db =
+            flatfield_dsp::target::position_db(&a.ir, &flatfield_dsp::fdw::FdwParams::default());
+        takes
+            .entry((cap.entry.target_label.clone(), cap.entry.spot_index))
+            .or_default()
+            .push(db);
+    }
+    let mut per: std::collections::BTreeMap<String, Vec<Vec<f64>>> =
+        std::collections::BTreeMap::new();
+    for ((label, _), t) in takes {
+        if t.len() < 2 {
+            continue;
+        }
+        let spread: Vec<f64> = (0..freqs.len())
+            .map(|i| {
+                let (lo, hi) = t.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| {
+                    (lo.min(c[i]), hi.max(c[i]))
+                });
+                hi - lo
+            })
+            .collect();
+        per.entry(label).or_default().push(spread);
+    }
+    per.into_iter()
+        .map(|(label, spots)| {
+            let med = (0..freqs.len())
+                .map(|i| {
+                    let mut v: Vec<f64> = spots.iter().map(|s| s[i]).collect();
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                })
+                .collect();
+            (label, med)
+        })
+        .collect()
+}
+
+/// A band is on the curve within this, dB, or within its measured repeatability if that
+/// is larger.
+const WITHIN_DB: f64 = 0.5;
+/// A lift this close under its limit, dB, is at the limit.
+const AT_LIMIT_DB: f64 = 0.3;
+
+/// The check (owner 2026-12-07): every 1/6-octave band inside the range the speaker
+/// plays ends within [`WITHIN_DB`] (or its repeatability) of the curve, or its lift is at
+/// a limit a measurement set, which is printed. Returns the bands that are neither.
+fn strict_check(
+    s: &SolvedReview,
+    repeat: &std::collections::BTreeMap<String, Vec<f64>>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let half = 2f64.powf(1.0 / 12.0);
+    for (ci, r) in s.regions.iter().enumerate() {
+        let corr = shape(s, ci);
+        let off: Vec<f64> = (0..s.freqs.len())
+            .map(|i| {
+                r.deviation_db
+                    .iter()
+                    .zip(&r.position_weights)
+                    .map(|(d, w)| w * d[i])
+                    .sum()
+            })
+            .collect();
+        let ideal = &s.ideal.curves_db[ci];
+        let rep = repeat.get(&r.name);
+        println!(
+            "== {}: plays {:.0} Hz to {:.0} Hz (top edge: {} dB under the mid band); preamp {:.2} dB",
+            r.name,
+            r.lf_cutoff_hz,
+            r.hf_cutoff_hz,
+            flatfield_dsp::target::OUT_OF_BOUNDS_DB,
+            s.primary.correction.preamp_db
+        );
+        println!("     Hz    off repeat    tol   lift  limit  ideal  after ideal-after");
+        let (mut worst, mut sq, mut sq_ideal, mut count) = (0.0f64, 0.0, 0.0, 0usize);
+        for hz in sixth_centres(r.lf_cutoff_hz, r.hf_cutoff_hz) {
+            let idx: Vec<usize> = (0..s.freqs.len())
+                .filter(|&i| r.in_range[i] && s.freqs[i] >= hz / half && s.freqs[i] < hz * half)
+                .collect();
+            if idx.is_empty() {
+                continue;
+            }
+            let mean = |x: &[f64]| idx.iter().map(|&i| x[i]).sum::<f64>() / idx.len() as f64;
+            let (off_b, corr_b, ideal_b) = (mean(&off), mean(&corr), mean(ideal));
+            let after = off_b + corr_b;
+            let rep_b = rep.map_or(0.0, |x| mean(x));
+            let tol = WITHIN_DB.max(rep_b);
+            let limit = idx.iter().map(|&i| r.max_db[i]).fold(f64::MAX, f64::min);
+            let floor = idx.iter().map(|&i| r.min_db[i]).fold(f64::MIN, f64::max);
+            let lift = idx.iter().map(|&i| corr[i]).fold(f64::MIN, f64::max);
+            let cut = idx.iter().map(|&i| corr[i]).fold(f64::MAX, f64::min);
+            let weight = mean(&r.weight);
+            let guard = flatfield_dsp::target::EXCURSION_DB_PER_OCT
+                * ((hz / half) / r.lf_cutoff_hz).log2().max(0.0);
+            let verdict = if after.abs() <= tol {
+                String::new()
+            } else if after < 0.0 && lift >= limit - AT_LIMIT_DB {
+                let why = if limit >= guard - 0.5 {
+                    "the excursion guard".to_string()
+                } else if weight < 0.95 {
+                    format!("a narrow feature the spots disagree on (weight {weight:.2})")
+                } else if limit >= push::CEILING_DB - 0.1 {
+                    "the +12 dB ceiling".to_string()
+                } else {
+                    "its proven drive limit".to_string()
+                };
+                format!("  at its lift limit {limit:.1} dB: {why}")
+            } else if after > 0.0 && cut <= floor + AT_LIMIT_DB {
+                format!("  at its cut limit {floor:.1} dB")
+            } else {
+                failures.push(format!(
+                    "{} {hz:.0} Hz: {after:+.2} dB from the curve (allowed {tol:.2}); lift \
+                     {lift:.1} dB of a limit of {limit:.1} dB, ideal {ideal_b:.1} dB",
+                    r.name
+                ));
+                "  MISS: short of its limit".to_string()
+            };
+            worst = worst.max(after.abs());
+            sq += after * after;
+            sq_ideal += (off_b + ideal_b).powi(2);
+            count += 1;
+            println!(
+                "{hz:7.0} {off_b:6.1} {rep_b:6.2} {tol:6.2} {corr_b:6.1} {limit:6.1} {ideal_b:6.1} \
+                 {after:6.2} {:6.2}{verdict}",
+                off_b + ideal_b
+            );
+        }
+        let sp = &s.speaker_plots[ci];
+        println!(
+            "   {} bands: worst {worst:.2} dB, RMSE {:.2} dB (the ideal: {:.2} dB); Review's \
+             number: {:.2} dB from target, was {:.2}",
+            count,
+            (sq / count.max(1) as f64).sqrt(),
+            (sq_ideal / count.max(1) as f64).sqrt(),
+            sp.miss_after_db,
+            sp.miss_before_db
+        );
+    }
+    failures
+}
+
 /// The EasyEffects preset as saved for `s`, read back and applied to each speaker's
 /// measured curve, against Review's after-correction curve: the worst band, dB.
 fn preset_vs_review(s: &SolvedReview, dir: &std::path::Path) -> f64 {
@@ -393,10 +568,15 @@ fn owner_session_is_corrected_where_it_is_off() {
             }
         );
     }
-    let failures = check(&s);
+    check(&s);
+    let failures = strict_check(&s, &repeatability(&opened.session.captures, &s.freqs));
     let preset = preset_vs_review(&s, &dir.join("preset"));
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(failures.is_empty(), "left alone:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "bands neither on the curve nor at a measured limit:\n{}",
+        failures.join("\n")
+    );
     assert!(
         preset <= PRESET_DB,
         "saved preset {preset:.2} dB from Review"

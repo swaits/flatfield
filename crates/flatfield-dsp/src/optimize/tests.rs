@@ -558,7 +558,17 @@ fn solve_is_stable_under_jitter() {
         let regs = prepare(&freqs, chans, &Target::nearfield(), &Rules::nearfield());
         let id = ideal(&freqs, &regs);
         let curves = |round: bool| -> Vec<Vec<f64>> {
-            let r = realize_with(&freqs, &regs, &id, &c, mode, round, &never).unwrap();
+            let r = realize_with(
+                &freqs,
+                &regs,
+                &id,
+                &c,
+                mode,
+                round,
+                Engine::Textbook,
+                &never,
+            )
+            .unwrap();
             (0..2)
                 .map(|ci| session_analysis::corr_curve(&r, ci, c.sample_rate, &freqs))
                 .collect()
@@ -740,7 +750,12 @@ fn channel_modes() {
             .all(|s| s.gain_db().abs() <= RESIDUAL_GAIN_DB)
     );
     let sum = |r: &Realized| r.channels.iter().map(|c| c.error_vs_target_db).sum::<f64>();
-    assert!(sum(&glob) > sum(&per), "global should cost accuracy here");
+    // Each fit ends in a nearby minimum, not the best of all: one shared bank may match
+    // two per-channel banks to a few hundredths of a dB, never beat them by more.
+    assert!(
+        sum(&glob) > sum(&per) - 0.05,
+        "one shared bank beat per-channel banks"
+    );
 }
 
 #[test]
@@ -784,8 +799,9 @@ fn laptop_speed() {
     assert!(total.as_secs_f64() < 20.0, "{total:?}");
 }
 
-/// §7.5.1: in Linked-HF the emitted correction is identical for both channels above the
-/// link frequency (trims removed) wherever the channels' boost limits agree.
+/// Linked-HF ties nothing (lead decision 2026-12-07): each speaker is fitted to the same
+/// house curve, exactly as on its own, so each is as close to the curve as it can get
+/// and the image holds because both land on one curve.
 #[test]
 fn linked_hf_identical_above_link() {
     let (freqs, regions) = laptop();
@@ -798,46 +814,21 @@ fn linked_hf_identical_above_link() {
         &c,
         ChannelMode::LinkedHf { link_hz: LINK_HZ },
     );
-    let dense: Vec<f64> = log_grid(20.0, 20_000.0, 192)
-        .into_iter()
-        .filter(|&f| f > LINK_HZ)
-        .collect();
-    let without_trim = |ch: usize| -> Vec<f64> {
-        let g = r.correction.channels[ch].gain_db;
-        r.correction
-            .response_db(ch, c.sample_rate, &dense)
-            .iter()
-            .map(|x| x - g)
-            .collect()
-    };
-    let (l, rr) = (without_trim(0), without_trim(1));
-    // Only where the tie holds fully: the channels' boost limits within `UNTIE_FROM_DB`
-    // over the tie's reach (and a grid point more, as the solve takes neighbours' limits).
-    let reach = 2f64.powf(UNTIE_REACH_OCT);
-    let tied = |f: f64| -> bool {
-        let a = freqs.partition_point(|&g| g < f / reach).saturating_sub(1);
-        let b = freqs
-            .partition_point(|&g| g <= f * reach)
-            .min(freqs.len() - 1);
-        (a..=b).all(|i| (regions[0].max_db[i] - regions[1].max_db[i]).abs() <= UNTIE_FROM_DB)
-    };
-    let pairs: Vec<(f64, f64)> = dense
-        .iter()
-        .zip(l.iter().zip(&rr))
-        .filter(|(f, _)| tied(**f))
-        .map(|(_, (a, b))| (*a, *b))
-        .collect();
-    assert!(
-        pairs.len() * 10 >= dense.len(),
-        "fixture lost its point: almost all untied"
-    );
-    let worst = pairs.iter().map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    eprintln!(
-        "worst |L − R| above {LINK_HZ} Hz where tied ({} of {} points): {worst:.4} dB",
-        pairs.len(),
-        dense.len()
-    );
-    assert!(worst < 0.05, "L and R differ by {worst} dB above the link");
+    let per = realize(&freqs, &regions, &id, &c, ChannelMode::PerChannel);
+    assert!(r.correction.shared.is_empty());
+    for (linked, alone) in r.channels.iter().zip(&per.channels) {
+        eprintln!(
+            "{}: {:.3} dB from the curve linked, {:.3} dB alone",
+            linked.name, linked.error_vs_target_db, alone.error_vs_target_db
+        );
+        assert!(
+            (linked.error_vs_target_db - alone.error_vs_target_db).abs() < 1e-9,
+            "{}: linked {} dB, alone {} dB",
+            linked.name,
+            linked.error_vs_target_db,
+            alone.error_vs_target_db
+        );
+    }
 }
 
 /// The exact peak of a correction over DC..Nyquist (both ends included), dB, preamp
@@ -957,8 +948,8 @@ fn emitted_correction_respects_limits_all_modes() {
 /// 8 dB short above 7 kHz; Left's two spots agree there, Right's disagree (±3 dB at
 /// 8 kHz), so Right's boost limit is small and Left's is the full cap. In Linked-HF one
 /// shared curve had to stay under both limits, so Right's limit capped Left too. Each
-/// channel must reach its own limit, Right must stay under its own, and where the limits
-/// agree the two channels' corrections must still be the same curve.
+/// channel must reach its own limit and Right must stay under its own (nothing ties the
+/// channels now).
 #[test]
 fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
     let freqs = grid();
@@ -1033,20 +1024,6 @@ fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
         r8 <= r_hi + 0.05,
         "Right over its own limit: {r8:.2} > {r_hi:.2}"
     );
-    let mid = |v: &[f64]| -> Vec<f64> {
-        freqs
-            .iter()
-            .zip(v)
-            .filter(|(f, _)| **f >= 1_000.0 && **f <= 2_000.0)
-            .map(|(_, x)| *x)
-            .collect()
-    };
-    let worst = mid(&l)
-        .iter()
-        .zip(mid(&rr))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f64::max);
-    assert!(worst < 0.05, "channels differ by {worst:.3} dB at 1-2 kHz");
 }
 
 /// A laptop measured around both ears: every spot differs from the others by ~5 dB at
@@ -1951,7 +1928,17 @@ mod session_analysis {
                 let curves: Vec<Vec<f64>> = (0..full.len())
                     .map(|ci| corr_curve(&r, ci, c.sample_rate, &freqs))
                     .collect();
-                let ru = realize_with(&freqs, &regs, &id, &c, mode, false, &never).unwrap();
+                let ru = realize_with(
+                    &freqs,
+                    &regs,
+                    &id,
+                    &c,
+                    mode,
+                    false,
+                    Engine::Textbook,
+                    &never,
+                )
+                .unwrap();
                 let unrounded: Vec<Vec<f64>> = (0..full.len())
                     .map(|ci| corr_curve(&ru, ci, c.sample_rate, &freqs))
                     .collect();

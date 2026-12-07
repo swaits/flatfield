@@ -18,7 +18,7 @@ use heuropt::prelude::{
     IpopCmaEsConfig, Objective, ObjectiveSpace, Optimizer, Problem, RealBounds,
 };
 
-use super::{Filt, Kind, REG_GAIN, Region, SOFT, STIFF, Stop};
+use super::{Engine, Filt, Kind, REG_GAIN, Region, SOFT, STIFF, Stop};
 use crate::biquad::{Biquad, FilterSpec};
 
 /// The sharpest filter the fit may place (a sixth of an octave wide): narrower ones
@@ -26,6 +26,27 @@ use crate::biquad::{Biquad, FilterSpec};
 pub const FIT_Q_MAX: f64 = 8.65;
 /// The widest peaking filter the fit may place (about three octaves).
 pub const FIT_Q_MIN: f64 = 0.4;
+/// How far a filter may move from its place in the bank, octaves, and its Q from the
+/// bank's (as a factor): within these the fit moves continuously with the data (the
+/// closed measure loop needs that; `solve_is_stable_under_jitter`).
+/// `FLATFIELD_FIT_FREE` (a diagnostic) lifts both, to measure what they cost.
+pub const REACH_OCT: f64 = 1.0 / 3.0;
+pub const REACH_Q: f64 = 2.0;
+/// EasyEffects rounds very low, sharp bells by level (20 Hz at Q 12: ±0.1 dB): a filter
+/// that can sit below this frequency, Hz, keeps its Q at or under [`LOW_BAND_Q_MAX`].
+pub const LOW_BAND_HZ: f64 = 40.0;
+pub const LOW_BAND_Q_MAX: f64 = 4.0;
+/// The pull of each filter's frequency and Q back to its place in the bank, per squared
+/// [`UNIT`] moved, against a squared dB error of weight 1 per point: without it a filter
+/// doing little drifts freely, and the fit jumps between equally good layouts when the
+/// data move by hundredths of a dB.
+pub const HOME: f64 = 3.0;
+/// The tie-break's weight on each point's squared lift, against a squared dB error of
+/// weight 1: among fits as close to the curve, the one needing the smallest preamp.
+pub const TIE_LIFT: f64 = 0.01;
+/// ...taken only if it costs no more than this of RMS error, dB (far under any
+/// measured repeatability).
+pub const TIE_FLOOR_DB: f64 = 0.05;
 /// Seed of the global search (any fixed number: the result must not depend on a clock).
 pub const SEARCH_SEED: u64 = 0x00F1_A7F1_E1D0;
 /// The global search's population and generations (CMA-ES).
@@ -39,7 +60,7 @@ const BOX: f64 = 6.0;
 /// Levenberg–Marquardt steps: on the solve grid before and after the search, and on the
 /// dense grid at the end.
 const POLISH_ITERS: usize = 60;
-const DENSE_ITERS: usize = 25;
+const DENSE_ITERS: usize = 40;
 
 /// Which global search runs between the two polishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +101,16 @@ pub struct Evaluator {
     kinds: Vec<Kind>,
     /// `Σ a` over every region and point: the cost of no correction at all.
     base: f64,
+    /// `Σ v` over every region and point: the cost over it is a mean squared error, dB².
+    weight: f64,
+    /// Whose filter arithmetic the cost predicts with.
+    engine: Engine,
+    /// Weight of the squared lift (correction above 0 dB) at every point: the tie-break
+    /// toward the smallest preamp ([`TIE_LIFT`]), 0 otherwise.
+    lift: f64,
+    /// Each filter's place in the bank (its parameters at the seed), or empty: every
+    /// frequency and Q is pulled back to it with weight [`HOME`] per squared [`UNIT`].
+    home: Vec<f64>,
 }
 
 /// A filter's six polynomial sums (see [`super::filt_mag2`]).
@@ -112,6 +143,10 @@ impl Evaluator {
                 .collect(),
             kinds: fl.iter().map(|f| f.kind).collect(),
             base: regions.iter().map(|r| r.a.iter().sum::<f64>()).sum(),
+            weight: regions.iter().map(|r| r.v.iter().sum::<f64>()).sum(),
+            engine: Engine::Textbook,
+            lift: 0.0,
+            home: Vec::new(),
         }
     }
 
@@ -131,7 +166,6 @@ impl Evaluator {
             v: vec![1.0; points],
             lo: vec![-12.0; points],
             hi: vec![6.0; points],
-            tie: Vec::new(),
         };
         let fl: Vec<Filt> = (0..filters)
             .map(|k| {
@@ -147,14 +181,20 @@ impl Evaluator {
         (Evaluator::new(&freqs, 48_000.0, &[&reg], &fl, &[0]), x)
     }
 
-    fn coef(&self, k: usize, x: &[f64]) -> Coef {
+    /// Filter `k`'s polynomial sums for parameters `x` (its three), as `engine` computes
+    /// its coefficients.
+    fn coef(&self, k: usize, x: &[f64], engine: Engine) -> Coef {
         let (f0, gain_db, q) = (x[0].exp2(), x[1], x[2].exp2());
         let spec = match self.kinds[k] {
             Kind::Peak => FilterSpec::Peaking { f0, q, gain_db },
             Kind::LowShelf => FilterSpec::LowShelf { f0, q, gain_db },
             Kind::HighShelf => FilterSpec::HighShelf { f0, q, gain_db },
         };
-        let b = Biquad::new(spec, self.fs);
+        let b = match engine {
+            Engine::Textbook => Biquad::new(spec, self.fs),
+            Engine::EasyEffects => crate::engine_model::engine_section(spec, self.fs)
+                .unwrap_or_else(|_| Biquad::new(spec, self.fs)),
+        };
         [
             b.b0 + b.b1 + b.b2,
             b.b1 + 2.0 * b.b2,
@@ -171,7 +211,8 @@ impl Evaluator {
     /// between calls (no allocation once it holds one entry per filter).
     pub fn cost(&self, x: &[f64], pen: f64, scratch: &mut Vec<Coef>) -> f64 {
         scratch.clear();
-        scratch.extend((0..self.kinds.len()).map(|k| self.coef(k, &x[3 * k..3 * k + 3])));
+        scratch
+            .extend((0..self.kinds.len()).map(|k| self.coef(k, &x[3 * k..3 * k + 3], self.engine)));
         let mut total = self.base;
         for (pts, idx) in self.regions.iter().zip(&self.applies) {
             for (p, u) in pts.iter().zip(&self.u) {
@@ -186,15 +227,41 @@ impl Evaluator {
                 let c = 10.0 * (num / den).log10();
                 let [b, v, lo, hi] = *p;
                 let viol = (c - hi).max(0.0) + (c - lo).min(0.0);
-                total += (2.0 * b + v * c) * c + pen * viol * viol;
+                let up = c.max(0.0);
+                total += (2.0 * b + v * c) * c + pen * viol * viol + self.lift * up * up;
             }
         }
-        total + REG_GAIN * x.iter().skip(1).step_by(3).map(|g| g * g).sum::<f64>()
+        total
+            + REG_GAIN * x.iter().skip(1).step_by(3).map(|g| g * g).sum::<f64>()
+            + (0..self.home.len())
+                .filter(|p| p % 3 != 1)
+                .map(|p| HOME * ((x[p] - self.home[p]) / UNIT[p % 3]).powi(2))
+                .sum::<f64>()
     }
 
-    /// Filter `k`'s dB response at every point, for parameters `x` (its three).
+    /// The largest correction at any point of any region, dB (0 if none lifts).
+    fn peak(&self, x: &[f64]) -> f64 {
+        let n = self.u.len();
+        let (mut db, mut peak) = (vec![0.0; n], 0.0f64);
+        for idx in &self.applies {
+            let mut c = vec![0.0; n];
+            for &k in idx {
+                self.filter_db(k, &x[3 * k..3 * k + 3], &mut db);
+                for (ci, d) in c.iter_mut().zip(&db) {
+                    *ci += d;
+                }
+            }
+            peak = c.iter().copied().fold(peak, f64::max);
+        }
+        peak
+    }
+
+    /// Filter `k`'s dB response at every point, for parameters `x` (its three), by the
+    /// textbook arithmetic whatever the engine: the polish differences it for its
+    /// Jacobian, and an engine that rounds its coefficients to single precision has no
+    /// usable difference at that step (its cost still decides every step taken).
     fn filter_db(&self, k: usize, x: &[f64], out: &mut [f64]) {
-        let c = self.coef(k, x);
+        let c = self.coef(k, x, Engine::Textbook);
         for (o, u) in out.iter_mut().zip(&self.u) {
             let (nr, ni) = (c[0] + c[1] * u[0] + c[2] * u[2], c[1] * u[1] + c[2] * u[3]);
             let (dr, di) = (c[3] + c[4] * u[0] + c[5] * u[2], c[4] * u[1] + c[5] * u[3]);
@@ -260,8 +327,10 @@ fn polish(
             for i in 0..n {
                 let [b, v, l, h] = pts[i];
                 let viol = (c[i] - h).max(0.0) + (c[i] - l).min(0.0);
-                hv[i] = v + if viol == 0.0 { 0.0 } else { pen };
-                gv[i] = b + v * c[i] + pen * viol;
+                let up = c[i].max(0.0);
+                hv[i] =
+                    v + if viol == 0.0 { 0.0 } else { pen } + if up > 0.0 { ev.lift } else { 0.0 };
+                gv[i] = b + v * c[i] + pen * viol + ev.lift * up;
             }
             let cols: Vec<usize> = idx
                 .iter()
@@ -286,6 +355,11 @@ fn polish(
             let p = 3 * k + 1;
             a[p * np + p] += REG_GAIN;
             grad[p] += REG_GAIN * x[p];
+        }
+        for p in (0..ev.home.len()).filter(|p| p % 3 != 1) {
+            let w = HOME / (UNIT[p % 3] * UNIT[p % 3]);
+            a[p * np + p] += w;
+            grad[p] += w * (x[p] - ev.home[p]);
         }
         let held: Vec<bool> = (0..np)
             .map(|p| {
@@ -497,7 +571,6 @@ fn guarded(r: &Region, extra: usize) -> Region {
         v: ext(&r.v, 0.0),
         lo: ext(&r.lo, r.lo[last]),
         hi: ext(&r.hi, r.hi[last]),
-        tie: Vec::new(),
     }
 }
 
@@ -533,10 +606,12 @@ pub(super) fn refine(
     parts: &[Part],
     (f_lo, f_hi): (f64, f64),
     (q_lo, q_hi): (f64, f64),
+    engine: Engine,
     stop: Stop<'_>,
 ) -> bool {
     use rayon::prelude::*;
     let algo = Search::chosen();
+    let free = std::env::var_os("FLATFIELD_FIT_FREE").is_some();
     // Past the top of the grid, up to the output's Nyquist frequency, nothing is
     // measured: the limits of the grid's last point hold there, so no filter stacks a
     // peak the preamp would then have to take off everything else.
@@ -561,7 +636,6 @@ pub(super) fn refine(
                     v: pick(&d.v),
                     lo: pick(&d.lo),
                     hi: pick(&d.hi),
-                    tie: Vec::new(),
                 }
             })
             .collect();
@@ -572,47 +646,86 @@ pub(super) fn refine(
             .collect();
         let coarse: Vec<Region> = coarse.iter().map(|r| guarded(r, guard.len())).collect();
         let with_guard = |f: &[f64]| -> Vec<f64> { f.iter().chain(&guard).copied().collect() };
-        let ev = Evaluator::new(
-            &with_guard(grid),
-            fs,
-            &coarse.iter().collect::<Vec<_>>(),
-            &mine,
-            &part.regions,
-        );
-        let ev_dense = Evaluator::new(
-            &with_guard(dense),
-            fs,
-            &fine.iter().collect::<Vec<_>>(),
-            &mine,
-            &part.regions,
-        );
+        let on = |f: &[f64], r: &[Region], lift: f64, home: &[f64]| Evaluator {
+            engine,
+            lift,
+            home: home.to_vec(),
+            ..Evaluator::new(
+                &with_guard(f),
+                fs,
+                &r.iter().collect::<Vec<_>>(),
+                &mine,
+                &part.regions,
+            )
+        };
         let (mut x, mut lo, mut hi) = (Vec::new(), Vec::new(), Vec::new());
         for f in &mine {
             let [f0, gain, q] = f.v;
-            let free_q = f.kind == Kind::Peak;
-            let (ql, qh) = if free_q {
-                (q_lo.min(q), q_hi.max(q))
+            // Each filter stays near its place in the bank ([`REACH_OCT`], [`REACH_Q`]),
+            // so the fit moves continuously with the data; a shelf's Q is held.
+            let (reach, reach_q) = if free {
+                (64.0, 1e6)
+            } else {
+                (REACH_OCT.exp2(), REACH_Q)
+            };
+            let mut q_top = q_hi.min(q * reach_q);
+            if engine == Engine::EasyEffects && f0 / reach < LOW_BAND_HZ {
+                q_top = q_top.min(LOW_BAND_Q_MAX);
+            }
+            let (ql, qh) = if f.kind == Kind::Peak {
+                let ql = q_lo.max(q / reach_q).min(q);
+                (ql, q_top.max(ql))
             } else {
                 (q, q)
             };
-            x.extend([f0.log2(), gain, q.log2()]);
-            lo.extend([f_lo.min(f0).log2(), f.lo[1], ql.log2()]);
-            hi.extend([f_hi.max(f0).log2(), f.hi[1], qh.log2()]);
+            x.extend([f0.log2(), gain, q.clamp(ql, qh).log2()]);
+            lo.extend([f_lo.max(f0 / reach).min(f0).log2(), f.lo[1], ql.log2()]);
+            hi.extend([f_hi.min(f0 * reach).max(f0).log2(), f.hi[1], qh.log2()]);
         }
+        let home: Vec<f64> = if free { Vec::new() } else { x.clone() };
+        let (ev, ev_dense) = (on(grid, &coarse, 0.0, &home), on(dense, &fine, 0.0, &home));
         let mut scratch = Vec::new();
         let mut cost = [0.0; 4];
         cost[0] = ev_dense.cost(&x, STIFF, &mut scratch);
-        polish(&ev, &mut x, &lo, &hi, SOFT, POLISH_ITERS, stop)?;
+        polish(&ev, &mut x, &lo, &hi, STIFF, POLISH_ITERS, stop)?;
         cost[1] = ev_dense.cost(&x, STIFF, &mut scratch);
         let t_polish = started.elapsed();
         if algo != Search::None {
             search(&ev, &mut x, &lo, &hi, algo, stop);
-            polish(&ev, &mut x, &lo, &hi, SOFT, POLISH_ITERS, stop)?;
+            polish(&ev, &mut x, &lo, &hi, STIFF, POLISH_ITERS, stop)?;
         }
         cost[2] = ev_dense.cost(&x, STIFF, &mut scratch);
         let t_search = started.elapsed();
         polish(&ev_dense, &mut x, &lo, &hi, STIFF, DENSE_ITERS, stop)?;
         cost[3] = ev_dense.cost(&x, STIFF, &mut scratch);
+        // The tie-break: the same polish with a small weight on every lift, kept if it
+        // costs no more than [`TIE_FLOOR_DB`] of error.
+        let rms = |c: f64| (c.max(0.0) / ev_dense.weight.max(1e-12)).sqrt();
+        let mut y = x.clone();
+        polish(
+            &on(dense, &fine, TIE_LIFT, &home),
+            &mut y,
+            &lo,
+            &hi,
+            STIFF,
+            DENSE_ITERS,
+            stop,
+        )?;
+        let tied = ev_dense.cost(&y, STIFF, &mut scratch);
+        let (peak_best, peak_tied) = (ev_dense.peak(&x), ev_dense.peak(&y));
+        let take = rms(tied) - rms(cost[3]) <= TIE_FLOOR_DB && peak_tied < peak_best;
+        if trace {
+            eprintln!(
+                "fit tie-break: error {:.3} -> {:.3} dB RMS, largest lift {peak_best:.2} -> \
+                 {peak_tied:.2} dB: {}",
+                rms(cost[3]),
+                rms(tied),
+                if take { "taken" } else { "left" }
+            );
+        }
+        if take {
+            (x, cost[3]) = (y, tied);
+        }
         if stop() {
             return None;
         }

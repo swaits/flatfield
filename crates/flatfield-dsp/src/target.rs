@@ -315,6 +315,8 @@ pub struct ChannelRegion {
     pub anchor_db: f64,
     /// Natural LF −6 dB point (Hz); no boost below it.
     pub lf_cutoff_hz: f64,
+    /// The top of the range the speaker plays ([`high_end_hz`]), Hz.
+    pub hf_cutoff_hz: f64,
     /// Target in dB at each grid point.
     pub target_db: Vec<f64>,
     /// Each position's level-normalized response minus the target, dB.
@@ -394,6 +396,36 @@ pub const LOW_END_BLEND_OCT: f64 = 0.5;
 /// it never does.
 pub fn lf_cutoff_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 {
     low_end_hz(freqs, avg_third_db, anchor_db, NATURAL_CUTOFF_DROP_DB)
+}
+
+/// Out of bounds (owner 2026-12-07): the speaker does not play where its output is this
+/// far below its mid-band level, dB.
+pub const OUT_OF_BOUNDS_DB: f64 = 20.0;
+
+/// The top of the range the speaker plays: scanning up from the mid band, the last
+/// frequency before the first stretch where the 1/3-octave smoothed average is
+/// [`OUT_OF_BOUNDS_DB`] or more below the mid-band level and stays there to the top of
+/// the grid or for at least [`LOW_END_MIN_RUN_OCT`] (a narrower stretch is a dip inside
+/// the range). The top of the grid when there is none.
+pub fn high_end_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 {
+    let n = freqs.len();
+    let out = |i: usize| avg_third_db[i] <= anchor_db - OUT_OF_BOUNDS_DB;
+    let mut i = freqs.partition_point(|&f| f <= MID_BAND_HZ.1);
+    while i < n {
+        if !out(i) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && out(j) {
+            j += 1;
+        }
+        if j == n || (freqs[j] / freqs[i]).log2() >= LOW_END_MIN_RUN_OCT {
+            return freqs[i.saturating_sub(1)];
+        }
+        i = j;
+    }
+    freqs[n - 1]
 }
 
 /// Narrowest stretch (octaves) that counts, scanning down from the mid band: a stretch
@@ -658,6 +690,8 @@ fn prepare_channel(
         .map(|i| third_db[i] + proven.map_or(0.0, |c| c.reach_db[i]))
         .collect();
     let lf_cutoff = low_end_hz(freqs, &reach_db, anchor, target.low_end_drop_db(rules));
+    // The top of what the speaker plays: nothing above it is aimed at, lifted or cut.
+    let hf_cutoff = high_end_hz(freqs, &third_db, anchor);
 
     // Weights: narrow spread across positions and depth below the one-octave running
     // median. Each position's difference from the positions' mean, less its own running
@@ -697,7 +731,11 @@ fn prepare_channel(
     let mut weight: Vec<f64> = (0..n)
         .map(|i| {
             let f = freqs[i];
-            if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) || quiet[i] {
+            if f < rules.low_limit_hz
+                || (f > upper && !rules.broad_above_limit)
+                || f > hf_cutoff
+                || quiet[i]
+            {
                 return 0.0;
             }
             if !rules.null_weighting {
@@ -764,7 +802,11 @@ fn prepare_channel(
         }
         // Below the sweep's low edge nothing was measured, and a point too quiet to
         // measure is not known: no boost and no cut.
-        if f < rules.low_limit_hz || (f > upper && !rules.broad_above_limit) || quiet[i] {
+        if f < rules.low_limit_hz
+            || (f > upper && !rules.broad_above_limit)
+            || f > hf_cutoff
+            || quiet[i]
+        {
             max_db[i] = 0.0;
             min_db[i] = 0.0;
         }
@@ -799,6 +841,7 @@ fn prepare_channel(
         name: ch.name.clone(),
         anchor_db: anchor,
         lf_cutoff_hz: lf_cutoff,
+        hf_cutoff_hz: hf_cutoff,
         // A quiet point's stand-in level is not a deviation anyone measured.
         deviation_db: x
             .iter()
@@ -818,7 +861,7 @@ fn prepare_channel(
         in_range: freqs
             .iter()
             .zip(&quiet)
-            .map(|(&f, &q)| f >= rules.low_limit_hz && f <= upper.min(freqs[n - 1]) && !q)
+            .map(|(&f, &q)| f >= rules.low_limit_hz && f <= upper.min(hf_cutoff) && !q)
             .collect(),
         quiet,
         bank_density: rules.bank_density,

@@ -35,7 +35,9 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
-use flatfield_dsp::optimize::{Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize_until};
+use flatfield_dsp::optimize::{
+    Engine, Ideal, LINK_HZ, Realized, Stop, ideal_until, never, realize_for, realize_until,
+};
 use flatfield_dsp::push::{self, Limits};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
 use flatfield_export::Profile;
@@ -1721,6 +1723,16 @@ fn mix_word(h: &mut u64, word: u64) {
 /// realization under the PipeWire profile's limits, which is what Review shows.
 /// (Other apps' limits are realized on demand by [`realize_profiles`].)
 #[must_use]
+/// Whose filter arithmetic `profile`'s fit predicts with: EasyEffects' own for its
+/// presets, the textbook sections for every other format.
+fn engine_of(profile: &Profile) -> Engine {
+    if profile.format == flatfield_export::FormatId::Easyeffects {
+        Engine::EasyEffects
+    } else {
+        Engine::Textbook
+    }
+}
+
 pub fn compute_solve(decisions: &Decisions, channels: &[ChannelMeasurements]) -> SolvedReview {
     compute_solve_until(decisions, channels, &never).expect("a solve that never stops ends")
 }
@@ -1753,12 +1765,13 @@ pub fn compute_solve_until(
         .cloned()
         .unwrap_or_else(|| flatfield_export::builtin_profiles().remove(0));
     let bank = &primary_profile.constraints;
-    let primary = realize_until(
+    let primary = realize_for(
         &freqs,
         &regions,
         &id,
         bank,
         effective_mode(bank, mode),
+        engine_of(&primary_profile),
         stop,
     )?;
 
@@ -1903,12 +1916,13 @@ pub fn realize_profiles_until(
         let realized = match found {
             Some(r) => r,
             None => {
-                let r = realize_until(
+                let r = realize_for(
                     &solved.freqs,
                     &solved.regions,
                     &solved.ideal,
                     &prof.constraints,
                     mode,
+                    engine_of(prof),
                     stop,
                 )?;
                 cache.push((prof.constraints.clone(), mode, r.clone()));
@@ -2023,6 +2037,8 @@ fn build_speaker_plot(
     error_after_db: f64,
 ) -> SpeakerReviewPlot {
     let n = freqs.len();
+    // The numbers and the range end where the speaker stops playing.
+    let upper_limit_hz = upper_limit_hz.min(reg.hf_cutoff_hz);
     // Each position's level-normalized response: `target_db + deviation_db[p]`,
     // except above `upper_limit_hz` where `prepare` octave-smoothed `deviation_db`;
     // reconstruct directly from `ch.positions` normalized to `reg.anchor_db` so the
