@@ -12,6 +12,18 @@
 //! band in the correction range is steady ([`flatfield_dsp::stopping`]) and no band can
 //! come meaningfully closer to the house curve.
 //!
+//! Each speaker has a model of how it plays under a correction
+//! ([`flatfield_dsp::loop_model`], owner 2026-12-07: "the alternation between PREDICTED
+//! and CORRECTED+MEASURED"): after every round through a correction the measurement is
+//! compared with what the model predicted, and the model takes the difference in: a
+//! residual per band, and how much of a gain change the band really delivers (a speaker
+//! that compresses delivers less than asked). The next solve is given the model's curve
+//! ([`apply_model`]), so its correction asks for what the speaker will deliver. A band
+//! the model cannot predict leaves it and is stepped from its last measurement alone
+//! ([`LoopView::fallback`]). The spot goes on while some band is off the curve and the
+//! last round taught the model something there; each round's measured distance from
+//! the curve is [`Chart::measured`].
+//!
 //! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
 //! solve may boost each band up to its next try, the next round plays it, and the band
 //! keeps the boost only if the response rose by most of it (over the rest of the sweep)
@@ -55,6 +67,7 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::Cascade;
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::deconv::Ir;
+use flatfield_dsp::loop_model::Model;
 use flatfield_dsp::push::{self, Limits as BandLimits};
 use flatfield_dsp::refine::{remove, through};
 use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine_played, played_level_db};
@@ -138,6 +151,10 @@ pub struct Chart {
     /// solve of the same spots, first the spots without correction, then with each
     /// solve's correction (one per round; the last is the correction Review shows).
     pub errors: Vec<f64>,
+    /// Off the house curve as measured through the correction, dB: one per round
+    /// played through a correction (round 2 first), the capture itself against the
+    /// target ([`off_curve`]), nothing predicted.
+    pub measured: Vec<f64>,
 }
 
 /// What a solve says about one speaker's chart.
@@ -179,6 +196,12 @@ pub struct LoopView {
     /// The latest solve of every spot so far with this one's estimate: Measure draws
     /// Review's chart from it (the last one is the solve Review shows).
     pub solve: Option<Arc<crate::review::SolvedReview>>,
+    /// Bands (speaker label, centre Hz) the model could not predict: their gain is
+    /// stepped from the last measurement alone.
+    pub fallback: Vec<(String, f64)>,
+    /// How closely two sweeps of the same thing agreed at this spot, dB (the largest
+    /// of the speakers'); `None` before a round through a correction.
+    pub repeat_db: Option<f64>,
 }
 
 impl LoopView {
@@ -693,6 +716,15 @@ pub fn run_spot(
     let mut solved: Option<crate::review::SolvedReview> = None;
     let mut off: Vec<Vec<f64>> = labels.iter().map(|_| Vec::new()).collect();
     let mut pending = true;
+    // Each speaker's model under its correction (from its first round through one),
+    // and its measured distance from the curve, round by round.
+    let mut models: Vec<Option<Model>> = req.channels.iter().map(|_| None).collect();
+    let mut measured_off: Vec<Vec<f64>> = req.channels.iter().map(|_| Vec::new()).collect();
+    let level_bands: Vec<bool> = centres
+        .iter()
+        .map(|c| (100.0..=10_000.0).contains(c))
+        .collect();
+    let band_index = BandLimits::new();
     sh.update(|v| {
         *v = LoopView {
             charts: labels
@@ -871,12 +903,26 @@ pub fn run_spot(
             });
             let read = &*readers[li];
             let per_round: Vec<MeasuredCurve> = t.iter().map(|k| k.raw_curve(read, None)).collect();
+            // Each round's sample of the speaker, band by band. Dividing a correction
+            // out assumes its gain was delivered in full; where the model has learned a
+            // band delivers less, the sample is what the model reads from that round.
+            let model = models.get(li).and_then(Option::as_ref);
             band_rounds.push(
                 per_round
                     .iter()
                     .zip(&comb.takes)
-                    .filter(|(_, k)| k.verdict == Verdict::Kept)
-                    .map(|(c, _)| stopping::band_levels(&c.freqs_hz, &c.uncalibrated_db, &bands))
+                    .zip(t)
+                    .filter(|((_, k), _)| k.verdict == Verdict::Kept)
+                    .map(|((c, _), take)| {
+                        let mut lv = stopping::band_levels(&c.freqs_hz, &c.uncalibrated_db, &bands);
+                        if let (Some(m), Some((_, f))) = (model, &take.through) {
+                            let g = band_gain(&f.filters, fs, &c.freqs_hz, &bands);
+                            for (i, v) in lv.iter_mut().enumerate() {
+                                *v += (1.0 - m.e[band_index.band_of(bands[i])]) * g[i];
+                            }
+                        }
+                        lv
+                    })
                     .collect(),
             );
             let steady = read_cal(li, &comb.ir);
@@ -930,13 +976,14 @@ pub fn run_spot(
             });
             charts.push(chart);
         }
-        let measurement = SpotMeasurement {
+        let mut measurement = SpotMeasurement {
             curves,
             targets: dots.clone(),
         };
         // What this round shows about each speaker's boost limits, and how far off the
         // curve it measured through the correction it played.
         let mut now_pending: Option<bool> = None;
+        let mut model_open = false;
         for (li, ch) in req.channels.iter().enumerate() {
             let (Some((played_b, thd)), Some(t)) = (tests.get(li), takes.get(li)) else {
                 continue;
@@ -969,17 +1016,72 @@ pub fn run_spot(
                 &before,
                 &proven[li].1,
             ));
-            if let Some((_, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
+            // Predicted against measured: the model takes the difference in.
+            let model = models[li].get_or_insert_with(|| Model::new(&band_read(&plain, &centres)));
+            let gain = band_gain(&f.filters, fs, &meas.freqs_hz, &centres);
+            model.observe(&gain, &band_read(&meas, &centres), &level_bands);
+            if let Some((rms, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
                 let p = proven[li].1.pending(&shortfall);
                 now_pending = Some(now_pending.unwrap_or(false) || p);
+                measured_off[li].push(rms);
+                let err: Vec<f64> = shortfall.iter().map(|s| -s).collect();
+                let cap: Vec<f64> = (0..centres.len()).map(|b| before.try_db(b)).collect();
+                let chased = chased_bands(sv, &ch.label, &centres);
+                model_open |= !model.judge(&err, played_b, &cap, &chased);
             }
         }
+        // The solve is given each speaker's model: the estimate with the model's
+        // residual, read as a speaker that delivers every gain in full.
+        if let Some(sv) = &solved {
+            for (li, ch) in req.channels.iter().enumerate() {
+                let Some(model) = &models[li] else { continue };
+                let (Some(curve), Some(chart)) = (
+                    measurement.curves.iter_mut().find(|c| c.label == ch.label),
+                    charts.iter_mut().find(|c| c.label == ch.label),
+                ) else {
+                    continue;
+                };
+                apply_model(
+                    &mut curve.curve,
+                    model,
+                    &centres,
+                    &level_bands,
+                    sv,
+                    &ch.label,
+                    cal,
+                );
+                chart.steady = Some(curve.curve.clone());
+            }
+        }
+        let fallback: Vec<(String, f64)> = req
+            .channels
+            .iter()
+            .zip(&models)
+            .filter_map(|(ch, m)| Some((ch, m.as_ref()?)))
+            .flat_map(|(ch, m)| {
+                centres
+                    .iter()
+                    .zip(&m.fallback)
+                    .filter(|(_, f)| **f)
+                    .map(|(&hz, _)| (ch.label.clone(), hz))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let repeat_db = models
+            .iter()
+            .flatten()
+            .map(|m| m.repeat_db)
+            .filter(|r| r.is_finite())
+            .fold(None, |a: Option<f64>, r| Some(a.map_or(r, |a| a.max(r))));
         if let Some(p) = now_pending {
             pending = p;
         }
         for chart in &mut charts {
             if let Some(li) = labels.iter().position(|l| *l == chart.label) {
                 chart.errors.clone_from(&off[li]);
+                if let Some(m) = measured_off.get(li) {
+                    chart.measured.clone_from(m);
+                }
             }
         }
         // Steadiness: every speaker's bands (empty before the first solve).
@@ -1008,7 +1110,9 @@ pub fn run_spot(
                 n => n,
             }
         };
-        let push_more = pending && round < push::MAX_ROUNDS;
+        // Another round while a band is still being pushed, or is off the curve where
+        // the last round taught the model something (so the next correction differs).
+        let push_more = (pending || model_open) && round < push::MAX_ROUNDS;
         let more = decision == Next::Continue || push_more;
         for (name, r) in spoiled_notes {
             notes.insert(
@@ -1058,6 +1162,8 @@ pub fn run_spot(
             v.steady = steady;
             v.dots = dots;
             v.notes = notes;
+            v.fallback = fallback;
+            v.repeat_db = repeat_db;
         });
         // Review's solve of every spot so far with this one's estimate: pushing (each
         // band may boost to its next try) while the loop goes on; as Review solves it
@@ -1168,6 +1274,16 @@ pub fn run_spot(
             let shows = chart.label != TOGETHER_LABEL || !f.filters.is_empty();
             let li = labels.iter().position(|l| *l == chart.label).unwrap_or(0);
             chart.predicted = shows.then(|| read_cal(li, &through(ir, &f.filters, 0.0)));
+            // A speaker with a model: what the model predicts through these filters.
+            if let (Some(m), Some(p), Some(i)) = (
+                models.get(li).and_then(Option::as_ref),
+                chart.predicted.as_mut(),
+                last.as_ref()
+                    .and_then(|l| l.curves.iter().find(|c| c.label == chart.label))
+                    .and_then(|c| c.ir.clone()),
+            ) {
+                *p = model_predicted(&read_cal(li, &i), m, &centres, &level_bands, &f, fs, cal);
+            }
             chart.through = None;
         }
         let pushing = pushing_bands(&proven, pending);
@@ -1186,6 +1302,193 @@ pub fn run_spot(
         correction = Some(corr);
         solved = Some(s);
     }
+}
+
+/// `curve`'s level in each 1/3-octave band around `centres`, dB (`NaN` for a band with a
+/// point too quiet to measure, or with no point).
+fn band_read(curve: &MeasuredCurve, centres: &[f64]) -> Vec<f64> {
+    let edge = 2f64.powf(1.0 / 6.0);
+    centres
+        .iter()
+        .map(|&c| {
+            let (mut s, mut n) = (0.0, 0usize);
+            for (i, &f) in curve.freqs_hz.iter().enumerate() {
+                if f >= c / edge && f < c * edge {
+                    if curve.is_quiet(i) {
+                        return f64::NAN;
+                    }
+                    s += curve.uncalibrated_db[i];
+                    n += 1;
+                }
+            }
+            if n == 0 { f64::NAN } else { s / n as f64 }
+        })
+        .collect()
+}
+
+/// The gain `filters` give each 1/3-octave band around `centres` (its mean over the
+/// points of `freqs` in the band), dB: the correction's shape, without its level.
+fn band_gain(
+    filters: &[flatfield_dsp::biquad::FilterSpec],
+    fs: f64,
+    freqs: &[f64],
+    centres: &[f64],
+) -> Vec<f64> {
+    let c = Cascade::from_specs(filters, fs);
+    let g: Vec<f64> = freqs
+        .iter()
+        .map(|&f| 20.0 * c.response(f.min(0.45 * fs)).norm().max(1e-12).log10())
+        .collect();
+    stopping::band_levels(freqs, &g, centres)
+}
+
+/// Per band around `centres`: whether solve `s` aims its correction at any point of it
+/// for speaker `label` (as [`off_curve`] counts them).
+fn chased_bands(s: &crate::review::SolvedReview, label: &str, centres: &[f64]) -> Vec<bool> {
+    let edge = 2f64.powf(1.0 / 6.0);
+    let reg = s.regions.iter().find(|r| r.name == label);
+    centres
+        .iter()
+        .map(|&c| {
+            reg.is_some_and(|reg| {
+                (0..s.freqs.len()).any(|i| {
+                    s.freqs[i] >= c / edge
+                        && s.freqs[i] < c * edge
+                        && reg.in_range[i]
+                        && reg.weight[i] > 0.0
+                        && s.freqs[i] > reg.lf_cutoff_hz
+                })
+            })
+        })
+        .collect()
+}
+
+/// Per-band `values` (at `centres`, rising) read at `f`: straight lines between centres
+/// on a log frequency axis, the end values beyond them. A value that is not finite
+/// reads as `blank`.
+fn at_bands(centres: &[f64], values: &[f64], blank: f64, f: f64) -> f64 {
+    let v = |i: usize| {
+        if values[i].is_finite() {
+            values[i]
+        } else {
+            blank
+        }
+    };
+    let k = centres.partition_point(|&c| c < f);
+    if k == 0 {
+        v(0)
+    } else if k >= centres.len() {
+        v(centres.len() - 1)
+    } else {
+        let t = (f / centres[k - 1]).log2() / (centres[k] / centres[k - 1]).log2();
+        v(k - 1) + t * (v(k) - v(k - 1))
+    }
+}
+
+/// How far the model's own level (the plain sweep's) sits from `curve`'s in each band,
+/// with the level both differ by taken out: what [`apply_model`] adds to the estimate.
+fn model_residual(
+    curve: &MeasuredCurve,
+    model: &Model,
+    centres: &[f64],
+    level: &[bool],
+) -> Vec<f64> {
+    let est = band_read(curve, centres);
+    let mut d: Vec<f64> = (0..centres.len())
+        .map(|b| model.raw[b] + model.r[b] - est[b])
+        .collect();
+    let mut mid: Vec<f64> = d
+        .iter()
+        .zip(level)
+        .filter(|(v, l)| **l && v.is_finite())
+        .map(|(v, _)| *v)
+        .collect();
+    mid.sort_by(f64::total_cmp);
+    let m = mid.get(mid.len() / 2).copied().unwrap_or(0.0);
+    for v in &mut d {
+        *v -= m;
+    }
+    d
+}
+
+/// Turn `curve` (a speaker's estimate at this spot) into the curve the solve is given:
+/// the model's response under a correction (the estimate with the model's residual,
+/// [`Model::r`], smoothed across bands), read as a speaker that delivers every gain in
+/// full ([`flatfield_dsp::loop_model::unit_model`]) against the target of solve `s`. With
+/// nothing learned (no residual, every gain delivered) the curve is unchanged.
+pub fn apply_model(
+    curve: &mut MeasuredCurve,
+    model: &Model,
+    centres: &[f64],
+    level: &[bool],
+    s: &crate::review::SolvedReview,
+    label: &str,
+    cal: Option<&Calibration>,
+) {
+    let d = model_residual(curve, model, centres, level);
+    let n = curve.freqs_hz.len();
+    for i in 0..n {
+        curve.uncalibrated_db[i] += at_bands(centres, &d, 0.0, curve.freqs_hz[i]);
+    }
+    if let Some(reg) = s.regions.iter().find(|r| r.name == label)
+        && s.freqs.len() == n
+    {
+        let x: Vec<f64> = (0..n)
+            .map(|i| {
+                let (f, v) = (s.freqs[i], curve.uncalibrated_db[i]);
+                cal.map_or(v, |c| c.apply_db(f, v)) - reg.target_db[i]
+            })
+            .collect();
+        let mid: Vec<f64> = (0..n)
+            .filter(|&i| (500.0..=2_000.0).contains(&s.freqs[i]) && x[i].is_finite())
+            .map(|i| x[i])
+            .collect();
+        if !mid.is_empty() {
+            let off = mid.iter().sum::<f64>() / mid.len() as f64;
+            let (model_db, target): (Vec<f64>, Vec<f64>) =
+                (0..n).map(|i| (x[i] - off, 0.0)).unzip();
+            let e: Vec<f64> = s
+                .freqs
+                .iter()
+                .map(|&f| at_bands(centres, &model.e, 1.0, f))
+                .collect();
+            let mut unit = vec![0.0; n];
+            flatfield_dsp::loop_model::unit_model(&model_db, &target, &e, &mut unit);
+            for i in 0..n {
+                if unit[i].is_finite() {
+                    curve.uncalibrated_db[i] += unit[i] - model_db[i];
+                }
+            }
+        }
+    }
+    let cal = if curve.calibrated { cal } else { None };
+    curve.apply_calibration(cal);
+}
+
+/// What `model` predicts through `f`'s filters, drawn as a measurement is: `estimate`
+/// (the spot's plain estimate) with the model's residual and the share of the filters'
+/// gain each band delivers.
+fn model_predicted(
+    estimate: &MeasuredCurve,
+    model: &Model,
+    centres: &[f64],
+    level: &[bool],
+    f: &SweepFilter,
+    fs: f64,
+    cal: Option<&Calibration>,
+) -> MeasuredCurve {
+    let mut p = estimate.clone();
+    let d = model_residual(estimate, model, centres, level);
+    let c = Cascade::from_specs(&f.filters, fs);
+    for i in 0..p.freqs_hz.len() {
+        let hz = p.freqs_hz[i];
+        let g = 20.0 * c.response(hz.min(0.45 * fs)).norm().max(1e-12).log10();
+        p.uncalibrated_db[i] +=
+            at_bands(centres, &d, 0.0, hz) + at_bands(centres, &model.e, 1.0, hz) * g;
+    }
+    let cal = if p.calibrated { cal } else { None };
+    p.apply_calibration(cal);
+    p
 }
 
 /// Each band's starting boost limits from the safe-level probe `p`: a level the probe
