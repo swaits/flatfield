@@ -116,7 +116,7 @@ fn dense_points(freqs: &[f64], split: &[bool]) -> (Vec<Pt>, Vec<f64>) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Peak,
     LowShelf,
     HighShelf,
@@ -1210,44 +1210,47 @@ fn realize_with(
             }
         }
     }
-    let tie_hz = match mode {
-        ChannelMode::LinkedHf { link_hz } => Some(link_hz),
-        _ => None,
-    };
     let (pts, f) = dense_points(freqs, &vec![true; freqs.len().saturating_sub(1)]);
-    let mut regions: Vec<Region> = channels
+    let regions: Vec<Region> = channels
         .iter()
         .map(|ch| Region::from_channel(freqs, ch).densify(&pts))
         .collect();
-    if let Some(link) = tie_hz {
-        // The boost limits' spread at each point, then its largest value within
-        // `UNTIE_REACH_OCT` either side: a bank filter is about that wide, so a narrower
-        // gap in the tie could not be used (the tie on both sides holds the filters).
-        let spread: Vec<f64> = (0..f.len())
-            .map(|k| {
-                let his = regions.iter().map(|r| r.hi[k]);
-                his.clone().fold(f64::MIN, f64::max) - his.fold(f64::MAX, f64::min)
-            })
-            .collect();
-        let reach = 2f64.powf(UNTIE_REACH_OCT);
-        let tie: Vec<f64> = (0..f.len())
-            .map(|k| {
-                if f[k] <= link {
-                    return 0.0;
-                }
-                let (a, b) = (
-                    f.partition_point(|&x| x < f[k] / reach),
-                    f.partition_point(|&x| x <= f[k] * reach),
-                );
-                tie_weight(spread[a..b].iter().copied().fold(f64::MIN, f64::max))
-            })
-            .collect();
-        for r in &mut regions {
-            r.tie.clone_from(&tie);
-        }
-    }
     let g = Grid::new(&f, c.sample_rate);
     if !solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF, stop) {
+        return None;
+    }
+    // The fixed bank's gains are the seed; now every filter's frequency, gain and Q move
+    // (see [`fit`]). Channels that share no filter are fitted each on their own.
+    let all =
+        |owner: Owner| -> Vec<usize> { (0..fl.len()).filter(|&k| fl[k].owner == owner).collect() };
+    let parts: Vec<fit::Part> = if fl.iter().any(|f| f.owner == Owner::Shared) {
+        vec![fit::Part {
+            regions: (0..nch).collect(),
+            filters: (0..fl.len()).collect(),
+        }]
+    } else {
+        (0..nch)
+            .map(|ci| fit::Part {
+                regions: vec![ci],
+                filters: all(Owner::Channel(ci)),
+            })
+            .collect()
+    };
+    let on_grid: Vec<usize> = (0..pts.len())
+        .filter(|&k| matches!(pts[k], Pt::Grid(_)))
+        .collect();
+    if !fit::refine(
+        freqs,
+        &f,
+        &on_grid,
+        c.sample_rate,
+        &regions,
+        &mut fl,
+        &parts,
+        (lo, hi),
+        (c.q_min.max(fit::FIT_Q_MIN), c.q_max.min(fit::FIT_Q_MAX)),
+        stop,
+    ) {
         return None;
     }
     if round {
@@ -1500,5 +1503,6 @@ pub fn preamp_db(corr: &Correction, fs: f64, f_lo: f64) -> f64 {
     -peak - PREAMP_MARGIN_DB
 }
 
+pub mod fit;
 #[cfg(test)]
 mod tests;

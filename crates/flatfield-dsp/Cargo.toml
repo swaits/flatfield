@@ -12,6 +12,11 @@ workspace = true
 [dependencies]
 num-complex.workspace = true
 realfft.workspace = true
+heuropt = { version = "0.11", features = ["parallel"] }
+rayon = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 gungraun.workspace = true

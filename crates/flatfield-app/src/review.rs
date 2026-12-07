@@ -448,7 +448,13 @@ impl<'de> Deserialize<'de> for Decisions {
                 raw.treble_tilt_db_per_oct
             },
             max_boost_db: raw.max_boost_db,
-            correct_up_to_hz: raw.correct_up_to_hz,
+            // 10 kHz was the default every session saved before 2026-12-07, never a
+            // choice: it reads as the full range.
+            correct_up_to_hz: if raw.correct_up_to_hz == 10_000.0 {
+                FULL_RANGE_HZ
+            } else {
+                raw.correct_up_to_hz
+            },
             channel_mode: raw.channel_mode,
             proven: raw
                 .proven
@@ -468,18 +474,20 @@ impl Default for Decisions {
     }
 }
 
+/// "Correct up to" at its default: the top of the range, Hz.
+pub const FULL_RANGE_HZ: f64 = 20_000.0;
+
 impl Decisions {
     /// The starting point for a scenario: its default curve, both knobs at zero.
     #[must_use]
     pub fn for_scenario(scenario: ScenarioKind) -> Self {
-        let r = Rules::nearfield();
         Self {
             target: TargetPreset::from_curve(default_curve(scenario)),
             bass_db: 0.0,
             treble_tilt_db_per_oct: 0.0,
             // As far as each speaker proves it can go.
             max_boost_db: push::CEILING_DB,
-            correct_up_to_hz: r.upper_limit_hz.unwrap_or(10_000.0),
+            correct_up_to_hz: FULL_RANGE_HZ,
             channel_mode: ChannelModeChoice::Linked,
             proven: Vec::new(),
             pushing: false,
@@ -506,7 +514,11 @@ impl Decisions {
         Rules {
             boost_cap_db: self.max_boost_db.min(push::CEILING_DB),
             low_limit_hz: self.swept_from_hz.max(NEARFIELD_F1_HZ),
+            // The whole range the speaker plays unless the person turned it down: up to
+            // the top of the grid, less only what measured too quiet to trust (owner
+            // 2026-12-07). Nothing is "broad only".
             upper_limit_hz: Some(self.correct_up_to_hz),
+            broad_above_limit: false,
             room_free_from_hz: self.room_free_from_hz,
             ..Rules::nearfield()
         }
@@ -1335,7 +1347,7 @@ impl ReviewState {
             changed |= up_resp.changed();
             dragging |= up_resp.dragged();
             ui.label(
-                RichText::new("Full correction below this; only broad balance above.")
+                RichText::new("Nothing above this is corrected.")
                     .text_style(TextStyle::Small)
                     .color(tokens.text_muted),
             );

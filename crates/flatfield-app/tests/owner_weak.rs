@@ -268,7 +268,8 @@ fn check(s: &SolvedReview) -> Vec<String> {
             |x: &[f64]| span.iter().map(|&i| x[i].abs()).sum::<f64>() / span.len().max(1) as f64;
         println!(
             "   {within} of {count} bands 315 Hz-10 kHz within 1 dB of the curve (1/6 octave); \
-             300 Hz-10 kHz average error {:.2} -> {:.2} dB, RMS {:.2} -> {:.2} dB",
+             300 Hz to the top of the corrected range: average error {:.2} -> {:.2} dB, RMS \
+             {:.2} -> {:.2} dB",
             mean(&off6),
             mean(&after6),
             rms(&off6),
