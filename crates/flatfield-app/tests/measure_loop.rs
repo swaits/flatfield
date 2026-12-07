@@ -403,10 +403,23 @@ fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
     // (`push::UNUSED_DB`), so the loop ends after the one round that still brought the
     // error closer. Measured on this fake: error 1.70 dB after 2 rounds, 1.54 after 3, and
     // 1.52 after 7 rounds with the rule off: the 4 more rounds were 0.015 dB.
+    // The stop is band by band: the 400 Hz band (7 dB short, a dip the filters cannot
+    // follow) measures in round 2 just what the solve predicted it would leave, so it
+    // is blocked at once and costs no further round; every other band is done.
+    println!("blocked: {:?}", view.blocked);
     assert_eq!(
-        view.rounds, 3,
-        "a noiseless linear spot: steady after 2, one round more to push, then stalled"
+        view.rounds, 2,
+        "a noiseless linear spot: the plain round and one through the correction"
     );
+    for label in ["Left", "Right"] {
+        assert!(
+            view.blocked.iter().any(|(l, hz, why)| l == label
+                && (hz / 400.0).log2().abs() <= 0.5
+                && *why == flatfield_dsp::loop_model::State::Unfollowable),
+            "{label}: the 400 Hz dip is blocked as one the filters cannot follow: {:?}",
+            view.blocked
+        );
+    }
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
     let round = [(0, vec![]), (1, vec![]), (0, vec![1])];
@@ -529,6 +542,12 @@ fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
 /// for these sweeps, which start at 50 Hz, so it chased 20-50 Hz that was never
 /// measured, and the fixed number of filters spread over it moved bands everywhere. The
 /// solve now starts where the measurements' sweep did ([`swept_from_hz`]).
+///
+///
+/// Re-written on weak-correction-lifts (2026-12-07), whose solve changes on purpose (a
+/// lift is no longer capped by the room to play louder, no counter-cuts, only narrow
+/// spot disagreement is held back): it moved these numbers by up to 4.24 dB. The
+/// Measure loop does not run here.
 ///
 /// [`swept_from_hz`]: flatfield_app::review::swept_from_hz
 #[test]
@@ -1065,6 +1084,11 @@ fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push:
                 b.why,
                 c.at(hz)
             );
+            let p = &c.probe.bands[c.probe.band_of(hz)];
+            println!(
+                "    probe (how loud the band may be driven): clean {:+.2} dB, failed {:?}, {:?}",
+                p.clean_db, p.bad_db, p.why
+            );
             found.push((label.clone(), hz, want, *b));
         }
     }
@@ -1075,19 +1099,31 @@ fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push:
     (view, found)
 }
 
-/// The measure-loop-fix check: with sweeps played at the volume-back level under the
-/// safe ceiling, the loop finds both hidden limits to within 1 dB, and the error
-/// against the curve comes down.
+/// The hidden limits are how loud a band may be driven (the fake rattles past a level,
+/// whatever the shape of the sweep), so they are the safe ceiling's to find: the probe
+/// before the first round finds both to within 1 dB (its last clean step and the step
+/// that distorted), and the loop never drives a band past it
+/// ([`no_sweep_drives_past_the_safe_ceiling_in_any_band`]). A lift over the rest of the
+/// sweep is a different thing since weak-correction-lifts (owner 2026-12-07): it is
+/// tried in full with the whole sweep turned down under that ceiling, where this speaker
+/// plays it clean, so the loop's own limits ([`LoopView::proven`]) hold no failed lift
+/// here. This test used to read the hidden limits from those, from when a lift was
+/// always played louder. The error against the curve comes down.
 #[test]
 fn loop_finds_hidden_limits_within_1_db() {
     let (view, found) = run_hidden_limits();
-    for (label, hz, want, b) in found {
+    for (label, hz, want, _) in found {
+        let c = view.ceiling.iter().find(|c| c.label == label).unwrap();
+        let b = c.probe.bands[c.probe.band_of(hz)];
         assert!(
             (b.clean_db - want).abs() <= 1.0,
             "{label} {hz} Hz: found {:.2} dB, the limit is {want} dB",
             b.clean_db
         );
-        assert!(b.bad_db.is_some(), "{label} {hz} Hz: no failed boost");
+        assert!(
+            b.bad_db.is_some_and(|bad| bad > want),
+            "{label} {hz} Hz: no failed level over the limit: {b:?}"
+        );
         assert_eq!(b.why, flatfield_dsp::push::Why::Distorts, "{label} {hz} Hz");
     }
     for c in view

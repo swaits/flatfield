@@ -277,9 +277,8 @@ fn assert_same_curves(before: &[Vec<(String, Vec<f64>)>], after: &[Vec<(String, 
 #[test]
 fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     let dir = test_dir("roundtrip");
-    // Each round plays Left, Right and Both; a quiet spot stops after 2 rounds
-    // (6 sweeps). Stream 4 is spot 1's round-2 Left: a noise spoils it, so spot 1
-    // measures a third round (9 sweeps) and spot 2 stops at 2 rounds (6).
+    // Each round plays Left, Right and Both. Stream 4 is spot 1's round-2 Left: a
+    // noise spoils it.
     let mut h = app(Laptop::new(Some(4)), &dir);
     to_measure(&mut h);
     measure_current_spot(&mut h);
@@ -306,7 +305,17 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
         .iter()
         .filter(|c| c.entry.kind == CaptureKind::NoiseFloor)
         .count();
-    assert_eq!(sweeps, 15, "9 + 6 sweeps (one spoiled, another round)");
+    // Rounds follow the Measure loop's stop rule (a band off the curve keeps a spot
+    // going until it is within tolerance, at its limit or no longer improving), so
+    // the count is the loop's own: three sweeps for every round of both spots.
+    let rounds: usize = (0..2)
+        .map(|i| h.state().loop_view_of(i).expect("view").rounds)
+        .sum();
+    assert_eq!(
+        sweeps,
+        3 * rounds,
+        "Left, Right, Both for each of {rounds} rounds"
+    );
     assert_eq!(noise, 1, "the room-noise recording");
     let spoiled: Vec<_> = caps.iter().filter(|c| c.entry.spoiled).collect();
     assert_eq!(spoiled.len(), 1, "one spoiled take kept");
@@ -554,12 +563,22 @@ fn shorter_remeasure_replaces_every_earlier_take() {
     step_until(&mut h, |s| !s.is_measuring());
     h.step();
     assert_eq!(h.state().error_message(), None);
-    assert_eq!(h.state().loop_view_of(0).expect("view").rounds, 2);
+    // A steady room takes no more rounds than the unsettled one did (how many is the
+    // Measure loop's stop rule: until no band off the curve still improves).
+    let rounds = h.state().loop_view_of(0).expect("view").rounds;
+    assert!(
+        (2..=first).contains(&rounds),
+        "{rounds} rounds after {first}"
+    );
     let before = curves_of(&h);
     let path = h.state().active_session_path().expect("path").to_path_buf();
     let caps = spot1_captures(&path);
-    assert_eq!(caps.len(), 6, "2 rounds of Left, Right, Both: {caps:?}");
-    assert!(caps.iter().all(|c| c.1 <= 2), "{caps:?}");
+    assert_eq!(
+        caps.len(),
+        3 * rounds,
+        "{rounds} rounds of Left, Right, Both: {caps:?}"
+    );
+    assert!(caps.iter().all(|c| c.1 <= rounds), "{caps:?}");
 
     reopen(&mut h);
     assert_eq!(h.state().measured_spots(), 1);
@@ -579,6 +598,75 @@ fn shorter_remeasure_replaces_every_earlier_take() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Measure loop's model stays with the session: what it added to each speaker's
+/// estimate is saved with the speaker's last sweep, a reopened session rebuilds the
+/// same curves from it, and Review solves the same correction from them as before the
+/// session was closed.
+#[test]
+fn reopened_session_solves_from_the_loops_model() {
+    let dir = test_dir("reopen-model");
+    let mut h = app(Laptop::new(None), &dir);
+    to_measure(&mut h);
+    measure_current_spot(&mut h);
+    let adjusted = h
+        .state()
+        .spot_measurement(0)
+        .expect("spot 1")
+        .curves
+        .iter()
+        .filter(|c| c.curve.adjust_db.iter().any(|d| d.abs() > 0.01))
+        .count();
+    assert_eq!(adjusted, 2, "Left and Right carry the model's adjustment");
+    let path = h.state().active_session_path().expect("path").to_path_buf();
+    let saved: Vec<(String, usize)> = Session::open(&path)
+        .unwrap()
+        .session
+        .captures
+        .iter()
+        .filter(|c| c.entry.model_adjust_db.is_some())
+        .map(|c| (c.entry.target_label.clone(), c.entry.take))
+        .collect();
+    assert_eq!(
+        saved.len(),
+        2,
+        "saved with each speaker's last sweep: {saved:?}"
+    );
+    let before = curves_of(&h);
+    // Each speaker's correction, dB on the solve's grid.
+    let solve = |h: &mut Harness<'_, FlatfieldApp>| -> Vec<(String, Vec<f64>)> {
+        step_until(h, |s| s.solved_review().is_some() && !s.is_solving());
+        let s = h.state().solved_review().expect("solved");
+        let freqs = flatfield_dsp::target::grid();
+        let c = &s.primary.correction;
+        (0..c.channels.len())
+            .map(|ch| {
+                (
+                    c.channels[ch].name.clone(),
+                    c.response_db(ch, 48_000.0, &freqs),
+                )
+            })
+            .collect()
+    };
+    click(&mut h, "Review", false);
+    assert_eq!(h.state().screen(), Screen::Review);
+    let was = solve(&mut h);
+    reopen(&mut h);
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert_same_curves(&before, &curves_of(&h));
+    let now = solve(&mut h);
+    assert_eq!(was.len(), now.len());
+    for ((name, a), (_, b)) in was.iter().zip(&now) {
+        let worst = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f64, f64::max);
+        println!("{name}: correction after reopening differs by {worst:.4} dB at most");
+        assert!(worst <= 0.01, "{name}: {worst:.4} dB");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// B4: Stop during a re-measure leaves the earlier run as it was, in the app and in
 /// the file.
 #[test]
@@ -590,7 +678,8 @@ fn stopped_remeasure_keeps_the_earlier_run() {
     let before = curves_of(&h);
     let path = h.state().active_session_path().expect("path").to_path_buf();
     let caps = spot1_captures(&path);
-    assert_eq!(caps.len(), 6);
+    let rounds = h.state().loop_view_of(0).expect("view").rounds;
+    assert_eq!(caps.len(), 3 * rounds, "Left, Right, Both each round");
     let samples = |p: &Path| {
         Session::open(p)
             .unwrap()

@@ -11,6 +11,7 @@ pub mod fdw;
 pub mod fft;
 pub mod gate;
 pub mod level;
+pub mod loop_model;
 pub mod noise;
 pub mod onset;
 pub mod optimize;

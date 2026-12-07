@@ -43,6 +43,11 @@ pub struct MeasuredCurve {
     /// Room-free (a laptop: time-gated before the first wall reflection,
     /// [`flatfield_dsp::gate`]) from this frequency up; `None`: the in-room reading.
     pub room_free_from_hz: Option<f64>,
+    /// What the Measure loop's model added to this curve, dB per 1/3-octave band
+    /// ([`flatfield_dsp::push::centres`]; [`Self::adjust`]). Empty: nothing. Kept so a
+    /// curve read again from its impulse response, or from a saved session, gets the
+    /// same adjustment and the correction solved from it is the one the loop measured.
+    pub adjust_db: Vec<f64>,
 }
 
 /// Lowest frequency measured and corrected (SPEC §5.1: the sweep starts at 10 Hz, quieter
@@ -92,6 +97,7 @@ impl MeasuredCurve {
             f_lo,
             quiet,
             room_free_from_hz: None,
+            adjust_db: Vec::new(),
         };
         curve.apply_calibration(cal);
         curve
@@ -148,6 +154,7 @@ impl MeasuredCurve {
             f_lo,
             quiet,
             room_free_from_hz: Some(lo),
+            adjust_db: Vec::new(),
         };
         curve.apply_calibration(cal);
         curve
@@ -157,6 +164,44 @@ impl MeasuredCurve {
     #[must_use]
     pub fn is_quiet(&self, i: usize) -> bool {
         self.quiet.get(i).copied().unwrap_or(false)
+    }
+
+    /// Add `db` (one value per grid point) to the curve and its drawn points.
+    pub fn add_db(&mut self, db: &[f64]) {
+        let mut k = 0;
+        for (i, &f) in self.freqs_hz.iter().enumerate() {
+            self.uncalibrated_db[i] += db[i];
+            if f >= self.f_lo {
+                if let Some(p) = self.points.get_mut(k) {
+                    p.y += db[i];
+                }
+                k += 1;
+            }
+        }
+    }
+
+    /// Add the Measure loop's per-band adjustment `adjust_db` (a value per
+    /// [`flatfield_dsp::push::centres`] band, straight lines between centres on a log
+    /// axis) and keep it in [`Self::adjust_db`]. Nothing with an empty slice.
+    pub fn adjust(&mut self, adjust_db: &[f64]) {
+        let centres = flatfield_dsp::push::centres();
+        if adjust_db.len() != centres.len() {
+            return;
+        }
+        let at = |f: f64| {
+            let k = centres.partition_point(|&c| c < f);
+            if k == 0 {
+                adjust_db[0]
+            } else if k >= centres.len() {
+                adjust_db[centres.len() - 1]
+            } else {
+                let t = (f / centres[k - 1]).log2() / (centres[k] / centres[k - 1]).log2();
+                adjust_db[k - 1] + t * (adjust_db[k] - adjust_db[k - 1])
+            }
+        };
+        let db: Vec<f64> = self.freqs_hz.iter().map(|&f| at(f)).collect();
+        self.add_db(&db);
+        self.adjust_db = adjust_db.to_vec();
     }
 
     /// Re-apply (or clear) microphone calibration on the cached smoothed curve.

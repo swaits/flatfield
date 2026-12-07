@@ -2075,6 +2075,7 @@ mod tests {
             f_lo: crate::plot::NEARFIELD_F1_HZ,
             quiet: Vec::new(),
             room_free_from_hz: None,
+            adjust_db: Vec::new(),
         };
         let speaker = |label: &str| SpeakerCurve {
             label: label.to_string(),

@@ -2206,7 +2206,19 @@ impl FlatfieldApp {
             if res.is_ok()
                 && let Some((auto, spot_idx, staged)) = commit
             {
-                let caps = staged.lock().map(|mut s| std::mem::take(&mut *s));
+                let mut caps = staged.lock().map(|mut s| std::mem::take(&mut *s));
+                // Each speaker's model adjustment goes with its last sweep.
+                if let (Ok(caps), Ok(m)) = (&mut caps, &res) {
+                    for sc in m.curves.iter().filter(|c| !c.curve.adjust_db.is_empty()) {
+                        if let Some(c) = caps
+                            .iter_mut()
+                            .rev()
+                            .find(|c| c.entry.target_label == sc.label)
+                        {
+                            c.entry.model_adjust_db = Some(sc.curve.adjust_db.clone());
+                        }
+                    }
+                }
                 if let (Ok(caps), Ok(mut g)) = (caps, auto.lock()) {
                     let caps = caps.into_iter().map(|c| (c.entry, c.samples)).collect();
                     let _ = g.replace_spot_captures(spot_idx, caps);
