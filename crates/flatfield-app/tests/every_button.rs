@@ -572,7 +572,6 @@ fn whole_path_every_rail_item_and_primary_button() {
     // Next: Connect.
     click(&mut h, "Next: Connect", true);
     assert_eq!(st(&h), Screen::Connect);
-    click(&mut h, "Refresh", true);
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
     assert!(h.query_by_value("UMIK-2 measurement microphone").is_some());

@@ -48,12 +48,12 @@ use flatfield_session::{
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIN_LEVEL_DBFS: f64 = -80.0;
 /// Countdown before the first sound at each spot (SPEC §4 step 5).
@@ -630,6 +630,13 @@ pub struct FlatfieldApp {
     noise_capture: Option<Capture>,
     /// Result slot of a device enumeration running on a background thread.
     pending_devices: Option<DeviceSlot>,
+    /// Set by the hotplug watcher (or [`Self::notify_devices_changed`]) when
+    /// USB audio devices appear or go away.
+    devices_changed: Arc<AtomicBool>,
+    /// A change arrived while an enumeration was pending; run another after it.
+    devices_refresh_again: bool,
+    /// A follow-up refresh is due at this time (PipeWire nodes lag the card).
+    devices_followup_at: Option<Instant>,
     /// "EasyEffects is on — ..." once the backend verified the bypass.
     effects_note: Option<String>,
     repaint_ctx: egui::Context,
@@ -693,6 +700,27 @@ enum Retry {
     Measure,
 }
 
+/// Watch `/proc/asound/cards` about once a second and flag device changes
+/// for the update loop. Exits quietly if the file cannot be read.
+fn spawn_device_watcher(changed: Arc<AtomicBool>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let Ok(mut seen) = std::fs::read_to_string("/proc/asound/cards") else {
+            return;
+        };
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Ok(now) = std::fs::read_to_string("/proc/asound/cards") else {
+                return;
+            };
+            if now != seen {
+                seen = now;
+                changed.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
 impl FlatfieldApp {
     /// Construct the app with an injected audio [`Backend`] (real or fake).
     /// With real audio, calibration files are remembered in the user's data
@@ -738,6 +766,9 @@ impl FlatfieldApp {
             level_note: None,
             noise_capture: None,
             pending_devices: None,
+            devices_changed: Arc::new(AtomicBool::new(false)),
+            devices_refresh_again: false,
+            devices_followup_at: None,
             effects_note: None,
             repaint_ctx: cc.egui_ctx.clone(),
             countdown_s: DEFAULT_COUNTDOWN_S,
@@ -778,6 +809,9 @@ impl FlatfieldApp {
         };
         app.refresh_recents();
         app.refresh_devices();
+        if !is_fake_audio {
+            spawn_device_watcher(Arc::clone(&app.devices_changed), cc.egui_ctx.clone());
+        }
         app
     }
 
@@ -1604,13 +1638,14 @@ impl FlatfieldApp {
             return "Looking for your speakers and microphone…".to_string();
         }
         let Some(input) = self.selected_input.as_deref() else {
-            return "No microphone found. Plug in your UMIK, then press Refresh.".to_string();
+            return "No microphone found. Plug in your UMIK — it will show up here by itself."
+                .to_string();
         };
         let mic = self.label_of(input, true);
         if !self.selected_input_is_umik() {
             return format!(
                 "Using the {mic}. For accurate results plug in a UMIK measurement microphone \
-                 and press Refresh."
+                 — it will show up here by itself."
             );
         }
         let model = mic.trim_end_matches(" measurement microphone");
@@ -1655,6 +1690,8 @@ impl FlatfieldApp {
     /// auto-select default output and UMIK input when it finishes.
     pub fn refresh_devices(&mut self) {
         if self.pending_devices.is_some() {
+            // Not lost: another enumeration runs once this one finishes.
+            self.devices_refresh_again = true;
             return;
         }
         let slot = Arc::new(Mutex::new(None));
@@ -1681,9 +1718,16 @@ impl FlatfieldApp {
         self.pending_devices = None;
         match res {
             Ok(devs) => {
+                let old_inputs: Vec<String> = self
+                    .devices
+                    .iter()
+                    .filter(|d| d.is_input)
+                    .map(|d| d.name.clone())
+                    .collect();
                 self.devices = devs;
                 self.effects_note = self.backend.effects_note();
                 self.reconcile_selected_devices();
+                self.select_newly_plugged_umik(&old_inputs);
                 self.sync_cal_store();
             }
             // The sound server is there but its routes can't be checked:
@@ -1702,6 +1746,49 @@ impl FlatfieldApp {
                     Some(Retry::Devices),
                 );
             }
+        }
+        if self.devices_refresh_again {
+            self.devices_refresh_again = false;
+            self.refresh_devices();
+        }
+    }
+
+    /// Signal that USB audio devices changed (plugged in or unplugged).
+    /// The next frame re-enumerates; the hotplug watcher sets the same flag,
+    /// and tests inject the signal through here.
+    pub fn notify_devices_changed(&self) {
+        self.devices_changed.store(true, Ordering::SeqCst);
+    }
+
+    /// Act on a devices-changed signal: refresh now, and once more ~2 s
+    /// later because PipeWire creates its nodes a moment after the ALSA
+    /// card appears.
+    fn poll_devices_changed(&mut self, ctx: &egui::Context) {
+        if self.devices_changed.swap(false, Ordering::SeqCst) {
+            self.devices_followup_at = Some(Instant::now() + Duration::from_secs(2));
+            self.refresh_devices();
+        }
+        match self.devices_followup_at {
+            Some(at) if Instant::now() >= at => {
+                self.devices_followup_at = None;
+                self.refresh_devices();
+            }
+            Some(_) => ctx.request_repaint_after(Duration::from_millis(250)),
+            None => {}
+        }
+    }
+
+    /// A UMIK that just appeared replaces a non-UMIK input selection (its
+    /// stored calibration loads via `sync_cal_store`, as when picked by
+    /// hand). Never while Level or Measure is using the current devices.
+    fn select_newly_plugged_umik(&mut self, old_inputs: &[String]) {
+        if self.is_playing() || self.selected_input_is_umik() {
+            return;
+        }
+        if let Some(umik) = self.devices.iter().find(|d| {
+            d.is_input && d.is_measurement_mic && !old_inputs.iter().any(|n| n == &d.name)
+        }) {
+            self.selected_input = Some(umik.name.clone());
         }
     }
 
@@ -2558,6 +2645,7 @@ impl FlatfieldApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_session_files(ctx);
+        self.poll_devices_changed(ctx);
         self.poll_devices();
         self.poll_level(ctx);
         self.poll_spot(ctx);
@@ -3445,22 +3533,13 @@ impl FlatfieldApp {
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                // Keep the header's height unchanged.
+                ui.set_min_height(MIN_HIT_TARGET);
                 ui.label(
                     RichText::new("Speakers and microphone")
                         .text_style(heading_style())
                         .color(tokens.text),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let refresh = egui::Button::new(
-                        RichText::new("Refresh")
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text),
-                    )
-                    .min_size(vec2(72.0, MIN_HIT_TARGET));
-                    if ui.add_enabled(!self.devices_loading(), refresh).clicked() {
-                        self.refresh_devices();
-                    }
-                });
             });
             ui.add_space(if compact { 4.0 } else { SPACE_SM });
 
