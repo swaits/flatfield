@@ -28,10 +28,13 @@
 //! ([`step_db`]: `c − error / e`), under the same safeguards.
 //!
 //! [`Model::judge`] is the stop rule, band by band: a band is done within tolerance of
-//! the target, and blocked at its proven limit, where even the ideal per-band solve
-//! already left the error it measured (no correction can follow the band), or when
-//! two rounds brought it no closer. A speaker is finished when every band is done or
-//! blocked, so one band nothing can fix costs no sweeps.
+//! the target, and blocked at its proven limit, where the speaker does not deliver the
+//! gain played (no correction can follow the band), or when two rounds brought it no
+//! closer. A band even the ideal per-band solve leaves off the target, and that
+//! measured just that, is outside what the correction aims for (under the speaker's
+//! low end, a narrow dip the target lets be, a boost cap): it is not judged. A
+//! speaker is finished when every band is done, blocked or not judged, so one band
+//! nothing can fix costs no sweeps.
 //!
 //! Everything works on flat `f64` slices, one value per band, in the caller's order;
 //! nothing here allocates after [`Model::new`].
@@ -58,7 +61,9 @@ pub const MEMORY: usize = 8;
 /// What one band is doing ([`Model::judge`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Not judged: nothing aims at this band.
+    /// Not judged: nothing aims at this band, or the band measured just what even the
+    /// ideal per-band solve leaves it (the target's own rules keep it off: under the
+    /// speaker's low end, a narrow dip, a boost cap), so no round can do better.
     Out,
     /// Off the target, and another round can bring it closer.
     Open,
@@ -66,10 +71,10 @@ pub enum State {
     Within,
     /// Blocked: short of the target with its gain at the lift limit.
     AtLimit,
-    /// Blocked: off the target by what even the ideal per-band solve predicted it
-    /// would leave (no correction can follow the band); another round would play
-    /// the same. A band the ideal can reach but the realized fit left off is not
-    /// this: it stays open.
+    /// Blocked: the ideal per-band solve reaches the band, but the band does not
+    /// follow the gain played: its measured level moved by at most half of the gain
+    /// change (the delivery slope at its least, [`E_RANGE`]). Another round would
+    /// play more for nothing.
     Unfollowable,
     /// Blocked: off the target and no closer than two rounds ago.
     Stalled,
@@ -394,16 +399,16 @@ impl Model {
     /// from (`NaN`: not known); `c`, the gain it played;
     /// `hi`, the band's lift limit; `chased`, whether the correction aims at the band.
     /// Sets [`Self::state`] and [`Self::err`] and returns whether the speaker is
-    /// finished: every chased band is done or blocked. A band is done
-    /// ([`State::Within`]) at
-    /// [`Self::tolerance_db`] of the target. It is blocked when short with its gain at
-    /// the limit ([`State::AtLimit`]); when it measured what even the ideal solve
-    /// would leave, within tolerance, and that is itself off by more than tolerance
-    /// ([`State::Unfollowable`]: no correction can
-    /// follow it, and the next solve would leave the same — a band the ideal can
-    /// reach but the realized fit left off stays open); or when it is no closer
-    /// than two rounds ago by more than the repeatability ([`State::Stalled`], and it
-    /// stays so while it is off the target).
+    /// finished: every chased band is done, blocked or not judged. A band is done
+    /// ([`State::Within`]) at [`Self::tolerance_db`] of the target. It is blocked
+    /// when short with its gain at the limit ([`State::AtLimit`]). A band even the
+    /// ideal leaves off by more than tolerance, and that measured that leftover
+    /// within tolerance, is where the correction's own rules put it: not judged
+    /// ([`State::Out`]). It is blocked when the ideal reaches it but it does not
+    /// follow the gain played ([`State::Unfollowable`], from [`Self::observe`]'s
+    /// slope: call this after it); or when it is no closer than two rounds ago by
+    /// more than the repeatability ([`State::Stalled`], and it stays so while it is
+    /// off the target).
     pub fn judge(
         &mut self,
         err: &[f64],
@@ -430,6 +435,12 @@ impl Model {
             } else if x < 0.0 && c[i] >= hi[i] - AT_LIMIT_DB {
                 State::AtLimit
             } else if predicted[i].abs() > tol && (x - predicted[i]).abs() <= tol {
+                State::Out
+            } else if predicted[i].abs() <= tol
+                && self.rounds > 0
+                && self.c[i].abs() > 2.0 * tol
+                && self.e[i] <= E_RANGE.0
+            {
                 State::Unfollowable
             } else if was == State::Stalled
                 || (self.prev2_err[i].is_finite() && x.abs() > self.prev2_err[i].abs() - better)
@@ -633,11 +644,11 @@ mod tests {
         let chased = [true, true, true, true, false, true];
         let hi = [12.0; 6];
         // What even the ideal solve would leave: nothing, but 2 dB in band 5 (a dip
-        // no correction can follow). Bands 2 and 3 the ideal can reach: left off by
-        // the realized fit, they stay open, never Unfollowable.
+        // the target lets be). Bands 2 and 3 the ideal can reach: left off by the
+        // realized fit, they stay open.
         let pred = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
         // Round A: band 0 within, 1 short at its limit, 2 and 3 off, 4 not chased,
-        // 5 off just as even the ideal would leave it: blocked at once.
+        // 5 off just as even the ideal would leave it: not judged, at once.
         let c = [0.0, 12.0, 3.0, 3.0, 0.0, 3.0];
         assert!(!m.judge(&[0.3, -3.0, 2.0, 2.0, 9.0, 2.2], &pred, &c, &hi, &chased));
         assert_eq!(
@@ -648,20 +659,20 @@ mod tests {
                 State::Open,
                 State::Open,
                 State::Out,
-                State::Unfollowable
+                State::Out
             ]
         );
-        assert!(m.state[5].blocked() && m.state[1].blocked() && !m.state[0].blocked());
+        assert!(!m.state[5].blocked() && m.state[1].blocked() && !m.state[0].blocked());
         assert_eq!(m.err, [0.3, -3.0, 2.0, 2.0, 9.0, 2.2]);
         // The ideal lands within tolerance (0.4) but the realized fit left 0.9: the
-        // ideal can reach the band, so it stays open, never Unfollowable.
+        // ideal can reach the band, so it stays open.
         let mut one = Model::new(&[0.0; 1]);
         assert!(!one.judge(&[0.9], &[0.4], &[0.0], &[12.0], &[true]));
         assert_eq!(one.state, [State::Open]);
         // A blocked band keeps its gain; an open one is stepped.
         let mut plan = [0.0; 6];
         m.plan(&[0.3, -3.0, 2.0, 2.0, 9.0, 2.2], &mut plan);
-        assert_eq!((plan[5], plan[1]), (m.c[5], m.c[1]));
+        assert_eq!(plan[1], m.c[1]);
         assert!(plan[2] < m.c[2]);
         // Round B: one round back is not two: nothing stalls yet.
         assert!(!m.judge(&[0.3, -3.0, 1.0, 1.95, 9.0, 2.2], &pred, &c, &hi, &chased));
@@ -676,6 +687,35 @@ mod tests {
         m.repeat_db = 0.8;
         assert_eq!(m.tolerance_db(), 0.8);
         assert!((rmse(&[3.0, 4.0, 100.0], &[true, true, false]) - 12.5f64.sqrt()).abs() < 1e-12);
+    }
+
+    /// A band the ideal reaches but that plays none of a 6 dB boost does not follow:
+    /// blocked at once. A band that delivers 75 % of it (compression) follows, and
+    /// one that delivers all of it is done.
+    #[test]
+    fn a_band_that_does_not_follow_the_gain_is_unfollowable() {
+        let raw = [0.0, 0.0, -6.0, -6.0, -6.0];
+        let level = [true, true, false, false, false];
+        let mut m = Model::new(&raw);
+        let c = [0.0, 0.0, 6.0, 6.0, 6.0];
+        // Band 2 stays at -6; band 3 rises 4.5 dB; band 4 the full 6.
+        let y = [0.0, 0.0, -6.0, -1.5, 0.0];
+        m.observe(&c, &y, &level);
+        let chased = [true; 5];
+        assert!(!m.judge(&y, &[0.0; 5], &c, &[12.0; 5], &chased));
+        assert_eq!(
+            m.state,
+            [
+                State::Within,
+                State::Within,
+                State::Unfollowable,
+                State::Open,
+                State::Within
+            ],
+            "e {:?}",
+            m.e
+        );
+        assert!(m.state[2].blocked());
     }
 
     #[test]

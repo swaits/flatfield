@@ -79,7 +79,7 @@ use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::loop_model::{Model, State};
 use flatfield_dsp::optimize::{REPEAT_FLOOR_DB, Realized};
 use flatfield_dsp::push::{self, Limits as BandLimits};
-use flatfield_dsp::refine::{remove, through};
+use flatfield_dsp::refine::remove;
 use flatfield_dsp::repeats::{
     CombineConfig, PlayedTake, TakeReport, Verdict, band_repeat_db, combine_played, floor_db,
     played_level_db,
@@ -365,13 +365,18 @@ impl Take {
         calibrated(self.raw_curve.get_or_init(|| read(&self.raw)), cal)
     }
 
-    /// The reading of the capture through the correction, the correction's gain taken
-    /// out; `None` for a plain sweep.
+    /// The capture through the correction, the correction's gain taken out: the
+    /// speaker's own reading from it (the correction divided out, [`remove`]) through
+    /// the correction's exact response; `None` for a plain sweep. Not the reading of
+    /// the corrected capture itself: the reading's time window cuts the filters'
+    /// ringing, so it differs from the plain reading through the filters by up to
+    /// 0.5 dB on a noiseless linear laptop (300 Hz to 1.3 kHz), and the loop would
+    /// compare its prediction with a different window's reading.
     fn through_curve(&self, read: &Read, cal: Option<&Calibration>) -> Option<MeasuredCurve> {
         let (ir, f) = self.through.as_ref()?;
         let curve = self
             .through_curve
-            .get_or_init(|| read(&through(ir, &[], -f.gain_db)));
+            .get_or_init(|| through_filters(&read(&self.raw), f, ir.fs));
         Some(calibrated(curve, cal))
     }
 }
@@ -1069,7 +1074,7 @@ pub fn run_spot(
                 // Shapes, not levels: the correction's overall level (preamp and trim)
                 // is left out of both lines, as Review's plot does, so they compare
                 // with the target.
-                let pred = read_cal(li, &through(&comb.ir, &f.filters, 0.0));
+                let pred = through_filters(&read_cal(li, &comb.ir), f, fs);
                 let mb = stopping::band_levels(&meas.freqs_hz, &meas.uncalibrated_db, &bands);
                 let pb = stopping::band_levels(&pred.freqs_hz, &pred.uncalibrated_db, &bands);
                 if let Some((hz, d)) = bands
@@ -1138,8 +1143,23 @@ pub fn run_spot(
             // Predicted against measured: the model takes the difference in.
             let model = models[li].get_or_insert_with(|| Model::new(&band_read(&plain, &centres)));
             let gain = band_gain(&f.filters, fs, &meas.freqs_hz, &centres);
+            // The correction's shape on the solve's grid, for the solve's level.
+            let cascade = Cascade::from_specs(&f.filters, fs);
+            let played_shape: Vec<f64> = sv
+                .freqs
+                .iter()
+                .map(|&hz| {
+                    20.0 * cascade
+                        .response(hz.min(0.45 * fs))
+                        .norm()
+                        .max(1e-12)
+                        .log10()
+                })
+                .collect();
             model.observe(&gain, &band_read(&meas, &centres), &level_bands);
-            if let Some((rms, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
+            if let Some((rms, shortfall)) =
+                off_curve(sv, &ch.label, &meas, Some(&played_shape), cal)
+            {
                 let p = proven[li].1.pending(&shortfall);
                 now_pending = Some(now_pending.unwrap_or(false) || p);
                 measured_off[li].push(rms);
@@ -1152,8 +1172,8 @@ pub fn run_spot(
                 let cap: Vec<f64> = (0..centres.len()).map(|b| before.try_db(b)).collect();
                 // What even the ideal per-band solve would leave: the estimate it was
                 // given, plus the ideal's own correction curve for this speaker (on
-                // the same grid). A band is Unfollowable only when the ideal also
-                // cannot reach it; one the realized fit alone left off stays open.
+                // the same grid). A band that measured just that leftover is where the
+                // target's own rules put it, and is not judged.
                 let ideal_db = sv
                     .regions
                     .iter()
@@ -1170,7 +1190,7 @@ pub fn run_spot(
                             }
                             let mut p = c.curve.clone();
                             p.add_db(ideal_db);
-                            off_curve(sv, &ch.label, &p, cal)
+                            off_curve(sv, &ch.label, &p, Some(ideal_db), cal)
                         })
                         .map_or_else(
                             || vec![f64::NAN; centres.len()],
@@ -1182,10 +1202,11 @@ pub fn run_spot(
                 judged[li] = true;
                 let mut want = vec![0.0; centres.len()];
                 model.plan(&err, &mut want);
-                // A band at its limit, or one the filters cannot follow, is the solve's
-                // own doing: the estimate stays as measured there.
+                // A band at its limit, one that does not follow, or one the target's
+                // own rules leave where it is, is the solve's own doing: the estimate
+                // stays as measured there.
                 for (w, s) in want.iter_mut().zip(&model.state) {
-                    if matches!(s, State::AtLimit | State::Unfollowable) {
+                    if matches!(s, State::AtLimit | State::Unfollowable | State::Out) {
                         *w = f64::NAN;
                     }
                 }
@@ -1203,7 +1224,7 @@ pub fn run_spot(
                 ) else {
                     continue;
                 };
-                let Some((_, shortfall)) = off_curve(sv, &ch.label, &curve.curve, cal) else {
+                let Some((_, shortfall)) = off_curve(sv, &ch.label, &curve.curve, None, cal) else {
                     continue;
                 };
                 curve
@@ -1436,7 +1457,9 @@ pub fn run_spot(
                     .iter()
                     .find(|c| c.label == ch.label)
                     .and_then(|c| c.steady.as_ref());
-                if let Some((_, shortfall)) = est.and_then(|e| off_curve(&s, &ch.label, e, cal)) {
+                if let Some((_, shortfall)) =
+                    est.and_then(|e| off_curve(&s, &ch.label, e, None, cal))
+                {
                     any |= proven[li].1.pending(&shortfall);
                 }
             }
@@ -1473,7 +1496,7 @@ pub fn run_spot(
             };
             let shows = chart.label != TOGETHER_LABEL || !f.filters.is_empty();
             let li = labels.iter().position(|l| *l == chart.label).unwrap_or(0);
-            chart.predicted = shows.then(|| read_cal(li, &through(ir, &f.filters, 0.0)));
+            chart.predicted = shows.then(|| through_filters(&read_cal(li, ir), &f, fs));
             // A speaker with a model: the solve was given the model's estimate.
             if let (Some(Some(_)), Some(p), Some(est)) = (
                 models.get(li),
@@ -1694,13 +1717,22 @@ pub fn short_db(
 
 /// How far `curve` (one measurement of speaker `label` at a spot) is off the house curve
 /// in solve `s`: the RMS over the range the correction aims at, weighted as Review's own
-/// error is, with the curve's mid-band level matched to the target's, dB; and per push
-/// band ([`push::centres`]) how far below the curve it sits on average (positive: short).
+/// error is, dB; and per push band ([`push::centres`]) how far below the curve it sits on
+/// average (positive: short).
+///
+/// The level is the solve's own: the target is anchored to the speaker's mid-band
+/// mean, so `curve` is matched by its mid-band mean with `played` (the shape of the
+/// correction it was measured through, dB on the solve's grid; `None`: none) taken
+/// out. Matching the corrected curve by its own mid-band mean instead would read a
+/// correction that cuts the mid-band peaks and leaves its dips as a level change: on
+/// a noiseless linear laptop with two dips there the ideal correction read +0.4 dB
+/// in every band, and the loop chased that offset round after round.
 #[must_use]
 pub fn off_curve(
     s: &crate::review::SolvedReview,
     label: &str,
     curve: &MeasuredCurve,
+    played: Option<&[f64]>,
     cal: Option<&Calibration>,
 ) -> Option<(f64, Vec<f64>)> {
     let reg = s.regions.iter().find(|r| r.name == label)?;
@@ -1713,7 +1745,7 @@ pub fn off_curve(
         .collect();
     let mid: Vec<f64> = (0..n)
         .filter(|&i| (500.0..=2_000.0).contains(&s.freqs[i]))
-        .map(|i| x[i])
+        .map(|i| x[i] - played.and_then(|p| p.get(i)).copied().unwrap_or(0.0))
         .collect();
     if mid.is_empty() {
         return None;
