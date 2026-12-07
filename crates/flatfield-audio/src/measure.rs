@@ -29,11 +29,13 @@ use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig, TimingE
 /// upper edge out of the smoothing there.
 pub const CLOSE_MIC_F2_HZ: f64 = 2_500.0;
 
-/// Length of the close-mic bass sweep, samples (1.81 s at 48 kHz): the longest that is
-/// under a third of the full sweep's 2^18, since every halving costs the bass 3 dB over
-/// the room's noise (this one 3.4 dB against a full-length sweep). Its second harmonic
-/// lands 0.23 s ahead of the sound, clear of the 0.1 s the bass window opens early.
-pub const CLOSE_MIC_SWEEP_LEN: usize = 87_040;
+/// Length of the close-mic bass sweep, samples (3.97 s at 48 kHz). A log sweep's signal
+/// over the room's noise at a frequency is set by the time it spends per octave, so it
+/// keeps the full sweep's (2^18 samples over 10.97 octaves, 23 906 per octave) over its
+/// own 7.97 octaves: nothing of the bass is given up for speed (owner 2026-12-07: "We can
+/// NEVER leave any performance on the table"). Its second harmonic lands 0.50 s ahead of
+/// the sound, clear of the 0.1 s the bass window opens early.
+pub const CLOSE_MIC_SWEEP_LEN: usize = 190_464;
 
 /// Sweep preset for a measurement run (SPEC §5.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

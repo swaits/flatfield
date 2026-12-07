@@ -30,7 +30,7 @@ use egui::{
 };
 use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
-use flatfield_audio::spot::{SpotChannel, SpotEvent, TOGETHER_LABEL};
+use flatfield_audio::spot::{LevelCheck, SpotChannel, SpotEvent, TOGETHER_LABEL};
 use flatfield_audio::{
     AudioError, Backend, Capture, DEFAULT_LEVEL_DBFS, DeviceInfo, Exclusive, Instruction,
     LevelOutcome, LevelRequest, LevelTargets, LevelUpdate, MeasureError, MeasureRequest,
@@ -463,10 +463,11 @@ fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<Loade
     })
 }
 
-/// How much quieter than the spots' plain level the close-mic sweep first plays, dB: 2 cm
-/// from the speaker the mic hears it ~28 dB louder (inverse distance from ~50 cm); the
-/// owner's ear sweeps peaked at −20 to −22 dBFS (2026-12-03 session), so 15 dB quieter
-/// peaks near −7 dBFS. [`measure_close_mic`] corrects it from the take's own peak.
+/// How much quieter than the spots' plain level the close-mic level check plays, dB: 2 cm
+/// from the speaker the mic can hear it ~28 dB louder than at the ears (inverse distance
+/// from ~50 cm), so even then it does not clip. How much louder it really is depends on
+/// where the speaker and mic are (the owner's laptop, 2026-12-07: only ~11 dB), so the
+/// sweep's level comes from what the check hears ([`LevelCheck`]), not from this.
 pub const CLOSE_MIC_QUIETER_DB: f64 = 15.0;
 
 /// A speaker's name for a sentence: "Left", "Right", "Speaker".
@@ -484,11 +485,12 @@ pub const CLOSE_MIC_PEAK_DBFS: f64 = -6.0;
 /// A close-mic take peaking under this is played again louder, dBFS.
 const CLOSE_MIC_RETAKE_UNDER_DBFS: f64 = -15.0;
 
-/// The close-mic sweep of `ch`: one plain sweep after the countdown, at most three. A
-/// clipped take is played again 10 dB quieter (never clip); one that peaked under
-/// [`CLOSE_MIC_RETAKE_UNDER_DBFS`] again louder, to [`CLOSE_MIC_PEAK_DBFS`], never
-/// louder than `max_level_dbfs` (the spots' plain level: what the speaker already played).
-/// Returns the spot result and its one take.
+/// The close-mic sweep of `ch`: after the countdown a short level check at `base`'s quiet
+/// level, then one sweep at the level that puts its peak on [`CLOSE_MIC_PEAK_DBFS`],
+/// never louder than `max_level_dbfs` (the spots' plain level: what the speaker already
+/// played). Only if the mic was moved in between is it played again: 10 dB quieter after
+/// a clipped take (never clip), louder after one under [`CLOSE_MIC_RETAKE_UNDER_DBFS`]
+/// that had room to be. Returns the spot result and its take.
 fn measure_close_mic(
     backend: &dyn Backend,
     mut base: MeasureRequest,
@@ -504,12 +506,17 @@ fn measure_close_mic(
         sr.together = false;
         sr.start_delay_s = if attempt == 0 { countdown_s } else { 0.0 };
         sr.countdown_beeps = attempt == 0;
+        sr.level_check = (attempt == 0).then_some(LevelCheck {
+            target_peak_dbfs: CLOSE_MIC_PEAK_DBFS,
+            max_level_dbfs,
+            min_level_dbfs: MIN_LEVEL_DBFS,
+        });
         let r = flatfield_audio::spot::measure_spot(backend, &sr, events)?;
         let Some(take) = r.channels.first().and_then(|t| t.takes.last()).cloned() else {
             return Err(MeasureError::SolveFailed);
         };
         let louder = (CLOSE_MIC_PEAK_DBFS - take.peak_dbfs)
-            .min(max_level_dbfs - base.level_dbfs)
+            .min(max_level_dbfs - take.effective_level_dbfs)
             .max(0.0);
         let next = if take.clipping {
             -10.0
@@ -521,13 +528,13 @@ fn measure_close_mic(
         if attempt == 2 {
             if take.clipping {
                 return Err(MeasureError::Audio(AudioError::Backend(
-                    "the microphone clipped even 35 dB quieter; hold it a little further away"
+                    "the microphone clipped even 20 dB quieter; hold it a little further away"
                         .to_string(),
                 )));
             }
             return Ok((r, take));
         }
-        base.level_dbfs = (base.level_dbfs + next).max(MIN_LEVEL_DBFS);
+        base.level_dbfs = (take.effective_level_dbfs + next).max(MIN_LEVEL_DBFS);
     }
     Err(MeasureError::SolveFailed)
 }
@@ -2257,9 +2264,9 @@ impl FlatfieldApp {
     }
 
     /// One short bass sweep ([`SweepPreset::CloseMic`]) of the next speaker with the mic
-    /// about 2 cm in front of it ([`Self::close_mic_next`]). It plays [`CLOSE_MIC_QUIETER_DB`] under the spots'
-    /// level, since the mic hears it ~28 dB louder up close (never clip: owner
-    /// 2026-12-02), and a clipped take is measured again quieter.
+    /// about 2 cm in front of it ([`Self::close_mic_next`]). Its level check plays
+    /// [`CLOSE_MIC_QUIETER_DB`] under the spots' level, and the sweep then plays at the
+    /// level that check calls for ([`measure_close_mic`]; never clip: owner 2026-12-02).
     fn start_close_mic(&mut self, ctx: &egui::Context) {
         if self.is_playing() {
             return;
@@ -4032,9 +4039,9 @@ impl FlatfieldApp {
                         "Hold the mic about 2 cm from the {who} speaker — a finger's width — \
                          pointing at the grille, and keep still. If the speaker is underneath, \
                          hold the mic at the front edge on that side and keep the laptop on its \
-                         usual surface. One short sweep, about 10 seconds with the countdown: at your \
-                         ears this laptop's \
-                         bass is too quiet to measure over the room's noise."
+                         usual surface. A quick level check, then one sweep: about 15 seconds with the \
+                         countdown. At your ears this laptop's bass is too quiet to measure over \
+                         the room's noise."
                     ))
                     .text_style(TextStyle::Body)
                     .color(tokens.text_muted),

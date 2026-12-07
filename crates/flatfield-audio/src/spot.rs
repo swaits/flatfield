@@ -20,7 +20,9 @@ use crate::measure::{
     MeasureError, MeasureRequest, MeasureResult, SweepFilter, analyze_batch, batch_tail_samples,
     play_takes,
 };
-use crate::{Backend, PlayRecordRequest, linear_to_dbfs};
+use crate::{
+    AudioError, Backend, PlayRecordRequest, dbfs_to_linear, linear_to_dbfs, measure_meters,
+};
 
 /// Default sweeps per channel per spot (SPEC §5.1, decision 12).
 pub const DEFAULT_REPEATS: usize = 3;
@@ -35,6 +37,26 @@ pub struct SpotChannel {
     /// Plain name shown to the person ("Left", "Right").
     pub label: String,
 }
+
+/// A short sound played after the countdown to set the sweeps' level from what the mic
+/// really hears, for a mic whose distance to the speaker is not known well enough to
+/// guess it (the close-mic step). It is the start chirp and a short sweep of the same
+/// range, played at `base.level_dbfs`; the sweeps then play at the level that puts their
+/// mic peak on `target_peak_dbfs`, within the two limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelCheck {
+    pub target_peak_dbfs: f64,
+    /// The sweeps never play louder than this (nor above `base.ceiling_dbfs`).
+    pub max_level_dbfs: f64,
+    pub min_level_dbfs: f64,
+}
+
+/// Length of the level check's sweep, samples (0.68 s at 48 kHz).
+pub const LEVEL_CHECK_SWEEP_LEN: usize = 1 << 15;
+/// Silence between the level check's chirp and its sweep, seconds.
+const LEVEL_CHECK_GAP_S: f64 = 0.1;
+/// A level check that clips the mic is played again this much quieter, dB, at most twice.
+const LEVEL_CHECK_BACK_OFF_DB: f64 = 10.0;
 
 /// Called with (target label, played output channels, take number, take result).
 pub type OnTake = dyn Fn(&str, &[usize], usize, &MeasureResult) + Send + Sync;
@@ -80,6 +102,9 @@ pub struct SpotRequest {
     /// together sweep plays one stimulus on every channel, so it runs only when every
     /// channel's correction is the same.
     pub sweep_filters: Option<Vec<SweepFilter>>,
+    /// Set the sweeps' level from a short check first ([`LevelCheck`]); `None` (the
+    /// default) plays them at `base.level_dbfs`.
+    pub level_check: Option<LevelCheck>,
 }
 
 impl SpotRequest {
@@ -95,6 +120,7 @@ impl SpotRequest {
             countdown_beeps: true,
             observer: None,
             sweep_filters: None,
+            level_check: None,
         }
     }
 
@@ -249,6 +275,66 @@ fn beep_request(base: &MeasureRequest) -> PlayRecordRequest {
     r
 }
 
+/// The level check's sound at `level_dbfs` on `channel`, captured over the whole latency
+/// window so none of it can be missed (a missed end would read quieter than it is).
+fn level_check_request(
+    base: &MeasureRequest,
+    channel: usize,
+    level_dbfs: f64,
+) -> PlayRecordRequest {
+    let fs = f64::from(base.sample_rate);
+    let amp = dbfs_to_linear(level_dbfs.min(base.ceiling_dbfs));
+    let mut params = base.preset.params(fs, amp);
+    params.len = LEVEL_CHECK_SWEEP_LEN;
+    let mut chirp = RefParams::default_at(fs);
+    chirp.amplitude = amp;
+    let mut stimulus = vec![0.0; (flatfield_dsp::timing::LEAD_S * fs) as usize];
+    stimulus.extend(chirp.signal());
+    stimulus.resize(stimulus.len() + (LEVEL_CHECK_GAP_S * fs) as usize, 0.0);
+    stimulus.extend_from_slice(&flatfield_dsp::sweep::Sweep::new(params).signal);
+    let mut r = PlayRecordRequest::new(stimulus, base.sample_rate);
+    r.output_channel = channel;
+    r.input_channel = base.input_channel;
+    r.ceiling_dbfs = base.ceiling_dbfs;
+    r.allow_rate_mismatch = base.allow_rate_mismatch;
+    r.stop = base.stop.clone();
+    let mut whole = base.clone();
+    whole.tail_latency_s = None;
+    r.tail_samples = batch_tail_samples(&whole);
+    r
+}
+
+/// The level to sweep at, from [`LevelCheck`]'s sound on `channel`.
+fn check_level(
+    backend: &dyn Backend,
+    base: &MeasureRequest,
+    channel: usize,
+    c: LevelCheck,
+) -> Result<f64, MeasureError> {
+    let mut level = base.level_dbfs.min(base.ceiling_dbfs);
+    for _ in 0..3 {
+        let cap = backend.play_record(
+            &base.output_device,
+            &base.input_device,
+            level_check_request(base, channel, level),
+        )?;
+        if cap.stopped {
+            return Err(MeasureError::Stopped);
+        }
+        let heard = measure_meters(&cap.samples);
+        if !heard.clipping {
+            return Ok((level + c.target_peak_dbfs - heard.peak_dbfs)
+                .min(c.max_level_dbfs.min(base.ceiling_dbfs))
+                .max(c.min_level_dbfs));
+        }
+        level = (level - LEVEL_CHECK_BACK_OFF_DB).max(c.min_level_dbfs);
+    }
+    Err(MeasureError::Audio(AudioError::Backend(
+        "the microphone clipped even after turning the sound down; hold it a little further away"
+            .to_string(),
+    )))
+}
+
 /// Measure every channel at one spot, then all together. Events go to `events` (send
 /// errors are ignored, so a dropped receiver never stops a measurement). Stop via
 /// `req.base.stop` ends it with [`MeasureError::Stopped`].
@@ -361,6 +447,15 @@ pub fn measure_spot(
         std::thread::sleep(Duration::from_secs_f64(left.min(0.02)));
     }
 
+    let level_dbfs = match (req.level_check, req.channels.first()) {
+        (Some(c), Some(ch)) => {
+            // Sweep 0: the check before the first one.
+            send(&ch.label, 0, repeats, Phase::TimingChirp, None);
+            check_level(backend, &req.base, ch.index, c)?
+        }
+        _ => req.base.level_dbfs,
+    };
+
     // Largest latency any sweep of this spot measured, and whether the next stream
     // must cover the whole search window (a guessed tail just missed an end reference).
     let known_latency = std::cell::Cell::new(None::<f64>);
@@ -431,6 +526,7 @@ pub fn measure_spot(
                 };
                 send(label, first_k, planned, Phase::TimingChirp, None);
                 let mut r = req.base.clone();
+                r.level_dbfs = level_dbfs;
                 r.output_channel = primary;
                 r.ref_channel = primary;
                 r.sweep_filter.clone_from(&filter);
@@ -840,6 +936,60 @@ mod tests {
         println!("{retakes:?}");
         assert_eq!(retakes.len(), 1);
         assert!(retakes[0].contains("sweep 1"));
+    }
+
+    /// The level check puts the sweep's mic peak on target, never above the limit given,
+    /// backs off after a clipped check before any sweep plays, and gives up (no sweep)
+    /// when the mic clips however quiet.
+    #[test]
+    fn level_check_sets_the_sweeps_level_and_never_clips() {
+        // (mic gain, expected sweep level, level checks played); the check starts at
+        // -30 dBFS, aims the mic peak at -6 and may go up to -11.
+        let cases = [
+            (1.0, Some(-11.0), 1),
+            (5.0, Some(-19.98), 1),
+            (100.0, Some(-46.0), 3),
+            (10_000.0, None, 3),
+        ];
+        for (gain, want, checks) in cases {
+            let be = Recording {
+                inner: FakeBackend::delay_gain(240, gain),
+                played: std::sync::Mutex::default(),
+            };
+            let mut req = request();
+            req.channels.truncate(1);
+            req.together = false;
+            req.repeats = 1;
+            req.max_retakes = 0;
+            req.base.preset = crate::SweepPreset::CloseMic;
+            req.base.level_dbfs = -30.0;
+            req.level_check = Some(LevelCheck {
+                target_peak_dbfs: -6.0,
+                max_level_dbfs: -11.0,
+                min_level_dbfs: -60.0,
+            });
+            let (tx, _rx) = mpsc::channel::<SpotEvent>();
+            let res = measure_spot(&be, &req, &tx);
+            let played = be.played.lock().unwrap();
+            let short = |p: &&(usize, f64)| p.0 < 48_000;
+            assert_eq!(played.iter().filter(short).count(), checks, "gain {gain}");
+            let Some(want) = want else {
+                assert!(res.is_err(), "gain {gain}: clipped however quiet");
+                assert_eq!(played.len(), checks, "no sweep after that");
+                continue;
+            };
+            let take = &res.expect("measured").channels[0].takes[0];
+            println!(
+                "gain {gain}: sweep at {:.2} dBFS, mic peak {:.2} dBFS",
+                take.effective_level_dbfs, take.peak_dbfs
+            );
+            assert!(
+                (take.effective_level_dbfs - want).abs() < 0.5,
+                "gain {gain}"
+            );
+            assert!(!take.clipping && take.peak_dbfs < -5.0, "gain {gain}");
+            assert_eq!(played.len(), checks + 1, "one sweep");
+        }
     }
 
     #[test]
