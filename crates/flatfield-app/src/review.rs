@@ -2184,8 +2184,9 @@ fn with_gaps(
         if off.is_nan() || off.abs() <= GAP_DB {
             continue;
         }
-        if b.hz <= reg.lf_cutoff_hz {
-            // One line for everything below the low end, never a dB figure there.
+        if b.hz / edge <= reg.lf_cutoff_hz {
+            // One line for everything below the low end (a band that reaches below it
+            // too), never a dB figure there.
             below |= off < 0.0;
             continue;
         }
@@ -2197,6 +2198,9 @@ fn with_gaps(
             .fold(f64::NEG_INFINITY, f64::max);
         let why = if off > 0.0 {
             "louder than the curve; the filters can't follow it closer".to_string()
+        } else if b.hz < 2.0 * reg.lf_cutoff_hz && lifted > 0.0 {
+            // The excursion guard ([`flatfield_dsp::target::EXCURSION_DB_PER_OCT`]).
+            "close to the speaker's low end, where a bigger lift would overdrive it".to_string()
         } else if w < 0.3 {
             "moves with your head, so it is left alone".to_string()
         } else if b.bad_db.is_none() && decisions.max_boost_db < push::CEILING_DB - 0.25 {

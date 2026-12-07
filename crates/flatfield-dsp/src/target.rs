@@ -225,6 +225,54 @@ pub fn dip_agreement(at: impl Iterator<Item = f64>) -> f64 {
     1.0 - t * t * (3.0 - 2.0 * t)
 }
 
+/// Width (octaves) of the running mean that separates a broad difference between spots
+/// from a narrow one: only what is left of a spot's difference from the others after
+/// its mean over this width is taken out counts as spread ([`prepare`]). A spot that is
+/// quieter than the others over an octave of treble (off the speaker's axis) is a level
+/// difference, which is real and corrected to the spots' weighted average (owner
+/// 2026-12-07; rule of 2026-12-02); a dip or peak narrower than about a third of an
+/// octave that one spot shows and another does not moves with the head, and is left.
+/// A slope across the window passes through the mean unchanged, so a steady roll-off
+/// that differs between spots adds nothing either.
+pub const NARROW_OCT: f64 = 1.0;
+
+/// A filter's skirt may reach this far (octaves) into a stretch it is not aimed at
+/// ([`prepare`]'s "never further from the curve" limits).
+pub const SKIRT_OCT: f64 = 1.0 / 6.0;
+/// ...and no further past those limits than this, dB.
+pub const AWAY_SLACK_DB: f64 = 0.25;
+
+/// Excursion guard, dB per octave above the speaker's low end: the lift limit rises from
+/// 0 at the low end by this much per octave. At a fixed drive a cone's excursion falls
+/// as 1/f² above its resonance (12 dB per octave), so a lift of 12 dB one octave above
+/// the low end moves the cone no further than the plain sweep already moved it at the
+/// low end, which every stored sweep played. A larger lift nearer the low end would ask
+/// for more excursion than anything measured shows the speaker has.
+pub const EXCURSION_DB_PER_OCT: f64 = 12.0;
+
+/// The mean of `x` over `width` octaves around each grid point, skipping `skip` points
+/// (0 where every point in reach is skipped).
+fn running_mean(freqs: &[f64], x: &[f64], skip: &[bool], width: f64) -> Vec<f64> {
+    let half = 2f64.powf(0.5 * width);
+    let (mut sum, mut cnt) = (vec![0.0; x.len() + 1], vec![0usize; x.len() + 1]);
+    for i in 0..x.len() {
+        sum[i + 1] = sum[i] + if skip[i] { 0.0 } else { x[i] };
+        cnt[i + 1] = cnt[i] + usize::from(!skip[i]);
+    }
+    freqs
+        .iter()
+        .map(|&f| {
+            let a = freqs.partition_point(|&g| g < f / half);
+            let b = freqs.partition_point(|&g| g <= f * half);
+            if cnt[b] > cnt[a] {
+                (sum[b] - sum[a]) / (cnt[b] - cnt[a]) as f64
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 /// Weight floor: no frequency inside the correction range counts for less than this in
 /// the solve (the missing weight holds the correction at 0 dB there,
 /// [`crate::optimize`]), and the boost limit `cap × weight` of "no null-filling" never
@@ -393,6 +441,43 @@ pub fn low_end_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64, drop_db: 
         i = plays_bottom;
     }
     freqs[0]
+}
+
+/// Never further from the curve: the lowest and highest correction at each grid point
+/// that leaves `ch` no further from its target than it measured. Where the spots' mean
+/// is short of the target the correction may lift it up to as far over as it was under
+/// and may not cut; where it is over, the reverse. A filter's skirt may reach
+/// [`SKIRT_OCT`] into the stretch beside the one it is aimed at (each point takes the
+/// loosest limit within that reach), by [`AWAY_SLACK_DB`] at most. So a lift whose skirt
+/// crosses a neighbour's limit is eased, never held down by a cut where the speaker is
+/// already short (owner's session 2026-12-07: −14 dB at 9.9 kHz, 8.9 dB short there).
+/// These bound the solve and the emitted filters beside [`ChannelRegion::min_db`] and
+/// [`ChannelRegion::max_db`]; they are no "protected dip" and move no filter of a bank.
+#[must_use]
+pub fn toward_limits(freqs: &[f64], ch: &ChannelRegion) -> (Vec<f64>, Vec<f64>) {
+    let n = freqs.len();
+    let off: Vec<f64> = (0..n)
+        .map(|i| {
+            ch.deviation_db
+                .iter()
+                .zip(&ch.position_weights)
+                .map(|(d, w)| w * d[i])
+                .sum()
+        })
+        .collect();
+    let reach = 2f64.powf(SKIRT_OCT);
+    (0..n)
+        .map(|i| {
+            let a = freqs.partition_point(|&g| g < freqs[i] / reach);
+            let b = freqs.partition_point(|&g| g <= freqs[i] * reach);
+            let short = off[a..b].iter().fold(0.0f64, |m, d| m.max(-d));
+            let over = off[a..b].iter().fold(0.0f64, |m, d| m.max(*d));
+            (
+                ch.min_db[i].max(-AWAY_SLACK_DB - 2.0 * over).min(0.0),
+                ch.max_db[i].min(AWAY_SLACK_DB + 2.0 * short).max(0.0),
+            )
+        })
+        .unzip()
 }
 
 /// Apply targets and rules to every channel (positions are kept separate throughout).
@@ -574,13 +659,26 @@ fn prepare_channel(
         .collect();
     let lf_cutoff = low_end_hz(freqs, &reach_db, anchor, target.low_end_drop_db(rules));
 
-    // Weights: spread across positions and depth below the one-octave running median.
+    // Weights: narrow spread across positions and depth below the one-octave running
+    // median. Each position's difference from the positions' mean, less its own running
+    // mean over [`NARROW_OCT`]: what is left moves with the head.
+    let mean_db: Vec<f64> = (0..n)
+        .map(|i| x.iter().zip(&v).map(|(p, w)| w * p[i]).sum())
+        .collect();
+    let narrow: Vec<Vec<f64>> = x
+        .iter()
+        .map(|p| {
+            let e: Vec<f64> = p.iter().zip(&mean_db).map(|(a, m)| a - m).collect();
+            let broad = running_mean(freqs, &e, &quiet, NARROW_OCT);
+            e.iter().zip(&broad).map(|(a, b)| a - b).collect()
+        })
+        .collect();
     let spread: Vec<f64> = (0..n)
         .map(|i| {
-            let mean: f64 = x.iter().zip(&v).map(|(p, w)| w * p[i]).sum();
-            x.iter()
+            narrow
+                .iter()
                 .zip(&v)
-                .map(|(p, w)| w * (p[i] - mean).powi(2))
+                .map(|(p, w)| w * p[i].powi(2))
                 .sum::<f64>()
                 .sqrt()
         })
@@ -615,7 +713,8 @@ fn prepare_channel(
             let dip_w = dip_w + filled_dip[i];
             // A dip every spot shows is the speaker's, not the position's.
             let agree = dip_agreement(
-                x.iter()
+                narrow
+                    .iter()
                     .zip(&v)
                     .filter(|(_, w)| **w > 0.0)
                     .map(|(p, _)| p[i]),
@@ -673,6 +772,14 @@ fn prepare_channel(
         // may also only be boosted in proportion to its weight.
         if rules.null_weighting {
             max_db[i] = max_db[i].min(cap_at(i) * weight[i].max(WEIGHT_FLOOR));
+        }
+    }
+    // Excursion guard: the lift limit rises from the low end at EXCURSION_DB_PER_OCT.
+    if lf_cutoff > freqs[0] {
+        for i in 0..n {
+            if freqs[i] >= lf_cutoff {
+                max_db[i] = max_db[i].min(EXCURSION_DB_PER_OCT * (freqs[i] / lf_cutoff).log2());
+            }
         }
     }
     // A limit a filter can follow: the boost limit may rise no faster than the whole cap

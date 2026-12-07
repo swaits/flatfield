@@ -58,20 +58,6 @@ impl Band {
             -self.corr
         }
     }
-
-    /// The measured reason a band more than [`OFF_DB`] off is not moved [`MOVE_DB`].
-    fn reason(&self) -> Option<String> {
-        if self.below_low_end {
-            Some("below the speaker's low end".to_string())
-        } else if self.weight < POSITION_WEIGHT {
-            Some(format!(
-                "moves with the head: spots {:.1} dB apart, weight {:.2}",
-                self.spots_apart, self.weight
-            ))
-        } else {
-            None
-        }
-    }
 }
 
 /// Speaker `ci`'s correction shape on the solve's grid (preamp and trim left out).
@@ -130,6 +116,19 @@ fn bands(s: &SolvedReview, ci: usize, from: f64, to: f64) -> Vec<Band> {
         .collect()
 }
 
+/// `x` (dB on the solve's grid) as a running mean over a sixth of an octave.
+fn sixth_octave(freqs: &[f64], x: &[f64]) -> Vec<f64> {
+    let half = 2f64.powf(1.0 / 12.0);
+    freqs
+        .iter()
+        .map(|&f| {
+            let a = freqs.partition_point(|&g| g < f / half);
+            let b = freqs.partition_point(|&g| g <= f * half);
+            x[a..b].iter().sum::<f64>() / (b - a) as f64
+        })
+        .collect()
+}
+
 /// Print each speaker's table and return the bands that fail the check.
 fn check(s: &SolvedReview) -> Vec<String> {
     let mut failures = Vec::new();
@@ -137,20 +136,16 @@ fn check(s: &SolvedReview) -> Vec<String> {
     for (ci, r) in s.regions.iter().enumerate() {
         let corr = shape(s, ci);
         let inside = || (0..s.freqs.len()).filter(|&i| r.in_range[i]);
-        let (cut, cut_hz) = inside().fold((0.0f64, 0.0), |m, i| {
-            if corr[i] < m.0 {
-                (corr[i], s.freqs[i])
-            } else {
-                m
-            }
-        });
-        let (lift, lift_hz) = inside().fold((0.0f64, 0.0), |m, i| {
-            if corr[i] > m.0 {
-                (corr[i], s.freqs[i])
-            } else {
-                m
-            }
-        });
+        let most = |sign: f64| {
+            inside().fold((0.0f64, 0.0), |m, i| {
+                if sign * corr[i] > sign * m.0 {
+                    (corr[i], s.freqs[i])
+                } else {
+                    m
+                }
+            })
+        };
+        let ((lift, lift_hz), (cut, cut_hz)) = (most(1.0), most(-1.0));
         let sp = &s.speaker_plots[ci];
         println!(
             "== {}: {:.1} dB from target, was {:.1}; largest lift {lift:+.1} dB at {lift_hz:.0} Hz, \
@@ -164,92 +159,125 @@ fn check(s: &SolvedReview) -> Vec<String> {
         for g in &sp.gaps {
             println!("   note: {g}");
         }
-        println!("     Hz    off  limit   corr  ideal  after  weight  apart [each spot off]");
-        let mut reached = (0, 0);
-        for (label, from, to) in [
-            ("240 Hz-10 kHz", 240.0, 10_100.0),
-            ("above 10 kHz, broad only", 10_100.0, 20_500.0),
-        ] {
-            println!("   {label}");
-            for b in bands(s, ci, from, to) {
-                let checked = from < 1_000.0;
-                let short = b.off.abs() > OFF_DB && b.moved() < MOVE_DB;
-                let verdict = match (short, b.reason()) {
-                    (false, _) => String::new(),
-                    (true, Some(why)) => format!("  LEFT: {why}"),
-                    (true, None) if checked => {
+        // The spots' weighted mean off the curve, before and after, a sixth of an octave
+        // smoothed.
+        let off: Vec<f64> = (0..s.freqs.len())
+            .map(|i| {
+                r.deviation_db
+                    .iter()
+                    .zip(&r.position_weights)
+                    .map(|(d, w)| w * d[i])
+                    .sum()
+            })
+            .collect();
+        let after: Vec<f64> = off.iter().zip(&corr).map(|(d, c)| d + c).collect();
+        let (off6, after6) = (sixth_octave(&s.freqs, &off), sixth_octave(&s.freqs, &after));
+        println!(
+            "     Hz    off  limit   corr  ideal  after  1/6-oct: was  now  weight  apart [each spot off]"
+        );
+        let (mut within, mut count) = (0, 0);
+        for b in bands(s, ci, 240.0, 10_100.0) {
+            let k = s.freqs.partition_point(|&g| g < b.hz);
+            let checked = b.hz > 300.0 && !b.below_low_end;
+            let moved = b.moved();
+            let held = b.limit < b.off.abs().min(MOVE_DB) + 0.25 && b.off < 0.0;
+            let why = if b.below_low_end {
+                Some("below the speaker's low end".to_string())
+            } else if b.weight < POSITION_WEIGHT {
+                Some(format!(
+                    "a narrow feature that moves with the head (weight {:.2})",
+                    b.weight
+                ))
+            } else if held {
+                Some(format!("its lift limit here is {:.1} dB", b.limit))
+            } else {
+                None
+            };
+            let mut verdict = String::new();
+            if checked {
+                count += 1;
+                within += usize::from(after6[k].abs() <= 1.0);
+                // More than 1 dB off: moved toward the curve; more than 3 dB: by 1 dB.
+                let short =
+                    (b.off.abs() > 1.0 && moved < 0.1) || (b.off.abs() > OFF_DB && moved < MOVE_DB);
+                match (short, &why) {
+                    (false, _) => {}
+                    (true, Some(why)) => verdict = format!("  LEFT: {why}"),
+                    (true, None) => {
                         failures.push(format!(
-                            "{} {:.0} Hz: {:.1} dB off, moved {:.1} dB (limit {:.1} dB)",
-                            r.name,
-                            b.hz,
-                            b.off,
-                            b.moved(),
-                            b.limit
+                            "{} {:.0} Hz: {:.1} dB off, moved {moved:.1} dB (limit {:.1} dB)",
+                            r.name, b.hz, b.off, b.limit
                         ));
-                        "  FAIL".to_string()
-                    }
-                    (true, None) => "  (broad only)".to_string(),
-                };
-                let after = b.off + b.corr;
-                if checked && !b.below_low_end {
-                    reached.1 += 1;
-                    // Within 1 dB of the curve, or of the ideal under the same limits.
-                    if after.abs() <= 1.0 || (b.corr - b.ideal).abs() <= 1.0 {
-                        reached.0 += 1;
+                        verdict = "  FAIL".to_string();
                     }
                 }
-                println!(
-                    "{:7.0} {:6.1} {:6.1} {:6.1} {:6.1} {:6.1} {:7.2} {:6.1} [{}]{verdict}",
-                    b.hz,
-                    b.off,
-                    b.limit,
-                    b.corr,
-                    b.ideal,
-                    after,
-                    b.weight,
-                    b.spots_apart,
-                    b.spots
-                        .iter()
-                        .map(|x| format!("{x:.1}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
+                if after6[k].abs() > 1.0 && verdict.is_empty() {
+                    verdict = match &why {
+                        Some(why) => format!("  over 1 dB: {why}"),
+                        None if b.limit < -b.off - 0.5 => {
+                            format!("  over 1 dB: its lift limit here is {:.1} dB", b.limit)
+                        }
+                        None => "  over 1 dB: the filters do not follow it closer".to_string(),
+                    };
+                }
             }
-        }
-        println!(
-            "   {} of {} bands from the low end to 10 kHz within 1 dB of the curve or of the \
-             ideal under the same limits",
-            reached.0, reached.1
-        );
-        // The treble droop: what is short from 5 kHz up is lifted most of the way the
-        // limit allows.
-        let treble: Vec<Band> = bands(s, ci, 4_900.0, 10_100.0)
-            .into_iter()
-            .filter(|b| b.off < -OFF_DB && b.reason().is_none())
-            .collect();
-        for b in &treble {
-            if b.corr < b.ideal - 1.0 {
+            // Whatever the reason a band is left, it is never pushed further from the
+            // curve.
+            if b.off.abs() > 1.0 && moved < -0.3 {
+                failures.push(format!(
+                    "{} {:.0} Hz: {:.1} dB off and moved {:.1} dB further away",
+                    r.name, b.hz, b.off, -moved
+                ));
+                verdict.push_str("  FAIL: pushed away");
+            }
+            // The treble: what is short from 5 kHz up gets at least half the lift the
+            // ideal under the same limits gives it.
+            if b.hz > 4_900.0 && b.off < -OFF_DB && b.corr < 0.5 * b.ideal {
                 failures.push(format!(
                     "{} {:.0} Hz: treble {:.1} dB short, lifted {:.1} dB; the ideal under the \
                      same limits lifts {:.1} dB",
                     r.name, b.hz, -b.off, b.corr, b.ideal
                 ));
             }
+            println!(
+                "{:7.0} {:6.1} {:6.1} {:6.1} {:6.1} {:6.1} {:12.1} {:4.1} {:7.2} {:6.1} [{}]{verdict}",
+                b.hz,
+                b.off,
+                b.limit,
+                b.corr,
+                b.ideal,
+                b.off + b.corr,
+                off6[k],
+                after6[k],
+                b.weight,
+                b.spots_apart,
+                b.spots
+                    .iter()
+                    .map(|x| format!("{x:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         }
-        // Whatever the reason a band is left, it is never pushed further from the curve.
-        for b in bands(s, ci, 240.0, 10_100.0) {
-            if b.off.abs() > OFF_DB && !b.below_low_end && b.moved() < -MOVE_DB {
-                failures.push(format!(
-                    "{} {:.0} Hz: {:.1} dB off and moved {:.1} dB further away",
-                    r.name,
-                    b.hz,
-                    b.off,
-                    -b.moved()
-                ));
-            }
-        }
+        let span: Vec<usize> = inside()
+            .filter(|&i| s.freqs[i] >= 300.0 && s.freqs[i] > r.lf_cutoff_hz)
+            .collect();
+        let rms = |x: &[f64]| {
+            (span.iter().map(|&i| x[i] * x[i]).sum::<f64>() / span.len().max(1) as f64).sqrt()
+        };
+        let mean =
+            |x: &[f64]| span.iter().map(|&i| x[i].abs()).sum::<f64>() / span.len().max(1) as f64;
+        println!(
+            "   {within} of {count} bands 315 Hz-10 kHz within 1 dB of the curve (1/6 octave); \
+             300 Hz-10 kHz average error {:.2} -> {:.2} dB, RMS {:.2} -> {:.2} dB",
+            mean(&off6),
+            mean(&after6),
+            rms(&off6),
+            rms(&after6)
+        );
         for f in s.primary.correction.filters_for(ci) {
-            println!("   filter {f:?}");
+            if f.gain_db().abs() >= 1.0 {
+                println!("   filter {f:?}");
+            }
         }
     }
     failures

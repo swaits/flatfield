@@ -242,7 +242,7 @@ struct Region {
 }
 
 impl Region {
-    fn from_channel(ch: &ChannelRegion) -> Self {
+    fn from_channel(freqs: &[f64], ch: &ChannelRegion) -> Self {
         let n = ch.weight.len();
         let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
         for (d, &v) in ch.deviation_db.iter().zip(&ch.position_weights) {
@@ -254,6 +254,7 @@ impl Region {
         // Below the weight floor the missing weight holds the correction at 0 dB: there
         // the data say little, so the answer must not float on side effects.
         let floor = WEIGHT_FLOOR;
+        let (lo, hi) = crate::target::toward_limits(freqs, ch);
         let v = ch
             .weight
             .iter()
@@ -264,8 +265,8 @@ impl Region {
             a,
             b,
             v,
-            lo: ch.min_db.clone(),
-            hi: ch.max_db.clone(),
+            lo,
+            hi,
             tie: Vec::new(),
         }
     }
@@ -780,7 +781,7 @@ pub fn ideal_until(freqs: &[f64], channels: &[ChannelRegion], stop: Stop<'_>) ->
     let g = Grid::new(freqs, IDEAL_FS);
     let (centres, q) = bank(freqs);
     let one = |ch: &ChannelRegion| {
-        let reg = Region::from_channel(ch);
+        let reg = Region::from_channel(freqs, ch);
         let mut fl: Vec<Filt> = centres
             .iter()
             .map(|&f0| {
@@ -1216,7 +1217,7 @@ fn realize_with(
     let (pts, f) = dense_points(freqs, &vec![true; freqs.len().saturating_sub(1)]);
     let mut regions: Vec<Region> = channels
         .iter()
-        .map(|ch| Region::from_channel(ch).densify(&pts))
+        .map(|ch| Region::from_channel(freqs, ch).densify(&pts))
         .collect();
     if let Some(link) = tie_hz {
         // The boost limits' spread at each point, then its largest value within
@@ -1310,13 +1311,9 @@ fn enforce_limits(
     let lim: Vec<(Vec<f64>, Vec<f64>)> = channels
         .iter()
         .map(|ch| {
+            let (lo, hi) = crate::target::toward_limits(freqs, ch);
             near.iter()
-                .map(|&(a, b)| {
-                    (
-                        ch.min_db[a].max(ch.min_db[b]),
-                        ch.max_db[a].min(ch.max_db[b]),
-                    )
-                })
+                .map(|&(a, b)| (lo[a].max(lo[b]), hi[a].min(hi[b])))
                 .unzip()
         })
         .collect();

@@ -974,7 +974,7 @@ fn linked_hf_one_channels_spot_disagreement_does_not_starve_the_other() {
         [1.0, -1.0]
             .iter()
             .map(|s| {
-                let d = curve(&[pk(8_000.0, s * disagree, 1.5)], &freqs);
+                let d = curve(&[pk(8_000.0, s * disagree, 6.0)], &freqs);
                 shortfall
                     .iter()
                     .zip(&d)
@@ -1735,7 +1735,7 @@ mod session_analysis {
                 .zip(curves.iter().chain(&id.curves_db))
                 .chain(regs.iter().zip(&id.curves_db))
                 .map(|(rg, cv)| {
-                    let reg = Region::from_channel(rg);
+                    let reg = Region::from_channel(&freqs, rg);
                     let t: Vec<f64> = (0..freqs.len())
                         .map(|i| {
                             if reg.v[i] > 0.0 {
@@ -1843,7 +1843,7 @@ mod session_analysis {
             for (i, f) in freqs.iter().enumerate() {
                 write!(t, "{f:.2}").unwrap();
                 for (ci, r) in full.iter().enumerate() {
-                    let reg = Region::from_channel(r);
+                    let reg = Region::from_channel(&freqs, r);
                     let cs = if reg.v[i] > 0.0 {
                         -reg.b[i] / reg.v[i]
                     } else {
