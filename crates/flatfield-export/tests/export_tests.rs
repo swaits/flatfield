@@ -663,7 +663,7 @@ fn verify_detects_tampered_export() {
     let corr = sample_per_channel_correction();
     let out = temp_dir("tamper");
     let paths = export(&corr, &profile, &out).expect("export");
-    let cfg = out.join("flatfield.txt");
+    let cfg = out.join("Flatfield – for Equalizer APO.txt");
     let original = fs::read_to_string(&cfg).unwrap();
     let tampered = original.replacen("-5.40", "-2.40", 1);
     assert_ne!(original, tampered);
@@ -713,7 +713,7 @@ fn fix1_camilladsp_s32_le_and_v4_sheet() {
     let out = temp_dir("fix1-cdsp");
     let corr = sample_global_correction();
     let paths = export(&corr, &profile, &out).expect("export");
-    let yml = fs::read_to_string(out.join("camilladsp.yml")).unwrap();
+    let yml = fs::read_to_string(out.join("Flatfield – for CamillaDSP.yml")).unwrap();
     assert!(yml.contains("format: S32_LE"), "{yml}");
     assert!(!yml.contains("S32LE"), "old S32LE must be gone: {yml}");
     let md = instructions(&corr, &profile, &paths);
@@ -727,7 +727,7 @@ fn fix2_pipewire_always_explicit_inputs_outputs() {
     for corr in [sample_global_correction(), sample_per_channel_correction()] {
         let out = temp_dir("fix2-pw");
         let paths = export(&corr, &profile, &out).expect("export");
-        let conf = fs::read_to_string(out.join("flatfield-eq.conf")).unwrap();
+        let conf = fs::read_to_string(out.join("Flatfield – for PipeWire.conf")).unwrap();
         let inputs_line = conf
             .lines()
             .find(|l| l.contains("inputs ="))
@@ -750,12 +750,7 @@ fn fix3_verify_fails_on_tampered_delay() {
     let corr = sample_per_channel_correction();
     let out = temp_dir("fix3-tamper-delay");
     let paths = export(&corr, &profile, &out).expect("export");
-    // APO fixture still config.txt before fix5; handle either name.
-    let cfg = if out.join("flatfield.txt").exists() {
-        out.join("flatfield.txt")
-    } else {
-        out.join("config.txt")
-    };
+    let cfg = out.join("Flatfield – for Equalizer APO.txt");
     let original = fs::read_to_string(&cfg).unwrap();
     assert!(original.contains("Delay: 0.625 ms"), "{original}");
     fs::write(
@@ -781,7 +776,7 @@ fn fix4_global_empty_channels_expands_to_stereo() {
     let profile = find_profile("pipewire");
     let out = temp_dir("fix4-pw");
     let paths = export(&corr, &profile, &out).expect("pipewire export");
-    let conf = fs::read_to_string(out.join("flatfield-eq.conf")).unwrap();
+    let conf = fs::read_to_string(out.join("Flatfield – for PipeWire.conf")).unwrap();
     assert!(conf.contains("audio.channels = 2"), "{conf}");
     assert!(!conf.contains("AUX0"), "must not invent AUX0: {conf}");
     assert!(conf.contains("FL") && conf.contains("FR"), "{conf}");
@@ -791,21 +786,21 @@ fn fix4_global_empty_channels_expands_to_stereo() {
     let profile = find_profile("camilladsp");
     let out = temp_dir("fix4-cdsp");
     let paths = export(&corr, &profile, &out).expect("camilladsp export");
-    let yml = fs::read_to_string(out.join("camilladsp.yml")).unwrap();
+    let yml = fs::read_to_string(out.join("Flatfield – for CamillaDSP.yml")).unwrap();
     assert_eq!(yml.matches("channels: 2").count(), 2, "{yml}");
     assert!(verify(&corr, &profile, &paths).expect("verify").passed);
     cleanup_dir(&out);
 }
 
 #[test]
-fn fix5_equalizer_apo_flatfield_txt_and_include_sheet() {
+fn fix5_equalizer_apo_file_and_include_sheet() {
     let profile = find_profile("equalizer-apo");
     let corr = sample_global_correction();
     let out = temp_dir("fix5-apo");
     let paths = export(&corr, &profile, &out).expect("export");
     assert!(
-        out.join("flatfield.txt").exists(),
-        "must write flatfield.txt: {paths:?}"
+        out.join("Flatfield – for Equalizer APO.txt").exists(),
+        "must write the Equalizer APO file: {paths:?}"
     );
     assert!(!out.join("config.txt").exists());
     let md = instructions(&corr, &profile, &paths);
@@ -813,7 +808,10 @@ fn fix5_equalizer_apo_flatfield_txt_and_include_sheet() {
         md.contains("C:\\Program Files\\EqualizerAPO\\config\\"),
         "{md}"
     );
-    assert!(md.contains("Include: flatfield.txt"), "{md}");
+    assert!(
+        md.contains("Include: Flatfield – for Equalizer APO.txt"),
+        "{md}"
+    );
     assert!(md.contains("Equalizer APO 1.2.1 or newer"), "{md}");
     cleanup_dir(&out);
 }
@@ -884,7 +882,7 @@ fn fix8_easyeffects_delay_keys_and_separate_levels() {
     let corr = no_trim_per_channel();
     let out = temp_dir("fix8-ee");
     let paths = export(&corr, &profile, &out).expect("export");
-    let json = fs::read_to_string(out.join("flatfield.json")).unwrap();
+    let json = fs::read_to_string(out.join("Flatfield.json")).unwrap();
     assert!(!json.contains("wet-"), "{json}");
     assert!(!json.contains("dry-"), "{json}");
     assert!(!json.contains("invert-phase"), "{json}");
@@ -1031,7 +1029,7 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
 
 /// House curves: several named corrections (one per curve) in one folder per app. Each
 /// name gets its own files, every file passes its own round-trip check, PipeWire gets
-/// one output device per curve, EasyEffects one preset per curve ("Flatfield – Laptop"),
+/// one output device per curve, EasyEffects one preset per curve,
 /// and the steps name the curve's own files.
 #[test]
 fn named_exports_sit_side_by_side_and_each_round_trips() {
@@ -1045,7 +1043,8 @@ fn named_exports_sit_side_by_side_and_each_round_trips() {
             let out = temp_dir(&format!("named-{}", profile.id));
             let mut all: Vec<PathBuf> = Vec::new();
             for name in names {
-                let paths = flatfield_export::export_named(&corr, &profile, &out, Some(name))
+                let full = flatfield_export::export_name("Framework 13", name);
+                let paths = flatfield_export::export_named(&corr, &profile, &out, Some(&full))
                     .unwrap_or_else(|e| panic!("{} {name}: {e}", profile.id));
                 for p in &paths {
                     assert!(
@@ -1059,18 +1058,18 @@ fn named_exports_sit_side_by_side_and_each_round_trips() {
                     .unwrap_or_else(|e| panic!("verify {} {name}: {e}", profile.id));
                 assert!(report.passed, "{} {name}: {report:?}", profile.id);
                 let steps =
-                    flatfield_export::instructions_named(&corr, &profile, &paths, Some(name));
+                    flatfield_export::instructions_named(&corr, &profile, &paths, Some(&full));
                 let first = paths[0].file_name().unwrap().to_string_lossy().to_string();
                 match profile.format {
                     FormatId::Pipewire => {
                         let text = fs::read_to_string(&paths[0]).unwrap();
-                        assert!(text.contains(&format!("Flatfield Speaker Correction – {name}")));
-                        assert!(steps.contains(&format!("Flatfield Speaker Correction – {name}")));
+                        assert!(text.contains(&format!("node.description = \"{full}\"")));
+                        assert!(steps.contains(&format!("**{full}**")));
                         assert!(!text.contains("\"flatfield_eq_input\""), "{name}");
                     }
                     FormatId::Easyeffects => {
-                        assert_eq!(first, format!("Flatfield – {name}.json"));
-                        assert!(steps.contains(&format!("`Flatfield – {name}`")));
+                        assert_eq!(first, format!("{full}.json"));
+                        assert!(steps.contains(&format!("`{full}`")));
                     }
                     FormatId::EqualizerApo => {
                         assert!(steps.contains(&format!("`Include: {first}`")), "{steps}");

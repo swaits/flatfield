@@ -8,11 +8,11 @@
 //!   and rate, reads back speaker by speaker within [`FILE_TOL_DB`] of Review's correction
 //!   from that speaker's measured low end to 20 kHz (and prints the error from 20 Hz);
 //! - `c_app_files_name_files_beside_them`: `verify` passes on every app file (each names
-//!   a filter file that is beside it) and on the "with volume back" preset;
+//!   a filter file that is beside it) and on the "louder" preset;
 //! - `pipewire_convolver_engine`, `easyeffects_convolver_engine`,
 //!   `camilladsp_conv_engine`: the real programs, isolated from the person's own audio,
 //!   play the exported files within [`ENGINE_TOL_DB`] of Review's correction (and the
-//!   EasyEffects "with volume back" preset within it of the correction with its high-pass
+//!   EasyEffects "louder" preset within it of the correction with its high-pass
 //!   and makeup). Each skips with a printed reason when its program is not installed.
 
 use flatfield_app::ChannelModeChoice;
@@ -347,7 +347,7 @@ fn proven_to_ceiling(
         .collect()
 }
 
-/// No sample of any filter file (exact and volume-back sets, every size and rate) is over
+/// No sample of any filter file (exact and louder sets, every size and rate) is over
 /// full scale, with every band boosted as far as the measure loop allows.
 #[test]
 fn d_no_filter_file_sample_over_full_scale() {
@@ -502,7 +502,7 @@ fn c_app_files_name_files_beside_them() {
             .any(|f| f.extension().is_some_and(|e| e == "json"));
         if two != has_ee || two != (s.volume_back.len() == 1) {
             failures.push(format!(
-                "{}: EasyEffects presets only for two speakers (have {}, volume back {})",
+                "{}: EasyEffects presets only for two speakers (have {}, louder {})",
                 s.what,
                 has_ee,
                 s.volume_back.len()
@@ -1057,7 +1057,7 @@ fn pipewire_convolver_engine() {
     let s = engine_set();
     let dir = engine_dir("pw");
     let mut pw = Private::start(&dir, 1024);
-    let conf = file_ending(s, " – PipeWire.conf");
+    let conf = file_ending(s, " – convolver, for PipeWire.conf");
     install_moved(
         s,
         &conf,
@@ -1101,7 +1101,7 @@ fn easyeffects_convolver_engine() {
     let presets = dir.join("data/easyeffects/output");
     std::fs::create_dir_all(&irs).unwrap();
     std::fs::create_dir_all(&presets).unwrap();
-    let wav = file_ending(s, " Hz.irs");
+    let wav = file_ending(s, " – 48 kHz, for EasyEffects.irs");
     std::fs::copy(&wav, irs.join(wav.file_name().unwrap())).unwrap();
     let bus = dir.join("bus.conf");
     std::fs::write(
@@ -1141,7 +1141,7 @@ fn easyeffects_convolver_engine() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::sleep(Duration::from_millis(500));
-    let exact = file_ending(s, " – EasyEffects convolver.json");
+    let exact = file_ending(s, " – convolver, exact, quieter.json");
     let vb_file = s.volume_back[0].clone();
     let vb = read_volume_back(&vb_file)
         .unwrap()
@@ -1193,7 +1193,7 @@ fn easyeffects_convolver_engine() {
     );
     let worst = worst_of("EasyEffects convolver", &results[0], &want(s, None));
     let vb_worst = worst_of(
-        "EasyEffects convolver (with volume back)",
+        "EasyEffects convolver (louder)",
         &results[1],
         &want(s, Some(vb)),
     );
@@ -1203,7 +1203,7 @@ fn easyeffects_convolver_engine() {
     );
     assert!(
         vb_worst <= ENGINE_TOL_DB,
-        "EasyEffects convolver with volume back off by {vb_worst:.3} dB"
+        "EasyEffects convolver louder off by {vb_worst:.3} dB"
     );
 }
 
@@ -1222,7 +1222,7 @@ fn camilladsp_conv_engine() {
     let s = engine_set();
     let dir = engine_dir("camilla");
     let _ = std::fs::remove_dir_all(&dir);
-    let yml = file_ending(s, " – CamillaDSP.yml");
+    let yml = file_ending(s, " – convolver, for CamillaDSP.yml");
     let moved = dir.join("as-written.yml");
     install_moved(s, &yml, &moved, &dir.join("irs"));
     let check = Command::new(&bin)

@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 use crate::format::{
     all_channels_identical, effective_channels, quantize_correction, round_to, write_text,
 };
+use crate::names::Label;
 use crate::{ExportError, Profile};
 
 /// Bands per channel in the EasyEffects equalizer ("from 1 to 32 bands").
@@ -238,7 +239,7 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
     low_end_hz: &[f64],
     speaker: Option<&volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
@@ -250,11 +251,8 @@ pub(crate) fn write(
     add_limiting(&mut output, &mut order, settings);
     output.insert("plugins_order".into(), Value::Array(order));
     let content = to_text(&output, profile)?;
-    // EasyEffects names a preset after its file: "Flatfield – Laptop".
-    let path = out_dir.join(match name {
-        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
-        None => "flatfield.json".to_string(),
-    });
+    // EasyEffects names a preset after its file.
+    let path = out_dir.join(label.file(&[], "json"));
     Ok(vec![write_text(&path, &content)?])
 }
 

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::correction::Correction;
 
 use crate::format::{effective_channels, fmt_delay_ms, fmt_num, quantize_correction};
+use crate::names::shell_quote;
 use crate::{FormatId, Profile};
 
 /// One app's install instructions. Text may hold `**bold**` and `` `code` `` marks.
@@ -93,19 +94,17 @@ fn volume_step(high_pass: bool) -> Step {
 
 /// What every convolver needs to know about the filter files.
 fn convolver_notes() -> Vec<String> {
-    let rates = crate::convolver::RATES
-        .map(|r| r.to_string())
-        .join(" Hz and ");
     vec![
-        format!("**Which filter file:** each sound has a filter file at {rates} Hz: use the one your audio runs at (most computers run at 48000 Hz). Apps that need the rate to match exactly (Equalizer APO, CamillaDSP, most plugins) play nothing, or play wrong, with the other one."),
-        "**The \"– light\" files** are half the length: less work for a slow computer or a small DSP, and still within 0.05 dB of the correction from your speakers' lowest bass up. Use the standard ones unless the app struggles.".to_string(),
+        "**Which filter file:** each sound has a filter file for 48 kHz audio and one for 44.1 kHz (the name says which): use the one your audio runs at (most computers run at 48 kHz). Apps that need the rate to match exactly (Equalizer APO, CamillaDSP, most plugins) play nothing, or play wrong, with the other one.".to_string(),
+        "**The \"low CPU\" files** are a shorter filter: a little less accurate in the deep bass, and less work for the processor (a slow computer or a small DSP). Use the others unless the app struggles.".to_string(),
         "**One file holds every speaker:** channel 1 is the left speaker's filter, channel 2 the right's. Load it as a stereo impulse (not \"true stereo\"), with no automatic gain or normalizing and fully wet (no dry signal mixed in).".to_string(),
         "**Hardware DSPs with FIR filters** (for example miniDSP): each model wants its own sample rate, length and file layout, and Flatfield does not write those yet; use the EQ files for those boxes.".to_string(),
     ]
 }
 
-/// The steps for every convolver app, each with its own file from `files`.
-fn convolver_steps(files: &[String]) -> Vec<Step> {
+/// The steps for every convolver app, each with its own file from `files`; `ee` is the
+/// EasyEffects preset to use (empty without one) and `device` the name PipeWire shows.
+fn convolver_steps(files: &[String], ee: &str, device: &str) -> Vec<Step> {
     let find = |end: &str| {
         files
             .iter()
@@ -114,19 +113,20 @@ fn convolver_steps(files: &[String]) -> Vec<Step> {
             .unwrap_or_default()
     };
     let irs = find(".irs");
-    let ee = find(".json");
-    let apo = find(" – Equalizer APO.txt");
-    let pw = find(" – PipeWire.conf");
-    let cdsp = find(" – CamillaDSP.yml");
+    let apo = find("for Equalizer APO.txt");
+    let pw = find("for PipeWire.conf");
+    let cdsp = find("for CamillaDSP.yml");
     let folder = format!("~/{}", crate::convolver::LINUX_FOLDER);
     let mut steps = Vec::new();
     if !ee.is_empty() {
         let mut step = Step::new(format!(
-            "**EasyEffects (Linux):** copy `{irs}` (the 48000 Hz filter, named the way EasyEffects wants) into EasyEffects' impulse folder and `{ee}` into its output preset folder, then in EasyEffects click **Presets** -> **Output** and **Load** `{}`.",
-            ee.strip_suffix(".json").unwrap_or(&ee)
+            "**EasyEffects (Linux):** copy `{irs}` (the 48 kHz filter, named the way EasyEffects wants) into EasyEffects' impulse folder and `{ee}` into its output preset folder, then in EasyEffects click **Presets** -> **Output** and **Load** `{}`.",
+            ee.strip_suffix(".json").unwrap_or(ee)
         ))
         .run(&format!(
-            "mkdir -p ~/.local/share/easyeffects/irs ~/.local/share/easyeffects/output && cp \"{irs}\" ~/.local/share/easyeffects/irs/ && cp \"{ee}\" ~/.local/share/easyeffects/output/"
+            "mkdir -p ~/.local/share/easyeffects/irs ~/.local/share/easyeffects/output && cp {} ~/.local/share/easyeffects/irs/ && cp {} ~/.local/share/easyeffects/output/",
+            shell_quote(&irs),
+            shell_quote(ee)
         ));
         step.points = vec![
             "Those are EasyEffects 8's folders; EasyEffects 7.x uses `~/.config/easyeffects/irs` and `~/.config/easyeffects/output`, the Flatpak `~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/` with the same two folders.".to_string(),
@@ -135,17 +135,18 @@ fn convolver_steps(files: &[String]) -> Vec<Step> {
     }
     steps.push(
         Step::new(format!(
-            "**PipeWire (Linux, nothing to install):** copy every `.wav` file into `{folder}` and `{pw}` into `~/.config/pipewire/pipewire.conf.d/`, restart PipeWire, then pick the output device ending in **(convolver)**."
+            "**PipeWire (Linux, nothing to install):** copy every `.wav` file into `{folder}` and `{pw}` into `~/.config/pipewire/pipewire.conf.d/`, restart PipeWire, then pick the output device named **{device} – convolver**."
         ))
         .run(&format!(
-            "mkdir -p {folder} ~/.config/pipewire/pipewire.conf.d && cp *.wav {folder}/ && cp \"{pw}\" ~/.config/pipewire/pipewire.conf.d/ && systemctl --user restart pipewire pipewire-pulse wireplumber"
+            "mkdir -p {folder} ~/.config/pipewire/pipewire.conf.d && cp *.wav {folder}/ && cp {} ~/.config/pipewire/pipewire.conf.d/ && systemctl --user restart pipewire pipewire-pulse wireplumber",
+            shell_quote(&pw)
         )),
     );
     steps.push(Step::new(format!(
-        "**Equalizer APO (Windows):** copy `{apo}` and every `.wav` file into `C:\\Program Files\\EqualizerAPO\\config\\`, then add the line `Include: {apo}` at the end of `config.txt` there. It picks the file for your device's rate (44100 or 48000 Hz)."
+        "**Equalizer APO (Windows):** copy `{apo}` and every `.wav` file into `C:\\Program Files\\EqualizerAPO\\config\\`, then add the line `Include: {apo}` at the end of `config.txt` there. It picks the file for your device's rate (44.1 or 48 kHz)."
     )));
     steps.push(Step::new(format!(
-        "**CamillaDSP:** copy every `.wav` file into `{folder}`, set the capture and playback devices in `{cdsp}` (keep `samplerate` at 48000 or 44100), and start CamillaDSP with it."
+        "**CamillaDSP:** copy every `.wav` file into `{folder}`, set the capture and playback devices in `{cdsp}`, and start CamillaDSP with it. It is set up for 48000 Hz; for 44100 Hz, change `samplerate` and put the 44.1 kHz file in its `filename` lines."
     )));
     let mut daw = Step::new(
         "**A convolver plugin in your music app (DAW) or player:** load the `.wav` for your project's sample rate into a convolution plugin (for example LSP Impulse Responses Stereo, or your DAW's own convolver), fully wet, no normalizing.",
@@ -229,16 +230,23 @@ pub(crate) fn sheet(
     written_files: &[PathBuf],
     name: Option<&str>,
 ) -> Sheet {
-    let device = match name {
-        Some(n) => format!("Flatfield Speaker Correction – {n}"),
-        None => "Flatfield Speaker Correction".to_string(),
-    };
+    let device = name.unwrap_or("Flatfield Speaker Correction");
     let q = quantize_correction(correction, &profile.constraints);
     let files = config_file_names(written_files);
     let primary = files.first().map(String::as_str).unwrap_or("exported file");
     let preamp_str = fmt_num(q.preamp_db, profile.constraints.gain_decimals);
     let preamp_abs = fmt_num(q.preamp_db.abs(), profile.constraints.gain_decimals);
     let volume_raise_db = (q.preamp_db.abs() > 1e-9).then(|| preamp_abs.clone());
+    // The one EasyEffects preset, where the format writes one.
+    let preset_file = match profile.format {
+        FormatId::Convolver => files
+            .iter()
+            .find(|f| f.ends_with(".json"))
+            .map_or("", String::as_str),
+        FormatId::Easyeffects => primary,
+        _ => "",
+    };
+    let dir = written_files.first().and_then(|p| p.parent());
 
     let mut notes = vec![
         "**Do not stack this on top of another EQ.** Turn off any other equalizer or sound enhancement first (for example EasyEffects, another PipeWire filter chain, or Windows audio enhancements), or your speakers will be corrected twice and sound wrong.".to_string(),
@@ -252,7 +260,7 @@ pub(crate) fn sheet(
         FormatId::Easyeffects | FormatId::EqualizerApo
     ) {
         notes.push(
-            "**EasyEffects and the Equalizer APO file:** importing the per-speaker Equalizer APO file into EasyEffects loses the separate Left and Right filters, and the result can clip. In EasyEffects, use the EasyEffects preset (best, it keeps both speakers exact); if an app only has one EQ, use the file marked \"(one EQ for both speakers)\".".to_string(),
+            "**EasyEffects and the Equalizer APO file:** importing the per-speaker Equalizer APO file into EasyEffects loses the separate Left and Right filters, and the result can clip. In EasyEffects, use the EasyEffects preset (best, it keeps both speakers exact); if an app only has one EQ, use the file marked \"same EQ both speakers\".".to_string(),
         );
     }
     notes.push(match profile.format {
@@ -295,12 +303,12 @@ pub(crate) fn sheet(
             )),
         ],
         FormatId::Easyeffects => {
-            let preset = primary.strip_suffix(".json").unwrap_or(primary);
+            let preset = preset_file.strip_suffix(".json").unwrap_or(preset_file);
             vec![
                 Step::new("Make sure the EasyEffects output preset folder for your version exists (EasyEffects 8.x: `~/.local/share/easyeffects/output`, EasyEffects 7.x: `~/.config/easyeffects/output`, Flatpak: `~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/output`):")
                     .run("mkdir -p ~/.local/share/easyeffects/output"),
                 Step::new(format!(
-                    "Copy `{primary}` into that folder (for example `~/.local/share/easyeffects/output/{primary}`)."
+                    "Copy `{preset_file}` into that folder (for example `~/.local/share/easyeffects/output/{preset_file}`)."
                 )),
                 Step::new(format!(
                     "Open **EasyEffects**, click **Presets** (top left) -> **Output**, and click **Load** next to `{preset}`."
@@ -334,7 +342,8 @@ pub(crate) fn sheet(
                 "Open the file in a text editor and update `devices.capture` and `devices.playback` to match your system's audio interface (keep `samplerate: 48000` unless you re-export at another rate).",
             ),
             Step::new(format!(
-                "Start or restart CamillaDSP pointing at `~/.config/camilladsp/{primary}` (for example `systemctl --user restart camilladsp` or `camilladsp ~/.config/camilladsp/{primary}`)."
+                "Start or restart CamillaDSP pointing at `~/.config/camilladsp/{primary}` (for example `systemctl --user restart camilladsp` or `camilladsp ~/.config/camilladsp/{}`).",
+                shell_quote(primary)
             )),
         ],
         FormatId::GenericPeq => {
@@ -363,7 +372,7 @@ pub(crate) fn sheet(
             vec![
                 Step::new(format!("Locate your exported filter file(s): {file_list}.")),
                 Step::new(if files.len() > 1 {
-                    "Open your equalizer or DSP app and import each speaker's REW-compatible filter text file into that speaker's channel; if your app has only one EQ, use the file marked \"(one EQ for both speakers)\" instead."
+                    "Open your equalizer or DSP app and import each speaker's REW-compatible filter text file into that speaker's channel; if your app has only one EQ, use the file marked \"same EQ both speakers\" instead."
                 } else {
                     "Open your equalizer or DSP app and import the REW-compatible filter text file."
                 }),
@@ -372,7 +381,7 @@ pub(crate) fn sheet(
                 )),
             ]
         }
-        FormatId::Convolver => convolver_steps(&files),
+        FormatId::Convolver => convolver_steps(&files, preset_file, device),
         FormatId::GraphicEq => {
             let mut import = Step::new("Import the file into your app:");
             import.points = [
@@ -395,19 +404,8 @@ pub(crate) fn sheet(
     };
     steps.push(Step::new(VERIFY_STEP));
     // The EasyEffects preset: its steps end with what it does about the volume.
-    let exact = match profile.format {
-        FormatId::Convolver => files
-            .iter()
-            .find(|f| f.ends_with(".json"))
-            .map(String::as_str),
-        FormatId::Easyeffects => Some(primary),
-        _ => None,
-    };
-    if let Some(exact) = exact {
-        let high_pass = written_files
-            .first()
-            .and_then(|p| p.parent())
-            .is_some_and(|dir| has_high_pass(&dir.join(exact)));
+    if !preset_file.is_empty() {
+        let high_pass = dir.is_some_and(|dir| has_high_pass(&dir.join(preset_file)));
         steps.push(volume_step(high_pass));
     }
 

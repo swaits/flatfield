@@ -126,7 +126,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
     assert_eq!(files.len(), 1, "one preset per sound: {files:?}");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
-        "Flatfield – Laptop.json"
+        "Laptop.json"
     );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();

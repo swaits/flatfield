@@ -541,7 +541,14 @@ fn owner_session_export() {
     });
     let ex = h.state_mut().export_state_mut();
     ex.set_parent_folder(target.parent().expect("parent folder"));
-    ex.set_name(&target.file_name().expect("folder name").to_string_lossy());
+    let typed = target
+        .file_name()
+        .expect("folder name")
+        .to_string_lossy()
+        .into_owned();
+    ex.set_name(&typed);
+    // The device every file is named for.
+    let device = flatfield_export::device_name(&typed);
     assert_eq!(h.state().export_state().folder(), target);
     h.step();
     click(&mut h, "Save all formats", true);
@@ -616,8 +623,9 @@ fn owner_session_export() {
                 .primary
                 .correction;
             // The file names this app gives this curve.
+            let name = flatfield_export::export_name(&device, curve.name());
             let probe = dir.join("names").join(&profile.id).join(curve.file_stem());
-            let mine: Vec<PathBuf> = export_named(&want, profile, &probe, Some(curve.name()))
+            let mine: Vec<PathBuf> = export_named(&want, profile, &probe, Some(&name))
                 .map(|w| {
                     w.iter()
                         .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
@@ -628,7 +636,7 @@ fn owner_session_export() {
                     let mut empty = want.clone();
                     empty.shared.clear();
                     empty.channels.iter_mut().for_each(|c| c.filters.clear());
-                    export_named(&empty, profile, &probe, Some(curve.name()))
+                    export_named(&empty, profile, &probe, Some(&name))
                         .expect("file names")
                         .iter()
                         .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
@@ -648,12 +656,12 @@ fn owner_session_export() {
             let one_files: Vec<PathBuf> = if !flatfield_export::has_one_eq_file(profile.format) {
                 Vec::new()
             } else {
-                export_one_eq(&one, profile, &probe, Some(curve.name()))
+                export_one_eq(&one, profile, &probe, Some(&name))
                     .or_else(|_| {
                         // As above: only the names matter here.
                         let mut empty = one.clone();
                         empty.shared.clear();
-                        export_one_eq(&empty, profile, &probe, Some(curve.name()))
+                        export_one_eq(&empty, profile, &probe, Some(&name))
                     })
                     .expect("one-EQ file names")
                     .iter()
@@ -701,28 +709,23 @@ fn owner_session_export() {
                     ));
                 }
             }
-            // Beside the exact preset, its "with volume back" one (EasyEffects, and the
+            // Beside the exact preset, its "louder" one (EasyEffects, and the
             // convolver's EasyEffects preset): the same correction, a limiter after it.
             let probe = dir
                 .join("vb-names")
                 .join(&profile.id)
                 .join(curve.file_stem());
             std::fs::create_dir_all(&probe).unwrap();
-            let vb: Vec<PathBuf> = flatfield_export::export_volume_back(
-                &want,
-                profile,
-                &probe,
-                Some(curve.name()),
-                &[],
-            )
-            .unwrap_or_default()
-            .iter()
-            .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
-            .collect();
+            let vb: Vec<PathBuf> =
+                flatfield_export::export_volume_back(&want, profile, &probe, Some(&name), &[])
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                    .collect();
             if matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver) {
                 assert!(
                     !vb.is_empty(),
-                    "{} / {}: no volume-back preset",
+                    "{} / {}: no louder preset",
                     profile.id,
                     curve.name()
                 );
@@ -731,12 +734,12 @@ fn owner_session_export() {
                 assert!(saved.written_files.contains(f), "missing {}", f.display());
                 read += 1;
                 let v = flatfield_export::read_volume_back(f)
-                    .expect("read volume back")
+                    .expect("read louder preset")
                     .expect("a limiter after the correction");
                 let text = std::fs::read_to_string(f).unwrap();
                 let exact_of = |p: &Path| {
                     p.file_name().is_some_and(|n| {
-                        flatfield_export::volume_back_file_name(&n.to_string_lossy())
+                        flatfield_export::louder_file_name(&n.to_string_lossy())
                             == f.file_name().unwrap().to_string_lossy()
                     })
                 };
@@ -749,7 +752,7 @@ fn owner_session_export() {
                         read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
                             .expect("read back exact");
                     let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                        .expect("read back volume back");
+                        .expect("read back louder preset");
                     let bass = a
                         .iter()
                         .zip(&b)
@@ -762,7 +765,7 @@ fn owner_session_export() {
                         })
                         .fold(0.0f64, f64::max);
                     println!(
-                        "{} / {}: volume back high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
+                        "{} / {}: louder preset high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
                         profile.id,
                         curve.name(),
                         v.high_pass_hz,
@@ -773,12 +776,12 @@ fn owner_session_export() {
                 }
                 let same = if profile.format == FormatId::Easyeffects {
                     // The equalizer as read back, less the makeup and high-pass the
-                    // volume-back preset adds, is the exact preset's.
+                    // louder preset adds, is the exact preset's.
                     let a =
                         read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
                             .expect("read back exact");
                     let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                        .expect("read back volume back");
+                        .expect("read back louder preset");
                     let hp = flatfield_dsp::biquad::Cascade::from_specs(
                         &v.high_pass_hz
                             .map(flatfield_export::high_pass_spec)
@@ -812,7 +815,7 @@ fn owner_session_export() {
                     }
                 };
                 println!(
-                    "READ BACK {} / {} with volume back: makeup {:.1} dB, high-pass {:?}, \
+                    "READ BACK {} / {} with the louder preset: makeup {:.1} dB, high-pass {:?}, \
                      equalizer {same:.4} dB from the exact preset's",
                     profile.id,
                     curve.name(),
@@ -821,7 +824,7 @@ fn owner_session_export() {
                 );
                 if same > 1e-6 {
                     failures.push(format!(
-                        "{} / {} with volume back: {same:.4} dB from the exact preset",
+                        "{} / {} with the louder preset: {same:.4} dB from the exact preset",
                         profile.id,
                         curve.name()
                     ));

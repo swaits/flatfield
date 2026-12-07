@@ -18,25 +18,16 @@ const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 
 const SEPARATE: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED: &str =
-    "One EQ for both speakers (for apps that only have one EQ; loses the left/right level match)";
-const WHICH_KIND: &str = "Which kind to pick: a separate EQ per speaker is best if your app supports it; the file marked \"(one EQ for both speakers)\" is for apps with only one EQ, and it cannot keep the left/right level match, so it is a compromise when your speakers differ.";
+    "Same EQ both speakers (for apps that only have one EQ; loses the left/right level match)";
+const SAME_EQ: &str = " – same EQ both speakers";
+const WHICH_KIND: &str = "Which kind to pick: a separate EQ per speaker is best if your app supports it; the file marked \"same EQ both speakers\" is for apps with only one EQ, and it cannot keep the left/right level match, so it is a compromise when your speakers differ.";
 const SOUNDS: [&str; 5] = ["Laptop", "Flat", "Harman room", "B&K", "Gentle tilt"];
 
-/// The sound a saved file's name stands for ("B&K" is "BK" in plain file names).
+/// The sound a saved file's name says.
 fn sound_of(file: &str) -> &'static str {
     SOUNDS
         .into_iter()
-        .find(|s| {
-            let plain = if *s == "B&K" {
-                "BK".into()
-            } else {
-                s.replace(' ', "_")
-            };
-            file.starts_with(&format!("{plain}_"))
-                || [format!("-{plain}"), format!("– {s}")].iter().any(|mark| {
-                    file.contains(&format!("{mark}.")) || file.contains(&format!("{mark} ("))
-                })
-        })
+        .find(|s| file.contains(&format!(" – {s} sound")))
         .unwrap_or_else(|| panic!("no sound in {file}"))
 }
 
@@ -338,13 +329,10 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
     let root = tmp.join(name);
     // A file the person's folder gains besides the ones saved now must be picked up by
     // looking in the folder.
-    let planted = "Harman_room_peq (one EQ for both speakers).txt";
-    std::fs::create_dir_all(root.join("Generic EQ list")).unwrap();
-    std::fs::write(
-        root.join("Generic EQ list").join(planted),
-        "Preamp: -6 dB\n",
-    )
-    .unwrap();
+    let planted = "Old desk – Harman room sound – same EQ both speakers, EQ filter list.txt";
+    let list_folder = "Other equalizer apps (text list)";
+    std::fs::create_dir_all(root.join(list_folder)).unwrap();
+    std::fs::write(root.join(list_folder).join(planted), "Preamp: -6 dB\n").unwrap();
     h.state_mut().export_state_mut().set_parent_folder(&tmp);
     h.state_mut().export_state_mut().set_name(name);
     h.step();
@@ -467,7 +455,7 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
             // master bus.
             for f in &ok.written_files {
                 let name = f.file_name().unwrap().to_string_lossy().into_owned();
-                assert!(!name.contains("(one EQ for both speakers)"), "{name}");
+                assert!(!name.contains(SAME_EQ), "{name}");
                 assert!(
                     page.contains(&format!("href=\"{}\"", percent_encode(&name))),
                     "Convolver page lacks {name}"
@@ -478,40 +466,40 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         }
         if res.plain_name == "EasyEffects" {
             // No one-EQ preset: its preset is a full EQ per speaker. Instead, per sound,
-            // the exact preset and the "with volume back" one, each labelled.
+            // the preset to use and the "exact, quieter" one, each labelled.
             let names: Vec<String> = ok
                 .written_files
                 .iter()
                 .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
                 .collect();
-            assert!(
-                !names
-                    .iter()
-                    .any(|n| n.contains("(one EQ for both speakers)")),
-                "{names:?}"
-            );
-            let volume: Vec<&String> = names
+            assert!(!names.iter().any(|n| n.contains(SAME_EQ)), "{names:?}");
+            let exact: Vec<&String> = names
                 .iter()
-                .filter(|n| n.ends_with(" (with volume back).json"))
+                .filter(|n| n.ends_with(" – exact, quieter.json"))
                 .collect();
-            assert_eq!(volume.len(), SOUNDS.len(), "{names:?}");
-            for file in volume {
+            assert_eq!(exact.len(), SOUNDS.len(), "{names:?}");
+            for file in exact {
                 let item =
                     visible_text(&format!("<body>{}", item_of(&page, &percent_encode(file))));
                 assert!(
-                    item.contains("Same correction with the volume turned back up"),
+                    item.contains("without turning the volume back up"),
                     "{item}"
                 );
-                let exact = file.replace(" (with volume back)", "");
-                assert!(names.contains(&exact), "{exact} beside {file}");
+                let louder = file.replace(" – exact, quieter", "");
+                assert!(names.contains(&louder), "{louder} beside {file}");
                 let item = visible_text(&format!(
                     "<body>{}",
-                    item_of(&page, &percent_encode(&exact))
+                    item_of(&page, &percent_encode(&louder))
                 ));
                 assert!(
-                    item.contains("Exact correction (use this one when you run Verify)"),
+                    item.contains(
+                        "Use this one. Same correction, turned back up to normal loudness"
+                    ),
                     "{item}"
                 );
+                // The one to use is listed first.
+                let at = |f: &str| page.find(&format!("href=\"{}\"", percent_encode(f)));
+                assert!(at(&louder) < at(file), "{louder} before {file}");
             }
             assert_eq!(
                 visible_text(&page).matches(WHICH_KIND).count(),
@@ -523,13 +511,13 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         let mut one_eq: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.contains(" (one EQ for both speakers)"))
+            .filter(|n| n.contains(SAME_EQ))
             .collect();
         one_eq.sort();
         let wrote = ok
             .written_files
             .iter()
-            .filter(|f| f.to_string_lossy().contains(" (one EQ for both speakers)"))
+            .filter(|f| f.to_string_lossy().contains(SAME_EQ))
             .count();
         assert_eq!(
             wrote,
@@ -556,7 +544,7 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
                 .written_files
                 .iter()
                 .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
-                .filter(|n| !n.contains(" (one EQ for both speakers)") && sound_of(n) == sound)
+                .filter(|n| !n.contains(SAME_EQ) && sound_of(n) == sound)
                 .collect();
             assert!(!separate.is_empty(), "{}: {sound}", res.plain_name);
             for plain in separate {
@@ -617,6 +605,196 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         assert!(!html.contains("<script"), "{}: script", path.display());
         assert!(html.contains("prefers-color-scheme: dark"));
         assert!(html.contains("overflow-wrap: anywhere"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Every file a save writes, by name: `<Device> – <Sound> sound[ – <variant>].<ext>`,
+/// where the device is the typed name without its date. A stranger reading one name
+/// alone should know what the file is for.
+const GOLDEN_TREE: &[&str] = &[
+    ".flatfield-files",
+    "CamillaDSP/Framework 13 – B&K sound – for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – B&K sound – same EQ both speakers, for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Flat sound – for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Flat sound – same EQ both speakers, for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Gentle tilt sound – for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Gentle tilt sound – same EQ both speakers, for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Harman room sound – for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Harman room sound – same EQ both speakers, for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Laptop sound – for CamillaDSP.yml",
+    "CamillaDSP/Framework 13 – Laptop sound – same EQ both speakers, for CamillaDSP.yml",
+    "CamillaDSP/index.html",
+    "Convolver/Framework 13 – B&K sound – 44.1 kHz, low CPU.wav",
+    "Convolver/Framework 13 – B&K sound – 44.1 kHz.wav",
+    "Convolver/Framework 13 – B&K sound – 48 kHz, for EasyEffects.irs",
+    "Convolver/Framework 13 – B&K sound – 48 kHz, low CPU.wav",
+    "Convolver/Framework 13 – B&K sound – 48 kHz.wav",
+    "Convolver/Framework 13 – B&K sound – convolver, exact, quieter.json",
+    "Convolver/Framework 13 – B&K sound – convolver, for CamillaDSP.yml",
+    "Convolver/Framework 13 – B&K sound – convolver, for Equalizer APO.txt",
+    "Convolver/Framework 13 – B&K sound – convolver, for PipeWire.conf",
+    "Convolver/Framework 13 – B&K sound – convolver.json",
+    "Convolver/Framework 13 – Flat sound – 44.1 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Flat sound – 44.1 kHz.wav",
+    "Convolver/Framework 13 – Flat sound – 48 kHz, for EasyEffects.irs",
+    "Convolver/Framework 13 – Flat sound – 48 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Flat sound – 48 kHz.wav",
+    "Convolver/Framework 13 – Flat sound – convolver, exact, quieter.json",
+    "Convolver/Framework 13 – Flat sound – convolver, for CamillaDSP.yml",
+    "Convolver/Framework 13 – Flat sound – convolver, for Equalizer APO.txt",
+    "Convolver/Framework 13 – Flat sound – convolver, for PipeWire.conf",
+    "Convolver/Framework 13 – Flat sound – convolver.json",
+    "Convolver/Framework 13 – Gentle tilt sound – 44.1 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Gentle tilt sound – 44.1 kHz.wav",
+    "Convolver/Framework 13 – Gentle tilt sound – 48 kHz, for EasyEffects.irs",
+    "Convolver/Framework 13 – Gentle tilt sound – 48 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Gentle tilt sound – 48 kHz.wav",
+    "Convolver/Framework 13 – Gentle tilt sound – convolver, exact, quieter.json",
+    "Convolver/Framework 13 – Gentle tilt sound – convolver, for CamillaDSP.yml",
+    "Convolver/Framework 13 – Gentle tilt sound – convolver, for Equalizer APO.txt",
+    "Convolver/Framework 13 – Gentle tilt sound – convolver, for PipeWire.conf",
+    "Convolver/Framework 13 – Gentle tilt sound – convolver.json",
+    "Convolver/Framework 13 – Harman room sound – 44.1 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Harman room sound – 44.1 kHz.wav",
+    "Convolver/Framework 13 – Harman room sound – 48 kHz, for EasyEffects.irs",
+    "Convolver/Framework 13 – Harman room sound – 48 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Harman room sound – 48 kHz.wav",
+    "Convolver/Framework 13 – Harman room sound – convolver, exact, quieter.json",
+    "Convolver/Framework 13 – Harman room sound – convolver, for CamillaDSP.yml",
+    "Convolver/Framework 13 – Harman room sound – convolver, for Equalizer APO.txt",
+    "Convolver/Framework 13 – Harman room sound – convolver, for PipeWire.conf",
+    "Convolver/Framework 13 – Harman room sound – convolver.json",
+    "Convolver/Framework 13 – Laptop sound – 44.1 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Laptop sound – 44.1 kHz.wav",
+    "Convolver/Framework 13 – Laptop sound – 48 kHz, for EasyEffects.irs",
+    "Convolver/Framework 13 – Laptop sound – 48 kHz, low CPU.wav",
+    "Convolver/Framework 13 – Laptop sound – 48 kHz.wav",
+    "Convolver/Framework 13 – Laptop sound – convolver, exact, quieter.json",
+    "Convolver/Framework 13 – Laptop sound – convolver, for CamillaDSP.yml",
+    "Convolver/Framework 13 – Laptop sound – convolver, for Equalizer APO.txt",
+    "Convolver/Framework 13 – Laptop sound – convolver, for PipeWire.conf",
+    "Convolver/Framework 13 – Laptop sound – convolver.json",
+    "Convolver/index.html",
+    "EasyEffects/Framework 13 – B&K sound – exact, quieter.json",
+    "EasyEffects/Framework 13 – B&K sound.json",
+    "EasyEffects/Framework 13 – Flat sound – exact, quieter.json",
+    "EasyEffects/Framework 13 – Flat sound.json",
+    "EasyEffects/Framework 13 – Gentle tilt sound – exact, quieter.json",
+    "EasyEffects/Framework 13 – Gentle tilt sound.json",
+    "EasyEffects/Framework 13 – Harman room sound – exact, quieter.json",
+    "EasyEffects/Framework 13 – Harman room sound.json",
+    "EasyEffects/Framework 13 – Laptop sound – exact, quieter.json",
+    "EasyEffects/Framework 13 – Laptop sound.json",
+    "EasyEffects/index.html",
+    "Equalizer APO/Framework 13 – B&K sound – for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – B&K sound – same EQ both speakers, for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Flat sound – for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Flat sound – same EQ both speakers, for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Gentle tilt sound – for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Gentle tilt sound – same EQ both speakers, for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Harman room sound – for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Harman room sound – same EQ both speakers, for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Laptop sound – for Equalizer APO.txt",
+    "Equalizer APO/Framework 13 – Laptop sound – same EQ both speakers, for Equalizer APO.txt",
+    "Equalizer APO/index.html",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – B&K sound – left speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – B&K sound – right speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – B&K sound – same EQ both speakers, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Flat sound – left speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Flat sound – right speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Flat sound – same EQ both speakers, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Gentle tilt sound – left speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Gentle tilt sound – right speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Gentle tilt sound – same EQ both speakers, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Harman room sound – left speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Harman room sound – right speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Harman room sound – same EQ both speakers, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Laptop sound – left speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Laptop sound – right speaker, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Laptop sound – same EQ both speakers, for Wavelet and Poweramp.txt",
+    "Graphic EQ (Wavelet, Poweramp)/index.html",
+    "Other equalizer apps (text list)/Framework 13 – B&K sound – left speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – B&K sound – right speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – B&K sound – same EQ both speakers, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Flat sound – left speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Flat sound – right speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Flat sound – same EQ both speakers, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Gentle tilt sound – left speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Gentle tilt sound – right speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Gentle tilt sound – same EQ both speakers, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Harman room sound – left speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Harman room sound – right speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Harman room sound – same EQ both speakers, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Laptop sound – left speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Laptop sound – right speaker, EQ filter list.txt",
+    "Other equalizer apps (text list)/Framework 13 – Laptop sound – same EQ both speakers, EQ filter list.txt",
+    "Other equalizer apps (text list)/index.html",
+    "PipeWire/Framework 13 – B&K sound – for PipeWire.conf",
+    "PipeWire/Framework 13 – B&K sound – same EQ both speakers, for PipeWire.conf",
+    "PipeWire/Framework 13 – Flat sound – for PipeWire.conf",
+    "PipeWire/Framework 13 – Flat sound – same EQ both speakers, for PipeWire.conf",
+    "PipeWire/Framework 13 – Gentle tilt sound – for PipeWire.conf",
+    "PipeWire/Framework 13 – Gentle tilt sound – same EQ both speakers, for PipeWire.conf",
+    "PipeWire/Framework 13 – Harman room sound – for PipeWire.conf",
+    "PipeWire/Framework 13 – Harman room sound – same EQ both speakers, for PipeWire.conf",
+    "PipeWire/Framework 13 – Laptop sound – for PipeWire.conf",
+    "PipeWire/Framework 13 – Laptop sound – same EQ both speakers, for PipeWire.conf",
+    "PipeWire/index.html",
+    "README.md",
+    "index.html",
+];
+
+/// Every file below `dir`, as `/`-separated paths from `root`.
+fn tree(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            tree(root, &p, out);
+        } else {
+            let rel = p.strip_prefix(root).unwrap();
+            out.push(rel.to_str().expect("utf-8 name").to_string());
+        }
+    }
+}
+
+#[test]
+fn saved_files_have_exactly_these_names() {
+    let mut h = app_on_export();
+    let tmp = std::env::temp_dir().join(format!("flatfield-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    // What the person has in the Name box: the offered date, then their own name.
+    let name = "2026-12-07 Framework 13";
+    let root = tmp.join(name);
+    h.state_mut().export_state_mut().set_parent_folder(&tmp);
+    h.state_mut().export_state_mut().set_name(name);
+    h.step();
+    click(&mut h, "Save all formats");
+    step_until(&mut h, |s| {
+        !s.export_state().is_saving() && s.export_state().has_saved()
+    });
+    if let Some(keep) = std::env::var_os("FLATFIELD_NAMES_KEEP") {
+        copy_dir(&root, Path::new(&keep));
+    }
+    assert!(h.state().export_state().all_saved_cleanly());
+    let mut got = Vec::new();
+    tree(&root, &root, &mut got);
+    got.sort();
+    assert_eq!(got, GOLDEN_TREE, "got:\n{}", got.join("\n"));
+
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let start = readme.find("## Which sound to pick").expect("section");
+    let pick = &readme[start..start + readme[start + 3..].find("\n## ").unwrap() + 3];
+    assert!(
+        pick.contains("`Framework 13 – Laptop sound.json`"),
+        "names the recommended file: {pick}"
+    );
+    // Every file the README or a page names exists, and every file is named.
+    for rel in GOLDEN_TREE
+        .iter()
+        .filter(|p| !p.ends_with("index.html") && !["README.md", ".flatfield-files"].contains(p))
+    {
+        assert!(readme.contains(&format!("`{rel}`")), "README lacks {rel}");
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }

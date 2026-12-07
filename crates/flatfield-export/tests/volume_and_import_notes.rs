@@ -88,7 +88,7 @@ fn easyeffects_and_apo_sheets_say_what_to_use_in_easyeffects() {
             "importing the per-speaker Equalizer APO file into EasyEffects loses the separate Left and Right filters",
         ) && md.contains("use the EasyEffects preset (best, it keeps both speakers exact)")
             && md.contains(
-                "if an app only has one EQ, use the file marked \"(one EQ for both speakers)\"",
+                "if an app only has one EQ, use the file marked \"same EQ both speakers\"",
             );
         match profile.format {
             FormatId::Easyeffects | FormatId::EqualizerApo => {
@@ -116,12 +116,18 @@ fn generic_steps_name_the_one_eq_file_for_single_eq_apps() {
     let md = sheet(&profile, &correction(-1.25));
     assert!(
         md.contains(
-            "if your app has only one EQ, use the file marked \"(one EQ for both speakers)\" instead"
+            "if your app has only one EQ, use the file marked \"same EQ both speakers\" instead"
         ),
         "{md}"
     );
-    assert!(!md.contains("ALL_peq.txt"), "{md}");
+    assert!(
+        !md.contains("same EQ both speakers, EQ filter list.txt"),
+        "{md}"
+    );
 }
+
+const LEFT: &str = "`Flatfield – left speaker, EQ filter list.txt`";
+const RIGHT: &str = "`Flatfield – right speaker, EQ filter list.txt`";
 
 #[test]
 fn generic_filter_text_names_each_files_own_preamp() {
@@ -131,13 +137,13 @@ fn generic_filter_text_names_each_files_own_preamp() {
         .expect("generic PEQ profile");
     let md = sheet(&profile, &correction(-1.25));
     assert!(
-        md.contains("`Left_peq.txt`: -6.49 dB") && md.contains("`Right_peq.txt`: -7.74 dB"),
+        md.contains(&format!("{LEFT}: -6.49 dB")) && md.contains(&format!("{RIGHT}: -7.74 dB")),
         "each file's own Preamp value: {md}"
     );
     // Equal levels: one value for both files.
     let md = sheet(&profile, &correction(0.0));
     assert!(
-        md.contains("`Left_peq.txt`: -6.49 dB") && md.contains("`Right_peq.txt`: -6.49 dB"),
+        md.contains(&format!("{LEFT}: -6.49 dB")) && md.contains(&format!("{RIGHT}: -6.49 dB")),
         "{md}"
     );
 }
@@ -206,6 +212,16 @@ fn only_the_easyeffects_sheets_explain_the_limiter() {
             let verify = text.find("run Verify").expect("Verify step");
             assert!(verify < at, "{kind}: comes after the install steps: {text}");
             let section = &text[at..];
+            let preset = if profile.format == FormatId::Convolver {
+                "Flatfield – convolver"
+            } else {
+                "Flatfield"
+            };
+            // The steps before it load the one preset.
+            assert!(
+                text[..at].contains(&format!("{preset}.json")),
+                "{kind}: the install steps use the preset: {text}"
+            );
             for says in [
                 "as loud as is safe for every kind of music",
                 "do not clip",

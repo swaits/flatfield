@@ -94,7 +94,8 @@ fn save(corr: &Correction) -> (TempDir, Vec<PathBuf>, Value) {
     let dir = TempDir::new();
     let paths = export(corr, &easyeffects(), &dir.0)
         .unwrap_or_else(|e| panic!("EasyEffects export refused: {e}"));
-    let text = fs::read_to_string(dir.0.join("flatfield.json")).expect("preset written");
+    let text =
+        fs::read_to_string(dir.0.join("Flatfield.json")).expect("preset written");
     let preset = serde_json::from_str(&text).expect("preset is JSON");
     (dir, paths, preset)
 }
@@ -276,7 +277,7 @@ fn more_filters_than_bands_are_refused() {
         ),
         "{err:?}"
     );
-    assert!(!dir.0.join("flatfield.json").exists());
+    assert!(!dir.0.join("Flatfield.json").exists());
 }
 
 #[test]
@@ -294,5 +295,5 @@ fn level_beyond_the_proven_range_is_refused() {
     let msg = err.to_string();
     assert!(msg.contains("level"), "{msg}");
     assert!(msg.contains("PipeWire"), "{msg}");
-    assert!(!dir.0.join("flatfield.json").exists());
+    assert!(!dir.0.join("Flatfield.json").exists());
 }
