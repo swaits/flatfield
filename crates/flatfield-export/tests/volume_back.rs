@@ -1,4 +1,4 @@
-//! The EasyEffects "with volume back" preset: where its high-pass goes for speakers of
+//! The EasyEffects "louder" preset: where its high-pass goes for speakers of
 //! different reach, and what the preset holds.
 
 use flatfield_dsp::biquad::{Biquad, FilterSpec};
@@ -94,7 +94,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
         export_volume_back(&corr, &profile, &dir, Some("Laptop"), &[180.0, 200.0]).expect("export");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
-        "Flatfield – Laptop (with volume back).json"
+        "Flatfield – Laptop (louder).json"
     );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
@@ -121,7 +121,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
         settings.makeup_db > 0.0 && settings.makeup_db <= 6.49,
         "{settings:?}"
     );
-    // The exact preset is no volume-back preset.
+    // The exact preset is no louder preset.
     let exact = flatfield_export::export_named(&corr, &profile, &dir, Some("Laptop")).unwrap();
     assert_eq!(read_volume_back(&exact[0]).unwrap(), None);
     // Other apps get no such preset, but for the convolver files' EasyEffects preset,

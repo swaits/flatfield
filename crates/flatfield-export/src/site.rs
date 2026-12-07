@@ -29,23 +29,22 @@ fn is_combined(name: &str) -> bool {
         .map_or(name, |(stem, _)| stem)
         .ends_with(ONE_EQ_SUFFIX)
 }
-/// Whether the file named `name` is an EasyEffects "with volume back" preset.
+/// Whether the file named `name` is an EasyEffects "louder" preset.
 fn is_volume_back(name: &str) -> bool {
     name.rsplit_once('.')
         .map_or(name, |(stem, _)| stem)
         .ends_with(VOLUME_BACK_SUFFIX)
 }
 const EXACT_LABEL: &str = "Exact correction (use this one when you run Verify)";
-const VOLUME_BACK_LABEL: &str = "Same correction with the volume turned back up (a limiter added)";
+const VOLUME_BACK_LABEL: &str = "Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.";
 /// [`VOLUME_BACK_LABEL`] for a preset that holds a high-pass too.
-const VOLUME_BACK_HIGH_PASS_LABEL: &str =
-    "Same correction with the volume turned back up (a high-pass and a limiter added)";
+const VOLUME_BACK_HIGH_PASS_LABEL: &str = "Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.";
 const SEPARATE_LABEL: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED_LABEL: &str =
     "One EQ for both speakers (for apps that only have one EQ; loses the left/right level match)";
 
 /// The instruction sheet for installing `written_files`, written by
-/// [`crate::export_named`] with the same `name`. Write the "with volume back" preset
+/// [`crate::export_named`] with the same `name`. Write the "louder" preset
 /// ([`crate::export_volume_back`]) into the same folder first: the steps read it to say
 /// whether it has a high-pass.
 #[must_use]
@@ -232,7 +231,7 @@ fn index_page(title: &str, site: &Site<'_>) -> String {
     document(title, &body)
 }
 
-/// The note on turning the volume back up, once for the whole folder.
+/// The note on turning the volume up, once for the whole folder.
 fn volume_note(site: &Site<'_>) -> Option<String> {
     let mut amounts: Vec<&str> = site
         .apps

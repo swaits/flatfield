@@ -143,15 +143,15 @@ fn generic_filter_text_names_each_files_own_preamp() {
 }
 
 /// Only the EasyEffects sheets (its equalizer preset, and the convolver files' EasyEffects
-/// preset) end with the optional way to win back volume (the "with
-/// volume back" preset; Loudness only as a taste option; back to the exact preset before
+/// preset) end with the optional way to win back loudness (the "louder"
+/// preset; Loudness only as a taste option; back to the exact preset before
 /// Verify), in the README's Markdown and on its web page alike. They name a high-pass
 /// only where the preset beside them has one: not with no low end to protect (a
 /// subwoofer) and not on speakers that play near full range.
 #[test]
 fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
     let corr = correction(-1.25);
-    let root = std::env::temp_dir().join(format!("flatfield-volume-back-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("flatfield-louder-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let cases: [(&[f64], bool); 3] = [
         (&[120.0, 125.0], true),
@@ -166,7 +166,7 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let written = export(&corr, &profile, &dir).expect("export");
-        export_volume_back(&corr, &profile, &dir, None, low_ends).expect("volume back");
+        export_volume_back(&corr, &profile, &dir, None, low_ends).expect("louder preset");
         let sheet = site::sheet(&corr, &profile, &written, None);
         let md = sheet.to_markdown();
         site::write(
@@ -193,7 +193,7 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
         let page = fs::read_to_string(root.join(site::page_path(&profile.id))).expect("page");
 
         for (kind, text) in [("README", &md), ("web page", &page)] {
-            let at = text.find("Optional: get the volume back");
+            let at = text.find("Optional: use the louder preset");
             let offers = matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver);
             if !offers {
                 assert!(
@@ -211,9 +211,9 @@ fn only_the_easyeffects_sheet_offers_to_get_the_volume_back() {
                 "turns everything down by about",
                 "6.49 dB",
                 if profile.format == FormatId::Convolver {
-                    "Flatfield – EasyEffects convolver (with volume back)"
+                    "Flatfield – EasyEffects convolver (louder)"
                 } else {
-                    "flatfield (with volume back)"
+                    "flatfield (louder)"
                 },
                 "same correction",
                 "Limiter",
@@ -256,5 +256,5 @@ fn no_volume_back_section_without_a_preamp() {
     let mut corr = correction(0.0);
     corr.preamp_db = 0.0;
     let md = sheet(&profile, &corr);
-    assert!(!md.contains("get the volume back"), "{md}");
+    assert!(!md.contains("use the louder preset"), "{md}");
 }

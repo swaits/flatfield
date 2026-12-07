@@ -3,7 +3,7 @@
 //! the common sample rates and two sizes, plus a ready file for each convolver app that
 //! loads them. Formats and sources: `docs/export-formats.md`.
 //!
-//! - EasyEffects Convolver preset (`convolver#0`, `kernel-name`), and a "with volume back"
+//! - EasyEffects Convolver preset (`convolver#0`, `kernel-name`), and a "louder"
 //!   preset with the same high-pass, makeup and limiter as the equalizer preset's:
 //!   https://wwmm.github.io/easyeffects/plugins/convolver.html
 //! - Equalizer APO `Convolution:` (the file's rate must match the device's; `If:
@@ -77,7 +77,7 @@ pub fn irs_name(name: Option<&str>) -> String {
     wav_name(name, RATES[0], SIZES[0]).replace(".wav", ".irs")
 }
 
-/// The EasyEffects convolver preset's file name (its exact form; the "with volume back"
+/// The EasyEffects convolver preset's file name (its exact form; the "louder"
 /// one has [`crate::VOLUME_BACK_SUFFIX`] before the extension).
 pub fn easyeffects_name(name: Option<&str>) -> String {
     format!("{} – EasyEffects convolver.json", base(name))
@@ -158,7 +158,7 @@ pub(crate) fn write(
     Ok(written)
 }
 
-/// The EasyEffects "with volume back" convolver preset beside the exact one.
+/// The EasyEffects "louder" convolver preset beside the exact one.
 pub(crate) fn write_volume_back(
     out_dir: &Path,
     name: Option<&str>,

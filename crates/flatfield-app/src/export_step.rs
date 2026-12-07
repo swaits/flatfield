@@ -86,7 +86,7 @@ struct AppJob {
     /// [`flatfield_export::export_one_eq`]).
     one_eq: BTreeMap<HouseCurve, Correction>,
     /// Each speaker's measured low end per house curve (the solver's), for the
-    /// EasyEffects "with volume back" preset's high-pass
+    /// EasyEffects "louder" preset's high-pass
     /// ([`flatfield_export::export_volume_back`]).
     low_ends: BTreeMap<HouseCurve, Vec<f64>>,
     closeness: String,
@@ -691,7 +691,7 @@ impl ExportState {
         }
         let sub_md = if self.has_subwoofer {
             "You have a subwoofer: keep it on, at the volume it was measured at. The \
-             \"with volume back\" presets have **no high-pass filter** here, so the \
+             \"louder\" presets have **no high-pass filter** here, so the \
              subwoofer's bass is never cut.\n\n"
         } else {
             ""
@@ -1219,7 +1219,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             }
                         }
                     }
-                    // EasyEffects' "with volume back" preset beside it: its equalizer is
+                    // EasyEffects' "louder" preset beside it: its equalizer is
                     // checked the same way.
                     let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
                     let mut volume_files = Vec::new();
@@ -1244,7 +1244,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             check_problem.get_or_insert(e);
                         }
                     }
-                    // After the "with volume back" preset: the steps read it.
+                    // After the "louder" preset: the steps read it.
                     if steps.is_none() {
                         steps = Some(site::sheet(correction, &app.profile, &written, Some(name)));
                         steps_curve = Some((name.to_string(), idx == 0));
@@ -1862,7 +1862,7 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
-/// The low end a "with volume back" preset may put its high-pass under, for one speaker
+/// The low end a "louder" preset may put its high-pass under, for one speaker
 /// (`None`: no high-pass). The high-pass takes away bass, so it needs evidence (owner
 /// 2026-12-05; the v3 export's corner at 170.8 Hz cut 9.8 dB at 100 Hz from a low end
 /// "measured" in room noise and bought nothing back,
@@ -2159,7 +2159,7 @@ mod tests {
         assert!(after <= 6, "{after} checks after the stop");
     }
 
-    /// Owner 2026-12-05: the volume-back high-pass only from clean data, and only when the
+    /// Owner 2026-12-05: the louder preset's high-pass only from clean data, and only when the
     /// speaker needs protecting. A laptop rolling off at 450 Hz: with its bass too quiet to
     /// measure, no high-pass even though it distorts; measured clean and distorting at the
     /// drive the limiter gives back, one; clean but not distorting, none.

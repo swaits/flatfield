@@ -701,7 +701,7 @@ fn owner_session_export() {
                     ));
                 }
             }
-            // Beside the exact preset, its "with volume back" one (EasyEffects, and the
+            // Beside the exact preset, its "louder" one (EasyEffects, and the
             // convolver's EasyEffects preset): the same correction, a limiter after it.
             let probe = dir
                 .join("vb-names")
@@ -722,7 +722,7 @@ fn owner_session_export() {
             if matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver) {
                 assert!(
                     !vb.is_empty(),
-                    "{} / {}: no volume-back preset",
+                    "{} / {}: no louder preset",
                     profile.id,
                     curve.name()
                 );
@@ -731,7 +731,7 @@ fn owner_session_export() {
                 assert!(saved.written_files.contains(f), "missing {}", f.display());
                 read += 1;
                 let v = flatfield_export::read_volume_back(f)
-                    .expect("read volume back")
+                    .expect("read louder preset")
                     .expect("a limiter after the correction");
                 let text = std::fs::read_to_string(f).unwrap();
                 let exact_of = |p: &Path| {
@@ -749,7 +749,7 @@ fn owner_session_export() {
                         read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
                             .expect("read back exact");
                     let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                        .expect("read back volume back");
+                        .expect("read back louder preset");
                     let bass = a
                         .iter()
                         .zip(&b)
@@ -762,7 +762,7 @@ fn owner_session_export() {
                         })
                         .fold(0.0f64, f64::max);
                     println!(
-                        "{} / {}: volume back high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
+                        "{} / {}: louder preset high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
                         profile.id,
                         curve.name(),
                         v.high_pass_hz,
@@ -773,12 +773,12 @@ fn owner_session_export() {
                 }
                 let same = if profile.format == FormatId::Easyeffects {
                     // The equalizer as read back, less the makeup and high-pass the
-                    // volume-back preset adds, is the exact preset's.
+                    // louder preset adds, is the exact preset's.
                     let a =
                         read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
                             .expect("read back exact");
                     let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                        .expect("read back volume back");
+                        .expect("read back louder preset");
                     let hp = flatfield_dsp::biquad::Cascade::from_specs(
                         &v.high_pass_hz
                             .map(flatfield_export::high_pass_spec)
@@ -812,7 +812,7 @@ fn owner_session_export() {
                     }
                 };
                 println!(
-                    "READ BACK {} / {} with volume back: makeup {:.1} dB, high-pass {:?}, \
+                    "READ BACK {} / {} with the louder preset: makeup {:.1} dB, high-pass {:?}, \
                      equalizer {same:.4} dB from the exact preset's",
                     profile.id,
                     curve.name(),
@@ -821,7 +821,7 @@ fn owner_session_export() {
                 );
                 if same > 1e-6 {
                     failures.push(format!(
-                        "{} / {} with volume back: {same:.4} dB from the exact preset",
+                        "{} / {} with the louder preset: {same:.4} dB from the exact preset",
                         profile.id,
                         curve.name()
                     ));

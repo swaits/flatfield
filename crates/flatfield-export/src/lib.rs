@@ -194,9 +194,9 @@ pub fn export_named(
     }
 }
 
-/// What goes into the EasyEffects "with volume back" preset's name, right before its
-/// extension: `Flatfield – Laptop.json` → `Flatfield – Laptop (with volume back).json`.
-pub const VOLUME_BACK_SUFFIX: &str = " (with volume back)";
+/// What goes into the EasyEffects "louder" preset's name, right before its extension:
+/// `Flatfield – Laptop.json` → `Flatfield – Laptop (louder).json`.
+pub const VOLUME_BACK_SUFFIX: &str = " (louder)";
 
 pub use easyeffects::{
     HIGH_PASS_BELOW_LOW_END, LIMITER_THRESHOLD_DB, NO_HIGH_PASS_AT_OR_BELOW_HZ, VolumeBack,
@@ -211,7 +211,7 @@ pub fn volume_back_file_name(file: &str) -> String {
     }
 }
 
-/// Write the EasyEffects "with volume back" preset beside the exact one [`export_named`]
+/// Write the EasyEffects "louder" preset beside the exact one [`export_named`]
 /// writes for the same `name`: the same equalizer, a high-pass below the speakers'
 /// measured low ends (`low_end_hz`, one per channel; none for a full-range speaker, see
 /// [`high_pass_for`]) and a limiter last that turns the level back up (see
@@ -238,7 +238,7 @@ pub fn export_volume_back(
     }
 }
 
-/// What an EasyEffects "with volume back" preset adds after the correction, read from its
+/// What an EasyEffects "louder" preset adds after the correction, read from its
 /// file; `None` for any other file.
 pub fn read_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
     easyeffects::parse_volume_back(path)
@@ -506,7 +506,7 @@ pub fn read_back_response_db(
         }
         FormatId::Pipewire => pipewire::parse(first, channel_names)?,
         FormatId::Easyeffects => {
-            // A "with volume back" preset plays its high-pass and makeup too (below the
+            // A "louder" preset plays its high-pass and makeup too (below the
             // limiter's threshold).
             let mut c = easyeffects::parse(first, channel_names)?;
             if let Some(v) = easyeffects::parse_volume_back(first)? {

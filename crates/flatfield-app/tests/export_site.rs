@@ -478,7 +478,7 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         }
         if res.plain_name == "EasyEffects" {
             // No one-EQ preset: its preset is a full EQ per speaker. Instead, per sound,
-            // the exact preset and the "with volume back" one, each labelled.
+            // the exact preset and the "louder" one, each labelled.
             let names: Vec<String> = ok
                 .written_files
                 .iter()
@@ -492,17 +492,17 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
             );
             let volume: Vec<&String> = names
                 .iter()
-                .filter(|n| n.ends_with(" (with volume back).json"))
+                .filter(|n| n.ends_with(" (louder).json"))
                 .collect();
             assert_eq!(volume.len(), SOUNDS.len(), "{names:?}");
             for file in volume {
                 let item =
                     visible_text(&format!("<body>{}", item_of(&page, &percent_encode(file))));
                 assert!(
-                    item.contains("Same correction with the volume turned back up"),
+                    item.contains("Same correction, turned back up to normal loudness"),
                     "{item}"
                 );
-                let exact = file.replace(" (with volume back)", "");
+                let exact = file.replace(" (louder)", "");
                 assert!(names.contains(&exact), "{exact} beside {file}");
                 let item = visible_text(&format!(
                     "<body>{}",

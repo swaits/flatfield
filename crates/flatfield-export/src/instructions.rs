@@ -57,32 +57,32 @@ pub(crate) const STEPS_HEADING: &str = "Step-by-step instructions";
 
 const VERIFY_STEP: &str = "Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.";
 
-/// The note on turning the volume back up by `amount` dB.
+/// The note on turning the volume up by `amount` dB.
 pub(crate) fn raise_volume_note(amount: &str) -> String {
     format!(
-        "**Turn the volume back up:** once the correction is on, raise your system volume (or your speakers' volume dial) by about **{amount} dB** to make up for that cut, then fine-tune by ear, since the filters change the tone too. Never go above 100% system volume, or loud sounds can clip."
+        "**Turn the volume up:** once the correction is on, raise your system volume (or your speakers' volume dial) by about **{amount} dB** to make up for that cut, then fine-tune by ear, since the filters change the tone too. Never go above 100% system volume, or loud sounds can clip."
     )
 }
 
-/// Whether the "with volume back" preset at `path` holds a high-pass. It holds none with a
+/// Whether the "louder" preset at `path` holds a high-pass. It holds none with a
 /// subwoofer or on speakers that play near full range, and the text must not claim one;
 /// nor where there is no preset to read.
 pub(crate) fn has_high_pass(path: &Path) -> bool {
     matches!(crate::read_volume_back(path), Ok(Some(v)) if v.high_pass_hz.is_some())
 }
 
-/// The optional last part of the EasyEffects steps: the "with volume back" preset
+/// The optional last part of the EasyEffects steps: the "louder" preset
 /// (`preset`, its name in EasyEffects) wins back most of the `cut` dB the preamp takes
 /// away, with a limiter behind it (and a high-pass before the limiter when the preset
 /// has one). It is a [`Step`] so that the README and the web page both show it.
 fn volume_back_step(cut: &str, preset: &str, high_pass: bool) -> Step {
     let high_pass = if high_pass {
-        "a gentle high-pass filter well below the lowest bass your speakers play, then "
+        " It adds a gentle high-pass filter well below the lowest bass your speakers play."
     } else {
         ""
     };
     let mut step = Step::new(format!(
-        "**Optional: get the volume back.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win most of that back: load `{preset}` instead (copy it into the same folder). It is the same correction, then {high_pass}a **Limiter** that turns the level back up and only catches the rare loud peak just under 0 dB."
+        "**Optional: use the louder preset.** The correction turns everything down by about **{cut} dB** so boosted frequencies never clip. The easy way to win that loudness back: load `{preset}` instead (copy it into the same folder).{high_pass} Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping."
     ));
     step.points = [
         "Before you run Verify, switch back to the exact preset (or turn the extra effects off), so Verify measures the correction alone.".to_string(),
@@ -396,7 +396,7 @@ pub(crate) fn sheet(
         }
     };
     steps.push(Step::new(VERIFY_STEP));
-    // The EasyEffects preset that has a "with volume back" one beside it.
+    // The EasyEffects preset that has a "louder" one beside it.
     let exact = match profile.format {
         FormatId::Convolver => files
             .iter()

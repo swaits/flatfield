@@ -293,7 +293,7 @@ struct Saved {
     one_eq: Option<OneEqSaved>,
     /// The solve's regions (each speaker's per-spot deviation from the target).
     regions: Vec<ChannelRegion>,
-    /// EasyEffects' "with volume back" preset, written beside the exact one.
+    /// EasyEffects' "louder" preset, written beside the exact one.
     volume_back: Option<Result<Vec<PathBuf>, String>>,
     /// Each speaker's realized error vs the target, its ideal's error, and its error
     /// uncorrected (weighted, as the solver reports them), dB.
@@ -1989,7 +1989,7 @@ context.modules = [
 }
 
 /// Run `measure` until one recording has a clean stretch, up to 8 times like the
-/// volume-back recordings (a busy machine can drop a block); `None` every time fails.
+/// louder recordings (a busy machine can drop a block); `None` every time fails.
 /// Each accepted recording is still checked in full; only a dropped recording is retaken.
 fn measure_twice(mut measure: impl FnMut() -> Option<Vec<Vec<f64>>>) -> Vec<Vec<f64>> {
     for attempt in 1..=8 {
@@ -2564,9 +2564,9 @@ fn save_time() {
     );
 }
 
-// ---------------------------------------------------- EasyEffects "with volume back"
+// ---------------------------------------------------- EasyEffects "louder"
 
-/// The volume-back preset of an EasyEffects file set, with what it adds.
+/// The louder preset of an EasyEffects file set, with what it adds.
 fn volume_back_of(s: &Saved) -> Option<(&Path, VolumeBack)> {
     let files = s.volume_back.as_ref()?.as_ref().ok()?;
     let file = files.first()?;
@@ -2589,8 +2589,8 @@ fn high_pass_db(v: &VolumeBack, f: f64) -> f64 {
     })
 }
 
-/// EasyEffects gets two presets per curve: the exact one and "Flatfield – <Curve> (with
-/// volume back).json" beside it, whose equalizer reads back within
+/// EasyEffects gets two presets per curve: the exact one and "Flatfield – <Curve>
+/// (louder).json" beside it, whose equalizer reads back within
 /// [`ONE_CORRECTION_TOL_DB`] of Review's correction (20 Hz–20 kHz), whose high-pass sits
 /// below every speaker's measured low end and changes nothing from the low end up by more
 /// than 0.1 dB (none at all for a speaker reaching 50 Hz), and whose makeup is at most the
@@ -2603,21 +2603,18 @@ fn j_easyeffects_volume_back_presets() {
     for s in matrix() {
         if s.profile.format != FormatId::Easyeffects {
             if s.volume_back.is_some() {
-                fails.push(format!("{}: a volume-back preset", s.what));
+                fails.push(format!("{}: a louder preset", s.what));
             }
             continue;
         }
         let Ok(files) = &s.files else { continue };
         let exact = files[0].file_name().unwrap().to_string_lossy().into_owned();
-        let want_name = format!("Flatfield – {} (with volume back).json", s.curve.name());
+        let want_name = format!("Flatfield – {} (louder).json", s.curve.name());
         assert_eq!(exact, format!("Flatfield – {}.json", s.curve.name()));
         let vb_files = match &s.volume_back {
             Some(Ok(f)) => f,
             other => {
-                fails.push(format!(
-                    "{}: volume-back preset not saved: {other:?}",
-                    s.what
-                ));
+                fails.push(format!("{}: louder preset not saved: {other:?}", s.what));
                 continue;
             }
         };
@@ -2627,12 +2624,12 @@ fn j_easyeffects_volume_back_presets() {
             .collect();
         if got != [want_name.clone()] || vb_files[0].parent() != files[0].parent() {
             fails.push(format!(
-                "{}: volume-back files {got:?}, want [{want_name:?}]",
+                "{}: louder files {got:?}, want [{want_name:?}]",
                 s.what
             ));
             continue;
         }
-        let (file, v) = volume_back_of(s).expect("volume-back settings");
+        let (file, v) = volume_back_of(s).expect("louder settings");
         checked += 1;
         match flatfield_export::verify(&s.correction, &s.profile, vb_files) {
             Ok(r) if r.passed => {}
@@ -2688,7 +2685,7 @@ fn j_easyeffects_volume_back_presets() {
         }
         if s.mode == ChannelModeChoice::PerSpeaker {
             println!(
-                "volume back {} / {}: low ends {:?} Hz, high-pass {:?} Hz, makeup {:.1} of {:.2} dB",
+                "louder {} / {}: low ends {:?} Hz, high-pass {:?} Hz, makeup {:.1} of {:.2} dB",
                 s.case,
                 s.curve.name(),
                 lows.iter()
@@ -2700,8 +2697,8 @@ fn j_easyeffects_volume_back_presets() {
             );
         }
     }
-    println!("j: {checked} volume-back presets; equalizer within {worst:.4} dB of Review");
-    assert!(checked > 0, "no volume-back preset checked");
+    println!("j: {checked} louder presets; equalizer within {worst:.4} dB of Review");
+    assert!(checked > 0, "no louder preset checked");
     report(&fails);
 }
 
@@ -2747,7 +2744,7 @@ fn lag_of(a: &[[f32; 2]], b: &[[f32; 2]]) -> i64 {
     best.1
 }
 
-/// What the volume-back preset does to one reference signal in the engine: the level it
+/// What the louder preset does to one reference signal in the engine: the level it
 /// plays above the exact preset over the whole signal, dB; the share of 10 ms blocks the
 /// limiter turned down by more than 0.05 dB (against the same preset with its limiter
 /// bypassed), and its largest reduction, dB. Only the stretch all three recordings hold.
@@ -2800,7 +2797,7 @@ fn limiter_run(exact: &[[f32; 2]], reference: &[[f32; 2]], volume: &[[f32; 2]]) 
     }
 }
 
-/// The volume-back preset with its limiter bypassed and the makeup moved before it (into
+/// The louder preset with its limiter bypassed and the makeup moved before it (into
 /// the equalizer's output gain): what it would play with no limiter at all.
 fn without_limiter(file: &Path, out: &Path) {
     let mut v: serde_json::Value =
@@ -2812,7 +2809,7 @@ fn without_limiter(file: &Path, out: &Path) {
     std::fs::write(out, serde_json::to_string_pretty(&v).unwrap()).unwrap();
 }
 
-/// The real EasyEffects loads each "with volume back" preset and plays it: below the
+/// The real EasyEffects loads each "louder" preset and plays it: below the
 /// limiter's threshold within [`ENGINE_TOL_DB`] of the file (equalizer, high-pass and
 /// makeup); on full-scale pink noise and on a music-like beat it reports the level won
 /// back against the exact preset and how often the limiter acts. The limiter may act on at
@@ -2879,7 +2876,7 @@ fn easyeffects_volume_back() {
     report(&fails.into_inner().unwrap());
 }
 
-/// One volume-back preset through a running private engine; returns what failed.
+/// One louder preset through a running private engine; returns what failed.
 fn volume_back_in_engine(
     ee: &PrivateEe,
     i: usize,
@@ -2890,7 +2887,7 @@ fn volume_back_in_engine(
     let (file, v) = volume_back_of(s).unwrap();
     let measured = ee.play(file);
     let worst = compare_engine_files(
-        &format!("EasyEffects volume back {} / {}", s.case, s.curve.name()),
+        &format!("EasyEffects louder {} / {}", s.case, s.curve.name()),
         s,
         &[file.to_path_buf()],
         &measured,
@@ -2945,7 +2942,7 @@ fn volume_back_in_engine(
     fails
 }
 
-// ------------------------------------------- the volume-back preset's limiter and keys
+// ------------------------------------------- the louder preset's limiter and keys
 
 /// An engine's saved settings: (group, key) → value.
 type Settings = std::collections::BTreeMap<(String, String), String>;
@@ -3098,7 +3095,7 @@ const CEILING_TOL_DB: f64 = 0.02;
 /// scale.
 const TRUE_PEAK_MARGIN_DB: f64 = 0.8;
 
-/// Full-scale (and louder) signals through the real volume-back preset: no sample of
+/// Full-scale (and louder) signals through the real louder preset: no sample of
 /// the output goes above the threshold (and the true peak stays within
 /// [`TRUE_PEAK_MARGIN_DB`]), while the same preset with its limiter bypassed shows the
 /// signals do reach above it; below the threshold the limiter changes nothing.
@@ -3613,7 +3610,7 @@ fn perturbed(preset: &serde_json::Value) -> serde_json::Value {
 
 const DECRAMPED: &str = "x2";
 
-/// Reads every key the volume-back preset writes back from the running engine's own
+/// Reads every key the louder preset writes back from the running engine's own
 /// saved settings, in three runs: the preset alone, another value for every key alone
 /// (the engine must hold something else for each: it knows the key), and the other
 /// values followed by the preset (it must hold what the preset alone gave: the preset
@@ -3696,7 +3693,7 @@ fn settings_read_back(s: &Saved) -> Option<Vec<String>> {
     Some(fails)
 }
 
-/// The "with volume back" preset's limiter in the real EasyEffects: every key read back
+/// The "louder" preset's limiter in the real EasyEffects: every key read back
 /// from the engine, and the ceiling held on full-scale signals.
 #[test]
 fn easyeffects_volume_back_limiter() {
