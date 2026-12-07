@@ -16,7 +16,7 @@
 //! solve may boost each band up to its next try, the next round plays it, and the band
 //! keeps the boost only if the response rose by most of it (over the rest of the sweep)
 //! and its distortion stayed under the limit. Each sweep through a correction plays at
-//! the volume its "louder" preset plays it (louder by the preamp's cut), but
+//! the louder test level (louder by the preamp's cut), but
 //! no band ever louder than the session's safe ceiling ([`crate::safe_level`]): the
 //! first spot starts with a stepped probe that sets it, and the probe's findings are
 //! each band's starting limits.
@@ -733,7 +733,7 @@ pub fn run_spot(
                     f.map(|f| played(base, f)),
                 ));
                 // Each band's boost counts as tried only as loud as it played: when the
-                // ceiling holds the sweep under the louder level, that much less.
+                // ceiling holds the sweep under the test level, that much less.
                 let under = f.map_or(0.0, |f| {
                     played_base.level_dbfs - base.level_dbfs.min(base.ceiling_dbfs) + f.gain_db
                 });
@@ -1171,7 +1171,7 @@ pub fn run_spot(
 
 /// The boost a sweep through `f` gave each 1/3-octave band around `centres` over the
 /// rest of the sweep, dB: the most the filters' gain reached anywhere in the band (with
-/// playback's clip-safety scale). Played louder by the preamp's cut (the louder
+/// playback's clip-safety scale). Played louder by the preamp's cut (the test
 /// level), no part of the band played more than this louder than the plain sweep. The
 /// most, not the centre's: a solve may boost the band up to its limit at any point, and
 /// the band's measured rise and distortion ([`push::Limits::learn`]) cover its whole

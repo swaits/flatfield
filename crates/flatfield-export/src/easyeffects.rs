@@ -135,7 +135,7 @@ fn to_text(output: &Map<String, Value>, profile: &Profile) -> Result<String, Exp
     Ok(rendered)
 }
 
-/// The exact preset's `output` object (equalizer, and delay when needed).
+/// The preset's `output` object (equalizer, and delay when needed).
 fn render_output(
     correction: &Correction,
     profile: &Profile,
