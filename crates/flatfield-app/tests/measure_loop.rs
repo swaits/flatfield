@@ -403,9 +403,14 @@ fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
     // (`push::UNUSED_DB`), so the loop ends after the one round that still brought the
     // error closer. Measured on this fake: error 1.70 dB after 2 rounds, 1.54 after 3, and
     // 1.52 after 7 rounds with the rule off: the 4 more rounds were 0.015 dB.
+    // With the loop's model (owner 2026-12-07: predicted against measured until the
+    // error is at its floor) a band off the curve is finished only within tolerance, at
+    // its limit, or once a round brought it no closer: the 400 Hz dip keeps the spot
+    // going until two rounds in a row show it has stopped improving. 5 rounds on this
+    // fake (3 before the model).
     assert_eq!(
-        view.rounds, 3,
-        "a noiseless linear spot: steady after 2, one round more to push, then stalled"
+        view.rounds, 5,
+        "a noiseless linear spot: rounds go on while a band off the curve still improves"
     );
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
@@ -529,6 +534,12 @@ fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
 /// for these sweeps, which start at 50 Hz, so it chased 20-50 Hz that was never
 /// measured, and the fixed number of filters spread over it moved bands everywhere. The
 /// solve now starts where the measurements' sweep did ([`swept_from_hz`]).
+///
+///
+/// Re-written on weak-correction-lifts (2026-12-07), whose solve changes on purpose (a
+/// lift is no longer capped by the room to play louder, no counter-cuts, only narrow
+/// spot disagreement is held back): it moved these numbers by up to 4.24 dB. The
+/// Measure loop does not run here.
 ///
 /// [`swept_from_hz`]: flatfield_app::review::swept_from_hz
 #[test]
@@ -1064,6 +1075,11 @@ fn run_hidden_limits() -> (LoopView, Vec<(String, f64, f64, flatfield_dsp::push:
                 b.bad_db,
                 b.why,
                 c.at(hz)
+            );
+            let p = &c.probe.bands[c.probe.band_of(hz)];
+            println!(
+                "    probe (how loud the band may be driven): clean {:+.2} dB, failed {:?}, {:?}",
+                p.clean_db, p.bad_db, p.why
             );
             found.push((label.clone(), hz, want, *b));
         }

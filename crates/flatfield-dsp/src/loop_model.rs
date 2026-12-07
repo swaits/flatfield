@@ -254,8 +254,8 @@ impl Model {
             self.gap[i] -= lvl;
             self.m[i] = measured[i] - lvl;
         }
-        for i in 0..n {
-            self.gap[i] = self.gap[i].abs();
+        for g in &mut self.gap {
+            *g = g.abs();
         }
         let spread = 1.4826 * median_of(&self.gap, level, &mut self.scratch);
         for i in 0..n {

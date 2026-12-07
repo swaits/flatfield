@@ -579,6 +579,75 @@ fn shorter_remeasure_replaces_every_earlier_take() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Measure loop's model stays with the session: what it added to each speaker's
+/// estimate is saved with the speaker's last sweep, a reopened session rebuilds the
+/// same curves from it, and Review solves the same correction from them as before the
+/// session was closed.
+#[test]
+fn reopened_session_solves_from_the_loops_model() {
+    let dir = test_dir("reopen-model");
+    let mut h = app(Laptop::new(None), &dir);
+    to_measure(&mut h);
+    measure_current_spot(&mut h);
+    let adjusted = h
+        .state()
+        .spot_measurement(0)
+        .expect("spot 1")
+        .curves
+        .iter()
+        .filter(|c| c.curve.adjust_db.iter().any(|d| d.abs() > 0.01))
+        .count();
+    assert_eq!(adjusted, 2, "Left and Right carry the model's adjustment");
+    let path = h.state().active_session_path().expect("path").to_path_buf();
+    let saved: Vec<(String, usize)> = Session::open(&path)
+        .unwrap()
+        .session
+        .captures
+        .iter()
+        .filter(|c| c.entry.model_adjust_db.is_some())
+        .map(|c| (c.entry.target_label.clone(), c.entry.take))
+        .collect();
+    assert_eq!(
+        saved.len(),
+        2,
+        "saved with each speaker's last sweep: {saved:?}"
+    );
+    let before = curves_of(&h);
+    // Each speaker's correction, dB on the solve's grid.
+    let solve = |h: &mut Harness<'_, FlatfieldApp>| -> Vec<(String, Vec<f64>)> {
+        step_until(h, |s| s.solved_review().is_some() && !s.is_solving());
+        let s = h.state().solved_review().expect("solved");
+        let freqs = flatfield_dsp::target::grid();
+        let c = &s.primary.correction;
+        (0..c.channels.len())
+            .map(|ch| {
+                (
+                    c.channels[ch].name.clone(),
+                    c.response_db(ch, 48_000.0, &freqs),
+                )
+            })
+            .collect()
+    };
+    click(&mut h, "Review", false);
+    assert_eq!(h.state().screen(), Screen::Review);
+    let was = solve(&mut h);
+    reopen(&mut h);
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert_same_curves(&before, &curves_of(&h));
+    let now = solve(&mut h);
+    assert_eq!(was.len(), now.len());
+    for ((name, a), (_, b)) in was.iter().zip(&now) {
+        let worst = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f64, f64::max);
+        println!("{name}: correction after reopening differs by {worst:.4} dB at most");
+        assert!(worst <= 0.01, "{name}: {worst:.4} dB");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// B4: Stop during a re-measure leaves the earlier run as it was, in the app and in
 /// the file.
 #[test]
