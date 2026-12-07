@@ -40,8 +40,9 @@ const NOISE_DB: f64 = 0.2;
 /// The measured distance from the curve that counts as the noise floor, dB rms: the
 /// fake's own 0.2 dB noise, and what the fit leaves.
 const FLOOR_DB: f64 = 0.3;
-/// Rounds the loop may take to get there (round 1 is the plain sweep).
-const ROUNDS: usize = 4;
+/// Rounds the loop may take to get there (round 1 is the plain sweep; round 2 plays the
+/// first correction, round 3 the one corrected for what round 2 measured).
+const ROUNDS: usize = 3;
 
 /// What the speaker delivers of a lift of `lift` dB.
 fn delivered(lift: f64) -> f64 {
@@ -366,6 +367,10 @@ fn loop_reaches_the_noise_floor_on_a_speaker_that_compresses() {
     println!(
         "bands that left the model (measured-only): {:?}; repeatability {:?} dB",
         view.fallback, view.repeat_db
+    );
+    println!(
+        "bands blocked (off the curve for good) and why: {:?}",
+        view.blocked
     );
     for n in &view.notes {
         println!("note: {n}");

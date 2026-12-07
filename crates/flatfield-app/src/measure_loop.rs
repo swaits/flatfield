@@ -22,9 +22,12 @@
 //! estimate reshaped so that its correction is that gain ([`MeasuredCurve::adjust`];
 //! the adjustment stays with the curve and is saved with the session). A band the model
 //! cannot predict leaves it and is stepped from its last measurement alone
-//! ([`LoopView::fallback`]). The spot goes on while some band is off the curve, not at
-//! its limit and still improving; each round's measured distance from the curve is
-//! [`Chart::measured`].
+//! ([`LoopView::fallback`]). The stop is band by band (owner: the minimum number of
+//! sweeps): a band is done within tolerance of the curve, and blocked at its lift
+//! limit, where it measured just what the solve predicted it would leave (its filters
+//! cannot follow the band), or when two rounds brought it no closer
+//! ([`LoopView::blocked`]); the spot goes on only while some band is neither. Each
+//! round's measured distance from the curve is [`Chart::measured`].
 //!
 //! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
 //! solve may boost each band up to its next try, the next round plays it, and the band
@@ -69,7 +72,7 @@ use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::Cascade;
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::deconv::Ir;
-use flatfield_dsp::loop_model::Model;
+use flatfield_dsp::loop_model::{Model, State};
 use flatfield_dsp::push::{self, Limits as BandLimits};
 use flatfield_dsp::refine::{remove, through};
 use flatfield_dsp::repeats::{CombineConfig, TakeReport, Verdict, combine_played, played_level_db};
@@ -204,6 +207,10 @@ pub struct LoopView {
     /// How closely two sweeps of the same thing agreed at this spot, dB (the largest
     /// of the speakers'); `None` before a round through a correction.
     pub repeat_db: Option<f64>,
+    /// Bands (speaker label, centre Hz, why) that end off the curve with nothing
+    /// another round could do: at the lift limit, narrower than the filters can
+    /// follow, or no closer than two rounds before.
+    pub blocked: Vec<(String, f64, State)>,
     /// Each speaker's model as the last round left it (from its first round through
     /// a correction).
     pub models: Vec<(String, Model)>,
@@ -1044,9 +1051,26 @@ pub fn run_spot(
                     .map(|(s, c)| if *c { -s } else { f64::NAN })
                     .collect();
                 let cap: Vec<f64> = (0..centres.len()).map(|b| before.try_db(b)).collect();
-                model_open |= !model.judge(&err, played_b, &cap, &chased);
+                // What the solve itself predicted this round would leave: the estimate
+                // it was given, through the filters it chose.
+                let predicted: Vec<f64> = last
+                    .as_ref()
+                    .and_then(|l| l.curves.iter().find(|c| c.label == ch.label))
+                    .and_then(|c| off_curve(sv, &ch.label, &through_filters(&c.curve, f, fs), cal))
+                    .map_or_else(
+                        || vec![f64::NAN; centres.len()],
+                        |(_, short)| short.iter().map(|s| -s).collect(),
+                    );
+                model_open |= !model.judge(&err, &predicted, played_b, &cap, &chased);
                 let mut want = vec![0.0; centres.len()];
                 model.plan(&err, &mut want);
+                // A band at its limit, or one the filters cannot follow, is the solve's
+                // own doing: the estimate stays as measured there.
+                for (w, s) in want.iter_mut().zip(&model.state) {
+                    if matches!(s, State::AtLimit | State::Unfollowable) {
+                        *w = f64::NAN;
+                    }
+                }
                 wants[li] = Some((want, chased));
             }
         }
@@ -1127,8 +1151,8 @@ pub fn run_spot(
                 n => n,
             }
         };
-        // Another round while a band is still being pushed, or is off the curve, not at
-        // its limit, and not shown to have stopped improving.
+        // Another round while a band is still being pushed, or is off the curve and
+        // neither done nor blocked.
         let push_more = (pending || model_open) && round < push::MAX_ROUNDS;
         let more = decision == Next::Continue || push_more;
         for (name, r) in spoiled_notes {
@@ -1181,6 +1205,20 @@ pub fn run_spot(
             v.notes = notes;
             v.fallback = fallback;
             v.repeat_db = repeat_db;
+            v.blocked = req
+                .channels
+                .iter()
+                .zip(&models)
+                .filter_map(|(ch, m)| Some((ch, m.as_ref()?)))
+                .flat_map(|(ch, m)| {
+                    centres
+                        .iter()
+                        .zip(&m.state)
+                        .filter(|(_, s)| s.blocked())
+                        .map(|(&hz, s)| (ch.label.clone(), hz, *s))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             v.models = req
                 .channels
                 .iter()

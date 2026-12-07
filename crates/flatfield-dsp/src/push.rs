@@ -10,9 +10,11 @@
 //! safe ceiling; a sweep the ceiling holds down tests the same boost with everything
 //! quieter, as the exact preset (whose preamp keeps every band at or under the level it
 //! had) plays it. Each round the solve may boost a band up to its next try
-//! ([`Limits::try_db`]): first [`FIRST_TRY_DB`], then [`STEP_DB`] more each time a try is
-//! clean, up to [`CEILING_DB`]; once a try fails, halfway between clean and failed, until
-//! the two are within [`RESOLUTION_DB`]. A try is judged from the round played through it
+//! ([`Limits::try_db`]): [`CEILING_DB`] while nothing has failed in the band, so the first
+//! round through a correction can already play the lift the band needs (a lift is
+//! played under the safe ceiling whatever its size; stepping up to it 3 dB a round cost
+//! a round of sweeps for every 3 dB); once a try fails, halfway between clean and failed,
+//! until the two are within [`RESOLUTION_DB`]. A try is judged from the round played through it
 //! ([`Limits::learn_at`]): it fails when the response did not rise by most of the boost
 //! played (the speaker compresses or cannot move that much air), or when its distortion
 //! went over [`thd_limit`] and the harder drive made it so.
@@ -30,9 +32,9 @@ use crate::stopping::band_centres;
 use crate::sweep::Sweep;
 use crate::target::BoostLimits;
 
-/// The first boost tried in a band.
+/// A boost the unit tests play first, dB (once the first try of every band).
 pub const FIRST_TRY_DB: f64 = 6.0;
-/// Each clean try is followed by one this much larger, dB.
+/// The safe-level probe's step, dB.
 pub const STEP_DB: f64 = 3.0;
 /// No band is ever boosted more than this, dB.
 pub const CEILING_DB: f64 = 12.0;
@@ -144,7 +146,7 @@ impl Limits {
     pub fn try_db(&self, b: usize) -> f64 {
         let x = &self.bands[b];
         let t = match x.bad_db {
-            None => (x.clean_db + STEP_DB).clamp(FIRST_TRY_DB, CEILING_DB),
+            None => CEILING_DB,
             Some(bad) if bad - x.clean_db > RESOLUTION_DB => 0.5 * (x.clean_db + bad),
             Some(_) => x.clean_db,
         };
@@ -480,7 +482,7 @@ mod tests {
         l.learn(&played, &vec![0.0; n], &vec![0.001; n], &vec![0.001; n]);
         assert_eq!(l.bands[b].clean_db, 4.0);
         assert!(!l.open(b));
-        assert_eq!(l.try_db(l.band_of(1_000.0)), FIRST_TRY_DB);
+        assert_eq!(l.try_db(l.band_of(1_000.0)), CEILING_DB);
     }
 
     /// A band the solve barely uses (offered 6 dB, played 1.4) is learned at what it
@@ -500,7 +502,7 @@ mod tests {
         assert!(!l.pending(&short), "nothing to push in a stalled band");
         // Within the allowance of the offer it is still being pushed.
         let mut l = Limits::new();
-        played[b] = FIRST_TRY_DB - 0.5;
+        played[b] = CEILING_DB - 0.5;
         l.learn(&played, &vec![0.0; n], &none, &none);
         assert!(!l.bands[b].stalled);
         assert!(l.pending(&short));
@@ -522,7 +524,7 @@ mod tests {
         thd[b] = 0.05;
         l.learn_at(&played, &drive, &vec![0.0; n], &thd, &vec![f64::NAN; n]);
         assert_eq!((l.bands[b].clean_db, l.bands[b].bad_db), (6.0, None));
-        assert_eq!(l.try_db(b), 9.0);
+        assert_eq!(l.try_db(b), CEILING_DB);
         // Driven 3 dB harder than the plain sweep or more, the same reading is the
         // boost's doing.
         played[b] = 9.0;

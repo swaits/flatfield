@@ -403,15 +403,23 @@ fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
     // (`push::UNUSED_DB`), so the loop ends after the one round that still brought the
     // error closer. Measured on this fake: error 1.70 dB after 2 rounds, 1.54 after 3, and
     // 1.52 after 7 rounds with the rule off: the 4 more rounds were 0.015 dB.
-    // With the loop's model (owner 2026-12-07: predicted against measured until the
-    // error is at its floor) a band off the curve is finished only within tolerance, at
-    // its limit, or once a round brought it no closer: the 400 Hz dip keeps the spot
-    // going until two rounds in a row show it has stopped improving. 5 rounds on this
-    // fake (3 before the model).
+    // The stop is band by band: the 400 Hz band (7 dB short, a dip the filters cannot
+    // follow) measures in round 2 just what the solve predicted it would leave, so it
+    // is blocked at once and costs no further round; every other band is done.
+    println!("blocked: {:?}", view.blocked);
     assert_eq!(
-        view.rounds, 5,
-        "a noiseless linear spot: rounds go on while a band off the curve still improves"
+        view.rounds, 2,
+        "a noiseless linear spot: the plain round and one through the correction"
     );
+    for label in ["Left", "Right"] {
+        assert!(
+            view.blocked.iter().any(|(l, hz, why)| l == label
+                && (hz / 400.0).log2().abs() <= 0.5
+                && *why == flatfield_dsp::loop_model::State::Unfollowable),
+            "{label}: the 400 Hz dip is blocked as one the filters cannot follow: {:?}",
+            view.blocked
+        );
+    }
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
     let round = [(0, vec![]), (1, vec![]), (0, vec![1])];
