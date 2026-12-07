@@ -66,6 +66,9 @@ pub struct SavedProfileSuccess {
     pub refused_curves: Vec<(String, String)>,
     /// Name of the curve whose file(s) `instructions_markdown` uses.
     pub steps_curve: String,
+    /// The output gain each saved sound was written at for this app, dB:
+    /// `(curve name, gain)` ([`flatfield_export::with_output_gain`]).
+    pub output_gains_db: Vec<(String, f64)>,
 }
 
 /// Everything the background save needs, copied off the UI thread.
@@ -1214,6 +1217,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         let mut page_files: Vec<(String, Vec<String>)> = Vec::new();
         let mut steps_curve: Option<(String, bool)> = None;
         let mut refused_curves: Vec<(String, String)> = Vec::new();
+        let mut output_gains_db: Vec<(String, f64)> = Vec::new();
         let mut curve_lines = String::new();
         let mut both_kinds = false;
         for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
@@ -1240,6 +1244,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                 speaker,
             ) {
                 Ok(written) => {
+                    output_gains_db.push((name.to_string(), correction.preamp_db));
                     // Named at the top only once a file of it is really there.
                     if idx == 0 {
                         recommended.get_or_insert(name);
@@ -1358,6 +1363,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     .as_ref()
                     .map(|(c, _)| c.clone())
                     .unwrap_or_default(),
+                output_gains_db,
             })
         };
         let saved_page = match &outcome {
@@ -2280,7 +2286,7 @@ mod tests {
     /// measure, no high-pass even though it distorts; measured clean and distorting at the
     /// drive the limiter gives back, one; clean but not distorting, none.
     #[test]
-    fn volume_back_high_pass_needs_clean_bass_and_a_reason() {
+    fn high_pass_needs_clean_bass_and_a_reason() {
         let freqs = flatfield_dsp::target::grid();
         let roll = |quiet_below: f64| {
             let positions = vec![

@@ -53,7 +53,7 @@ the person's session), playing the simulated laptop's "each speaker separately" 
 | Engine | File | Within |
 | --- | --- | --- |
 | EasyEffects 8.3.0 (Convolver) | exact preset + `.irs` | 0.0053 dB |
-| EasyEffects 8.3.0 | "with volume back" preset (against the correction plus its high-pass and makeup) | 0.0077 dB |
+| EasyEffects 8.3.0 | the preset with its high-pass and limiter (against the correction plus its high-pass) | 0.0077 dB |
 | PipeWire 1.6.9 (filter-chain `convolver`) | `.conf` + both rates' files | 0.0065 dB |
 | CamillaDSP 4.1.3 (`Conv`, `Wav`) | `.yml` (`camilladsp --check` as written, then run WAV to WAV) | 0.0053 dB |
 
@@ -64,7 +64,7 @@ plugins; their files are checked against the cited docs and by the read-back abo
 
 | App | File | How it loads the filter | Source |
 | --- | --- | --- | --- |
-| EasyEffects (Convolver) | `Flatfield – <Sound> – EasyEffects convolver.json` and `… (with volume back).json` | `convolver#0` with `kernel-name` (the `.irs` file's name without the extension, from EasyEffects 8's impulse folder `~/.local/share/easyeffects/irs`), `autogain` off, wet 0 dB, dry −100 dB, `ir-width` 100. Only stereo impulses ("For now EasyEffects supports only stereo impulse files"), so only for exactly two speakers. | <https://wwmm.github.io/easyeffects/plugins/convolver.html>, <https://wwmm.github.io/easyeffects/database/plugins_properties.html>, <https://github.com/wwmm/easyeffects/wiki/Impulse-Responses>; folder and key names proven by the engine run |
+| EasyEffects (Convolver) | `<Device> – <Sound> sound – convolver.json` | `convolver#0` with `kernel-name` (the `.irs` file's name without the extension, from EasyEffects 8's impulse folder `~/.local/share/easyeffects/irs`), `autogain` off, wet 0 dB, dry −100 dB, `ir-width` 100. Only stereo impulses ("For now EasyEffects supports only stereo impulse files"), so only for exactly two speakers. | <https://wwmm.github.io/easyeffects/plugins/convolver.html>, <https://wwmm.github.io/easyeffects/database/plugins_properties.html>, <https://github.com/wwmm/easyeffects/wiki/Impulse-Responses>; folder and key names proven by the engine run |
 | Equalizer APO (Windows) | `Flatfield – <Sound> – Equalizer APO.txt` | `If: sampleRate == 48000` / `ElseIf: sampleRate == 44100` with `Convolution: <file>`; "The sample rate of the file must match the sample rate of the device"; the file name is relative to the config file; a multi-channel file goes round-robin onto the selected channels. | <https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/> |
 | PipeWire (filter-chain) | `Flatfield – <Sound> – PipeWire.conf` | One builtin `convolver` per speaker, `channel = <i>` of the file, `filename = [ 48000 Hz file, 44100 Hz file ]`: "The file with the closest samplerate match with the graph samplerate will be used", resampled otherwise (`resample_quality`). Files in `~/.local/share/flatfield/convolver/` (written as full paths). | <https://docs.pipewire.org/page_module_filter_chain.html> |
 | CamillaDSP | `Flatfield – <Sound> – CamillaDSP.yml` | One `Conv` filter per speaker, `type: Wav`, `channel: <i>`; "The sample rate of the file is ignored", so the file name carries `$samplerate$`, which CamillaDSP fills in from its configured rate. | <https://github.com/HEnquist/camilladsp#configuration> (README, filters: Conv) |
@@ -72,9 +72,14 @@ plugins; their files are checked against the cited docs and by the read-back abo
 
 ### Volume back
 
-Following the EasyEffects equalizer preset: an app with a built-in limiter gets an exact
-file and a "(with volume back)" one with the same high-pass rule (the lowest measured low
-end ÷ 2.6, none at or below 50 Hz), the same data-chosen makeup and the limiter at −1 dB.
+One preset per sound and app. Every file is written at the sound's one output gain
+(`flatfield_export::with_output_gain`): the largest at which, on every test program at
+full scale, a limiter at −1 dB (true-peak mode, 5 ms attack) would turn down fewer than
+1% of samples and none by more than 3 dB. An app with a built-in limiter gets that
+limiter in the same preset, with the high-pass rule (the lowest measured low end ÷ 2.6,
+none at or below 50 Hz, only where the measurement shows the speaker needs it). An app
+without one is written at the same gain or, if lower, the gain that keeps every test
+program's true peak, and a full-scale tone at the largest boost, 0.1 dB under full scale.
 
 - **EasyEffects:** yes, the same `filter#0` and `limiter#0` as the equalizer preset.
 - **CamillaDSP:** no. Its `Limiter` filter is documented with only `clip_limit` and an

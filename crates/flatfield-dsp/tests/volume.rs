@@ -132,7 +132,12 @@ fn the_gain_is_the_largest_that_keeps_the_rule() {
             p.unlimited_delta_v.sound_lu
         );
         assert!(p.work.within_rule(), "{:?}", p.work);
-        assert!(p.true_peak_db < 0.0, "{}: {}", p.work.signal, p.true_peak_db);
+        assert!(
+            p.true_peak_db < 0.0,
+            "{}: {}",
+            p.work.signal,
+            p.true_peak_db
+        );
         assert!(
             p.unlimited_true_peak_db < 0.0,
             "{}: {} dBTP with no limiter",
@@ -151,6 +156,16 @@ fn the_gain_is_the_largest_that_keeps_the_rule() {
         );
     }
     assert!(g.unlimited_db <= g.limited_db);
+    // What ΔV = −0.5 LU would ask of the limiter (reported, not asserted).
+    let wanted = g.limited_db + (-0.5 - g.delta_v.sound_lu);
+    for w in at(wanted) {
+        println!(
+            "  for ΔV −0.5 LU (gain {wanted:+.2} dB): {:<26} limited {:.1}% of samples, deepest {:.2} dB",
+            w.signal,
+            100.0 * w.active_share,
+            w.max_reduction_db
+        );
+    }
     // Asked again, the answer is the stored one.
     let again = output_gain(&eq, Some(HIGH_PASS_HZ), &speaker, THRESHOLD_DB, FS);
     assert!(std::sync::Arc::ptr_eq(&g, &again));
@@ -163,7 +178,7 @@ fn the_gain_is_the_largest_that_keeps_the_rule() {
 }
 
 /// (with the limiter, without), dB.
-const GOLDEN: (f64, f64) = (-6.0, -6.0);
+const GOLDEN: (f64, f64) = (-6.0, -6.1);
 
 /// More gain never gives the limiter less to do: the search's bisection rests on it.
 #[test]

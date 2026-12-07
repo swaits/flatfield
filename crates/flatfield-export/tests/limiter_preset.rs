@@ -112,17 +112,25 @@ fn preset_holds_eq_high_pass_then_limiter() {
     );
     for p in &gain.programs {
         assert!(p.work.within_rule(), "{:?}", p.work);
-        assert!(p.true_peak_db < 0.0 && p.unlimited_true_peak_db < 0.0, "{p:?}");
+        assert!(
+            p.true_peak_db < 0.0 && p.unlimited_true_peak_db < 0.0,
+            "{p:?}"
+        );
     }
     let corr = with_output_gain(&raw, &profile, &low_ends, None);
-    assert_eq!(corr.preamp_db, gain.limited_db);
+    assert!(
+        corr.preamp_db <= gain.limited_db && gain.limited_db - corr.preamp_db < 0.1,
+        "{} for {}",
+        corr.preamp_db,
+        gain.limited_db
+    );
     assert_eq!(
         output_gain(&corr, &low_ends, None),
         gain,
         "the gain does not depend on the preamp it replaces"
     );
-    let files = export_preset(&corr, &profile, &dir, Some("Laptop"), &low_ends, None)
-        .expect("export");
+    let files =
+        export_preset(&corr, &profile, &dir, Some("Laptop"), &low_ends, None).expect("export");
     assert_eq!(files.len(), 1, "one preset per sound: {files:?}");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
@@ -137,12 +145,18 @@ fn preset_holds_eq_high_pass_then_limiter() {
     );
     let l = &out["limiter#0"];
     assert_eq!(l["threshold"], -1.0);
-    assert_eq!((l["attack"].as_f64(), l["lookahead"].as_f64()), (Some(5.0), Some(5.0)));
+    assert_eq!(
+        (l["attack"].as_f64(), l["lookahead"].as_f64()),
+        (Some(5.0), Some(5.0))
+    );
     assert_eq!(l["release"], 20.0);
     assert_eq!(l["stereo-link"], 100.0);
     assert_eq!(l["oversampling"], "True Peak/24 bit");
     assert_eq!(l["gain-boost"], false);
-    assert_eq!(l["input-gain"], 0.0, "the equalizer's preamp is the one knob");
+    assert_eq!(
+        l["input-gain"], 0.0,
+        "the equalizer's preamp is the one knob"
+    );
     assert_eq!(out["filter#0"]["type"], "High-pass");
     assert_eq!(out["filter#0"]["slope"], "x1");
     assert!(!v.to_string().contains("loudness"));
@@ -171,7 +185,13 @@ fn preset_holds_eq_high_pass_then_limiter() {
         assert!(!has_limiter(p.format));
         let corr = with_output_gain(&raw, p, &[180.0], None);
         let gain = output_gain(&raw, &[180.0], None);
-        assert_eq!(corr.preamp_db, gain.unlimited_db, "{}", p.id);
+        assert!(
+            corr.preamp_db <= gain.unlimited_db && gain.unlimited_db - corr.preamp_db < 0.1,
+            "{}: {} for {}",
+            p.id,
+            corr.preamp_db,
+            gain.unlimited_db
+        );
         let files = export_preset(&corr, p, &dir, Some("Laptop"), &[180.0], None).unwrap();
         let presets: Vec<_> = files
             .iter()
@@ -182,7 +202,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
             let v = read_limiting(presets[0]).unwrap().expect("a limiter");
             assert_eq!(v, limiting(&corr, p, &[180.0], None));
             assert!(
-                (v.input_gain_db - (gain.limited_db - gain.unlimited_db)).abs() < 0.006,
+                (corr.preamp_db + v.input_gain_db - gain.limited_db).abs() < 0.006,
                 "{v:?}"
             );
         } else {
@@ -195,4 +215,4 @@ fn preset_holds_eq_high_pass_then_limiter() {
 }
 
 /// (with the limiter, without), dB.
-const GOLDEN: (f64, f64) = (-4.85, -4.85);
+const GOLDEN: (f64, f64) = (-4.85, -6.0);

@@ -255,7 +255,8 @@ pub fn has_limiter(format: FormatId) -> bool {
 /// `correction` at the sound's one volume setting: its preamp replaced by the output
 /// gain ([`output_gain`]) for `profile`'s format, the largest that keeps the limiter all
 /// but idle on every test program and, in a format without a limiter, every program's
-/// true peak under 0 dBTP as well. This is what Save writes for every format.
+/// true peak under 0 dBTP as well, rounded down to the format's own precision. This is
+/// what Save writes for every format.
 pub fn with_output_gain(
     correction: &Correction,
     profile: &Profile,
@@ -263,12 +264,22 @@ pub fn with_output_gain(
     speaker: Option<&flatfield_dsp::volume::Speaker>,
 ) -> Correction {
     let gain = output_gain(correction, low_end_hz, speaker);
+    let gain_db = if has_limiter(profile.format) {
+        gain.limited_db
+    } else {
+        gain.unlimited_db
+    };
+    // Rounded down to what the format can write, so that the file plays at exactly
+    // this gain and never above it.
+    let preamp_db = match profile.constraints.gain_decimals {
+        Some(d) => {
+            let unit = 10f64.powi(d as i32);
+            (gain_db * unit + 1e-6).floor() / unit
+        }
+        None => gain_db,
+    };
     Correction {
-        preamp_db: if has_limiter(profile.format) {
-            gain.limited_db
-        } else {
-            gain.unlimited_db
-        },
+        preamp_db,
         ..correction.clone()
     }
 }

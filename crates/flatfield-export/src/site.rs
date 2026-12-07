@@ -243,13 +243,7 @@ fn volume_note(site: &Site<'_>) -> Option<String> {
     })
 }
 
-fn app_page(
-    title: &str,
-    site: &Site<'_>,
-    app: &App,
-    saved: &Saved,
-    files: &[OsString],
-) -> String {
+fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsString]) -> String {
     let back = "<nav><a href=\"../index.html\">← All apps</a></nav>\n";
     let mut body = String::from(back);
     let _ = writeln!(body, "<h1>{}</h1>", escape(&app.folder));
@@ -595,7 +589,7 @@ mod tests {
                 "Flat – Harman room sound – left speaker, EQ filter list.txt",
                 Some(2),
             ),
-            ("Desk – B&K sound – exact, quieter.json", Some(3)),
+            ("Desk – B&K sound – convolver.json", Some(3)),
             ("my flat notes.txt", None),
         ] {
             assert_eq!(sound_named_in(&s, name), want, "{name}");

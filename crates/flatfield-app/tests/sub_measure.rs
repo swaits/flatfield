@@ -1,7 +1,7 @@
 //! The subwoofer (owner 2026-12-04: "Just need to make sure people include their sub
 //! when they measure and don't try to do a sub only and non sub only measurement."):
 //! the setup question, the reminder, the check that a declared subwoofer really played,
-//! old session files, and the EasyEffects "louder" preset's high-pass. Every
+//! old session files, and the EasyEffects presets' high-pass. Every
 //! path drives the real app on a fake speaker whose bass the test switches, over a room
 //! with steady noise.
 
@@ -522,9 +522,9 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the export says about one app's "louder" preset: the high-pass in the
-/// preset itself, and every text that offers it (the app's steps and its web page).
-struct VolumeBackExport {
+/// What the export says about one app's EasyEffects preset: the high-pass in the preset
+/// itself, and every text about it (the app's steps and its web page).
+struct PresetExport {
     app: &'static str,
     high_pass: Option<f64>,
     steps: String,
@@ -532,12 +532,12 @@ struct VolumeBackExport {
 }
 
 /// Save every format of the session open in `h` and return what EasyEffects and the
-/// convolver files say about their "louder" presets, and the README.
-fn export_volume_back(
+/// convolver files say about their EasyEffects presets, and the README.
+fn export_presets(
     h: &mut Harness<'_, FlatfieldApp>,
     dir: &Path,
     name: &str,
-) -> (Vec<VolumeBackExport>, String) {
+) -> (Vec<PresetExport>, String) {
     wait(h, |s| !s.is_solving() && s.solved_review().is_some());
     click(h, "Export");
     wait(h, |s| {
@@ -562,16 +562,16 @@ fn export_volume_back(
             .expect("app folder")
             .map(|e| e.expect("entry").path())
             .filter(|f| f.extension().is_some_and(|e| e == "json"))
-            .filter(|f| matches!(flatfield_export::read_volume_back(f), Ok(Some(_))))
             .collect();
-        assert!(!presets.is_empty(), "{app}: louder presets saved");
+        assert!(!presets.is_empty(), "{app}: presets saved");
         let page = std::fs::read_to_string(result.dir.join("index.html")).expect("page");
         for preset in presets {
-            let high_pass = flatfield_export::read_volume_back(&preset)
+            // One preset per sound, each with the limiter.
+            let high_pass = flatfield_export::read_limiting(&preset)
                 .expect("read")
-                .expect("a louder preset")
+                .unwrap_or_else(|| panic!("{}: no limiter", preset.display()))
                 .high_pass_hz;
-            apps.push(VolumeBackExport {
+            apps.push(PresetExport {
                 app,
                 high_pass,
                 steps: saved.instructions_markdown.clone(),
@@ -582,11 +582,11 @@ fn export_volume_back(
     (apps, state.readme().to_string())
 }
 
-/// Open `file` and save every format; check that both apps' "louder" presets
+/// Open `file` and save every format; check that both apps' EasyEffects presets
 /// have a high-pass exactly when `high_pass`, that every text says so, and that the
 /// README notes the subwoofer's missing high-pass exactly when `sub`. Returns the
 /// high-pass corners and the measured low ends of the speakers.
-fn check_volume_back(
+fn check_presets(
     h: &mut Harness<'_, FlatfieldApp>,
     dir: &Path,
     file: &Path,
@@ -597,7 +597,7 @@ fn check_volume_back(
     h.state_mut().open_session(file);
     h.step();
     assert_eq!(h.state().has_subwoofer(), sub, "{name}");
-    let (apps, readme) = export_volume_back(h, &dir.join("out"), name);
+    let (apps, readme) = export_presets(h, &dir.join("out"), name);
     for a in &apps {
         let app = a.app;
         assert_eq!(
@@ -607,29 +607,19 @@ fn check_volume_back(
             a.high_pass
         );
         for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
-            assert!(text.contains("exact, quieter"), "{name}, {app} {kind}");
+            assert!(
+                !text.contains("exact, quieter") && !text.contains("volume back"),
+                "{name}, {app} {kind}: the old pair is gone"
+            );
+            assert!(text.contains("About the volume"), "{name}, {app} {kind}");
             assert_eq!(
                 text.contains("high-pass"),
                 high_pass,
                 "{name}, {app} {kind}: {text}"
             );
         }
-        // The labels are in `<span class="kind">`; the step text repeats the sentence,
-        // so check the label spans, not the whole page.
-        let high_pass_label = "<span class=\"kind\">Use this one. Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.</span>";
-        let plain_label = "<span class=\"kind\">Use this one. Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.</span>";
-        assert_eq!(
-            a.page.contains(high_pass_label),
-            high_pass,
-            "{name}, {app}: page label"
-        );
-        assert_eq!(
-            a.page.contains(plain_label),
-            !high_pass,
-            "{name}, {app}: page label"
-        );
     }
-    let note = "presets that turn the volume back up have **no high-pass filter** here";
+    let note = "EasyEffects presets have **no high-pass filter** here";
     assert_eq!(readme.contains(note), sub, "{name}: {readme}");
     // With a subwoofer the note saying there is none is the only mention.
     if sub {
@@ -655,12 +645,12 @@ fn check_volume_back(
     (corners, low_ends)
 }
 
-/// The "louder" presets' high-pass (owner 2026-12-05: only from clean data,
+/// The EasyEffects presets' high-pass (owner 2026-12-05: only from clean data,
 /// and only when the speaker needs protecting): never with a subwoofer, even on
 /// speakers that strain; none without one on clean speakers; one on speakers that
 /// strain in the bass, its corner placed from their measured low end.
 #[test]
-fn the_volume_back_preset_never_high_passes_a_subwoofer() {
+fn the_preset_never_high_passes_a_subwoofer() {
     for strains in [true, false] {
         let tag = if strains { "strain" } else { "clean" };
         let dir = temp(&format!("export-{tag}"));
@@ -671,10 +661,10 @@ fn the_volume_back_preset_never_high_passes_a_subwoofer() {
         let mut h = app(&speakers, &dir);
 
         // With a subwoofer: never a high-pass.
-        check_volume_back(&mut h, &dir, &with, &format!("{tag}-sub"), true, false);
+        check_presets(&mut h, &dir, &with, &format!("{tag}-sub"), true, false);
 
         // Without one: only when the speaker strains.
-        let (corners, low_ends) = check_volume_back(
+        let (corners, low_ends) = check_presets(
             &mut h,
             &dir,
             &without,

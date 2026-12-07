@@ -94,8 +94,7 @@ fn save(corr: &Correction) -> (TempDir, Vec<PathBuf>, Value) {
     let dir = TempDir::new();
     let paths = export(corr, &easyeffects(), &dir.0)
         .unwrap_or_else(|e| panic!("EasyEffects export refused: {e}"));
-    let text =
-        fs::read_to_string(dir.0.join("Flatfield.json")).expect("preset written");
+    let text = fs::read_to_string(dir.0.join("Flatfield.json")).expect("preset written");
     let preset = serde_json::from_str(&text).expect("preset is JSON");
     (dir, paths, preset)
 }

@@ -18,7 +18,8 @@
 //! What that costs in loudness is ΔV: BS.1770 loudness ([`crate::lufs`]) of the program
 //! through chain and speaker, minus through the speaker alone, per measurement spot
 //! (weighted). A chain with no limiter gets the same gain or, if lower, the gain that
-//! keeps every program's true peak (4× oversampled) under 0 dBTP.
+//! keeps every program's true peak (4× oversampled), and a full-scale tone at the
+//! equalizer's largest gain, under 0 dBTP.
 
 use std::sync::{Arc, Mutex};
 
@@ -616,7 +617,8 @@ pub struct OutputGain {
     /// every test program keeps the rule.
     pub limited_db: f64,
     /// For a chain with no limiter: the largest gain that also keeps every program's true
-    /// peak [`UNLIMITED_MARGIN_DB`] under 0 dBTP (never above `limited_db`).
+    /// peak, and a full-scale tone at the equalizer's largest gain, [`UNLIMITED_MARGIN_DB`]
+    /// under 0 dBTP (never above `limited_db`).
     pub unlimited_db: f64,
     /// The program that stops `limited_db` from going higher.
     pub limited_by: &'static str,
@@ -644,7 +646,12 @@ fn work_of(
     threshold_db: f64,
     fs: f64,
 ) -> (Work, Option<Vec<f64>>) {
-    let gain = limiter_gain(&l.side, lin(gain_db), &limiter_at(threshold_db, gain_db), fs);
+    let gain = limiter_gain(
+        &l.side,
+        lin(gain_db),
+        &limiter_at(threshold_db, gain_db),
+        fs,
+    );
     let (active_share, max_reduction_db) = gain.as_ref().map_or((0.0, 0.0), |g| {
         let active = lin(-ACTIVE_OVER_DB);
         (
@@ -740,7 +747,8 @@ pub fn output_gain(
 ) -> Arc<OutputGain> {
     static CACHE: Mutex<Vec<(u64, Arc<OutputGain>)>> = Mutex::new(Vec::new());
     let key = key(eq, high_pass_hz, speaker, threshold_db, fs);
-    let cached = |c: &Vec<(u64, Arc<OutputGain>)>| c.iter().find(|e| e.0 == key).map(|e| e.1.clone());
+    let cached =
+        |c: &Vec<(u64, Arc<OutputGain>)>| c.iter().find(|e| e.0 == key).map(|e| e.1.clone());
     if let Some(hit) = cached(&CACHE.lock().unwrap_or_else(|e| e.into_inner())) {
         return hit;
     }
@@ -774,7 +782,14 @@ pub fn output_gain(
             .map_or("", |(_, p)| p.name);
     }
     let limited_db = step(lo);
-    let peak_room = -UNLIMITED_MARGIN_DB - db(loudest);
+    // With no limiter nothing may reach full scale: not a test program's true peak, and
+    // not a full-scale tone at the equalizer's largest gain either.
+    let largest_gain = eq
+        .gain_db
+        .iter()
+        .flatten()
+        .fold(f64::NEG_INFINITY, |a, g| a.max(*g));
+    let peak_room = -UNLIMITED_MARGIN_DB - db(loudest).max(largest_gain);
     let unlimited_db = step(((peak_room / STEP_DB).floor() as i64).min(lo));
 
     let spots = spot_gains(speaker, eq.gain_db.len(), fs);
@@ -823,7 +838,12 @@ pub fn output_gain(
         unlimited_db,
         limited_by,
         delta_v: mean(&results.iter().map(|r| &r.delta_v).collect::<Vec<_>>()),
-        unlimited_delta_v: mean(&results.iter().map(|r| &r.unlimited_delta_v).collect::<Vec<_>>()),
+        unlimited_delta_v: mean(
+            &results
+                .iter()
+                .map(|r| &r.unlimited_delta_v)
+                .collect::<Vec<_>>(),
+        ),
         programs: results,
     });
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
