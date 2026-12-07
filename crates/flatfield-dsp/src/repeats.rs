@@ -295,3 +295,203 @@ mod tests {
         );
     }
 }
+
+/// One take for [`band_repeat_db`]: the response it measured on a grid, dB, and the
+/// correction it was played through on the same grid, dB, level included (all zeros for
+/// a plain sweep). For a correction an engine played, that is the engine's own response
+/// ([`crate::engine_model`]), not the textbook one.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayedTake<'a> {
+    pub measured_db: &'a [f64],
+    pub played_db: &'a [f64],
+}
+
+/// How well a measurement repeats, per band, dB: `spots[s]` holds the takes at one
+/// microphone spot (whatever correction each played through), `bands` the `(from, to)`
+/// edges in Hz on the grid `freqs`. Each take's played correction is divided out first
+/// (`measured − played`: the speaker and the room alone, which did not change between
+/// takes), then each band's mean is taken (a band's mean repeats far better than its
+/// single points), and a spot's spread in a band is the highest minus the lowest of its
+/// takes' means. The result per band is the median over the spots with two takes or
+/// more; `None` for a band with no grid point or when no spot has two takes.
+///
+/// Takes compared without dividing their corrections out differ by the corrections
+/// themselves (2–10 dB), which says nothing about the measurement.
+#[must_use]
+pub fn band_repeat_db(
+    freqs: &[f64],
+    spots: &[Vec<PlayedTake<'_>>],
+    bands: &[(f64, f64)],
+) -> Vec<Option<f64>> {
+    bands
+        .iter()
+        .map(|&(from, to)| {
+            let idx: Vec<usize> = (0..freqs.len())
+                .filter(|&i| freqs[i] >= from && freqs[i] < to)
+                .collect();
+            if idx.is_empty() {
+                return None;
+            }
+            let mut spreads: Vec<f64> = spots
+                .iter()
+                .filter(|takes| takes.len() >= 2)
+                .map(|takes| {
+                    let means = takes.iter().map(|t| {
+                        idx.iter()
+                            .map(|&i| t.measured_db[i] - t.played_db[i])
+                            .sum::<f64>()
+                            / idx.len() as f64
+                    });
+                    let (lo, hi) =
+                        means.fold((f64::MAX, f64::MIN), |(lo, hi), m| (lo.min(m), hi.max(m)));
+                    hi - lo
+                })
+                .filter(|s| s.is_finite())
+                .collect();
+            spreads.sort_by(f64::total_cmp);
+            spreads.get(spreads.len() / 2).copied()
+        })
+        .collect()
+}
+
+/// The repeatability floor of a session, dB: the median of its bands'
+/// ([`band_repeat_db`]). A correction is replaced only by one that is closer to the curve
+/// by more than this ([`crate::optimize::solve_from`]). `None` when no band has one.
+#[must_use]
+pub fn floor_db(per_band: &[Option<f64>]) -> Option<f64> {
+    let mut v: Vec<f64> = per_band.iter().flatten().copied().collect();
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    use crate::response::log_grid;
+
+    /// A speaker with known truth measured three times at each of three spots, each
+    /// take through a different correction, with ±`noise` dB of measurement noise per
+    /// point: `(grid, per spot per take (measured, played))`.
+    #[allow(clippy::type_complexity)]
+    fn fake(noise: f64) -> (Vec<f64>, Vec<Vec<(Vec<f64>, Vec<f64>)>>) {
+        let freqs = log_grid(200.0, 16_000.0, 48);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let bell = |f0: f64, gain: f64| -> Vec<f64> {
+            let c = Cascade::from_specs(
+                &[FilterSpec::Peaking {
+                    f0,
+                    q: 1.5,
+                    gain_db: gain,
+                }],
+                48_000.0,
+            );
+            freqs
+                .iter()
+                .map(|&f| 20.0 * c.response(f).norm().log10())
+                .collect()
+        };
+        let spots = (0..3)
+            .map(|s| {
+                let truth = bell(900.0 * f64::from(s + 1), -5.0);
+                [0.0, 6.0, -4.0]
+                    .iter()
+                    .map(|&g| {
+                        let played: Vec<f64> =
+                            bell(3_000.0, g).iter().map(|x| x - g.abs()).collect();
+                        let measured = truth
+                            .iter()
+                            .zip(&played)
+                            .map(|(t, p)| t + p + 2.0 * noise * (unit() - 0.5))
+                            .collect();
+                        (measured, played)
+                    })
+                    .collect()
+            })
+            .collect();
+        (freqs, spots)
+    }
+
+    fn sixths() -> Vec<(f64, f64)> {
+        let half = 2f64.powf(1.0 / 12.0);
+        (-12..=22)
+            .map(|k| 1000.0 * 2f64.powf(f64::from(k) / 6.0))
+            .map(|c| (c / half, c * half))
+            .collect()
+    }
+
+    /// With the played corrections divided out the floor is the noise's own size (a
+    /// band of eight points with ±0.5 dB each: a few tenths between three takes), and it
+    /// follows the noise.
+    #[test]
+    fn floor_is_the_noise_not_the_corrections() {
+        let floor = |noise: f64| {
+            let (freqs, spots) = fake(noise);
+            let takes: Vec<Vec<PlayedTake<'_>>> = spots
+                .iter()
+                .map(|s| {
+                    s.iter()
+                        .map(|(m, p)| PlayedTake {
+                            measured_db: m,
+                            played_db: p,
+                        })
+                        .collect()
+                })
+                .collect();
+            let per = band_repeat_db(&freqs, &takes, &sixths());
+            assert!(per.iter().all(Option::is_some));
+            let worst = per.iter().flatten().copied().fold(0.0, f64::max);
+            (floor_db(&per).unwrap(), worst)
+        };
+        let (quiet, quiet_worst) = floor(0.05);
+        let (loud, loud_worst) = floor(0.5);
+        eprintln!("floor {quiet:.3} dB (worst band {quiet_worst:.3}) at ±0.05 dB of noise");
+        eprintln!("floor {loud:.3} dB (worst band {loud_worst:.3}) at ±0.5 dB of noise");
+        assert!((0.005..0.06).contains(&quiet), "{quiet}");
+        assert!(
+            (0.05..0.5).contains(&loud) && loud_worst < 1.0,
+            "{loud} {loud_worst}"
+        );
+    }
+
+    /// Left in, the corrections themselves are the difference: several dB.
+    #[test]
+    fn corrections_left_in_are_not_repeatability() {
+        let (freqs, spots) = fake(0.05);
+        let zeros = vec![0.0; freqs.len()];
+        let takes: Vec<Vec<PlayedTake<'_>>> = spots
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .map(|(m, _)| PlayedTake {
+                        measured_db: m,
+                        played_db: &zeros,
+                    })
+                    .collect()
+            })
+            .collect();
+        let per = band_repeat_db(&freqs, &takes, &sixths());
+        assert!(floor_db(&per).unwrap() > 2.0);
+    }
+
+    /// One take per spot measures no repeatability at all.
+    #[test]
+    fn one_take_per_spot_has_no_floor() {
+        let (freqs, spots) = fake(0.05);
+        let takes: Vec<Vec<PlayedTake<'_>>> = spots
+            .iter()
+            .map(|s| {
+                vec![PlayedTake {
+                    measured_db: &s[0].0,
+                    played_db: &s[0].1,
+                }]
+            })
+            .collect();
+        assert_eq!(floor_db(&band_repeat_db(&freqs, &takes, &sixths())), None);
+    }
+}

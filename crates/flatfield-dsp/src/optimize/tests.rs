@@ -1,7 +1,9 @@
 use super::*;
 use crate::biquad::{Cascade, FilterSpec};
 use crate::response::db;
-use crate::target::{ChannelMeasurements, Rules, Target, grid, prepare};
+use crate::target::{
+    BoostLimits, ChannelMeasurements, Rules, Target, grid, prepare, toward_limits,
+};
 
 /// dB response of a cascade on `freqs` at 192 kHz (stands in for an acoustic response).
 fn curve(specs: &[FilterSpec], freqs: &[f64]) -> Vec<f64> {
@@ -544,14 +546,14 @@ fn jitter(chans: &[ChannelMeasurements], seed: u64, amp: f64) -> Vec<ChannelMeas
         .collect()
 }
 
-/// Fault #17 acceptance test, for a solve started from the previous round's filter set
-/// (what the closed measure loop runs; a cold solve places its filters afresh and gives
+/// Fault #17 acceptance test, for a solve given the previous round's correction
+/// ([`solve_from`], what the closed measure loop runs; a cold solve fits afresh and gives
 /// no such promise): moving every measured value by up to ±0.02 dB (far below a
 /// mic's repeatability) must move the unrounded realized correction by under 0.1 dB
 /// everywhere in the correction band, and the rounded one (as the output stores it) by
-/// no more than that plus one gain step of the output. The multi-start optimizer moved
-/// 1.4–4.4 dB; round 2's filter placement 0.27 dB; the fixed bank solved for its gains
-/// alone moves far less (`cargo test --release -p flatfield-dsp
+/// no more than that plus one gain step of the output. The previous correction stays
+/// unless the new fit beats it by more than the repeatability floor, so it moves by
+/// nothing at all (`cargo test --release -p flatfield-dsp
 /// solve_is_stable_under_jitter -- --nocapture`).
 #[test]
 fn solve_is_stable_under_jitter() {
@@ -577,7 +579,7 @@ fn solve_is_stable_under_jitter() {
                 mode,
                 round,
                 Engine::Textbook,
-                Some(&previous),
+                Some((&previous, REPEAT_FLOOR_DB)),
                 &never,
             )
             .unwrap();
@@ -762,13 +764,7 @@ fn channel_modes() {
             .all(|s| s.gain_db().abs() <= RESIDUAL_GAIN_DB)
     );
     let sum = |r: &Realized| r.channels.iter().map(|c| c.error_vs_target_db).sum::<f64>();
-    // Each free fit ends in a minimum near its seed, not the best of all: here the shared
-    // bank's lands 0.2 dB better for Right than Right's own (cost 1308 against 1498 for
-    // the pair), so the two modes are only held within 0.3 dB of each other.
-    assert!(
-        sum(&glob) > sum(&per) - 0.3,
-        "one shared bank beat per-channel banks"
-    );
+    assert!(sum(&glob) > sum(&per), "global should cost accuracy here");
 }
 
 #[test]
@@ -2176,23 +2172,265 @@ fn bank_follows_ideal_beside_protected_notch() {
             .iter()
             .map(|x| x - off)
             .collect();
-        // The free fit aims at the curve, not at the ideal's shape, and stays under the
-        // notch's limit. Known shortfall (2026-12-07): it ends 0.13 dB further from the
-        // curve than the ideal here; the allowance below holds it there, no worse.
-        let (got, best) = (reg.rms_error_db(&real), reg.rms_error_db(&id.curves_db[0]));
-        eprintln!("{n} filters: {got:.3} dB from the curve, the ideal {best:.3} dB");
-        assert!(
-            got <= best + 0.15,
-            "{n} filters: {got:.3} dB from the curve, the ideal {best:.3} dB"
-        );
+        let mut shoulders = 0;
+        let mut worst = 0.0f64;
         for i in 0..freqs.len() {
-            assert!(
-                real[i] <= reg.max_db[i] + 0.3,
-                "{n} filters, {:.0} Hz: {:.2} dB over a limit of {:.2} dB",
-                freqs[i],
-                real[i],
-                reg.max_db[i]
+            let ideal = id.curves_db[0][i];
+            if (freqs[i] / f0).log2().abs() > 0.6 || reg.weight[i] < 0.5 || ideal < 1.0 {
+                continue;
+            }
+            shoulders += 1;
+            eprintln!(
+                "{n} filters, {:.0} Hz: ideal {ideal:.2} dB, realized {:.2} dB, limit {:.2} dB",
+                freqs[i], real[i], reg.max_db[i]
             );
+            worst = worst.max((real[i] - ideal).abs());
+        }
+        assert!(shoulders >= 10, "only {shoulders} shoulder points");
+        assert!(
+            worst <= 0.5,
+            "{n} filters: realized bank {worst:.2} dB from the ideal on the notch's shoulders"
+        );
+    }
+}
+
+/// Speakers with known truth, for [`realized_lines_up_with_the_ideal_on_fake_speakers`]:
+/// each a name, two spots' measurements and the rules they are solved under.
+fn fake_speakers() -> Vec<(&'static str, Vec<ChannelMeasurements>, Rules)> {
+    let freqs = grid();
+    let rules = || Rules {
+        boost_cap_db: 12.0,
+        upper_limit_hz: Some(20_000.0),
+        broad_above_limit: false,
+        ..Rules::nearfield()
+    };
+    let shelf = |f0: f64, gain_db: f64| FilterSpec::HighShelf {
+        f0,
+        q: 0.7,
+        gain_db,
+    };
+    // A small speaker: no bass, a few broad bumps, a treble droop.
+    let small = [
+        FilterSpec::Highpass { f0: 220.0, q: 0.8 },
+        pk(450.0, 3.0, 1.2),
+        pk(1_300.0, -2.5, 0.9),
+        pk(3_200.0, 3.5, 1.5),
+        shelf(7_000.0, -7.0),
+    ];
+    let with = |more: &[FilterSpec]| -> Vec<f64> {
+        let all: Vec<FilterSpec> = small.iter().chain(more).copied().collect();
+        curve(&all, &freqs).iter().map(|x| x - 30.0).collect()
+    };
+    let spots = |base: &[f64], each: &dyn Fn(usize, usize) -> f64| -> Vec<ChannelMeasurements> {
+        vec![ChannelMeasurements {
+            name: "Left".into(),
+            positions: (0..2)
+                .map(|p| (0..freqs.len()).map(|i| base[i] + each(p, i)).collect())
+                .collect(),
+            weights: vec![1.0; 2],
+        }]
+    };
+    let same = |_: usize, _: usize| 0.0;
+    // Narrow dips: two every spot shows, one that sits elsewhere at each spot.
+    let dips = with(&[pk(700.0, -6.0, 12.0), pk(2_100.0, -5.0, 10.0)]);
+    let moving: Vec<Vec<f64>> = [4_300.0, 4_900.0]
+        .iter()
+        .map(|&f| curve(&[pk(f, -9.0, 9.0)], &freqs))
+        .collect();
+    // A band the speaker compresses in: lifts there proven clean to 3 dB only.
+    let squeezed = with(&[pk(3_000.0, -8.0, 1.0)]);
+    let proven = BoostLimits {
+        cap_db: freqs
+            .iter()
+            .map(|&f| {
+                if (2_000.0..=4_500.0).contains(&f) {
+                    3.0
+                } else {
+                    12.0
+                }
+            })
+            .collect(),
+        reach_db: vec![0.0; freqs.len()],
+    };
+    // Measurement noise: each spot's own, about ±0.5 dB, a twelfth of an octave smooth.
+    let mut rng = Rng::new(42);
+    let noise: Vec<Vec<f64>> = (0..2)
+        .map(|_| {
+            let raw: Vec<f64> = freqs.iter().map(|_| 2.0 * (rng.unit() - 0.5)).collect();
+            (0..freqs.len())
+                .map(|i| {
+                    let (a, b) = (i.saturating_sub(2), (i + 3).min(freqs.len()));
+                    raw[a..b].iter().sum::<f64>() / (b - a) as f64
+                })
+                .collect()
+        })
+        .collect();
+    vec![
+        ("smooth", spots(&with(&[]), &same), rules()),
+        ("narrow dips", spots(&dips, &|p, i| moving[p][i]), rules()),
+        (
+            "hard treble roll-off",
+            spots(
+                &with(&[shelf(11_000.0, -30.0), shelf(13_000.0, -30.0)]),
+                &same,
+            ),
+            rules(),
+        ),
+        (
+            "compressing band",
+            spots(&squeezed, &same),
+            Rules {
+                boost_db: Some(vec![proven]),
+                ..rules()
+            },
+        ),
+        ("noise", spots(&with(&[]), &|p, i| noise[p][i]), rules()),
+    ]
+}
+
+/// The output EasyEffects loads (`flatfield-export`'s profile): 32 filters per speaker.
+fn easyeffects() -> Constraints {
+    Constraints {
+        max_filters: 32,
+        shelves: true,
+        q_min: 0.1,
+        q_max: 20.0,
+        gain_min_db: -24.0,
+        gain_max_db: 24.0,
+        freq_min_hz: 10.0,
+        freq_max_hz: 22_000.0,
+        freq_decimals: Some(2),
+        gain_decimals: Some(2),
+        q_decimals: Some(3),
+        sample_rate: 48_000.0,
+        per_channel: true,
+        delay: true,
+    }
+}
+
+/// One 1/6-octave band of a fake speaker's result: its centre and, as means over the
+/// band, how far the spots' mean is off the curve, the realized and the ideal
+/// correction, and the lift and cut limits, dB.
+struct FakeBand {
+    hz: f64,
+    off: f64,
+    got: f64,
+    ideal: f64,
+    lift_limit: f64,
+    cut_limit: f64,
+}
+
+/// The bands of `reg` from its low end to the top of what it plays.
+fn fake_bands(freqs: &[f64], reg: &ChannelRegion, got: &[f64], ideal: &[f64]) -> Vec<FakeBand> {
+    let (lo, hi) = toward_limits(freqs, reg);
+    let half = 2f64.powf(1.0 / 12.0);
+    (-40..=30)
+        .map(|k| 1000.0 * 2f64.powf(f64::from(k) / 6.0))
+        .filter(|&hz| hz / half > reg.lf_cutoff_hz && hz * half <= reg.hf_cutoff_hz)
+        .filter_map(|hz| {
+            let idx: Vec<usize> = (0..freqs.len())
+                .filter(|&i| reg.in_range[i] && freqs[i] >= hz / half && freqs[i] < hz * half)
+                .collect();
+            if idx.is_empty() {
+                return None;
+            }
+            let mean = |f: &dyn Fn(usize) -> f64| {
+                idx.iter().map(|&i| f(i)).sum::<f64>() / idx.len() as f64
+            };
+            Some(FakeBand {
+                hz,
+                off: mean(&|i| {
+                    reg.deviation_db
+                        .iter()
+                        .zip(&reg.position_weights)
+                        .map(|(d, w)| w * d[i])
+                        .sum()
+                }),
+                got: mean(&|i| got[i]),
+                ideal: mean(&|i| ideal[i]),
+                lift_limit: mean(&|i| hi[i]),
+                cut_limit: mean(&|i| lo[i]),
+            })
+        })
+        .collect()
+}
+
+/// Acceptance (owner 2026-12-07, "never leave any performance on the table"): on
+/// speakers with known truth the realized 32-filter correction ends within 0.10 dB RMSE
+/// of the ideal (1/6-octave bands, over everything the speaker plays), no band is more
+/// than 0.2 dB short of the smaller of its limit and the curve unless the ideal is too,
+/// and nothing passes a limit.
+#[test]
+fn realized_lines_up_with_the_ideal_on_fake_speakers() {
+    let freqs = grid();
+    let c = easyeffects();
+    let mut failures = Vec::new();
+    for (name, chans, rules) in fake_speakers() {
+        let regs = prepare(&freqs, &chans, &Target::flat(), &rules);
+        let id = ideal(&freqs, &regs);
+        let t = std::time::Instant::now();
+        let r = realize_for(
+            &freqs,
+            &regs,
+            &id,
+            &c,
+            ChannelMode::PerChannel,
+            Engine::EasyEffects,
+            &never,
+        )
+        .unwrap();
+        let took = t.elapsed().as_secs_f64();
+        let (reg, got) = (
+            &regs[0],
+            session_analysis::corr_curve(&r, 0, c.sample_rate, &freqs),
+        );
+        let bands = fake_bands(&freqs, reg, &got, &id.curves_db[0]);
+        let rmse = |f: &dyn Fn(&FakeBand) -> f64| {
+            (bands.iter().map(|b| f(b).powi(2)).sum::<f64>() / bands.len() as f64).sqrt()
+        };
+        let (was, now, best) = (
+            rmse(&|b| b.off),
+            rmse(&|b| b.off + b.got),
+            rmse(&|b| b.off + b.ideal),
+        );
+        eprintln!(
+            "{name}: {} bands {:.0}-{:.0} Hz, RMSE {was:.3} -> {now:.3} dB, the ideal \
+             {best:.3} dB; {} filters, {took:.2} s",
+            bands.len(),
+            reg.lf_cutoff_hz,
+            reg.hf_cutoff_hz,
+            r.correction.filters_for(0).len()
+        );
+        assert!(bands.len() >= 20, "{name}: only {} bands", bands.len());
+        if now > best + 0.10 {
+            failures.push(format!("{name}: RMSE {now:.3} dB, the ideal {best:.3} dB"));
+        }
+        for b in &bands {
+            // What the band wants, held to its limits; short of it by more than the
+            // ideal is performance left unused.
+            let want = (-b.off).clamp(b.cut_limit, b.lift_limit);
+            let short = if want >= 0.0 {
+                want.min(b.ideal) - b.got
+            } else {
+                b.got - want.max(b.ideal)
+            };
+            if short > 0.2 {
+                failures.push(format!(
+                    "{name} {:.0} Hz: {:+.2} dB off, corrected {:+.2} dB, ideal {:+.2} dB, \
+                     limits {:+.2}..{:+.2} dB: {short:.2} dB short",
+                    b.hz, b.off, b.got, b.ideal, b.cut_limit, b.lift_limit
+                ));
+            }
+        }
+        let (lo, hi) = toward_limits(&freqs, reg);
+        for i in 0..freqs.len() {
+            if got[i] > hi[i] + 0.05 || got[i] < lo[i] - 0.05 {
+                failures.push(format!(
+                    "{name} {:.0} Hz: {:+.2} dB outside its limits {:+.2}..{:+.2} dB",
+                    freqs[i], got[i], lo[i], hi[i]
+                ));
+            }
         }
     }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

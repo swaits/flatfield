@@ -7,16 +7,17 @@
 //! (`Σv·d²`, `Σv·d`, `Σv`), which is exact. The §7.2 limits on the combined correction
 //! (`min_db ≤ C ≤ max_db` per frequency) are enforced by a stiff quadratic penalty.
 //!
-//! Algorithm: every solve is a fixed bank of peaking filters whose gains alone are
-//! solved, as a bounded, regularized least-squares problem ([`solve_gains`]; Eilers &
-//! Marx 1996 for the difference penalty). No step chooses which filters to place, so the
-//! answer moves continuously with the data (fault #17). [`ideal`] solves a fine bank
-//! (1/6 octave, at [`IDEAL_FS`]): the theoretical best, for display and the
-//! "vs ideal" report. [`realize`] re-solves under each output's own limits: a bank of
-//! exactly the output's filter count, spaced over the correction range by the scenario's
-//! fixed density table ([`crate::target::Rules::bank_density`]) with Q matched to the local
-//! spacing (as a graphic EQ), fitted to the per-spot data, then rounded to the output's
-//! decimals. Rationale and references: `docs/dsp-rationale.md`, "Correction
+//! Algorithm: [`ideal`] is a fine fixed bank of peaking filters (1/6 octave, at
+//! [`IDEAL_FS`]) whose gains alone are solved, as a bounded, regularized least-squares
+//! problem ([`solve_gains`]; Eilers & Marx 1996 for the difference penalty): the
+//! theoretical best under the limits, one answer that moves continuously with the data
+//! (fault #17). [`realize`] then fits an output's own filters (exactly its count; every
+//! frequency, gain and Q free within what the output stores) to that ideal curve under
+//! the same limits ([`fit`]: several starts, the best against the measurements kept),
+//! rounds them to the output's decimals and holds the limits exactly
+//! ([`enforce_limits`]). [`solve_from`] keeps a previous correction unless the new one
+//! beats it by more than the measured repeatability, so a closed measure loop does not
+//! chase noise. Rationale and references: `docs/dsp-rationale.md`, "Correction
 //! optimizer".
 
 use crate::biquad::{Biquad, FilterSpec};
@@ -280,6 +281,23 @@ impl Region {
             r.hi[k] = self.hi[near].iter().copied().fold(f64::MAX, f64::min);
         }
         r
+    }
+
+    /// This region with each point under the tighter limit of its neighbours too: what
+    /// [`Self::densify`] holds an output's curve to at the grid points, so the ideal is
+    /// the best under the very limits an output is held to (along a limit's ramp an
+    /// output could otherwise never follow the ideal closer than one grid step).
+    fn tightened(mut self) -> Self {
+        let n = self.v.len();
+        let near = |i: usize| i.saturating_sub(1)..=(i + 1).min(n - 1);
+        let lo = (0..n)
+            .map(|i| self.lo[near(i)].iter().copied().fold(f64::MIN, f64::max))
+            .collect();
+        let hi = (0..n)
+            .map(|i| self.hi[near(i)].iter().copied().fold(f64::MAX, f64::min))
+            .collect();
+        (self.lo, self.hi) = (lo, hi);
+        self
     }
 
     fn violation(&self, i: usize, c: f64) -> f64 {
@@ -687,7 +705,7 @@ pub fn ideal_until(freqs: &[f64], channels: &[ChannelRegion], stop: Stop<'_>) ->
     let g = Grid::new(freqs, IDEAL_FS);
     let (centres, q) = bank(freqs);
     let one = |ch: &ChannelRegion| {
-        let reg = Region::from_channel(freqs, ch);
+        let reg = Region::from_channel(freqs, ch).tightened();
         let mut fl: Vec<Filt> = centres
             .iter()
             .map(|&f0| {
@@ -1014,9 +1032,9 @@ fn layout(
 }
 
 /// Realize the correction for one output (§7.5 steps 2–4) in one channel mode (§7.5.1):
-/// the output's own bank ([`layout`] over [`bank_range`]) solved against every channel's per-spot data
-/// under the §7.2 limits, rounded as the output stores it. `ideal` is only the reference
-/// of the "vs ideal" report.
+/// the output's own filters fitted to every channel's ideal curve under the §7.2 limits
+/// ([`fit`]; [`layout`] over [`bank_range`] is one of its starts), rounded as the output
+/// stores it.
 ///
 /// # Panics
 ///
@@ -1069,17 +1087,24 @@ pub fn realize_for(
     realize_with(freqs, channels, ideal, c, mode, true, engine, None, stop)
 }
 
-/// [`realize_for`] started from `previous`, the correction solved for nearly the same
-/// measurements (the measure loop's last filter set): its filters are the seed, and each
-/// moves only as far as the new data pull it, so a small change in the measurements
-/// gives a small change in the correction. A cold solve places its filters afresh and
-/// may land in another, equally good arrangement; a loop that measures through its own
-/// correction must call this from its second round on. `previous` must be for the same
-/// output, channels and mode.
+/// The repeatability floor to pass to [`solve_from`] when none was measured, dB RMS:
+/// the least a repeated sweep at one spot differs by, band means compared
+/// ([`crate::repeats::floor_db`]).
+pub const REPEAT_FLOOR_DB: f64 = 0.1;
+
+/// [`realize_for`] with `previous`, the correction solved for nearly the same
+/// measurements (the measure loop's last filter set): it is returned exactly as it was,
+/// unless it now passes a limit or the new solve is closer to the curve by more than
+/// `floor_db` (dB RMS, the measured repeatability: what a repeated sweep moves by with
+/// nothing changed). So a change in the measurements below what repeats moves nothing
+/// at all, and a real one replaces the correction with the best fit of the new data. A
+/// loop that measures through its own correction must call this from its second round
+/// on. `previous` must be for the same output, channels and mode.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_from(
     previous: &Realized,
+    floor_db: f64,
     freqs: &[f64],
     channels: &[ChannelRegion],
     ideal: &Ideal,
@@ -1088,11 +1113,11 @@ pub fn solve_from(
     engine: Engine,
     stop: Stop<'_>,
 ) -> Option<Realized> {
-    let seed = Some(&previous.correction);
+    let seed = Some((&previous.correction, floor_db));
     realize_with(freqs, channels, ideal, c, mode, true, engine, seed, stop)
 }
 
-/// `previous`' filters as a bank to start from: values as they are, gains free within
+/// `previous`' filters as the bank holds them: values as they are, gains free within
 /// the output's range (a per-channel trim beside shared filters within
 /// [`RESIDUAL_GAIN_DB`]).
 fn bank_of(previous: &Correction, c: &Constraints) -> Vec<Filt> {
@@ -1138,7 +1163,7 @@ fn realize_with(
     mode: ChannelMode,
     round: bool,
     engine: Engine,
-    previous: Option<&Correction>,
+    previous: Option<(&Correction, f64)>,
     stop: Stop<'_>,
 ) -> Option<Realized> {
     let nch = channels.len();
@@ -1151,20 +1176,14 @@ fn realize_with(
     let n = c.max_filters;
     let density = channels.first().map_or(&[][..], |ch| ch.bank_density);
     let dips = dip_protection(freqs, channels);
-    // Every filter of the bank, and one chain (neighbours in frequency) per owner.
+    // Every filter of the bank.
     let mut fl: Vec<Filt> = Vec::new();
-    let mut chains: Vec<Vec<usize>> = Vec::new();
-    // The difference penalty runs along the peaking filters only.
     let mut add = |owner: Owner, bank: &[Member], lim: f64| {
         let (glo, ghi) = (c.gain_min_db.max(-lim), c.gain_max_db.min(lim));
-        let mut chain = Vec::new();
-        for &(kind, f0, q) in bank {
-            fl.push(bank_filt(owner, kind, f0, q, glo, ghi));
-            if kind == Kind::Peak {
-                chain.push(fl.len() - 1);
-            }
-        }
-        chains.push(chain);
+        fl.extend(
+            bank.iter()
+                .map(|&(kind, f0, q)| bank_filt(owner, kind, f0, q, glo, ghi)),
+        );
     };
     let open = f64::INFINITY;
     match mode {
@@ -1207,14 +1226,8 @@ fn realize_with(
         .iter()
         .map(|ch| Region::from_channel(freqs, ch).densify(&pts))
         .collect();
-    let g = Grid::new(&f, c.sample_rate);
-    if let Some(p) = previous {
-        fl = bank_of(p, c);
-    } else if !solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF, stop) {
-        return None;
-    }
-    // The fixed bank's gains are the seed; now every filter's frequency, gain and Q move
-    // (see [`fit`]). Channels that share no filter are fitted each on their own.
+    // The bank is one seed of the fit, in which every filter's frequency, gain and Q
+    // move (see [`fit`]). Channels that share no filter are fitted each on their own.
     let all =
         |owner: Owner| -> Vec<usize> { (0..fl.len()).filter(|&k| fl[k].owner == owner).collect() };
     let parts: Vec<fit::Part> = if fl.iter().any(|f| f.owner == Owner::Shared) {
@@ -1233,34 +1246,67 @@ fn realize_with(
     let on_grid: Vec<usize> = (0..pts.len())
         .filter(|&k| matches!(pts[k], Pt::Grid(_)))
         .collect();
-    if !fit::refine(
-        freqs,
-        &f,
-        &on_grid,
-        c.sample_rate,
-        &regions,
+    // Each channel's ideal curve as the fit's first aim, under the channel's limits.
+    let aims: Vec<Region> = (0..nch)
+        .map(|ci| {
+            let w = |i: usize| {
+                if channels[ci].in_range[i] {
+                    1.0
+                } else {
+                    fit::OUTSIDE_WEIGHT
+                }
+            };
+            let t = &ideal.curves_db[ci];
+            Region {
+                a: (0..freqs.len()).map(|i| w(i) * t[i] * t[i]).collect(),
+                b: (0..freqs.len()).map(|i| -w(i) * t[i]).collect(),
+                v: (0..freqs.len()).map(w).collect(),
+                lo: on_grid.iter().map(|&k| regions[ci].lo[k]).collect(),
+                hi: on_grid.iter().map(|&k| regions[ci].hi[k]).collect(),
+            }
+        })
+        .collect();
+    let before = previous.map(|(p, floor)| (bank_of(p, c), floor));
+    let kept = fit::refine(
+        &fit::Job {
+            grid: freqs,
+            dense: &f,
+            on_grid: &on_grid,
+            fs: c.sample_rate,
+            regions: &regions,
+            aims: &aims,
+            f_range: (lo, hi),
+            q_range: (c.q_min.max(fit::FIT_Q_MIN), c.q_max.min(fit::FIT_Q_MAX)),
+            engine,
+            previous: before.as_ref().map(|(b, floor)| (&b[..], *floor)),
+        },
         &mut fl,
         &parts,
-        (lo, hi),
-        (c.q_min.max(fit::FIT_Q_MIN), c.q_max.min(fit::FIT_Q_MAX)),
-        engine,
-        previous.is_some(),
         stop,
-    ) {
-        return None;
+    )?;
+    // A channel whose previous filters were kept: nothing below touches them.
+    let mut fixed = vec![false; nch];
+    let mut fixed_filter = vec![false; fl.len()];
+    for (part, &same) in parts.iter().zip(&kept) {
+        for &r in &part.regions {
+            fixed[r] = same;
+        }
+        for &k in &part.filters {
+            fixed_filter[k] = same;
+        }
     }
     if round {
-        for fi in &mut fl {
+        for (fi, _) in fl.iter_mut().zip(&fixed_filter).filter(|(_, same)| !**same) {
             let s = c.quantize(fi.spec());
             let (f0, q) = s.f0_q();
             fi.v = [f0, s.gain_db(), q];
         }
     }
-    enforce_limits(freqs, channels, c, &mut fl, stop);
+    enforce_limits(freqs, channels, c, &mut fl, &fixed, stop);
     if stop() {
         return None;
     }
-    if round {
+    if round || fixed.contains(&true) {
         // A 0 dB peaking filter is no filter at all.
         fl.retain(|fi| fi.v[1] != 0.0);
     }
@@ -1280,11 +1326,13 @@ const LIMIT_SLACK_DB: f64 = 0.04;
 /// tighter of their limits holds), while any channel's combined filters pass a limit, the
 /// filter pushing furthest past it at the worst point is moved toward 0 dB, by at least
 /// one rounding step. Only the filters' gains change, never toward a larger magnitude.
+/// A channel marked in `fixed` is left as it is.
 fn enforce_limits(
     freqs: &[f64],
     channels: &[ChannelRegion],
     c: &Constraints,
     fl: &mut [Filt],
+    fixed: &[bool],
     stop: Stop<'_>,
 ) {
     if freqs.len() < 2 || fl.is_empty() {
@@ -1327,6 +1375,9 @@ fn enforce_limits(
         // The worst violation: (amount, channel, point, too high).
         let mut worst: Option<(f64, usize, usize, bool)> = None;
         for (ci, (lo, hi)) in lim.iter().enumerate() {
+            if fixed[ci] {
+                continue;
+            }
             let mut total = vec![0.0; n];
             for (fi, d) in fl.iter().zip(&db) {
                 if fi.applies(ci) {
