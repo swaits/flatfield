@@ -427,8 +427,8 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Offscreen wgpu renders (never a window) of the close-mic step at 420x860 and
-/// 1280x720, to `FLATFIELD_SHOTS` (else `target/chart-shots`).
+/// Offscreen wgpu renders (never a window) of the close-mic step at 360x800, 420x860
+/// and 1280x720, to `FLATFIELD_SHOTS` (else `target/chart-shots`).
 #[test]
 #[ignore = "writes screenshots"]
 fn close_mic_screenshots() {
@@ -439,7 +439,7 @@ fn close_mic_screenshots() {
     std::fs::create_dir_all(&out).unwrap();
     // `FLATFIELD_SHOT_WIDTH` picks the one width to render.
     let only = std::env::var("FLATFIELD_SHOT_WIDTH").ok();
-    for (w, hgt) in [(420.0f32, 860.0f32), (1280.0, 720.0)] {
+    for (w, hgt) in [(360.0f32, 800.0f32), (420.0, 860.0), (1280.0, 720.0)] {
         if only.as_ref().is_some_and(|o| o.parse() != Ok(w)) {
             continue;
         }
@@ -786,9 +786,9 @@ fn the_close_mic_sweep_is_bass_only_with_the_full_sweeps_time_per_octave() {
 
 /// Owner 2026-12-07: one sweep per speaker. The level comes from a short check of what
 /// the mic hears up close, so the first sweep is kept, whether the mic hears the speaker
-/// far louder than at the ears (textbook) or only a little (a speaker the mic cannot get close to, where a
-/// sweep at a guessed level would be too quiet and played again). Never louder than the spots'
-/// level, never into clipping. And the card says how long it takes.
+/// far louder than at the ears (textbook) or only a little (a speaker the mic cannot get
+/// close to, where a sweep at a guessed level would be too quiet and played again). Never
+/// louder than the spots' level, never into clipping. And the card says how long it takes.
 #[test]
 fn each_speaker_up_close_is_one_check_and_one_sweep_that_is_kept() {
     for faint in [false, true] {
@@ -1149,5 +1149,39 @@ fn a_sweep_not_heard_is_tried_louder_by_itself_and_never_past_the_safe_level() {
     assert_eq!(h.state().close_mic_curves().len(), 1);
     assert!(plays.len() >= 4, "{plays:?}");
     assert!(loudest(&plays) <= heard_at + 0.01);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Heard only 12 dB louder: measured all the same, with nothing to press.
+#[test]
+fn a_sweep_heard_only_12_db_louder_needs_no_step() {
+    let dir = test_dir();
+    let probe = Arc::new(Probe::default());
+    let (mut h, _) = at_measure_probed(Vec2::new(1280.0, 800.0), false, &dir, probe.clone());
+    h.state_mut().set_level_dbfs(-28.0);
+    probe.take();
+    // Three tries at the first level and three 6 dB louder are not heard.
+    probe.deaf_plays.store(6, Ordering::SeqCst);
+    click(&mut h, "Measure spot 1");
+    while h.state().is_measuring() {
+        assert_eq!(h.state().error_message(), None, "never asked");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(h.state().error_message(), None);
+    assert!(h.state().spot_measurement(0).is_some());
+    assert!(
+        (h.state().level_dbfs() + 16.0).abs() < 1e-9,
+        "{}",
+        h.state().level_dbfs()
+    );
+    let loudest = probe
+        .take()
+        .iter()
+        .fold(f64::NEG_INFINITY, |m, p| m.max(p.peak_dbfs));
+    assert!(
+        loudest <= flatfield_audio::DEFAULT_CEILING_DBFS + 0.01,
+        "{loudest}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
