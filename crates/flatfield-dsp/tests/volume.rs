@@ -148,21 +148,21 @@ fn golden_fixture_choice() {
             attack_ms: 1.0,
             release_ms: 20.0,
             lookahead_ms: 1.0,
-            makeup_db: 1.2
+            makeup_db: 1.3
         }
     );
     assert_eq!(c.high_pass_hz, Some(HIGH_PASS_HZ));
     assert!(c.within_limits);
-    assert_eq!(c.limited_by, "true peak");
+    assert_eq!(c.limited_by, "limiter activity");
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
-    assert_eq!(r2(c.delta_v.sound_lu), -5.28);
+    assert_eq!(r2(c.delta_v.sound_lu), -5.18);
     assert_eq!(
         c.delta_v
             .per_speaker_lu
             .iter()
             .map(|v| r2(*v))
             .collect::<Vec<_>>(),
-        [-5.27, -5.29]
+        [-5.17, -5.19]
     );
     // Every limit holds against the no-makeup baseline on every program at every level.
     assert_eq!(c.rows.len(), 4 * LEVELS_DB.len());

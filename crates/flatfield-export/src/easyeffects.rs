@@ -714,7 +714,9 @@ pub(crate) fn add_volume_back(
             "lookahead": settings.lookahead_ms,
             "mode": "Herm Thin",
             "output-gain": 0.0,
-            "oversampling": "None",
+            // Measured on the real plugin (flatfield-dsp tests/limiter_real.rs): the only
+            // kind of mode that keeps loud masters under 0 dBTP at this ceiling.
+            "oversampling": "True Peak/24 bit",
             "release": settings.release_ms,
             "sidechain-preamp": 0.0,
             "sidechain-type": "Internal",

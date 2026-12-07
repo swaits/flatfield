@@ -10,10 +10,17 @@ use std::process::Command;
 use flatfield_dsp::volume::{ACTIVE_OVER_DB, Limiter, limiter_gain, programs, shape_change};
 
 const FS: f64 = 48_000.0;
+/// The plugin's "True Peak/24 bit" oversampling choice.
+const TRUE_PEAK_MODE: u32 = 22;
 const URI: &str = "http://lsp-plug.in/plugins/lv2/sc_limiter_stereo";
 
 /// The real plugin's output for `x` (both channels) with EasyEffects' settings for `lim`.
 fn real(dir: &Path, x: &[f64], lim: &Limiter) -> Vec<f64> {
+    real_with(dir, x, lim, 0)
+}
+
+/// [`real`] with the plugin's oversampling choice `ovs` (0 none … 21/22 true peak).
+fn real_with(dir: &Path, x: &[f64], lim: &Limiter, ovs: u32) -> Vec<f64> {
     let bytes: Vec<u8> = x
         .iter()
         .flat_map(|v| {
@@ -32,7 +39,7 @@ fn real(dir: &Path, x: &[f64], lim: &Limiter) -> Vec<f64> {
             "mode=0".to_string(), // Herm Thin
             "alr=0".into(),
             "boost=0".into(),
-            "ovs=0".into(),
+            format!("ovs={ovs}"),
             "dith=0".into(),
             "extsc=0".into(),
             "slink=100".into(),
@@ -213,6 +220,90 @@ fn real_limiter_gain_is_mirrored_over_the_attack() {
         assert!(
             (first - want).abs() <= 3 && (last - want).abs() <= 3,
             "{first} {last} vs {want}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The real plugin's oversampling modes on every test program driven 2 dB over the
+/// ceiling: the true peak that leaves it, and how much the mode changes the sound's
+/// long-term spectrum against no oversampling.
+#[test]
+#[ignore = "needs cc, lilv and lsp-plugins-lv2; run with --ignored"]
+fn real_limiter_true_peak_by_oversampling() {
+    use flatfield_dsp::volume::true_peak;
+    let dir = build_host("tp");
+    let p = programs(FS);
+    let modes = [
+        (0, "None"),
+        (16, "Full x4/24 bit"),
+        (20, "Full x8/24 bit"),
+        (10, "Half x8/24 bit"),
+        (22, "True Peak/24 bit"),
+    ];
+    for threshold_db in [-1.0, -2.0] {
+        for (ovs, name) in modes {
+            let mut line = format!("threshold {threshold_db} dB, oversampling {name:<17}:");
+            for program in &p.programs {
+                let lim = Limiter {
+                    threshold_db,
+                    attack_ms: 5.0,
+                    release_ms: 20.0,
+                    lookahead_ms: 5.0,
+                    makeup_db: 2.0 + threshold_db,
+                };
+                let y = real_with(&dir, &program.samples, &lim, ovs);
+                let plain = real_with(&dir, &program.samples, &lim, 0);
+                let sample = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                line += &format!(
+                    " | {:+.2} dBTP (sample {:+.2}, shape {:.2})",
+                    20.0 * true_peak(&y).log10(),
+                    20.0 * sample.log10(),
+                    shape_change(&y, &plain, FS, (40.0, 20_000.0))
+                );
+            }
+            println!("{line}");
+        }
+    }
+    // The mode the presets use: under 0 dBTP on every program at the −1 dB ceiling, and
+    // nothing changed while the limiter is idle (program peaks 12 dB under full scale).
+    let active = 10f64.powf(-ACTIVE_OVER_DB / 20.0);
+    for program in &p.programs {
+        let x = &program.samples;
+        let lim = |makeup_db: f64| Limiter {
+            threshold_db: -1.0,
+            attack_ms: 5.0,
+            release_ms: 20.0,
+            lookahead_ms: 5.0,
+            makeup_db,
+        };
+        let busy = real_with(&dir, x, &lim(1.0), TRUE_PEAK_MODE);
+        let tp = 20.0 * true_peak(&busy).log10();
+        let share = |y: &[f64]| {
+            let loud: Vec<usize> = (0..x.len()).filter(|&i| x[i].abs() > 0.05).collect();
+            let g = 10f64.powf(1.0 / 20.0);
+            100.0 * loud.iter().filter(|&&i| y[i] / (x[i] * g) < active).count() as f64
+                / loud.len() as f64
+        };
+        let plain = real_with(&dir, x, &lim(1.0), 0);
+        let idle = real_with(&dir, x, &lim(-12.0), TRUE_PEAK_MODE);
+        let dry: Vec<f64> = x.iter().map(|v| v * 10f64.powf(-12.0 / 20.0)).collect();
+        let off = idle
+            .iter()
+            .zip(&dry)
+            .fold(0.0f64, |a, (y, d)| a.max((y - d).abs()));
+        println!(
+            "{:<25} true-peak mode: {tp:+.2} dBTP; limited {:.2}% of samples (no oversampling {:.2}%); idle: largest sample difference {:.1} dBFS",
+            program.name,
+            share(&busy),
+            share(&plain),
+            20.0 * off.max(1e-12).log10()
+        );
+        assert!(tp < 0.0, "{}: {tp} dBTP", program.name);
+        assert!(
+            off < 1e-3,
+            "{}: the idle limiter changes the sound",
+            program.name
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

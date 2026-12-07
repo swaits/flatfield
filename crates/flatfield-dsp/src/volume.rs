@@ -2,7 +2,10 @@
 //! up safely: equalizer (a magnitude response, taken as minimum phase, which is what an
 //! IIR equalizer and the convolver files are) → preamp → optional high-pass (2nd-order
 //! Butterworth) → stereo-linked look-ahead limiter (the LSP/EasyEffects "Herm Thin"
-//! limiter: input gain as makeup, threshold, attack, release, lookahead).
+//! limiter: input gain as makeup, threshold, attack, release, lookahead; in its "True
+//! Peak" oversampling mode, which on the real plugin keeps every test program under
+//! 0 dBTP at a −1 dB ceiling where no oversampling let a loud master out at +1.2 dBTP:
+//! `tests/limiter_real.rs`).
 //!
 //! The chain is played, in the model, over fixed test programs ([`programs`]) at program
 //! levels from full scale down ([`LEVELS_DB`]). EasyEffects sits before the system volume,
@@ -436,9 +439,16 @@ fn linear(p: &Programs, eq: &Eq, preamp_db: f64, high_pass_hz: Option<f64>) -> V
                     y
                 })
                 .collect();
-            let side: Vec<f64> = (0..N)
-                .map(|i| channels.iter().fold(0.0f64, |a, c| a.max(c[i].abs())))
-                .collect();
+            // The limiter runs in the plugin's true-peak mode: it sees the peaks between
+            // the samples too (4× oversampled, each sample with the half-steps around it).
+            let mut side = vec![0.0f64; N];
+            for c in &channels {
+                let up = oversampled(c);
+                for (i, s) in side.iter_mut().enumerate() {
+                    let around = (4 * i).saturating_sub(2)..(4 * i + 3).min(4 * N);
+                    *s = up[around].iter().fold(*s, |a, v| a.max(v.abs()));
+                }
+            }
             let peak = side.iter().fold(0.0f64, |a, v| a.max(*v));
             Linear {
                 channels,
@@ -543,14 +553,18 @@ fn activity(gain: &[f64], channels: &[Vec<f64>], cycle: usize) -> (f64, f64, f64
     )
 }
 
-/// True peak of `x` (4× oversampled, band-limited), linear.
-fn true_peak(x: &[f64]) -> f64 {
+/// True peak of `x` (4× oversampled, band-limited; `x` is one test program long), linear.
+pub fn true_peak(x: &[f64]) -> f64 {
+    oversampled(x).iter().fold(0.0f64, |a, v| a.max(v.abs()))
+}
+
+/// `x` at four times its rate (band-limited interpolation).
+fn oversampled(x: &[f64]) -> Vec<f64> {
     let mut spec = rfft(x, N);
     spec.resize(2 * N + 1, Complex64::new(0.0, 0.0));
-    irfft(&spec, 4 * N)
-        .iter()
-        .fold(0.0f64, |a, v| a.max(v.abs()))
-        * 4.0
+    let mut up = irfft(&spec, 4 * N);
+    up.iter_mut().for_each(|v| *v *= 4.0);
+    up
 }
 
 /// Largest level-matched difference between the 1/6-octave spectra of `a` and `b` from
@@ -674,7 +688,7 @@ fn prepare(
         .iter()
         .zip(&linear)
         .map(|(p, l)| {
-            let tp = l.channels.iter().fold(0.0f64, |a, c| a.max(true_peak(c)));
+            let tp = l.peak;
             (delta_v(p, 1.0, &l.channels, &spots, fs), tp)
         })
         .collect();

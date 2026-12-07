@@ -79,7 +79,7 @@ fn full_range_speaker_gets_none() {
 }
 
 /// The preset holds the equalizer, then the high-pass, then the limiter last (−1 dB,
-/// the searched attack = lookahead and release, stereo-linked, no oversampling,
+/// the searched attack = lookahead and release, stereo-linked, true-peak oversampling,
 /// no threshold boost), and no Loudness; its makeup wins back part of the preamp's cut.
 #[test]
 fn preset_holds_eq_high_pass_then_limiter() {
@@ -110,7 +110,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
     assert!((1.0..=5.0).contains(&l["attack"].as_f64().unwrap()));
     assert!((5.0..=20.0).contains(&l["release"].as_f64().unwrap()));
     assert_eq!(l["stereo-link"], 100.0);
-    assert_eq!(l["oversampling"], "None");
+    assert_eq!(l["oversampling"], "True Peak/24 bit");
     assert_eq!(l["gain-boost"], false);
     assert_eq!(out["filter#0"]["type"], "High-pass");
     assert_eq!(out["filter#0"]["slope"], "x1");
@@ -126,7 +126,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
             settings.release_ms,
             settings.lookahead_ms
         ),
-        (2.7, 1.0, 20.0, 1.0)
+        (2.3, 1.0, 20.0, 1.0)
     );
     assert_eq!(settings.high_pass_hz, high_pass_for(&[180.0]));
     assert!(
