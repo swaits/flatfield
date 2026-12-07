@@ -3986,13 +3986,29 @@ impl FlatfieldApp {
         });
         ui.add_space(gutter);
 
-        // Review's own chart per speaker, live from the loop's latest solve: side by
-        // side on a wide window, stacked (the page scrolls) on a narrow one.
+        // Review's own card per speaker, from the solve Review shows; while this spot
+        // measures, the loop's live solve (until it has one, Review's). Stacked full
+        // width in Review's frame (the page scrolls), so both screens look the same.
         let labels = self.spot_labels();
-        let wide = window.x >= RAIL_COLLAPSE_BREAKPOINT;
-        self.charts_rect = Some(crate::measure_loop::draw_charts(
-            ui, tokens, &view, &labels, wide,
+        let solve = self.measure_chart_solve(&view);
+        let card_pad = if compact { 12 } else { CARD_PADDING as i8 };
+        self.charts_rect = Some(crate::chart::speaker_cards(
+            ui, tokens, solve, &labels, card_pad, gutter,
         ));
+    }
+
+    /// The solve Measure + tune's charts show: the loop's live one while a spot
+    /// measures (or Review's until it has one); otherwise Review's own, except while
+    /// Review is still solving the spot just measured, when the loop's last solve of
+    /// those same spots stands in.
+    fn measure_chart_solve<'a>(&'a self, view: &'a LoopView) -> Option<&'a SolvedReview> {
+        let live = view.solve.as_deref();
+        let review = self.review.solved();
+        if self.is_measuring() || self.review.is_solving() || review.is_none() {
+            live.or(review)
+        } else {
+            review
+        }
     }
 
     /// The speaker the close-mic bass step is on (being measured, or next), if any.
