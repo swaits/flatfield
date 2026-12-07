@@ -234,7 +234,7 @@ pub fn dip_agreement(at: impl Iterator<Item = f64>) -> f64 {
 /// octave that one spot shows and another does not moves with the head, and is left.
 /// A slope across the window passes through the mean unchanged, so a steady roll-off
 /// that differs between spots adds nothing either.
-pub const NARROW_OCT: f64 = 1.0;
+pub const NARROW_OCT: f64 = 0.5;
 
 /// A filter's skirt may reach this far (octaves) into a stretch it is not aimed at
 /// ([`prepare`]'s "never further from the curve" limits).

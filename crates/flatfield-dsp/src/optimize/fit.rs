@@ -28,8 +28,9 @@ pub const FIT_Q_MAX: f64 = 8.65;
 pub const FIT_Q_MIN: f64 = 0.4;
 /// How far a filter may move from its place in the bank, octaves, and its Q from the
 /// bank's (as a factor): within these the fit moves continuously with the data (the
-/// closed measure loop needs that; `solve_is_stable_under_jitter`).
-/// `FLATFIELD_FIT_FREE` (a diagnostic) lifts both, to measure what they cost.
+/// closed measure loop gets that from a warm start instead, [`super::solve_from`]).
+/// Off by default; `FLATFIELD_FIT_BOUNDED` (a diagnostic) applies both and the pull of
+/// [`HOME`], to measure what they cost.
 pub const REACH_OCT: f64 = 1.0 / 3.0;
 pub const REACH_Q: f64 = 2.0;
 /// EasyEffects rounds very low, sharp bells by level (20 Hz at Q 12: ±0.1 dB): a filter
@@ -61,6 +62,11 @@ const BOX: f64 = 6.0;
 /// dense grid at the end.
 const POLISH_ITERS: usize = 60;
 const DENSE_ITERS: usize = 40;
+/// A warm start's polish: this many steps at most. (Steps at a fixed damping, taken
+/// without comparing costs, were tried for a smoother map: against the stiff limit
+/// penalty they diverged on one channel of the jitter fixture, so each step is still
+/// accepted only if it lowers the cost; `polish`'s `damp` is left for that experiment.)
+const WARM_ITERS: usize = 6;
 
 /// Which global search runs between the two polishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,7 +279,11 @@ impl Evaluator {
 /// Bounded Levenberg–Marquardt on `x` (Marquardt 1963; bounds by projection, a parameter
 /// at a bound whose descent points outward held): the Jacobian of each filter's dB
 /// response by forward differences (a filter's response depends on its own three
-/// parameters alone). Never accepts a step that raises the cost. `None` if stopped.
+/// parameters alone). Never accepts a step that raises the cost. With `damp`, instead,
+/// exactly `iters` steps at that fixed damping, each taken as it is: no step is chosen
+/// by comparing costs, so the result moves smoothly with the data (a warm start's
+/// polish). `None` if stopped.
+#[allow(clippy::too_many_arguments)]
 fn polish(
     ev: &Evaluator,
     x: &mut [f64],
@@ -281,6 +291,7 @@ fn polish(
     hi: &[f64],
     pen: f64,
     iters: usize,
+    damp: Option<f64>,
     stop: Stop<'_>,
 ) -> Option<f64> {
     const H: f64 = 1e-6;
@@ -288,7 +299,7 @@ fn polish(
     let nf = np / 3;
     let mut scratch = Vec::new();
     let mut now = ev.cost(x, pen, &mut scratch);
-    let mut lambda = 1e-2;
+    let mut lambda = damp.unwrap_or(1e-2);
     let (mut db, mut jac) = (vec![0.0; nf * n], vec![0.0; np * n]);
     let (mut tmp, mut hj, mut c) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     let (mut hv, mut gv) = (vec![0.0; n], vec![0.0; n]);
@@ -385,15 +396,30 @@ fn polish(
                 }
             }
             if let Some(step) = super::cholesky_solve(&mut m, &rhs, np) {
+                // A fixed-damping step moves no parameter further than a quarter of its
+                // [`UNIT`]: a filter doing little has almost no curvature, and its
+                // undamped step would throw it across the band.
+                let reach = |p: usize| {
+                    if damp.is_some() {
+                        0.25 * UNIT[p % 3]
+                    } else {
+                        f64::INFINITY
+                    }
+                };
                 let trial: Vec<f64> = (0..np)
-                    .map(|p| (x[p] + step[p]).clamp(lo[p], hi[p]))
+                    .map(|p| (x[p] + step[p].clamp(-reach(p), reach(p))).clamp(lo[p], hi[p]))
                     .collect();
                 let tc = ev.cost(&trial, pen, &mut scratch);
-                if tc < now {
+                if tc < now || damp.is_some() {
                     accepted = Some((trial, tc));
-                    lambda = (lambda / 3.0).max(1e-9);
+                    if damp.is_none() {
+                        lambda = (lambda / 3.0).max(1e-9);
+                    }
                     break;
                 }
+            }
+            if damp.is_some() {
+                break;
             }
             lambda *= 4.0;
         }
@@ -403,7 +429,7 @@ fn polish(
         let gain = now - tc;
         x.copy_from_slice(&trial);
         now = tc;
-        if gain < 1e-7 * (1.0 + now) {
+        if damp.is_none() && gain < 1e-7 * (1.0 + now) {
             break;
         }
     }
@@ -522,16 +548,22 @@ fn search(ev: &Evaluator, x: &mut [f64], lo: &[f64], hi: &[f64], algo: Search, s
     }
 }
 
-/// Threads the search evaluates candidates on: one fewer than the machine's cores, at a
-/// lower priority than the rest of the program (on Linux, nice +10), so whatever draws
+/// The one pool every fit in the process runs on, however many solves run at once: one
+/// thread fewer than the machine's cores (fewer still if `RAYON_NUM_THREADS` says so), at
+/// a lower priority than the rest of the program (on Linux, nice +10), so whatever draws
 /// the screen always runs first. `None` if the pool cannot start (the fit then runs on
 /// the caller's thread).
 fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let asked = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(usize::MAX);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(cores.saturating_sub(1).max(1))
+            .num_threads(cores.saturating_sub(1).clamp(1, asked))
             .thread_name(|i| format!("flatfield-fit-{i}"))
             .start_handler(|_| lower_priority())
             .build()
@@ -607,11 +639,12 @@ pub(super) fn refine(
     (f_lo, f_hi): (f64, f64),
     (q_lo, q_hi): (f64, f64),
     engine: Engine,
+    warm: bool,
     stop: Stop<'_>,
 ) -> bool {
     use rayon::prelude::*;
     let algo = Search::chosen();
-    let free = std::env::var_os("FLATFIELD_FIT_FREE").is_some();
+    let free = std::env::var_os("FLATFIELD_FIT_BOUNDED").is_none();
     // Past the top of the grid, up to the output's Nyquist frequency, nothing is
     // measured: the limits of the grid's last point hold there, so no filter stacks a
     // peak the preamp would then have to take off everything else.
@@ -687,33 +720,36 @@ pub(super) fn refine(
         let mut scratch = Vec::new();
         let mut cost = [0.0; 4];
         cost[0] = ev_dense.cost(&x, STIFF, &mut scratch);
-        polish(&ev, &mut x, &lo, &hi, STIFF, POLISH_ITERS, stop)?;
+        // A warm start is already a fit: only the last polish runs, so it moves no
+        // further than the new data pull it.
+        if !warm {
+            polish(&ev, &mut x, &lo, &hi, STIFF, POLISH_ITERS, None, stop)?;
+        }
         cost[1] = ev_dense.cost(&x, STIFF, &mut scratch);
         let t_polish = started.elapsed();
-        if algo != Search::None {
+        if algo != Search::None && !warm {
             search(&ev, &mut x, &lo, &hi, algo, stop);
-            polish(&ev, &mut x, &lo, &hi, STIFF, POLISH_ITERS, stop)?;
+            polish(&ev, &mut x, &lo, &hi, STIFF, POLISH_ITERS, None, stop)?;
         }
         cost[2] = ev_dense.cost(&x, STIFF, &mut scratch);
         let t_search = started.elapsed();
-        polish(&ev_dense, &mut x, &lo, &hi, STIFF, DENSE_ITERS, stop)?;
+        if warm {
+            polish(&ev_dense, &mut x, &lo, &hi, STIFF, WARM_ITERS, None, stop)?;
+        } else {
+            polish(&ev_dense, &mut x, &lo, &hi, STIFF, DENSE_ITERS, None, stop)?;
+        }
         cost[3] = ev_dense.cost(&x, STIFF, &mut scratch);
         // The tie-break: the same polish with a small weight on every lift, kept if it
         // costs no more than [`TIE_FLOOR_DB`] of error.
         let rms = |c: f64| (c.max(0.0) / ev_dense.weight.max(1e-12)).sqrt();
         let mut y = x.clone();
-        polish(
-            &on(dense, &fine, TIE_LIFT, &home),
-            &mut y,
-            &lo,
-            &hi,
-            STIFF,
-            DENSE_ITERS,
-            stop,
-        )?;
+        if !warm {
+            let tie = on(dense, &fine, TIE_LIFT, &home);
+            polish(&tie, &mut y, &lo, &hi, STIFF, DENSE_ITERS, None, stop)?;
+        }
         let tied = ev_dense.cost(&y, STIFF, &mut scratch);
         let (peak_best, peak_tied) = (ev_dense.peak(&x), ev_dense.peak(&y));
-        let take = rms(tied) - rms(cost[3]) <= TIE_FLOOR_DB && peak_tied < peak_best;
+        let take = !warm && rms(tied) - rms(cost[3]) <= TIE_FLOOR_DB && peak_tied < peak_best;
         if trace {
             eprintln!(
                 "fit tie-break: error {:.3} -> {:.3} dB RMS, largest lift {peak_best:.2} -> \
@@ -790,4 +826,50 @@ pub fn evals_per_second() -> (f64, f64) {
     let t = std::time::Instant::now();
     p.install(|| (0..threads).into_par_iter().map(|_| batch(N)).sum::<f64>());
     (single, (threads * N) as f64 / t.elapsed().as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    /// Two solves at once share the one pool: together they never run on more threads
+    /// than it has, and none of them is a caller's thread.
+    #[test]
+    fn concurrent_fits_share_one_pool() {
+        let p = pool().expect("the fit's pool starts");
+        let size = p.current_num_threads();
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        assert!(size <= cores.saturating_sub(1).max(1), "{size} of {cores}");
+        let seen: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
+        let (ev, x) = Evaluator::synthetic(32, 480);
+        let work = || {
+            assert!(std::ptr::eq(pool().expect("pool"), p), "a second pool");
+            p.install(|| {
+                (0..400).into_par_iter().for_each(|_| {
+                    seen.lock().unwrap().insert(std::thread::current().id());
+                    std::hint::black_box(ev.cost(&x, SOFT, &mut Vec::new()));
+                });
+            });
+        };
+        let callers: Vec<std::thread::ThreadId> = std::thread::scope(|s| {
+            let hs = [
+                s.spawn(|| (work(), std::thread::current().id()).1),
+                s.spawn(|| (work(), std::thread::current().id()).1),
+            ];
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let seen = seen.into_inner().unwrap();
+        assert!(
+            seen.len() <= size,
+            "{} threads on a pool of {size}",
+            seen.len()
+        );
+        assert!(
+            callers.iter().all(|c| !seen.contains(c)),
+            "a fit ran on its caller's thread"
+        );
+    }
 }

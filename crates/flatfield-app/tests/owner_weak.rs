@@ -292,27 +292,31 @@ fn sixth_centres(lo: f64, hi: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Each speaker's repeatability on the solve's grid: at each frequency the spread
-/// (highest minus lowest) of the stored sweeps of one spot, the median over its spots.
-fn repeatability(
+/// One speaker's repeated sweeps: per spot and correction state, each take's response
+/// on the solve's grid, dB.
+type Takes = Vec<Vec<Vec<f64>>>;
+
+/// Each speaker's stored sweeps grouped so that only like is compared with like: the
+/// same spot and the same played correction; close-mic and spoiled takes left out.
+fn repeated_takes(
     captures: &[flatfield_session::SessionCapture],
-    freqs: &[f64],
-) -> std::collections::BTreeMap<String, Vec<f64>> {
+) -> std::collections::BTreeMap<String, Takes> {
     use flatfield_dsp::sweep::{Sweep, SweepParams};
     use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
-    let mut takes: std::collections::BTreeMap<(String, Option<usize>), Vec<Vec<f64>>> =
+    let mut takes: std::collections::BTreeMap<(String, Option<usize>, String), Vec<Vec<f64>>> =
         std::collections::BTreeMap::new();
     for cap in captures {
-        if cap.entry.kind != flatfield_session::CaptureKind::ChannelSweep {
+        let e = &cap.entry;
+        if e.kind != flatfield_session::CaptureKind::ChannelSweep || e.close_mic || e.spoiled {
             continue;
         }
-        let Some(stim) = cap.entry.stimulus else {
+        let Some(stim) = e.stimulus else {
             continue;
         };
         let sweep = Sweep::new(SweepParams::from(stim.sweep));
         let rp = RefParams::from(stim.timing_ref);
         let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, stim.tail_s);
-        let start = cap.entry.playback_start_sample.min(cap.samples.len());
+        let start = e.playback_start_sample.min(cap.samples.len());
         let x: Vec<f64> = cap.samples[start..].iter().map(|&v| f64::from(v)).collect();
         let Ok(a) = timing::analyze(&x, &plan, &sweep, &rp.signal(), &TimingConfig::default())
         else {
@@ -320,53 +324,62 @@ fn repeatability(
         };
         let db =
             flatfield_dsp::target::position_db(&a.ir, &flatfield_dsp::fdw::FdwParams::default());
+        let state = format!("{:?}", e.played_through);
         takes
-            .entry((cap.entry.target_label.clone(), cap.entry.spot_index))
+            .entry((e.target_label.clone(), e.spot_index, state))
             .or_default()
             .push(db);
     }
-    let mut per: std::collections::BTreeMap<String, Vec<Vec<f64>>> =
-        std::collections::BTreeMap::new();
-    for ((label, _), t) in takes {
-        if t.len() < 2 {
-            continue;
+    let mut per: std::collections::BTreeMap<String, Takes> = std::collections::BTreeMap::new();
+    for ((label, spot, state), t) in takes {
+        println!(
+            "{label} spot {spot:?}: {} takes through {}",
+            t.len(),
+            if state == "None" {
+                "no correction"
+            } else {
+                "a correction"
+            }
+        );
+        if t.len() >= 2 {
+            per.entry(label).or_default().push(t);
         }
-        let spread: Vec<f64> = (0..freqs.len())
-            .map(|i| {
-                let (lo, hi) = t.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| {
-                    (lo.min(c[i]), hi.max(c[i]))
-                });
-                hi - lo
-            })
-            .collect();
-        per.entry(label).or_default().push(spread);
     }
-    per.into_iter()
-        .map(|(label, spots)| {
-            let med = (0..freqs.len())
-                .map(|i| {
-                    let mut v: Vec<f64> = spots.iter().map(|s| s[i]).collect();
-                    v.sort_by(f64::total_cmp);
-                    v[v.len() / 2]
-                })
-                .collect();
-            (label, med)
+    per
+}
+
+/// The repeatability of the band over grid points `idx`: per group of like takes, the
+/// highest minus the lowest of the takes' band means; the median over the groups, and
+/// each group's value.
+fn band_repeat(groups: &Takes, idx: &[usize]) -> (f64, Vec<f64>) {
+    let mut spreads: Vec<f64> = groups
+        .iter()
+        .map(|takes| {
+            let means = takes
+                .iter()
+                .map(|t| idx.iter().map(|&i| t[i]).sum::<f64>() / idx.len() as f64);
+            let (lo, hi) = means.fold((f64::MAX, f64::MIN), |(lo, hi), m| (lo.min(m), hi.max(m)));
+            hi - lo
         })
-        .collect()
+        .collect();
+    let each = spreads.clone();
+    spreads.sort_by(f64::total_cmp);
+    (spreads.get(spreads.len() / 2).copied().unwrap_or(0.0), each)
 }
 
 /// A band is on the curve within this, dB, or within its measured repeatability if that
 /// is larger.
 const WITHIN_DB: f64 = 0.5;
-/// A lift this close under its limit, dB, is at the limit.
-const AT_LIMIT_DB: f64 = 0.3;
+/// A band's lift this close under its limit, dB (mean over the band), is at the limit;
+/// further under while the band is short of the curve is performance left unused.
+const AT_LIMIT_DB: f64 = 0.2;
 
 /// The check (owner 2026-12-07): every 1/6-octave band inside the range the speaker
 /// plays ends within [`WITHIN_DB`] (or its repeatability) of the curve, or its lift is at
 /// a limit a measurement set, which is printed. Returns the bands that are neither.
 fn strict_check(
     s: &SolvedReview,
-    repeat: &std::collections::BTreeMap<String, Vec<f64>>,
+    repeat: &std::collections::BTreeMap<String, Takes>,
 ) -> Vec<String> {
     let mut failures = Vec::new();
     let half = 2f64.powf(1.0 / 12.0);
@@ -391,6 +404,27 @@ fn strict_check(
             flatfield_dsp::target::OUT_OF_BOUNDS_DB,
             s.primary.correction.preamp_db
         );
+        // The low end by the out-of-bounds rule, for comparison with the one in use.
+        let level: Vec<f64> = (0..s.freqs.len())
+            .map(|i| {
+                if r.quiet[i] {
+                    r.anchor_db - 100.0
+                } else {
+                    off[i] + r.target_db[i]
+                }
+            })
+            .collect();
+        println!(
+            "   low end in use {:.0} Hz; where the output is {} dB under the mid band: {:.0} Hz",
+            r.lf_cutoff_hz,
+            flatfield_dsp::target::OUT_OF_BOUNDS_DB,
+            flatfield_dsp::target::low_end_hz(
+                &s.freqs,
+                &level,
+                r.anchor_db,
+                flatfield_dsp::target::OUT_OF_BOUNDS_DB
+            )
+        );
         println!("     Hz    off repeat    tol   lift  limit  ideal  after ideal-after");
         let (mut worst, mut sq, mut sq_ideal, mut count) = (0.0f64, 0.0, 0.0, 0usize);
         for hz in sixth_centres(r.lf_cutoff_hz, r.hf_cutoff_hz) {
@@ -403,11 +437,11 @@ fn strict_check(
             let mean = |x: &[f64]| idx.iter().map(|&i| x[i]).sum::<f64>() / idx.len() as f64;
             let (off_b, corr_b, ideal_b) = (mean(&off), mean(&corr), mean(ideal));
             let after = off_b + corr_b;
-            let rep_b = rep.map_or(0.0, |x| mean(x));
+            let (rep_b, rep_each) = rep.map_or((0.0, Vec::new()), |g| band_repeat(g, &idx));
             let tol = WITHIN_DB.max(rep_b);
-            let limit = idx.iter().map(|&i| r.max_db[i]).fold(f64::MAX, f64::min);
+            let limit = mean(&r.max_db);
             let floor = idx.iter().map(|&i| r.min_db[i]).fold(f64::MIN, f64::max);
-            let lift = idx.iter().map(|&i| corr[i]).fold(f64::MIN, f64::max);
+            let lift = corr_b;
             let cut = idx.iter().map(|&i| corr[i]).fold(f64::MAX, f64::min);
             let weight = mean(&r.weight);
             let guard = flatfield_dsp::target::EXCURSION_DB_PER_OCT
@@ -434,6 +468,12 @@ fn strict_check(
                     r.name
                 ));
                 "  MISS: short of its limit".to_string()
+            };
+            let verdict = if rep_b > 1.5 {
+                let each: Vec<String> = rep_each.iter().map(|x| format!("{x:.1}")).collect();
+                format!("{verdict}  [takes apart per spot: {}]", each.join(" "))
+            } else {
+                verdict
             };
             worst = worst.max(after.abs());
             sq += after * after;
@@ -569,7 +609,7 @@ fn owner_session_is_corrected_where_it_is_off() {
         );
     }
     check(&s);
-    let failures = strict_check(&s, &repeatability(&opened.session.captures, &s.freqs));
+    let failures = strict_check(&s, &repeated_takes(&opened.session.captures));
     let preset = preset_vs_review(&s, &dir.join("preset"));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(

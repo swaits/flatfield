@@ -1050,6 +1050,7 @@ pub fn realize_until(
         mode,
         true,
         Engine::Textbook,
+        None,
         stop,
     )
 }
@@ -1065,7 +1066,65 @@ pub fn realize_for(
     engine: Engine,
     stop: Stop<'_>,
 ) -> Option<Realized> {
-    realize_with(freqs, channels, ideal, c, mode, true, engine, stop)
+    realize_with(freqs, channels, ideal, c, mode, true, engine, None, stop)
+}
+
+/// [`realize_for`] started from `previous`, the correction solved for nearly the same
+/// measurements (the measure loop's last filter set): its filters are the seed, and each
+/// moves only as far as the new data pull it, so a small change in the measurements
+/// gives a small change in the correction. A cold solve places its filters afresh and
+/// may land in another, equally good arrangement; a loop that measures through its own
+/// correction must call this from its second round on. `previous` must be for the same
+/// output, channels and mode.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_from(
+    previous: &Realized,
+    freqs: &[f64],
+    channels: &[ChannelRegion],
+    ideal: &Ideal,
+    c: &Constraints,
+    mode: ChannelMode,
+    engine: Engine,
+    stop: Stop<'_>,
+) -> Option<Realized> {
+    let seed = Some(&previous.correction);
+    realize_with(freqs, channels, ideal, c, mode, true, engine, seed, stop)
+}
+
+/// `previous`' filters as a bank to start from: values as they are, gains free within
+/// the output's range (a per-channel trim beside shared filters within
+/// [`RESIDUAL_GAIN_DB`]).
+fn bank_of(previous: &Correction, c: &Constraints) -> Vec<Filt> {
+    let trims = !previous.shared.is_empty();
+    let filt = |owner: Owner, s: &FilterSpec| -> Option<Filt> {
+        let kind = match s {
+            FilterSpec::Peaking { .. } => Kind::Peak,
+            FilterSpec::LowShelf { .. } => Kind::LowShelf,
+            FilterSpec::HighShelf { .. } => Kind::HighShelf,
+            _ => return None,
+        };
+        let lim = if trims && owner != Owner::Shared {
+            RESIDUAL_GAIN_DB
+        } else {
+            f64::INFINITY
+        };
+        let (f0, q) = s.f0_q();
+        let (lo, hi) = (c.gain_min_db.max(-lim), c.gain_max_db.min(lim));
+        let mut f = bank_filt(owner, kind, f0, q, lo, hi);
+        f.v[1] = s.gain_db();
+        Some(f)
+    };
+    let shared = previous
+        .shared
+        .iter()
+        .filter_map(|s| filt(Owner::Shared, s));
+    let own = previous.channels.iter().enumerate().flat_map(|(ci, ch)| {
+        ch.filters
+            .iter()
+            .filter_map(move |s| filt(Owner::Channel(ci), s))
+    });
+    shared.chain(own).collect()
 }
 
 /// [`realize`], rounding to the output's decimals only if `round` (unrounded, the
@@ -1079,6 +1138,7 @@ fn realize_with(
     mode: ChannelMode,
     round: bool,
     engine: Engine,
+    previous: Option<&Correction>,
     stop: Stop<'_>,
 ) -> Option<Realized> {
     let nch = channels.len();
@@ -1148,7 +1208,9 @@ fn realize_with(
         .map(|ch| Region::from_channel(freqs, ch).densify(&pts))
         .collect();
     let g = Grid::new(&f, c.sample_rate);
-    if !solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF, stop) {
+    if let Some(p) = previous {
+        fl = bank_of(p, c);
+    } else if !solve_gains(&regions, &g, &mut fl, &chains, REG_GAIN, REG_DIFF, stop) {
         return None;
     }
     // The fixed bank's gains are the seed; now every filter's frequency, gain and Q move
@@ -1182,6 +1244,7 @@ fn realize_with(
         (lo, hi),
         (c.q_min.max(fit::FIT_Q_MIN), c.q_max.min(fit::FIT_Q_MAX)),
         engine,
+        previous.is_some(),
         stop,
     ) {
         return None;
