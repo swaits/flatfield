@@ -398,7 +398,8 @@ impl Model {
     /// ([`State::Within`]) at
     /// [`Self::tolerance_db`] of the target. It is blocked when short with its gain at
     /// the limit ([`State::AtLimit`]); when it measured what even the ideal solve
-    /// would leave, within tolerance ([`State::Unfollowable`]: no correction can
+    /// would leave, within tolerance, and that is itself off by more than tolerance
+    /// ([`State::Unfollowable`]: no correction can
     /// follow it, and the next solve would leave the same — a band the ideal can
     /// reach but the realized fit left off stays open); or when it is no closer
     /// than two rounds ago by more than the repeatability ([`State::Stalled`], and it
@@ -428,7 +429,7 @@ impl Model {
                 State::Within
             } else if x < 0.0 && c[i] >= hi[i] - AT_LIMIT_DB {
                 State::AtLimit
-            } else if (x - predicted[i]).abs() <= tol {
+            } else if predicted[i].abs() > tol && (x - predicted[i]).abs() <= tol {
                 State::Unfollowable
             } else if was == State::Stalled
                 || (self.prev2_err[i].is_finite() && x.abs() > self.prev2_err[i].abs() - better)
@@ -652,6 +653,11 @@ mod tests {
         );
         assert!(m.state[5].blocked() && m.state[1].blocked() && !m.state[0].blocked());
         assert_eq!(m.err, [0.3, -3.0, 2.0, 2.0, 9.0, 2.2]);
+        // The ideal lands within tolerance (0.4) but the realized fit left 0.9: the
+        // ideal can reach the band, so it stays open, never Unfollowable.
+        let mut one = Model::new(&[0.0; 1]);
+        assert!(!one.judge(&[0.9], &[0.4], &[0.0], &[12.0], &[true]));
+        assert_eq!(one.state, [State::Open]);
         // A blocked band keeps its gain; an open one is stepped.
         let mut plan = [0.0; 6];
         m.plan(&[0.3, -3.0, 2.0, 2.0, 9.0, 2.2], &mut plan);

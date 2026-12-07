@@ -581,19 +581,43 @@ fn with_timing_retakes(
 /// The repeatability floor of this spot's rounds so far, dB: per speaker, each kept
 /// round's raw reading (its played correction already divided out in the impulse
 /// response, [`remove`], so the played correction here is none) compared band by
-/// band ([`band_repeat_db`], [`floor_db`]). [`REPEAT_FLOOR_DB`] until a speaker has
+/// band ([`band_repeat_db`], [`floor_db`]). Each reading is level-matched by its
+/// mid-band mean first: rounds play at different levels (the louder level, the
+/// safe ceiling), and a level difference is not measurement spread — the solve
+/// anchors levels anyway. [`REPEAT_FLOOR_DB`] until a speaker has
 /// two rounds to compare. `spots` is one entry per speaker of one curve per round,
 /// every curve on `freqs`.
 fn repeat_floor(freqs: &[f64], spots: &[Vec<Vec<f64>>]) -> f64 {
     if freqs.is_empty() {
         return REPEAT_FLOOR_DB;
     }
-    let zeros = vec![0.0; freqs.len()];
-    let takes: Vec<Vec<PlayedTake<'_>>> = spots
+    let matched: Vec<Vec<Vec<f64>>> = spots
         .iter()
         .map(|s| {
             s.iter()
                 .filter(|m| m.len() == freqs.len())
+                .map(|m| {
+                    let mid: Vec<f64> = freqs
+                        .iter()
+                        .zip(m)
+                        .filter(|(f, v)| (500.0..=2_000.0).contains(*f) && v.is_finite())
+                        .map(|(_, v)| *v)
+                        .collect();
+                    let off = if mid.is_empty() {
+                        0.0
+                    } else {
+                        mid.iter().sum::<f64>() / mid.len() as f64
+                    };
+                    m.iter().map(|v| v - off).collect()
+                })
+                .collect()
+        })
+        .collect();
+    let zeros = vec![0.0; freqs.len()];
+    let takes: Vec<Vec<PlayedTake<'_>>> = matched
+        .iter()
+        .map(|s| {
+            s.iter()
                 .map(|m| PlayedTake {
                     measured_db: m,
                     played_db: &zeros,

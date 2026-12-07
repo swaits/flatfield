@@ -395,22 +395,33 @@ fn plain_sweep(base: &MeasureRequest) -> Arc<(Sweep, StimulusPlan)> {
 }
 
 #[test]
-fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_two() {
+fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_the_floor_round() {
     let (spy, took, view, base) = run(0.0);
-    // Steady after 2 rounds. A noiseless, distortion-free fake offers every short band
-    // 6 dB, and the solve plays the 400 Hz band (7 dB short, a dip the filters cannot
-    // follow) only 3-4 dB of it: a band the solve plays well under its offer is stalled
-    // (`push::UNUSED_DB`), so the loop ends after the one round that still brought the
-    // error closer. Measured on this fake: error 1.70 dB after 2 rounds, 1.54 after 3, and
-    // 1.52 after 7 rounds with the rule off: the 4 more rounds were 0.015 dB.
-    // The stop is band by band: the 400 Hz band (7 dB short, a dip the filters cannot
-    // follow) measures in round 2 just what the solve predicted it would leave, so it
-    // is blocked at once and costs no further round; every other band is done.
+    // Unfollowable means even the ideal per-band solve cannot reach the band
+    // (its own leftover over tolerance, and the round measured that leftover).
+    // On this noiseless linear fake that is 6 bands per speaker: the three under
+    // the speaker's 150 Hz high-pass, the 400 Hz comb dip and its neighbour, and
+    // 1.26 kHz. Every other band the ideal can reach, so it stays open while the
+    // realized fit (measured through the full fake, reflections included, which
+    // the windowed reading only partly sees) is still over tolerance there; those
+    // bands then stall, and the spot stops after round 5 (pinned). Before the
+    // ideal-based rule the realized fit's own prediction made 18 bands
+    // Unfollowable and the spot stopped after round 2.
     println!("blocked: {:?}", view.blocked);
-    assert_eq!(
-        view.rounds, 2,
-        "a noiseless linear spot: the plain round and one through the correction"
+    println!(
+        "floor: {:?} dB, repeatability {:?} dB",
+        view.floor_db, view.repeat_db
     );
+    assert_eq!(
+        view.rounds, 5,
+        "pinned: plain round, then rounds until every band stalls"
+    );
+    let unfollowable = view
+        .blocked
+        .iter()
+        .filter(|(_, _, why)| *why == flatfield_dsp::loop_model::State::Unfollowable)
+        .count();
+    assert_eq!(unfollowable, 12, "6 per speaker: {:?}", view.blocked);
     for label in ["Left", "Right"] {
         assert!(
             view.blocked.iter().any(|(l, hz, why)| l == label
