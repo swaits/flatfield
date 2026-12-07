@@ -38,7 +38,7 @@ use flatfield_dsp::response::log_grid;
 use flatfield_dsp::sim::{Reflection, SimSystem};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, MID_BAND_HZ, grid};
 use flatfield_export::{
-    FormatId, ONE_EQ_SUFFIX, Profile, VolumeBack, builtin_profiles, export_named, export_one_eq,
+    FormatId, Profile, SAME_EQ, VolumeBack, builtin_profiles, export_named, export_one_eq,
     export_volume_back, has_one_eq_file, read_back_response_db, read_volume_back,
 };
 use flatfield_session::model::ScenarioKind;
@@ -925,25 +925,25 @@ fn f_same_limits_keep_the_fine_tuned_correction() {
     report(&fails);
 }
 
-/// The one-EQ file's name: the per-speaker file's name with [`ONE_EQ_SUFFIX`] before the
-/// extension, in the same folder; for formats that write one file per speaker, the name
-/// the format gives its one file for every speaker (`<Curve>_ALL_peq.txt`).
+/// The one-EQ file's name: the per-speaker file's name with [`SAME_EQ`] first in its
+/// variant (in place of the speaker, for formats that write one file per speaker).
 fn one_eq_name_wanted(s: &Saved) -> Option<String> {
     let files = s.files.as_ref().ok()?;
     let first = files[0].file_name()?.to_str()?.to_string();
-    let file = match s.profile.format {
+    Some(match s.profile.format {
         FormatId::GenericPeq | FormatId::GraphicEq => {
-            // `<Curve>_<Speaker>_peq.txt` → `<Curve>_ALL_peq.txt`.
-            let speaker = s.names[0].replace(' ', "_");
-            first.replacen(&format!("_{speaker}_"), "_ALL_", 1)
+            let speaker = s.names[0].to_lowercase();
+            first.replacen(
+                &format!(" – {speaker} speaker, "),
+                &format!(" – {SAME_EQ}, "),
+                1,
+            )
         }
         _ => {
             assert_eq!(files.len(), 1, "{}: one per-speaker file", s.what);
-            first
+            first.replacen(" – for ", &format!(" – {SAME_EQ}, for "), 1)
         }
-    };
-    let dot = file.rfind('.')?;
-    Some(format!("{}{ONE_EQ_SUFFIX}{}", &file[..dot], &file[dot..]))
+    })
 }
 
 /// Each speaker's unweighted RMS error vs the target over its correction range (every
@@ -986,7 +986,7 @@ fn h_one_eq_files() {
                 .unwrap()
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.contains(ONE_EQ_SUFFIX.trim()))
+                .filter(|n| n.contains(SAME_EQ))
                 .collect();
             if s.one_eq.is_some() || !stray.is_empty() {
                 fails.push(format!("{}: EasyEffects one-EQ file {stray:?}", s.what));
@@ -2033,10 +2033,10 @@ fn pipewire_engine() {
     write_wav(&input, &signal);
     let measured = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, &sink)));
     // The one-EQ file is its own device beside the per-speaker one.
-    let one_sink = format!("flatfield_eq_{tag}_one_eq_for_both_speakers_input");
+    let one_sink = format!("flatfield_eq_{tag}_same_eq_both_speakers_input");
     pw.wait_for_port(&format!("{one_sink}:playback_FL"), 10.0);
     pw.wait_for_link(
-        &format!("flatfield_eq_{tag}_one_eq_for_both_speakers_output:output_FL"),
+        &format!("flatfield_eq_{tag}_same_eq_both_speakers_output:output_FL"),
         10.0,
     );
     let one = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, &one_sink)));
@@ -2589,8 +2589,8 @@ fn high_pass_db(v: &VolumeBack, f: f64) -> f64 {
     })
 }
 
-/// EasyEffects gets two presets per curve: the exact one and "Flatfield – <Curve>
-/// (louder).json" beside it, whose equalizer reads back within
+/// EasyEffects gets two presets per curve: "<name> – exact, quieter.json" and the one to
+/// use, "<name>.json", beside it, whose equalizer reads back within
 /// [`ONE_CORRECTION_TOL_DB`] of Review's correction (20 Hz–20 kHz), whose high-pass sits
 /// below every speaker's measured low end and changes nothing from the low end up by more
 /// than 0.1 dB (none at all for a speaker reaching 50 Hz), and whose makeup is at most the
@@ -2609,8 +2609,8 @@ fn j_easyeffects_volume_back_presets() {
         }
         let Ok(files) = &s.files else { continue };
         let exact = files[0].file_name().unwrap().to_string_lossy().into_owned();
-        let want_name = format!("Flatfield – {} (louder).json", s.curve.name());
-        assert_eq!(exact, format!("Flatfield – {}.json", s.curve.name()));
+        let want_name = format!("{}.json", s.curve.name());
+        assert_eq!(exact, format!("{} – exact, quieter.json", s.curve.name()));
         let vb_files = match &s.volume_back {
             Some(Ok(f)) => f,
             other => {

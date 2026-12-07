@@ -18,8 +18,9 @@ use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
 
 use crate::format::{
-    effective_channels, fmt_num, named_file, quantize_correction, safe_channel_stem, write_text,
+    effective_channels, fmt_num, quantize_correction, safe_channel_stem, write_text,
 };
+use crate::names::Label;
 use crate::{ExportError, Profile};
 
 /// PipeWire standard channel position token for a plain channel name.
@@ -258,18 +259,16 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let path = out_dir.join(named_file("flatfield-eq", name, "conf"));
+    let path = out_dir.join(label.file(&["for PipeWire"], "conf"));
     let mut content = render(correction, profile);
-    if let Some(n) = name {
+    if let Some(shown) = label.shown() {
         // Every curve is its own output device, so several can be installed at once.
-        let tag = safe_channel_stem(n).to_lowercase().replace('-', "_");
+        let tag = safe_channel_stem(&shown).to_lowercase().replace('-', "_");
+        let shown = shown.replace(['"', '\\'], "'");
         content = content
-            .replace(
-                "\"Flatfield Speaker Correction\"",
-                &format!("\"Flatfield Speaker Correction – {}\"", n.replace('"', "'")),
-            )
+            .replace("\"Flatfield Speaker Correction\"", &format!("\"{shown}\""))
             .replace("flatfield_eq_input", &format!("flatfield_eq_{tag}_input"))
             .replace("flatfield_eq_output", &format!("flatfield_eq_{tag}_output"));
     }

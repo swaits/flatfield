@@ -22,6 +22,7 @@ use flatfield_dsp::correction::Correction;
 use serde_json::{Map, Value, json};
 
 use crate::format::{effective_channels, quantize_correction, write_text};
+use crate::names::{CONVOLVER, EXACT, Label};
 use crate::{ExportError, Profile, VolumeBack, fir};
 
 /// The sample rates a filter file is written at: a convolver that does not convert rates
@@ -37,7 +38,7 @@ pub struct Size {
     pub tag: &'static str,
 }
 
-/// The standard size (used by every app file) and a light one for slow machines and
+/// The standard size (used by every app file) and a low-CPU one for slow machines and
 /// small DSPs. Both hold Review's correction within 0.05 dB from the speakers' low end to
 /// 20 kHz (`crates/flatfield-app/tests/export_conv.rs`).
 pub const SIZES: [Size; 2] = [
@@ -47,7 +48,7 @@ pub const SIZES: [Size; 2] = [
     },
     Size {
         taps: 16_384,
-        tag: " – light",
+        tag: ", low CPU",
     },
 ];
 
@@ -59,28 +60,32 @@ pub const CHECK_FROM_HZ: f64 = 20.0;
 /// person's home folder.
 pub const LINUX_FOLDER: &str = ".local/share/flatfield/convolver";
 
-fn base(name: Option<&str>) -> String {
-    match name {
-        Some(n) => format!("Flatfield – {}", n.replace(['/', '\\'], "-")),
-        None => "Flatfield".to_string(),
-    }
+/// A rate as file names say it: "48 kHz", "44.1 kHz".
+fn khz(rate: u32) -> String {
+    format!("{} kHz", f64::from(rate) / 1000.0)
 }
 
 /// The filter file's name for `name` at `rate` and `size`:
-/// `Flatfield – Laptop – 48000 Hz.wav`, `Flatfield – Laptop – 44100 Hz – light.wav`.
+/// `… – 48 kHz.wav`, `… – 44.1 kHz, low CPU.wav`.
 pub fn wav_name(name: Option<&str>, rate: u32, size: Size) -> String {
-    format!("{} – {rate} Hz{}.wav", base(name), size.tag)
+    let variant = format!("{}{}", khz(rate), size.tag);
+    Label::new(name).file(&[&variant], "wav")
 }
 
 /// The EasyEffects impulse file's name: the standard 48 kHz filter as `.irs`.
 pub fn irs_name(name: Option<&str>) -> String {
-    wav_name(name, RATES[0], SIZES[0]).replace(".wav", ".irs")
+    Label::new(name).file(&[&khz(RATES[0]), "for EasyEffects"], "irs")
 }
 
-/// The EasyEffects convolver preset's file name (its exact form; the "louder"
-/// one has [`crate::VOLUME_BACK_SUFFIX`] before the extension).
+/// The exact EasyEffects convolver preset's file name; the preset to use is
+/// [`crate::louder_file_name`] of it.
 pub fn easyeffects_name(name: Option<&str>) -> String {
-    format!("{} – EasyEffects convolver.json", base(name))
+    Label::new(name).file(&[CONVOLVER, EXACT], "json")
+}
+
+/// The file that loads the filter into `app`'s convolver.
+fn app_name(name: Option<&str>, app: &str, ext: &str) -> String {
+    Label::new(name).file(&[CONVOLVER, &format!("for {app}")], ext)
 }
 
 /// The person's home folder as written into app files that need a full path.
@@ -123,8 +128,9 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    let name = label.name;
     let q = quantize_correction(correction, &profile.constraints);
     let speakers = effective_channels(&q).len();
     let mut written = Vec::new();
@@ -136,7 +142,6 @@ pub(crate) fn write(
             written.push(path);
         }
     }
-    let wav48 = wav_name(name, RATES[0], SIZES[0]);
     if speakers == 2 {
         // EasyEffects loads impulses only as `.irs` files (a WAV by another name) from
         // its impulse folder: the same filter, ready to copy there.
@@ -147,13 +152,13 @@ pub(crate) fn write(
         })?;
         written.push(irs);
         let path = out_dir.join(easyeffects_name(name));
-        written.push(write_text(&path, &easyeffects_text(&wav48, None))?);
+        written.push(write_text(&path, &easyeffects_text(&irs_name(name), None))?);
     }
-    let apo = out_dir.join(format!("{} – Equalizer APO.txt", base(name)));
+    let apo = out_dir.join(app_name(name, "Equalizer APO", "txt"));
     written.push(write_text(&apo, &apo_text(name))?);
-    let pw = out_dir.join(format!("{} – PipeWire.conf", base(name)));
+    let pw = out_dir.join(app_name(name, "PipeWire", "conf"));
     written.push(write_text(&pw, &pipewire_text(name, speakers))?);
-    let cdsp = out_dir.join(format!("{} – CamillaDSP.yml", base(name)));
+    let cdsp = out_dir.join(app_name(name, "CamillaDSP", "yml"));
     written.push(write_text(&cdsp, &camilladsp_text(name, speakers))?);
     Ok(written)
 }
@@ -161,25 +166,25 @@ pub(crate) fn write(
 /// The EasyEffects "louder" convolver preset beside the exact one.
 pub(crate) fn write_volume_back(
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
     speakers: usize,
     settings: VolumeBack,
 ) -> Result<Vec<PathBuf>, ExportError> {
     if speakers != 2 {
         return Ok(Vec::new());
     }
-    let wav48 = wav_name(name, RATES[0], SIZES[0]);
-    let path = out_dir.join(crate::volume_back_file_name(&easyeffects_name(name)));
+    let name = label.name;
+    let path = out_dir.join(crate::louder_file_name(&easyeffects_name(name)));
     Ok(vec![write_text(
         &path,
-        &easyeffects_text(&wav48, Some(settings)),
+        &easyeffects_text(&irs_name(name), Some(settings)),
     )?])
 }
 
-/// The EasyEffects preset: its convolver plays `wav` (by its name without the extension,
+/// The EasyEffects preset: its convolver plays `irs` (by its name without the extension,
 /// from EasyEffects' impulse folder) as is: no automatic gain, all wet.
-fn easyeffects_text(wav: &str, volume_back: Option<VolumeBack>) -> String {
-    let kernel = wav.strip_suffix(".wav").unwrap_or(wav);
+fn easyeffects_text(irs: &str, volume_back: Option<VolumeBack>) -> String {
+    let kernel = irs.strip_suffix(".irs").unwrap_or(irs);
     let mut output = Map::new();
     output.insert("blocklist".into(), json!([]));
     output.insert(
@@ -241,13 +246,11 @@ fn pipewire_text(name: Option<&str>, speakers: usize) -> String {
         ),
         None => String::new(),
     };
-    let description = match name {
-        Some(n) => format!(
-            "Flatfield Speaker Correction – {} (convolver)",
-            n.replace('"', "'")
-        ),
-        None => "Flatfield Speaker Correction (convolver)".to_string(),
-    };
+    let description = format!(
+        "{} – {CONVOLVER}",
+        name.unwrap_or("Flatfield Speaker Correction")
+            .replace(['"', '\\'], "'")
+    );
     let mut out = String::new();
     out.push_str("# Flatfield correction filter for PipeWire (filter-chain convolver)\n");
     out.push_str("# Docs: https://docs.pipewire.org/page_module_filter_chain.html\n");
@@ -302,19 +305,27 @@ fn positions(speakers: usize) -> Vec<String> {
     }
 }
 
-/// CamillaDSP: one `Conv` filter per speaker on its channel of the filter file;
-/// `$samplerate$` in the file name picks the file for the configured rate.
+/// CamillaDSP: one `Conv` filter per speaker on its channel of the 48000 Hz filter file
+/// (its `$samplerate$` token writes "48000", which the file names do not).
 fn camilladsp_text(name: Option<&str>, speakers: usize) -> String {
     let dir = format!("{}/{LINUX_FOLDER}", home());
-    let file = format!("{dir}/{} – $samplerate$ Hz.wav", base(name));
+    let file = format!("{dir}/{}", wav_name(name, RATES[0], SIZES[0]))
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let mut out = String::new();
     out.push_str("# Flatfield correction filter for CamillaDSP (Conv filters)\n");
     out.push_str("# Docs: https://github.com/HEnquist/camilladsp#configuration\n");
     let _ = writeln!(
         out,
-        "# Expects the .wav files in ~/{LINUX_FOLDER}/. Samplerate 44100 or 48000.\n# Update the capture and playback devices below to match your audio hardware."
+        "# Expects the .wav files in ~/{LINUX_FOLDER}/. Set up for 48000 Hz; for 44100 Hz change\n# samplerate below and \"48 kHz\" to \"44.1 kHz\" in each filename line.\n# Update the capture and playback devices below to match your audio hardware."
     );
-    out.push_str("---\ndevices:\n  samplerate: 48000\n  chunksize: 1024\n");
+    out.push_str("---\n");
+    if let Some(n) = name {
+        out.push_str(&crate::camilladsp::title_line(&format!(
+            "{n} – {CONVOLVER}"
+        )));
+    }
+    out.push_str("devices:\n  samplerate: 48000\n  chunksize: 1024\n");
     let _ = writeln!(
         out,
         "  capture:\n    type: Alsa\n    channels: {speakers}\n    device: \"hw:Loopback,1,0\"\n    format: S32_LE"
@@ -340,6 +351,30 @@ fn camilladsp_text(name: Option<&str>, speakers: usize) -> String {
     out
 }
 
+/// The filter files an app file loads: EasyEffects' by its `kernel-name`, the others by
+/// the `.wav` in a `Convolution:` line or in quotes (comment lines aside).
+fn files_loaded(ext: &str, text: &str) -> Vec<String> {
+    if ext == "json" {
+        let root: Value = serde_json::from_str(text).unwrap_or_default();
+        return root["output"]["convolver#0"]["kernel-name"]
+            .as_str()
+            .map(|k| format!("{k}.irs"))
+            .into_iter()
+            .collect();
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(|l| match l.strip_prefix("Convolution: ") {
+            Some(file) => vec![file],
+            None => l.split('"').skip(1).step_by(2).collect(),
+        })
+        .filter_map(|s| s.rsplit('/').next())
+        .filter(|s| s.ends_with(".wav"))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The filter files `paths` name or are, in the order given: a `.wav` is itself; an app
 /// file names the standard 48 kHz file (whose presence beside it is checked).
 fn wavs_named(paths: &[PathBuf]) -> Result<Vec<PathBuf>, ExportError> {
@@ -354,46 +389,21 @@ fn wavs_named(paths: &[PathBuf]) -> Result<Vec<PathBuf>, ExportError> {
                     path: p.clone(),
                     reason: e.to_string(),
                 })?;
-                let named: Vec<&str> = text
-                    .split(['"', '\n', '/'])
-                    .map(|s| s.trim().trim_start_matches("Convolution: "))
-                    .filter(|s| {
-                        s.starts_with("Flatfield")
-                            && (s.ends_with(".wav")
-                                || s.contains("$samplerate$")
-                                || s.contains(" Hz"))
-                    })
-                    .collect();
+                let fail = |reason: String| ExportError::ParseFailed {
+                    format: "Convolver".into(),
+                    path: p.clone(),
+                    reason,
+                };
                 let Some(dir) = p.parent() else { continue };
                 let mut found = None;
-                for n in named {
-                    let file = if n.contains("$samplerate$") {
-                        n.replace("$samplerate$", &RATES[0].to_string())
-                    } else if n.ends_with(".wav") {
-                        n.to_string()
-                    } else {
-                        format!("{n}.irs")
-                    };
+                for file in files_loaded(ext, &text) {
                     let path = dir.join(&file);
                     if !path.is_file() {
-                        return Err(ExportError::ParseFailed {
-                            format: "Convolver".into(),
-                            path: p.clone(),
-                            reason: format!("names {file}, which is not beside it"),
-                        });
+                        return Err(fail(format!("names {file}, which is not beside it")));
                     }
                     found.get_or_insert(path);
                 }
-                match found {
-                    Some(w) => w,
-                    None => {
-                        return Err(ExportError::ParseFailed {
-                            format: "Convolver".into(),
-                            path: p.clone(),
-                            reason: "names no filter file".into(),
-                        });
-                    }
-                }
+                found.ok_or_else(|| fail("names no filter file".into()))?
             }
         };
         if !out.contains(&wav) {

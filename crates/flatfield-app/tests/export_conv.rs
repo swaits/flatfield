@@ -1057,7 +1057,7 @@ fn pipewire_convolver_engine() {
     let s = engine_set();
     let dir = engine_dir("pw");
     let mut pw = Private::start(&dir, 1024);
-    let conf = file_ending(s, " – PipeWire.conf");
+    let conf = file_ending(s, " – convolver, for PipeWire.conf");
     install_moved(
         s,
         &conf,
@@ -1101,7 +1101,7 @@ fn easyeffects_convolver_engine() {
     let presets = dir.join("data/easyeffects/output");
     std::fs::create_dir_all(&irs).unwrap();
     std::fs::create_dir_all(&presets).unwrap();
-    let wav = file_ending(s, " Hz.irs");
+    let wav = file_ending(s, " – 48 kHz, for EasyEffects.irs");
     std::fs::copy(&wav, irs.join(wav.file_name().unwrap())).unwrap();
     let bus = dir.join("bus.conf");
     std::fs::write(
@@ -1141,7 +1141,7 @@ fn easyeffects_convolver_engine() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::sleep(Duration::from_millis(500));
-    let exact = file_ending(s, " – EasyEffects convolver.json");
+    let exact = file_ending(s, " – convolver, exact, quieter.json");
     let vb_file = s.volume_back[0].clone();
     let vb = read_volume_back(&vb_file)
         .unwrap()
@@ -1222,7 +1222,7 @@ fn camilladsp_conv_engine() {
     let s = engine_set();
     let dir = engine_dir("camilla");
     let _ = std::fs::remove_dir_all(&dir);
-    let yml = file_ending(s, " – CamillaDSP.yml");
+    let yml = file_ending(s, " – convolver, for CamillaDSP.yml");
     let moved = dir.join("as-written.yml");
     install_moved(s, &yml, &moved, &dir.join("irs"));
     let check = Command::new(&bin)

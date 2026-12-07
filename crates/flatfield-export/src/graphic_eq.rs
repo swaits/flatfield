@@ -16,13 +16,16 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::correction::{Constraints, Correction};
 
 use crate::format::{
-    all_channels_identical, effective_channels, fmt_num, is_file_for, prefixed,
-    quantize_correction, round_to, safe_channel_stem, shared_file_prefix, write_text,
+    all_channels_identical, effective_channels, fmt_num, quantize_correction, round_to, write_text,
 };
+use crate::names::{Label, is_one_same_eq_file, speaker_file, speaker_variant};
 use crate::{ExportError, Profile};
 
 /// Standard AutoEQ / Equalizer APO / Wavelet GraphicEQ band count (127 log-spaced points).
 pub(crate) const GRAPHIC_EQ_POINTS: usize = 127;
+
+/// Who these files are for, as their names say it.
+const KIND: &str = "for Wavelet and Poweramp";
 
 fn sample_grid(constraints: &Constraints) -> Vec<f64> {
     let f_min = constraints.freq_min_hz;
@@ -58,7 +61,7 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
@@ -76,7 +79,11 @@ pub(crate) fn write(
     if all_channels_identical(&q) {
         let gains = eval_corr.response_db(0, fs, &freqs);
         let content = render_curve_line(&freqs, &gains, &profile.constraints);
-        let path = out_dir.join(prefixed("ALL_graphiceq.txt", name));
+        let label = Label {
+            same_eq: channels.len() > 1,
+            ..label
+        };
+        let path = out_dir.join(label.file(&[KIND], "txt"));
         return Ok(vec![write_text(&path, &content)?]);
     }
 
@@ -84,10 +91,12 @@ pub(crate) fn write(
     for (idx, ch) in channels.iter().enumerate() {
         let gains = eval_corr.response_db(idx, fs, &freqs);
         let content = render_curve_line(&freqs, &gains, &profile.constraints);
-        let filename = prefixed(
-            &format!("{}_graphiceq.txt", safe_channel_stem(&ch.name)),
-            name,
-        );
+        let speaker = speaker_variant(&ch.name);
+        let filename = if channels.len() > 1 {
+            label.file(&[&speaker, KIND], "txt")
+        } else {
+            label.file(&[KIND], "txt")
+        };
         written.push(write_text(&out_dir.join(filename), &content)?);
     }
     Ok(written)
@@ -167,8 +176,8 @@ pub(crate) fn interpolate_log_db(points: &[(f64, f64)], freq: f64) -> f64 {
 /// One channel's parsed `(frequency_hz, gain_db)` GraphicEQ curve.
 pub(crate) type ChannelCurve = (String, Vec<(f64, f64)>);
 
-/// Resolve each expected channel to its GraphicEQ file path (either `ALL_graphiceq.txt`
-/// or `<Channel>_graphiceq.txt`).
+/// Resolve each expected channel to its GraphicEQ file path (one same-EQ file, or one
+/// per speaker).
 pub(crate) fn parse_channels(
     paths: &[PathBuf],
     expected_channel_names: &[String],
@@ -181,13 +190,7 @@ pub(crate) fn parse_channels(
         });
     }
 
-    if paths.len() == 1
-        && paths[0]
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.replace(crate::ONE_EQ_SUFFIX, ""))
-            .is_some_and(|n| n == "ALL_graphiceq.txt" || n.ends_with("_ALL_graphiceq.txt"))
-    {
+    if is_one_same_eq_file(paths) {
         let pts = parse_file(&paths[0])?;
         return Ok(expected_channel_names
             .iter()
@@ -195,21 +198,14 @@ pub(crate) fn parse_channels(
             .collect());
     }
 
-    let expected_files: Vec<String> = expected_channel_names
-        .iter()
-        .map(|ch_name| format!("{}_graphiceq.txt", safe_channel_stem(ch_name)))
-        .collect();
-    let prefix = shared_file_prefix(paths, &expected_files);
-
-    let mut out = Vec::with_capacity(expected_channel_names.len());
-    for (ch_name, expected_file) in expected_channel_names.iter().zip(&expected_files) {
-        let path = paths
-            .iter()
-            .find(|p| is_file_for(p, prefix, expected_file))
-            .ok_or_else(|| ExportError::ParseFailed {
+    let speakers = expected_channel_names.len();
+    let mut out = Vec::with_capacity(speakers);
+    for ch_name in expected_channel_names {
+        let path =
+            speaker_file(paths, ch_name, speakers).ok_or_else(|| ExportError::ParseFailed {
                 format: "GraphicEQ".into(),
-                path: PathBuf::from(expected_file),
-                reason: format!("missing file '{expected_file}' for channel '{ch_name}'"),
+                path: PathBuf::new(),
+                reason: format!("missing the file for channel '{ch_name}'"),
             })?;
         let pts = parse_file(path)?;
         out.push((ch_name.clone(), pts));

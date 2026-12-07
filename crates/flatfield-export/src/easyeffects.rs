@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::format::{
     all_channels_identical, effective_channels, quantize_correction, round_to, write_text,
 };
+use crate::names::{EXACT, Label};
 use crate::{ExportError, Profile};
 
 /// Bands per channel in the EasyEffects equalizer ("from 1 to 32 bands").
@@ -237,14 +238,11 @@ pub(crate) fn write(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let content = render(correction, profile)?;
-    // EasyEffects names a preset after its file: "Flatfield – Laptop".
-    let path = out_dir.join(match name {
-        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
-        None => "flatfield.json".to_string(),
-    });
+    // EasyEffects names a preset after its file.
+    let path = out_dir.join(label.file(&[EXACT], "json"));
     Ok(vec![write_text(&path, &content)?])
 }
 
@@ -583,22 +581,19 @@ pub(crate) fn render_volume_back(
     to_text(&output, profile)
 }
 
-/// Write the "louder" preset beside the exact one:
-/// "Flatfield – Laptop (louder).json".
+/// Write the preset to use, with the volume turned back up, beside the exact one:
+/// `<name>.json` next to `<name> – exact, quieter.json`.
 pub(crate) fn write_volume_back(
     correction: &Correction,
     profile: &Profile,
     out_dir: &Path,
-    name: Option<&str>,
+    label: Label<'_>,
     low_end_hz: &[f64],
 ) -> Result<Vec<PathBuf>, ExportError> {
     let settings = volume_back(correction, profile, low_end_hz);
     let content = render_volume_back(correction, profile, settings)?;
-    let exact = match name {
-        Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),
-        None => "flatfield.json".to_string(),
-    };
-    let path = out_dir.join(crate::volume_back_file_name(&exact));
+    // The preset to use has the plain name.
+    let path = out_dir.join(label.file(&[], "json"));
     Ok(vec![write_text(&path, &content)?])
 }
 

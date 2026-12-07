@@ -1,6 +1,6 @@
 # Flatfield Generic PEQ Export (REW-compatible)
 # Docs: https://www.roomeqwizard.com/help/help_en-GB/html/eqfilters.html
-# Channel: ALL
+# Channel: all speakers
 # Sample rate: 48000 Hz
 Preamp: -3.50 dB
 Filter 1: ON LSQ Fc 100.00 Hz Gain 2.80 dB Q 0.707

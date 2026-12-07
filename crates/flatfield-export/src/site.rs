@@ -14,34 +14,25 @@ use std::path::{Path, PathBuf};
 
 use flatfield_dsp::correction::Correction;
 
-use crate::format::safe_channel_stem;
 use crate::instructions::{NOTES_HEADING, STEPS_HEADING, has_high_pass, raise_volume_note};
 pub use crate::instructions::{Sheet, Step};
-use crate::{FormatId, ONE_EQ_SUFFIX, Profile, VOLUME_BACK_SUFFIX, WHICH_KIND};
+use crate::names::{EXACT, is_same_eq};
+use crate::{FormatId, Profile, WHICH_KIND};
 
 /// File name of the front page and of every app's page.
 const PAGE: &str = "index.html";
 
-/// Whether the file named `name` holds one EQ for both speakers: its name ends in
-/// [`ONE_EQ_SUFFIX`] before the extension.
-fn is_combined(name: &str) -> bool {
-    name.rsplit_once('.')
-        .map_or(name, |(stem, _)| stem)
-        .ends_with(ONE_EQ_SUFFIX)
+/// Whether the file named `name` is an exact preset (the correction alone).
+fn is_exact(name: &str) -> bool {
+    name.ends_with(&format!("{EXACT}.json"))
 }
-/// Whether the file named `name` is an EasyEffects "louder" preset.
-fn is_volume_back(name: &str) -> bool {
-    name.rsplit_once('.')
-        .map_or(name, |(stem, _)| stem)
-        .ends_with(VOLUME_BACK_SUFFIX)
-}
-const EXACT_LABEL: &str = "Exact correction (use this one when you run Verify)";
-const VOLUME_BACK_LABEL: &str = "Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.";
+const EXACT_LABEL: &str = "Exact, quieter: the same correction without turning the volume back up (for measuring, or for chaining your own limiter)";
+const VOLUME_BACK_LABEL: &str = "Use this one. Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.";
 /// [`VOLUME_BACK_LABEL`] for a preset that holds a high-pass too.
-const VOLUME_BACK_HIGH_PASS_LABEL: &str = "Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.";
+const VOLUME_BACK_HIGH_PASS_LABEL: &str = "Use this one. Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.";
 const SEPARATE_LABEL: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED_LABEL: &str =
-    "One EQ for both speakers (for apps that only have one EQ; loses the left/right level match)";
+    "Same EQ both speakers (for apps that only have one EQ; loses the left/right level match)";
 
 /// The instruction sheet for installing `written_files`, written by
 /// [`crate::export_named`] with the same `name`. Write the "louder" preset
@@ -239,14 +230,23 @@ fn volume_note(site: &Site<'_>) -> Option<String> {
         .filter_map(|a| a.saved.as_ref().ok())
         .filter_map(|s| s.sheet.volume_raise_db.as_deref())
         .collect();
+    let easyeffects = site
+        .apps
+        .iter()
+        .any(|a| a.format == FormatId::Easyeffects && a.saved.is_ok());
+    let already = if easyeffects {
+        " With EasyEffects, the preset to use already does this: leave your volume as it is."
+    } else {
+        ""
+    };
     let value = |s: &str| s.parse::<f64>().unwrap_or(0.0);
     amounts.sort_by(|a, b| value(a).total_cmp(&value(b)));
     let (low, high) = (*amounts.first()?, *amounts.last()?);
     Some(if low == high {
-        inline(&raise_volume_note(low))
+        format!("{}{already}", inline(&raise_volume_note(low)))
     } else {
         format!(
-            "{} The exact figure differs a little between apps: each app's page gives its own.",
+            "{} The exact figure differs a little between apps: each app's page gives its own.{already}",
             inline(&raise_volume_note(&format!("{low} to {high}")))
         )
     })
@@ -273,10 +273,10 @@ fn app_page(
     );
 
     body.push_str("<h2>Which file to pick</h2>\n");
-    if files.iter().any(|f| is_combined(&f.to_string_lossy())) {
+    if files.iter().any(|f| is_same_eq(&f.to_string_lossy())) {
         let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
     }
-    let groups = group_files(&site.sounds, &saved.files, files);
+    let groups = group_files(&site.sounds, &saved.files, dir, files);
     for (i, sound) in site.sounds.iter().enumerate() {
         let recommended = i == 0;
         if i == 1 {
@@ -341,8 +341,12 @@ fn app_page(
 
 struct Listed<'a> {
     file: &'a OsString,
+    /// One EQ for every speaker.
     combined: bool,
+    /// A preset that turns the volume back up: the one to use.
     volume_back: bool,
+    /// The correction alone, beside it.
+    exact: bool,
 }
 
 struct Groups<'a> {
@@ -354,6 +358,7 @@ struct Groups<'a> {
 fn group_files<'a>(
     sounds: &[Sound],
     written: &[(String, Vec<String>)],
+    dir: &Path,
     files: &'a [OsString],
 ) -> Groups<'a> {
     let mut groups = Groups {
@@ -362,34 +367,21 @@ fn group_files<'a>(
     };
     for file in files {
         let name = file.to_string_lossy();
-        let (stem, ext) = name
-            .rsplit_once('.')
-            .map_or((name.as_ref(), String::new()), |(s, e)| {
-                (s, format!(".{e}"))
-            });
-        let (stem, combined) = match stem.strip_suffix(ONE_EQ_SUFFIX) {
-            Some(plain) => (plain, true),
-            None => (stem, false),
-        };
-        let volume_back = is_volume_back(&name);
-        let stem = stem.strip_suffix(VOLUME_BACK_SUFFIX).unwrap_or(stem);
-        let plain_name = format!("{stem}{ext}");
-        // The file saved for a sound; else (a file of the same name without the one-EQ
-        // mark); else a name that holds the sound's name.
-        let saved_for = |wanted: &str| {
-            sounds.iter().position(|s| {
+        // The file saved for a sound; else the sound its name says.
+        let sound = sounds
+            .iter()
+            .position(|s| {
                 written
                     .iter()
-                    .any(|(n, f)| *n == s.name && f.iter().any(|f| *f == wanted))
+                    .any(|(n, f)| *n == s.name && f.iter().any(|f| *f == name))
             })
-        };
-        let sound = saved_for(&name)
-            .or_else(|| saved_for(&plain_name))
-            .or_else(|| sound_named_in(sounds, stem));
+            .or_else(|| sound_named_in(sounds, &name));
         let listed = Listed {
             file,
-            combined,
-            volume_back,
+            combined: is_same_eq(&name),
+            volume_back: name.ends_with(".json")
+                && matches!(crate::read_volume_back(&dir.join(file)), Ok(Some(_))),
+            exact: is_exact(&name),
         };
         match sound {
             Some(i) => groups.by_sound[i].push(listed),
@@ -397,32 +389,22 @@ fn group_files<'a>(
         }
     }
     for list in &mut groups.by_sound {
-        list.sort_by_key(|l| (l.combined, l.volume_back));
+        list.sort_by_key(|l| (l.combined, l.exact));
     }
     groups
 }
 
-/// The sound whose name appears in `stem` as whole words ("flat" is not in "flatfield").
-fn sound_named_in(sounds: &[Sound], stem: &str) -> Option<usize> {
-    let words = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let have = words(stem);
+/// The sound a file's name says ("… – Flat sound…"): the last one, since the device's
+/// own name comes first and may hold anything.
+fn sound_named_in(sounds: &[Sound], file: &str) -> Option<usize> {
     sounds
         .iter()
         .enumerate()
         .filter_map(|(i, s)| {
-            [words(&s.name), words(&safe_channel_stem(&s.name))]
-                .into_iter()
-                .filter(|w| !w.is_empty() && have.windows(w.len()).any(|h| h == w.as_slice()))
-                .map(|w| w.concat().len())
-                .max()
-                .map(|len| (len, i))
+            file.rfind(&format!(" – {} sound", s.name))
+                .map(|at| (at, i))
         })
-        .max_by_key(|&(len, _)| len)
+        .max()
         .map(|(_, i)| i)
 }
 
@@ -431,8 +413,7 @@ fn file_list(body: &mut String, dir: &Path, files: &[Listed<'_>]) {
         return;
     }
     // The two kinds are only worth naming where there is a choice between them.
-    let both_kinds = files.iter().any(|f| f.combined);
-    let volume_back = files.iter().any(|f| f.volume_back);
+    let both_kinds = files.iter().any(|f| f.combined) && files.iter().any(|f| !f.combined);
     body.push_str("<ul class=\"files\">\n");
     for f in files {
         let _ = write!(
@@ -441,21 +422,22 @@ fn file_list(body: &mut String, dir: &Path, files: &[Listed<'_>]) {
             href(&[f.file.as_os_str()]),
             escape(&f.file.to_string_lossy())
         );
-        if volume_back {
-            let label = if !f.volume_back {
-                EXACT_LABEL
-            } else if has_high_pass(&dir.join(f.file)) {
-                VOLUME_BACK_HIGH_PASS_LABEL
-            } else {
-                VOLUME_BACK_LABEL
-            };
-            let _ = write!(body, " <span class=\"kind\">{label}</span>");
+        let label = if f.volume_back && has_high_pass(&dir.join(f.file)) {
+            Some(VOLUME_BACK_HIGH_PASS_LABEL)
+        } else if f.volume_back {
+            Some(VOLUME_BACK_LABEL)
+        } else if f.exact {
+            Some(EXACT_LABEL)
         } else if both_kinds {
-            let label = if f.combined {
+            Some(if f.combined {
                 COMBINED_LABEL
             } else {
                 SEPARATE_LABEL
-            };
+            })
+        } else {
+            None
+        };
+        if let Some(label) = label {
             let _ = write!(body, " <span class=\"kind\">{label}</span>");
         }
         body.push_str("</li>\n");
@@ -625,20 +607,22 @@ mod tests {
             .to_vec()
     }
 
-    /// A file no sound was saved as (a one-EQ file with a name of its own) is grouped by
-    /// the sound's name as whole words: "flatfield" is not "Flat".
+    /// A file no sound was saved as is grouped by the sound its name says, whatever the
+    /// device is called.
     #[test]
-    fn files_are_grouped_by_whole_words_of_the_sound_name() {
+    fn files_are_grouped_by_the_sound_their_name_says() {
         let s = sounds();
-        for (stem, want) in [
-            ("flatfield-eq-Laptop", Some(0)),
-            ("flatfield-Flat", Some(1)),
-            ("Harman_room_ALL_peq", Some(2)),
-            ("Flatfield – B&K", Some(3)),
-            ("camilladsp-BK", Some(3)),
-            ("flatfield", None),
+        for (name, want) in [
+            ("Framework 13 – Laptop sound.json", Some(0)),
+            ("Laptop – Flat sound – for PipeWire.conf", Some(1)),
+            (
+                "Flat – Harman room sound – left speaker, EQ filter list.txt",
+                Some(2),
+            ),
+            ("Desk – B&K sound – exact, quieter.json", Some(3)),
+            ("my flat notes.txt", None),
         ] {
-            assert_eq!(sound_named_in(&s, stem), want, "{stem}");
+            assert_eq!(sound_named_in(&s, name), want, "{name}");
         }
     }
 

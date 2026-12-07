@@ -561,7 +561,8 @@ fn export_volume_back(
         let presets: Vec<PathBuf> = std::fs::read_dir(&result.dir)
             .expect("app folder")
             .map(|e| e.expect("entry").path())
-            .filter(|f| f.to_string_lossy().ends_with("(louder).json"))
+            .filter(|f| f.extension().is_some_and(|e| e == "json"))
+            .filter(|f| matches!(flatfield_export::read_volume_back(f), Ok(Some(_))))
             .collect();
         assert!(!presets.is_empty(), "{app}: louder presets saved");
         let page = std::fs::read_to_string(result.dir.join("index.html")).expect("page");
@@ -606,10 +607,7 @@ fn check_volume_back(
             a.high_pass
         );
         for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
-            assert!(
-                text.contains("use the louder preset"),
-                "{name}, {app} {kind}"
-            );
+            assert!(text.contains("exact, quieter"), "{name}, {app} {kind}");
             assert_eq!(
                 text.contains("high-pass"),
                 high_pass,
@@ -618,8 +616,8 @@ fn check_volume_back(
         }
         // The labels are in `<span class="kind">`; the step text repeats the sentence,
         // so check the label spans, not the whole page.
-        let high_pass_label = "<span class=\"kind\">Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.</span>";
-        let plain_label = "<span class=\"kind\">Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.</span>";
+        let high_pass_label = "<span class=\"kind\">Use this one. Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.</span>";
+        let plain_label = "<span class=\"kind\">Use this one. Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.</span>";
         assert_eq!(
             a.page.contains(high_pass_label),
             high_pass,
@@ -631,7 +629,7 @@ fn check_volume_back(
             "{name}, {app}: page label"
         );
     }
-    let note = "The \"louder\" presets have **no high-pass filter** here";
+    let note = "presets that turn the volume back up have **no high-pass filter** here";
     assert_eq!(readme.contains(note), sub, "{name}: {readme}");
     // With a subwoofer the note saying there is none is the only mention.
     if sub {

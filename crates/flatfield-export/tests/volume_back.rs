@@ -94,7 +94,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
         export_volume_back(&corr, &profile, &dir, Some("Laptop"), &[180.0, 200.0]).expect("export");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
-        "Flatfield – Laptop (louder).json"
+        "Laptop.json"
     );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
