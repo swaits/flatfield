@@ -500,19 +500,14 @@ pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
     [pink, beat]
 }
 
-/// The whole-chain search's answer ([`flatfield_dsp::volume::optimize`]) for `correction`
-/// on speakers whose measured low ends are `low_end_hz`, with loudness judged through
-/// `speaker` (the measured responses per spot; `None`: the signal's own loudness, as if
-/// the speaker played everything alike). The chain is this preset's: the equalizer as
-/// written (quantized, with its level trims), the preamp, the high-pass from
-/// [`high_pass_for`], and the limiter at [`LIMITER_THRESHOLD_DB`]; the makeup is at most
-/// the preamp's cut.
-pub fn volume_back_choice(
+/// The chain this preset plays, for the model: the equalizer as written (quantized, with
+/// its level trims), the preamp, the high-pass from [`high_pass_for`], the playable range
+/// (from the lowest measured low end, else 20 Hz, to 20 kHz) and the sample rate.
+fn chain_parts(
     correction: &Correction,
     profile: &Profile,
     low_end_hz: &[f64],
-    speaker: Option<&volume::Speaker>,
-) -> volume::Choice {
+) -> (volume::Eq, f64, Option<f64>, (f64, f64), f64) {
     let q = quantize_correction(correction, &profile.constraints);
     let fs = profile.constraints.sample_rate;
     let freqs = flatfield_dsp::response::log_grid(10.0, (0.45 * fs).min(22_000.0), 48);
@@ -529,32 +524,81 @@ pub fn volume_back_choice(
         freqs_hz: freqs,
     };
     let lowest = low_end_hz.iter().copied().fold(f64::INFINITY, f64::min);
-    let playable = (
-        if lowest.is_finite() {
-            lowest.max(20.0)
-        } else {
-            20.0
-        },
-        20_000.0,
-    );
+    let low = if lowest.is_finite() {
+        lowest.max(20.0)
+    } else {
+        20.0
+    };
+    (
+        eq,
+        q.preamp_db,
+        high_pass_for(low_end_hz),
+        (low, 20_000.0),
+        fs,
+    )
+}
+
+/// The whole-chain search's answer ([`flatfield_dsp::volume::optimize`]) for `correction`
+/// on speakers whose measured low ends are `low_end_hz`, with loudness judged through
+/// `speaker` (the measured responses per spot; `None`: the signal's own loudness, as if
+/// the speaker played everything alike). The limiter's ceiling is
+/// [`LIMITER_THRESHOLD_DB`]; the makeup is at most the preamp's cut.
+pub fn volume_back_choice(
+    correction: &Correction,
+    profile: &Profile,
+    low_end_hz: &[f64],
+    speaker: Option<&volume::Speaker>,
+) -> volume::Choice {
+    let (eq, preamp_db, high_pass_hz, playable, fs) = chain_parts(correction, profile, low_end_hz);
     let flat = volume::Speaker::flat(eq.gain_db.len());
     volume::optimize(
         &eq,
-        q.preamp_db,
-        high_pass_for(low_end_hz),
+        preamp_db,
+        high_pass_hz,
         playable,
         speaker.unwrap_or(&flat),
         LIMITER_THRESHOLD_DB,
-        q.preamp_db.abs(),
+        preamp_db.abs(),
         &volume::Limits::default(),
         fs,
     )
 }
 
+/// Every test program at every level through this preset's chain with `limiter` (`None`:
+/// the exact preset), judged through `speaker`: what [`volume_back_choice`] reports for
+/// its own choice, for any other limiter setting.
+pub fn volume_back_rows(
+    correction: &Correction,
+    profile: &Profile,
+    low_end_hz: &[f64],
+    speaker: Option<&volume::Speaker>,
+    limiter: Option<volume::Limiter>,
+) -> Vec<volume::Row> {
+    let (eq, preamp_db, high_pass_hz, playable, fs) = chain_parts(correction, profile, low_end_hz);
+    let flat = volume::Speaker::flat(eq.gain_db.len());
+    let chain = volume::Chain {
+        eq,
+        preamp_db,
+        high_pass_hz,
+        limiter,
+    };
+    volume::evaluate(&chain, playable, speaker.unwrap_or(&flat), fs)
+}
+
 /// The volume-back settings for `correction` on speakers whose measured low ends are
 /// `low_end_hz`: what [`volume_back_choice`] picks without a measured speaker.
 pub fn volume_back(correction: &Correction, profile: &Profile, low_end_hz: &[f64]) -> VolumeBack {
-    let choice = volume_back_choice(correction, profile, low_end_hz, None);
+    volume_back_through(correction, profile, low_end_hz, None)
+}
+
+/// [`volume_back`] with loudness judged through the measured `speaker`.
+pub fn volume_back_through(
+    correction: &Correction,
+    profile: &Profile,
+    low_end_hz: &[f64],
+    speaker: Option<&volume::Speaker>,
+) -> VolumeBack {
+    let choice = volume_back_choice(correction, profile, low_end_hz, speaker);
     VolumeBack {
         high_pass_hz: choice.high_pass_hz,
         makeup_db: choice.limiter.makeup_db,
@@ -587,8 +631,9 @@ pub(crate) fn write_volume_back(
     out_dir: &Path,
     name: Option<&str>,
     low_end_hz: &[f64],
+    speaker: Option<&volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
-    let settings = volume_back(correction, profile, low_end_hz);
+    let settings = volume_back_through(correction, profile, low_end_hz, speaker);
     let content = render_volume_back(correction, profile, settings)?;
     let exact = match name {
         Some(n) => format!("Flatfield – {}.json", n.replace(['/', '\\'], "-")),

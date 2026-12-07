@@ -140,9 +140,8 @@ pub struct Row {
 /// no inter-sample clipping, with no further margin asked of it (lead decision 12-07).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
-    /// Largest share of samples limited. 0.1%: on 5.5 s that is 5 ms, about one peak.
-    /// The limiter's attack is always inside a bass cycle, so each time it acts it
-    /// distorts a little; the only safe amount is "almost never".
+    /// Largest share of samples the makeup may add to the limiter's work, beyond what
+    /// the equalizer alone already gives it on the same program: 1% (lead rule 12-07).
     pub active_share: f64,
     /// Largest reduction, dB. 3 dB on a lone transient: over a 5 ms attack that is a
     /// gain slope no steeper than a snare's own decay, and the peak it shortens is
@@ -160,7 +159,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            active_share: 0.001,
+            active_share: 0.01,
             max_reduction_db: 3.0,
             shape_change_db: 0.1,
             modulation_db: -40.0,
@@ -181,6 +180,28 @@ impl Limits {
         } else if row.shape_change_db > self.shape_change_db {
             Some("shape change")
         } else if row.true_peak_db >= self.true_peak_db {
+            Some("true peak")
+        } else {
+            None
+        }
+    }
+
+    /// The first limit the makeup breaks in `row`, judged against `base`: the same
+    /// program at the same level through the same limiter with no makeup. What the
+    /// equalizer alone already drives into the limiter (a loud, already-limited master
+    /// does that) is not the makeup's doing: activity, shape change and modulation count
+    /// as what the makeup adds, the largest reduction stays bounded outright, and the
+    /// true peak must stay under the limit or not rise.
+    pub fn broken_against(&self, row: &Row, base: &Row) -> Option<&'static str> {
+        if row.active_share - base.active_share > self.active_share {
+            Some("limiter activity")
+        } else if row.max_reduction_db > self.max_reduction_db.max(base.max_reduction_db) {
+            Some("limiter reduction")
+        } else if row.modulation_db > self.modulation_db.max(base.modulation_db + 1.0) {
+            Some("gain modulation")
+        } else if row.shape_change_db - base.shape_change_db > self.shape_change_db {
+            Some("shape change")
+        } else if row.true_peak_db >= self.true_peak_db.max(base.true_peak_db + 0.05) {
             Some("true peak")
         } else {
             None
@@ -712,27 +733,33 @@ impl Prepared {
             .collect()
     }
 
-    /// Whether the cheap limits (activity, reduction, modulation) hold on every program
-    /// at full scale, where the limiter works hardest.
-    fn quick_ok(&self, limiter: &Limiter, limits: &Limits, playable: (f64, f64)) -> bool {
+    /// Per program at full scale: (share limited, largest reduction, modulation), or
+    /// zeros when the limiter is idle.
+    fn work(&self, limiter: &Limiter, playable: (f64, f64)) -> Vec<(f64, f64, f64)> {
         let fs = self.programs.fs;
         let scale = lin(limiter.makeup_db);
-        let surely_active = lin(limiter.threshold_db + ACTIVE_OVER_DB) / scale;
-        self.linear.iter().all(|l| {
-            // Samples over the ceiling by more than 0.1 dB are limited whatever the time
-            // constants: too many of them, and the limiter need not be run to know.
-            let over = l.side.iter().filter(|s| **s > surely_active).count();
-            if over as f64 > limits.active_share * l.side.len() as f64 {
-                return false;
-            }
-            let Some(gain) = limiter_gain(&l.side, scale, limiter, fs) else {
-                return true;
-            };
-            let (share, deepest, modulation) =
-                activity(&gain, &l.channels, (fs / playable.0).round() as usize);
-            share <= limits.active_share
-                && deepest <= limits.max_reduction_db
-                && modulation <= limits.modulation_db
+        self.linear
+            .iter()
+            .map(|l| match limiter_gain(&l.side, scale, limiter, fs) {
+                Some(gain) => activity(&gain, &l.channels, (fs / playable.0).round() as usize),
+                None => (0.0, 0.0, f64::NEG_INFINITY),
+            })
+            .collect()
+    }
+
+    /// Whether the cheap limits (activity, reduction, modulation) hold on every program
+    /// at full scale, where the limiter works hardest, against `base` (no makeup).
+    fn quick_ok(
+        &self,
+        limiter: &Limiter,
+        limits: &Limits,
+        playable: (f64, f64),
+        base: &[(f64, f64, f64)],
+    ) -> bool {
+        self.work(limiter, playable).iter().zip(base).all(|(w, b)| {
+            w.0 - b.0 <= limits.active_share
+                && w.1 <= limits.max_reduction_db.max(b.1)
+                && w.2 <= limits.modulation_db.max(b.2 + 1.0)
         })
     }
 }
@@ -783,9 +810,11 @@ pub struct Choice {
     /// What stops ΔV short of 0: "nothing: ΔV is 0", "limiter activity", "limiter
     /// reduction", "gain modulation", "shape change", "true peak", or "makeup limit".
     pub limited_by: &'static str,
-    /// Whether every limit holds. `false` only when even no makeup at all breaks one (the
-    /// equalizer alone drives a full-scale program into the limiter).
+    /// Whether the makeup keeps every limit against the no-makeup baseline
+    /// ([`Limits::broken_against`]).
     pub within_limits: bool,
+    /// The same chain with no makeup: what the equalizer alone gives the limiter to do.
+    pub baseline: Vec<Row>,
     /// Every program at every level with the chosen settings.
     pub rows: Vec<Row>,
 }
@@ -796,7 +825,8 @@ pub fn high_pass_cut_db(corner_hz: f64, f: f64) -> f64 {
 }
 
 /// The makeup and limiter time constants for the equalizer `eq` with `preamp_db`, under
-/// `limits`: strictly first no limit broken on any test program at any level, then ΔV
+/// `limits`, each judged against the same chain with no makeup
+/// ([`Limits::broken_against`]): strictly first no limit broken on any test program at any level, then ΔV
 /// (through `speaker`) as close to 0 as that allows and never above it; makeup in 0.1 dB
 /// steps from 0 to `max_makeup_db`. Among time constants that allow the same makeup
 /// (within [`TIE_DB`]), the longest release, then the longest attack (the gentlest gain
@@ -837,7 +867,9 @@ pub fn optimize(
     let mut found = vec![(RELEASES_MS[0], ATTACKS_MS[0], idle_steps)];
     for release in RELEASES_MS {
         for attack in ATTACKS_MS {
-            let ok = |s: i64| prepared.quick_ok(&limiter(release, attack, s), limits, playable);
+            let base = prepared.work(&limiter(release, attack, 0), playable);
+            let ok =
+                |s: i64| prepared.quick_ok(&limiter(release, attack, s), limits, playable, &base);
             let (mut lo, mut hi) = (idle_steps, cap + 1);
             if !ok(lo) {
                 continue;
@@ -869,17 +901,20 @@ pub fn optimize(
     } else {
         "limiter activity"
     };
+    let base = prepared.rows(Some(&limiter(best.0, best.1, 0)), playable);
+    let judge = |rows: &[Row]| {
+        rows.iter()
+            .zip(&base)
+            .find_map(|(r, b)| limits.broken_against(r, b))
+    };
     if best.2 < cap {
         let over = prepared.rows(Some(&limiter(best.0, best.1, best.2 + 1)), playable);
-        limited_by = over
-            .iter()
-            .find_map(|r| limits.broken(r))
-            .unwrap_or(limited_by);
+        limited_by = judge(&over).unwrap_or(limited_by);
     }
     loop {
         let chosen = limiter(best.0, best.1, best.2);
         let rows = prepared.rows(Some(&chosen), playable);
-        let broken = rows.iter().find_map(|r| limits.broken(r));
+        let broken = judge(&rows);
         if let Some(what) = broken
             && best.2 > 0
         {
@@ -894,6 +929,7 @@ pub fn optimize(
             limited_by: broken.unwrap_or(limited_by),
             within_limits: broken.is_none(),
             rows,
+            baseline: base.clone(),
         };
     }
 }

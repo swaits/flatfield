@@ -126,7 +126,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
             settings.release_ms,
             settings.lookahead_ms
         ),
-        (1.2, 1.0, 10.0, 1.0)
+        (2.7, 1.0, 20.0, 1.0)
     );
     assert_eq!(settings.high_pass_hz, high_pass_for(&[180.0]));
     assert!(

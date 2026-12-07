@@ -200,7 +200,8 @@ pub const VOLUME_BACK_SUFFIX: &str = " (with volume back)";
 
 pub use easyeffects::{
     HIGH_PASS_BELOW_LOW_END, LIMITER_THRESHOLD_DB, NO_HIGH_PASS_AT_OR_BELOW_HZ, VolumeBack,
-    high_pass_for, high_pass_spec, reference_signals, volume_back,
+    high_pass_for, high_pass_spec, reference_signals, volume_back, volume_back_choice,
+    volume_back_rows, volume_back_through,
 };
 
 /// `file` with [`VOLUME_BACK_SUFFIX`] inserted right before its extension.
@@ -223,16 +224,30 @@ pub fn export_volume_back(
     name: Option<&str>,
     low_end_hz: &[f64],
 ) -> Result<Vec<PathBuf>, ExportError> {
+    export_volume_back_through(correction, profile, out_dir, name, low_end_hz, None)
+}
+
+/// [`export_volume_back`] with the loudness to win back judged through the measured
+/// `speaker` (each spot's response per speaker), so the makeup stops where the corrected
+/// speaker is as loud as the uncorrected one.
+pub fn export_volume_back_through(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+    low_end_hz: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Result<Vec<PathBuf>, ExportError> {
     format::validate_correction(correction, profile)?;
     match profile.format {
         FormatId::Easyeffects => {
-            easyeffects::write_volume_back(correction, profile, out_dir, name, low_end_hz)
+            easyeffects::write_volume_back(correction, profile, out_dir, name, low_end_hz, speaker)
         }
         FormatId::Convolver => convolver::write_volume_back(
             out_dir,
             name,
             format::effective_channels(correction).len(),
-            volume_back(correction, profile, low_end_hz),
+            volume_back_through(correction, profile, low_end_hz, speaker),
         ),
         _ => Ok(Vec::new()),
     }

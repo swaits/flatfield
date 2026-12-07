@@ -89,6 +89,9 @@ struct AppJob {
     /// EasyEffects "with volume back" preset's high-pass
     /// ([`flatfield_export::export_volume_back`]).
     low_ends: BTreeMap<HouseCurve, Vec<f64>>,
+    /// The measured speakers per house curve ([`measured_speaker`]): the "with volume
+    /// back" preset's loudness is judged through them.
+    speakers: BTreeMap<HouseCurve, flatfield_dsp::volume::Speaker>,
     closeness: String,
 }
 
@@ -656,12 +659,23 @@ impl ExportState {
                         Some((*curve, ends.unwrap_or_default()))
                     })
                     .collect();
+                let speakers = corrections
+                    .iter()
+                    .filter(|_| {
+                        matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
+                    })
+                    .filter_map(|(curve, _)| {
+                        let s = solved.for_curve(*curve)?;
+                        Some((*curve, measured_speaker(&s.freqs, &s.regions)?))
+                    })
+                    .collect();
                 AppJob {
                     profile: profile.clone(),
                     folder_name,
                     corrections,
                     one_eq,
                     low_ends,
+                    speakers,
                     closeness: self.closeness_text(solved, profile),
                 }
             })
@@ -1223,12 +1237,13 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     // checked the same way.
                     let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
                     let mut volume_files = Vec::new();
-                    let check = flatfield_export::export_volume_back(
+                    let check = flatfield_export::export_volume_back_through(
                         correction,
                         &app.profile,
                         &dir,
                         Some(name),
                         low_ends,
+                        app.speakers.get(curve),
                     )
                     .and_then(|files| {
                         let report = (!files.is_empty())
@@ -1862,6 +1877,39 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
+/// The measured speakers as the volume search hears them: each spot's response per
+/// speaker (its deviation from the target plus the target, so level-normalized) with the
+/// spot weights. `None` when the speakers were not measured at the same spots.
+#[must_use]
+pub fn measured_speaker(
+    freqs: &[f64],
+    regions: &[flatfield_dsp::target::ChannelRegion],
+) -> Option<flatfield_dsp::volume::Speaker> {
+    let first = regions.first()?;
+    let spots = first.position_weights.len();
+    if spots == 0 || regions.iter().any(|r| r.deviation_db.len() != spots) {
+        return None;
+    }
+    Some(flatfield_dsp::volume::Speaker {
+        freqs_hz: freqs.to_vec(),
+        spots: (0..spots)
+            .map(|p| flatfield_dsp::volume::Spot {
+                weight: first.position_weights[p],
+                response_db: regions
+                    .iter()
+                    .map(|r| {
+                        r.deviation_db[p]
+                            .iter()
+                            .zip(&r.target_db)
+                            .map(|(d, t)| d + t)
+                            .collect()
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
 /// The low end a "with volume back" preset may put its high-pass under, for one speaker
 /// (`None`: no high-pass). The high-pass takes away bass, so it needs evidence (owner
 /// 2026-12-05; the v3 export's corner at 170.8 Hz cut 9.8 dB at 100 Hz from a low end
@@ -1964,6 +2012,7 @@ mod tests {
                 ],
                 one_eq: BTreeMap::new(),
                 low_ends: BTreeMap::new(),
+                speakers: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,
@@ -2033,6 +2082,7 @@ mod tests {
                 ],
                 one_eq: BTreeMap::new(),
                 low_ends: BTreeMap::new(),
+                speakers: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,

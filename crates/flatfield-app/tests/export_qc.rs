@@ -3424,8 +3424,10 @@ fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
         "stereo link 100%: channels differ",
     );
     check(
-        (2..=6).contains(&base.pre_ms),
-        "5 ms attack: gain not down just ahead of the onset",
+        // The attack is the search's for this preset (1 to 5 ms).
+        ((v.attack_ms * 0.4).floor() as usize..=v.attack_ms.ceil() as usize + 1)
+            .contains(&base.pre_ms),
+        "attack: gain not down just ahead of the onset",
     );
     let ab = |key: &str, value: serde_json::Value, tag: &str| {
         let b = run(&variant(
@@ -3462,9 +3464,11 @@ fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
     let b = ab("stereo-link", json!(0.0), "stereo-link 0");
     check(b.hold[1].abs() < 0.05 && base.hold[1] < -5.0, "stereo-link");
     let b = ab("attack", json!(0.25), "attack 0.25");
-    check(b.pre_ms + 2 <= base.pre_ms, "attack");
+    // Shorter than the written attack by enough to read only when that is 2.5 ms or more.
+    let readable = v.attack_ms >= 2.5;
+    check(!readable || b.pre_ms + 1 <= base.pre_ms, "attack");
     let b = ab("lookahead", json!(1.0), "lookahead 1");
-    check(b.pre_ms + 2 <= base.pre_ms, "lookahead");
+    check(!readable || b.pre_ms + 1 <= base.pre_ms, "lookahead");
     // From 5 ms up the release makes no difference to this probe: the engine holds the
     // written value (read back above), and these only show what it plays.
     for (ms, tag) in [(5.0, "release 5"), (10.0, "release 10")] {

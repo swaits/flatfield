@@ -874,3 +874,121 @@ fn owner_session_export() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
+
+/// The owner's session through the volume search: per sound, the exact preset's preamp,
+/// today's "with volume back" settings (makeup 0.4 dB, 5 ms) and the searched ones, each
+/// with ΔV through the measured speakers, limiter activity and shape change per level.
+#[test]
+#[ignore = "needs a copy of the owner's session (FLATFIELD_OWNER_SESSION)"]
+fn owner_session_volume() {
+    use flatfield_dsp::volume::{Limiter, Row, mean_delta_v};
+    let path = std::env::var("FLATFIELD_OWNER_SESSION").expect("set FLATFIELD_OWNER_SESSION");
+    let dir = std::env::temp_dir().join(format!("flatfield-owner-volume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sessions, recents) = (
+        dir.join("sessions"),
+        RecentSessions::at(dir.join("recent.json")),
+    );
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_session_store(Some(sessions), Some(recents));
+            a
+        });
+    while h.state().devices_loading() {
+        h.step();
+    }
+    h.state_mut().open_session(&path);
+    assert_eq!(h.state().error_message(), None);
+    wait(&mut h, "solve", |a| {
+        !a.is_solving() && a.solved_review().is_some()
+    });
+    let solved = h.state().solved_review().expect("solved");
+    let profile = flatfield_export::builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::Easyeffects)
+        .unwrap();
+    let levels = |title: &str, rows: &[Row]| {
+        println!("  {title}: per program level (worst of the four programs)");
+        for level in flatfield_dsp::volume::LEVELS_DB {
+            let at: Vec<&Row> = rows.iter().filter(|r| r.level_db == level).collect();
+            let max = |f: &dyn Fn(&Row) -> f64| at.iter().map(|r| f(r)).fold(f64::MIN, f64::max);
+            println!(
+                "    {level:>4.0} dBFS: limited {:.3}% of samples, at most {:.2} dB, shape change {:.3} dB, true peak {:+.2} dBTP",
+                100.0 * max(&|r| r.active_share),
+                max(&|r| r.max_reduction_db),
+                max(&|r| r.shape_change_db),
+                max(&|r| r.true_peak_db)
+            );
+        }
+    };
+    for curve in curves_for(ScenarioKind::Laptop) {
+        let Some(s) = solved.for_curve(curve) else {
+            continue;
+        };
+        let correction = &s.primary.correction;
+        let speaker = flatfield_app::export_step::measured_speaker(&s.freqs, &s.regions)
+            .expect("measured spots");
+        let speaker = Some(&speaker);
+        let exact = mean_delta_v(&flatfield_export::volume_back_rows(
+            correction,
+            &profile,
+            &[],
+            speaker,
+            None,
+        ));
+        let today = Limiter {
+            threshold_db: -1.0,
+            attack_ms: 5.0,
+            release_ms: 20.0,
+            lookahead_ms: 5.0,
+            makeup_db: 0.4,
+        };
+        let today_rows =
+            flatfield_export::volume_back_rows(correction, &profile, &[], speaker, Some(today));
+        let t0 = std::time::Instant::now();
+        let c = flatfield_export::volume_back_choice(correction, &profile, &[], speaker);
+        let took = t0.elapsed().as_secs_f64();
+        println!(
+            "VOLUME {}: {} spots; exact preset preamp {:.2} dB, ΔV {:+.2} LU (per speaker {:.2?})",
+            curve.name(),
+            s.spot_count,
+            correction.preamp_db,
+            exact.sound_lu,
+            exact.per_speaker_lu
+        );
+        let t = mean_delta_v(&today_rows);
+        println!(
+            "  today (makeup 0.4 dB, attack 5 ms): ΔV {:+.2} LU (per speaker {:.2?})",
+            t.sound_lu, t.per_speaker_lu
+        );
+        levels("today", &today_rows);
+        println!(
+            "  searched: makeup {:.1} dB (the largest that passes; one step more breaks: {}), attack {} ms, release {} ms, high-pass {:?}; ΔV {:+.2} LU (per speaker {:.2?}); within limits {}; search {took:.1} s",
+            c.limiter.makeup_db,
+            c.limited_by,
+            c.limiter.attack_ms,
+            c.limiter.release_ms,
+            c.high_pass_hz,
+            c.delta_v.sound_lu,
+            c.delta_v.per_speaker_lu,
+            c.within_limits
+        );
+        levels(
+            "no makeup (what the equalizer alone gives the limiter)",
+            &c.baseline,
+        );
+        levels("searched", &c.rows);
+        for r in c.rows.iter().filter(|r| r.level_db == 0.0) {
+            println!(
+                "    {} at 0 dBFS: ΔV {:+.2} LU, limited {:.3}%",
+                r.signal,
+                r.delta_v.sound_lu,
+                100.0 * r.active_share
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

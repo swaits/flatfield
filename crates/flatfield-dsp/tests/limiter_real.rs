@@ -54,7 +54,9 @@ fn real(dir: &Path, x: &[f64], lim: &Limiter) -> Vec<f64> {
     let latency: usize = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
     let raw = std::fs::read(dir.join("out.f32")).unwrap();
     let left: Vec<f64> = raw
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
         .collect();
     left[latency..latency + x.len()].to_vec()

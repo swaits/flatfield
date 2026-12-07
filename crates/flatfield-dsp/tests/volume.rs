@@ -148,28 +148,28 @@ fn golden_fixture_choice() {
             attack_ms: 1.0,
             release_ms: 20.0,
             lookahead_ms: 1.0,
-            makeup_db: 0.8
+            makeup_db: 1.2
         }
     );
     assert_eq!(c.high_pass_hz, Some(HIGH_PASS_HZ));
     assert!(c.within_limits);
-    assert_eq!(c.limited_by, "limiter activity");
+    assert_eq!(c.limited_by, "true peak");
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
-    assert_eq!(r2(c.delta_v.sound_lu), -5.68);
+    assert_eq!(r2(c.delta_v.sound_lu), -5.28);
     assert_eq!(
         c.delta_v
             .per_speaker_lu
             .iter()
             .map(|v| r2(*v))
             .collect::<Vec<_>>(),
-        [-5.67, -5.69]
+        [-5.27, -5.29]
     );
-    // Every limit holds on every program at every level; all rows are there.
+    // Every limit holds against the no-makeup baseline on every program at every level.
     assert_eq!(c.rows.len(), 4 * LEVELS_DB.len());
     let limits = Limits::default();
-    for r in &c.rows {
-        assert_eq!(limits.broken(r), None, "{r:?}");
-        assert!(r.active_share <= 0.001 && r.shape_change_db <= 0.1 && r.true_peak_db < 0.0);
+    for (r, b) in c.rows.iter().zip(&c.baseline) {
+        assert_eq!(limits.broken_against(r, b), None, "{r:?}");
+        assert!(r.active_share - b.active_share <= 0.01 && r.max_reduction_db <= 3.0);
     }
     // Under full scale the limiter is idle: nothing changes but the level.
     for r in c.rows.iter().filter(|r| r.level_db <= -12.0) {
@@ -229,7 +229,7 @@ fn full_makeup_breaks_the_limits() {
     let limits = Limits::default();
     let top: Vec<&Row> = rows.iter().filter(|r| r.level_db == 0.0).collect();
     assert!(
-        top.iter().all(|r| limits.broken(r).is_some()),
+        top.iter().any(|r| limits.broken(r).is_some()),
         "full scale must break a limit"
     );
     assert!(top.iter().any(|r| r.active_share > 0.01));
