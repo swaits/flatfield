@@ -87,7 +87,7 @@ fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
 }
 
 /// The owner's exact path: Devices, load cal, Level start (noise check),
-/// Devices + Refresh, Level start again. Neither "too loud" nor "not
+/// back to Devices, Level start again. Neither "too loud" nor "not
 /// available" may appear.
 #[test]
 #[ignore = "needs the owner's UMIK-2 plugged in"]
@@ -132,9 +132,10 @@ fn owner_path_on_real_umik() {
             "round {round}"
         );
         assert!(h.query_by_label_contains("isn't answering").is_none());
-        // Owner step 3: back to Devices, refresh the list.
+        // Owner step 3: back to Devices; the list keeps itself current.
         click(&mut h, "Connect", false);
-        click(&mut h, "Refresh", true);
+        h.state_mut().notify_devices_changed();
+        step_until(&mut h, |s| !s.devices_loading());
     }
 }
 
