@@ -47,7 +47,7 @@ pub const SIZES: [Size; 2] = [
         tag: "",
     },
     Size {
-        taps: 16_384,
+        taps: 24_576,
         tag: ", low CPU",
     },
 ];

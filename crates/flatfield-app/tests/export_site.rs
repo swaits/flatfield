@@ -368,12 +368,27 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         1,
         "the volume note, once: {index_text}"
     );
-    let raise = readme
+    let mut raises: Vec<&str> = readme
         .split("(or your speakers' volume dial) up by about **")
-        .nth(1)
-        .and_then(|s| s.split(" dB**").next())
-        .expect("README states the raise");
-    assert!(index_text.contains(raise), "{raise} dB: {index_text}");
+        .skip(1)
+        .filter_map(|s| s.split(" dB**").next())
+        .collect();
+    assert!(!raises.is_empty(), "README states the raise");
+    raises.sort_by(|a, b| {
+        a.parse::<f64>()
+            .unwrap_or(0.0)
+            .total_cmp(&b.parse::<f64>().unwrap_or(0.0))
+    });
+    let (low, high) = (*raises.first().unwrap(), *raises.last().unwrap());
+    let want_raise = if low == high {
+        format!("{low} dB")
+    } else {
+        format!("{low} to {high} dB")
+    };
+    assert!(
+        index_text.contains(&want_raise),
+        "{want_raise}: {index_text}"
+    );
 
     let mut pages = vec![(index_path.clone(), index.clone())];
     assert!(results.len() >= 6);

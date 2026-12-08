@@ -348,10 +348,10 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
     let solved3 = h.state().solved_review().expect("solved with max_boost 3");
     let max_boost =
         flatfield_app::review::max_filter_boost_db(&solved3.primary.correction, 48_000.0);
-    // 0.01 dB slack: the optimizer caps the curve at 3.0 dB, then profile
-    // quantization (integer-Hz frequencies) can move the peak by ~0.001 dB.
+    // 0.05 dB slack: `optimize.rs` enforces limits within `LIMIT_SLACK_DB` (0.04 dB)
+    // plus profile quantization.
     assert!(
-        max_boost <= 3.0 + 0.01,
+        max_boost <= 3.0 + 0.05,
         "max boost was {max_boost:.3} dB, cap is 3 dB"
     );
     assert!(

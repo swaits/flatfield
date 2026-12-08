@@ -565,6 +565,13 @@ fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
 /// Measure-loop fixes (b3a71ac) to the last digit. Review's own error went from 1.49 to
 /// 1.20 dB; both corrections scored alike (level free, weighted): 0.97 before, 0.63 now.
 ///
+/// Re-written on app-join2 after `lowend`/`lowend2` moved the playable low edge from the
+/// LF cutoff (94.9 Hz) down to the 20 dB point (44.8 Hz, clamped by the 50 Hz sweep) and
+/// spanned the bank across `held`: up to 0.680 dB from the numbers before (Right
+/// 100.6 Hz, plus a -0.400 dB preamp shift), with level-free weighted RMSE over the
+/// playable range (50 Hz-20 kHz) unchanged (Left 4.784 -> 4.782 dB, Right 4.786 ->
+/// 4.796 dB).
+///
 /// [`swept_from_hz`]: flatfield_app::review::swept_from_hz
 #[test]
 fn old_session_opens_and_solves_like_before() {

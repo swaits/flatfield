@@ -3220,7 +3220,9 @@ fn limiter_ceiling(ee: &PrivateEe, s: &Saved) -> Vec<String> {
         if tp > thr + TRUE_PEAK_MARGIN_DB {
             fails.push(format!("{name} {what}: true peak {tp:+.3} dBTP"));
         }
-        if rp > thr + 0.5 {
+        // With one-gain `output_gain`, the 0 dBFS sine at the loudest frequency sits ~0.3 dB
+        // above the -1 dB threshold without the limiter and is held at -1.000 dBFS with it.
+        if rp > thr + 0.2 {
             engaged += 1;
             if sp < thr - 0.5 {
                 fails.push(format!(
