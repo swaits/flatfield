@@ -2019,7 +2019,8 @@ pub fn high_pass_low_end(
 struct HighPassGate {
     /// Evidenced playable low edge (`region.playable_low_hz`), Hz.
     low_hz: f64,
-    /// Nothing from the corner to `low_hz` was too quiet to measure.
+    /// Mid-band is measured and the 1/3-octave window establishing `low_hz` has no
+    /// too-quiet points (the roll-off itself is cleanly measured, not noise-induced).
     measured: bool,
     /// Cleanly measured out-of-bounds low-frequency range above the full-range threshold.
     out_of_band: bool,
@@ -2033,11 +2034,19 @@ fn high_pass_gate(
     limits: &flatfield_dsp::push::Limits,
 ) -> HighPassGate {
     let low = region.playable_low_hz;
-    let corner = low / flatfield_export::HIGH_PASS_BELOW_LOW_END;
-    let measured = freqs
-        .iter()
-        .zip(&region.quiet)
-        .all(|(&f, &q)| !(q && f >= corner && f <= low));
+    // The 1/3-octave smoothing window around `playable_low_hz` spans 1/6 octave each
+    // side; requiring clean measurements across that window (plus a measured mid-band)
+    // confirms the 20 dB roll-off is genuine without demanding signal below it where a
+    // band-limited speaker naturally falls into room noise.
+    let half_third = 2f64.powf(1.0 / 6.0);
+    let has_mid = freqs.iter().zip(&region.quiet).any(|(&f, &q)| {
+        !q && f >= flatfield_dsp::target::MID_BAND_HZ.0 && f <= flatfield_dsp::target::MID_BAND_HZ.1
+    });
+    let measured = has_mid
+        && freqs
+            .iter()
+            .zip(&region.quiet)
+            .all(|(&f, &q)| !(q && f >= low / half_third && f <= low * half_third));
     let out_of_band = measured
         && low > flatfield_export::NO_HIGH_PASS_AT_OR_BELOW_HZ
         && low > freqs.first().copied().unwrap_or(0.0);
@@ -2452,6 +2461,57 @@ mod tests {
         assert_eq!(
             flatfield_export::high_pass_for(&[full_range.playable_low_hz]),
             None
+        );
+    }
+
+    /// Bug 3: a band-limited speaker whose 20 dB roll-off (`playable_low_hz ~ 134 Hz`) is
+    /// cleanly established above the noise floor still gets the 24 dB/oct high-pass at
+    /// `playable_low_hz / 2.2` even when sub-bass below 80 Hz falls into the noise floor.
+    #[test]
+    fn high_pass_enables_when_sub_bass_below_playable_low_falls_into_noise() {
+        let freqs = flatfield_dsp::target::grid();
+        // Roll off at 24 dB/oct below 238 Hz so playable_low_hz sits around ~134 Hz,
+        // and mark below 80 Hz as too quiet to measure (under noise floor).
+        let positions = vec![
+            freqs
+                .iter()
+                .map(|&f| {
+                    if f < 80.0 {
+                        f64::NAN
+                    } else {
+                        80.0 - 24.0 * (238.0 / f).log2().max(0.0)
+                    }
+                })
+                .collect(),
+        ];
+        let ch = ChannelMeasurements {
+            name: "Left".into(),
+            positions,
+            weights: vec![1.0],
+        };
+        let region = flatfield_dsp::target::prepare(
+            &freqs,
+            &[ch],
+            &flatfield_dsp::target::Target::nearfield(),
+            &flatfield_dsp::target::Rules::nearfield(),
+        )
+        .remove(0);
+        assert!(
+            region.playable_low_hz > 120.0 && region.playable_low_hz < 150.0,
+            "expected playable_low_hz ~ 134 Hz, got {}",
+            region.playable_low_hz
+        );
+        let clean = flatfield_dsp::push::Limits::new();
+        assert_eq!(
+            high_pass_low_end(&freqs, &region, &clean, 0.0),
+            Some(region.playable_low_hz),
+            "sub-bass buried in noise below 80 Hz must not suppress the 24 dB/oct high-pass"
+        );
+        let hp = flatfield_export::high_pass_for(&[region.playable_low_hz])
+            .expect("high-pass corner enabled");
+        assert!(
+            hp > 50.0 && hp < 70.0,
+            "expected HP corner near 61 Hz, got {hp}"
         );
     }
 

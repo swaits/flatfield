@@ -237,8 +237,10 @@ impl Region {
         let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
         for (d, &v) in ch.deviation_db.iter().zip(&ch.position_weights) {
             for i in 0..n {
-                a[i] += ch.weight[i] * v * d[i] * d[i];
-                b[i] += ch.weight[i] * v * d[i];
+                let shift = ch.pair_offset_db.get(i).copied().unwrap_or(0.0);
+                let e = d[i] - shift;
+                a[i] += ch.weight[i] * v * e * e;
+                b[i] += ch.weight[i] * v * e;
             }
         }
         // Below the weight floor the missing weight holds the correction at 0 dB: there
@@ -837,6 +839,215 @@ pub fn ideal_until(freqs: &[f64], channels: &[ChannelRegion], stop: Stop<'_>) ->
     Some(Ideal { filters, curves_db })
 }
 
+/// Balance opposing symmetric speaker pairs (`Left`/`Right`, `Surround Left`/`Surround Right`,
+/// etc.) to their common weakest-link achievable envelope.
+///
+/// Solo channels (`Center`, `Subwoofer`, `LFE`, mono) and [`ChannelMode::Global`] (which
+/// already shares one EQ) are left completely untouched.
+pub fn balance_pairs(
+    freqs: &[f64],
+    regions: &mut [ChannelRegion],
+    ideal_sol: &mut Ideal,
+    mode: ChannelMode,
+) {
+    balance_pairs_until(freqs, regions, ideal_sol, mode, &never)
+        .expect("a solve that never stops ends")
+}
+
+/// [`balance_pairs`] that gives up as soon as `stop` returns true; `None` when it gave up.
+#[must_use]
+pub fn balance_pairs_until(
+    freqs: &[f64],
+    regions: &mut [ChannelRegion],
+    ideal_sol: &mut Ideal,
+    mode: ChannelMode,
+    stop: Stop<'_>,
+) -> Option<()> {
+    assert_eq!(
+        regions.len(),
+        ideal_sol.curves_db.len(),
+        "one ideal per channel"
+    );
+    assert_eq!(
+        regions.len(),
+        ideal_sol.filters.len(),
+        "one filter bank per channel"
+    );
+    if mode == ChannelMode::Global || regions.len() < 2 {
+        return Some(());
+    }
+    let names: Vec<&str> = regions.iter().map(|r| r.name.as_str()).collect();
+    let pairs = crate::target::symmetric_pairs(&names);
+    if pairs.is_empty() {
+        return Some(());
+    }
+
+    let mut to_resolve = vec![false; regions.len()];
+    for &(a, b) in &pairs {
+        if stop() {
+            return None;
+        }
+        let common_low = regions[a].playable_low_hz.max(regions[b].playable_low_hz);
+        let common_high = regions[a].hf_cutoff_hz.min(regions[b].hf_cutoff_hz);
+        if common_low >= common_high {
+            continue;
+        }
+        let env_a = achievable_envelope_db(freqs, &regions[a], &ideal_sol.curves_db[a]);
+        let env_b = achievable_envelope_db(freqs, &regions[b], &ideal_sol.curves_db[b]);
+        let common_env: Vec<f64> = env_a
+            .iter()
+            .zip(&env_b)
+            .map(|(&x, &y)| x.min(y).min(0.0))
+            .collect();
+
+        let changed_env = common_env.iter().any(|&x| x < -1e-4);
+        let changed_a =
+            common_low > regions[a].playable_low_hz || common_high < regions[a].hf_cutoff_hz;
+        let changed_b =
+            common_low > regions[b].playable_low_hz || common_high < regions[b].hf_cutoff_hz;
+        if !changed_env && !changed_a && !changed_b {
+            continue;
+        }
+        apply_pair_envelope(freqs, &mut regions[a], common_low, common_high, &common_env);
+        apply_pair_envelope(freqs, &mut regions[b], common_low, common_high, &common_env);
+        to_resolve[a] = true;
+        to_resolve[b] = true;
+    }
+
+    let paired_regions: Vec<ChannelRegion> = regions
+        .iter()
+        .enumerate()
+        .filter(|&(ci, _)| to_resolve[ci])
+        .map(|(_, r)| r.clone())
+        .collect();
+    if !paired_regions.is_empty() {
+        let updated = ideal_until(freqs, &paired_regions, stop)?;
+        let mut ui = 0;
+        for ci in 0..regions.len() {
+            if to_resolve[ci] {
+                ideal_sol.filters[ci] = updated.filters[ui].clone();
+                ideal_sol.curves_db[ci] = updated.curves_db[ui].clone();
+                ui += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// One channel's 1/3-octave smoothed achievable response relative to the house curve
+/// (`ideal_after - target`), with quiet points interpolated/held so noise-masked bands do
+/// not inject fake 0 dB plateaus into the 1/3-octave window.
+fn achievable_envelope_db(freqs: &[f64], ch: &ChannelRegion, ideal_curve: &[f64]) -> Vec<f64> {
+    let n = freqs.len();
+    let raw: Vec<f64> = (0..n)
+        .map(|i| {
+            let mean_dev: f64 = ch
+                .deviation_db
+                .iter()
+                .zip(&ch.position_weights)
+                .map(|(d, &w)| w * d[i])
+                .sum();
+            mean_dev + ideal_curve[i]
+        })
+        .collect();
+    let filled = fill_quiet(freqs, &raw, &ch.quiet);
+    let power: Vec<f64> = filled
+        .iter()
+        .map(|&d| 10f64.powf(d.clamp(-80.0, 40.0) / 10.0))
+        .collect();
+    crate::smoothing::fractional_octave(freqs, &power, 3.0)
+        .into_iter()
+        .map(|p| 10.0 * p.max(1e-24).log10())
+        .collect()
+}
+
+/// Fill `quiet` points by log-frequency linear interpolation between neighbouring non-quiet
+/// points (holding the nearest edge value at the ends, or `0.0` if every point is quiet).
+fn fill_quiet(freqs: &[f64], values: &[f64], quiet: &[bool]) -> Vec<f64> {
+    let n = values.len();
+    if !quiet.iter().any(|&q| q) {
+        return values.to_vec();
+    }
+    let valid: Vec<usize> = (0..n).filter(|&i| !quiet[i]).collect();
+    if valid.is_empty() {
+        return vec![0.0; n];
+    }
+    let mut out = values.to_vec();
+    let first = valid[0];
+    out[..first].fill(values[first]);
+    let last = *valid.last().unwrap();
+    out[(last + 1)..].fill(values[last]);
+    for w in valid.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a <= 1 {
+            continue;
+        }
+        let span = (freqs[b] / freqs[a]).log2();
+        for i in (a + 1)..b {
+            let t = ((freqs[i] / freqs[a]).log2() / span).clamp(0.0, 1.0);
+            out[i] = values[a] + t * (values[b] - values[a]);
+        }
+    }
+    out
+}
+
+/// Apply the pair's common playable edges (`common_low..=common_high`) and smoothed
+/// achievable envelope (`common_env <= 0`) to `reg`, keeping `target_db` and `deviation_db`
+/// anchored to the unaltered house curve.
+fn apply_pair_envelope(
+    freqs: &[f64],
+    reg: &mut ChannelRegion,
+    common_low: f64,
+    common_high: f64,
+    common_env: &[f64],
+) {
+    let n = freqs.len();
+    let low_raised = common_low > reg.playable_low_hz;
+    let high_lowered = common_high < reg.hf_cutoff_hz;
+    let cut_floor = reg.min_db.iter().copied().fold(0.0f64, f64::min);
+    let top = reg.max_db.iter().copied().fold(0.0f64, f64::max);
+
+    reg.playable_low_hz = common_low;
+    reg.hf_cutoff_hz = common_high;
+    reg.pair_offset_db = common_env.to_vec();
+
+    for i in 0..n {
+        let f = freqs[i];
+        if f < common_low || f > common_high {
+            reg.in_range[i] = false;
+        }
+        if low_raised && f < common_low {
+            reg.weight[i] = 0.0;
+            reg.max_db[i] = 0.0;
+            reg.held[i] = false;
+        } else if low_raised && f == common_low {
+            reg.max_db[i] = 0.0;
+        }
+        if high_lowered && f > common_high {
+            reg.weight[i] = 0.0;
+            reg.max_db[i] = 0.0;
+            reg.held[i] = false;
+            // Allow cuts (and HighShelf/peaking skirts) to roll off smoothly past
+            // `common_high` where the common envelope is negative, rather than clamping a
+            // shelf or peaking skirt to 0 dB one bin above `common_high`.
+            if !reg.quiet[i] && common_env[i] < -0.1 && cut_floor < 0.0 {
+                reg.min_db[i] = reg.min_db[i].min(cut_floor);
+            }
+        }
+    }
+
+    if top > 0.0 && (low_raised || high_lowered) {
+        let slope = top / crate::target::BOOST_RAMP_OCT;
+        let oct: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
+        for i in 1..n {
+            reg.max_db[i] = reg.max_db[i].min(reg.max_db[i - 1] + slope * (oct[i] - oct[i - 1]));
+        }
+        for i in (0..n - 1).rev() {
+            reg.max_db[i] = reg.max_db[i].min(reg.max_db[i + 1] + slope * (oct[i + 1] - oct[i]));
+        }
+    }
+}
+
 /// `f` on every item, each on its own thread, results in order.
 fn per_thread<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     std::thread::scope(|s| {
@@ -1270,7 +1481,6 @@ fn realize_with(
     let (lo, hi) = bank_range(freqs, channels, c);
     let n = c.max_filters;
     let density = channels.first().map_or(&[][..], |ch| ch.bank_density);
-    let dips = dip_protection(freqs, channels);
     // Every filter of the bank.
     let mut fl: Vec<Filt> = Vec::new();
     let mut add = |owner: Owner, bank: &[Member], lim: f64| {
@@ -1281,29 +1491,29 @@ fn realize_with(
         );
     };
     let open = f64::INFINITY;
+    let mut per_ch_ranges: Vec<(f64, f64)> = Vec::new();
     match mode {
-        ChannelMode::PerChannel => {
-            let bank = layout(lo, hi, n, c.shelves, density, &dips, c);
-            for ci in 0..nch {
+        ChannelMode::PerChannel | ChannelMode::LinkedHf { .. } => {
+            for (ci, ch) in channels.iter().enumerate() {
+                let single = std::slice::from_ref(ch);
+                let (ch_lo, ch_hi) = bank_range(freqs, single, c);
+                let dips = dip_protection(freqs, single);
+                let bank = layout(ch_lo, ch_hi, n, c.shelves, ch.bank_density, &dips, c);
                 add(Owner::Channel(ci), &bank, open);
+                per_ch_ranges.push((ch_lo, ch_hi));
             }
         }
-        ChannelMode::Global => add(
-            Owner::Shared,
-            &layout(lo, hi, n, c.shelves, density, &dips, c),
-            open,
-        ),
-        // Each channel its own bank, fitted to the same house curve (no tie above the
-        // link: owner's session 2026-12-07, each speaker within the check of the curve
-        // keeps the image).
-        ChannelMode::LinkedHf { .. } => {
-            let bank = layout(lo, hi, n, c.shelves, density, &dips, c);
-            for ci in 0..nch {
-                add(Owner::Channel(ci), &bank, open);
-            }
+        ChannelMode::Global => {
+            let dips = dip_protection(freqs, channels);
+            add(
+                Owner::Shared,
+                &layout(lo, hi, n, c.shelves, density, &dips, c),
+                open,
+            );
         }
         // A shared bank, and a coarse bank of small trims per channel.
         ChannelMode::GlobalResidual => {
+            let dips = dip_protection(freqs, channels);
             let r = if n < 2 { 0 } else { (n / 4).max(1) };
             add(
                 Owner::Shared,
@@ -1329,12 +1539,14 @@ fn realize_with(
         vec![fit::Part {
             regions: (0..nch).collect(),
             filters: (0..fl.len()).collect(),
+            f_range: (lo, hi),
         }]
     } else {
         (0..nch)
             .map(|ci| fit::Part {
                 regions: vec![ci],
                 filters: all(Owner::Channel(ci)),
+                f_range: per_ch_ranges.get(ci).copied().unwrap_or((lo, hi)),
             })
             .collect()
     };
@@ -1370,7 +1582,6 @@ fn realize_with(
             fs: c.sample_rate,
             regions: &regions,
             aims: &aims,
-            f_range: (lo, hi),
             q_range: (c.q_min.max(fit::FIT_Q_MIN), c.q_max.min(fit::FIT_Q_MAX)),
             engine,
             previous: before.as_ref().map(|(b, floor)| (&b[..], *floor)),

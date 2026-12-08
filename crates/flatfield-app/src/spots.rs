@@ -578,6 +578,7 @@ impl SpotMeasurement {
             if let Some(adjust) = takes
                 .iter()
                 .rev()
+                .filter(|cap| !cap.entry.spoiled)
                 .find_map(|cap| cap.entry.model_adjust_db.as_ref())
             {
                 curve.adjust(adjust);
@@ -749,12 +750,48 @@ impl SpotMeasurement {
         }
         for sc in &mut self.curves {
             let Some(ir) = &sc.ir else { continue };
-            // The Measure loop's adjustment stays with the curve through the re-read.
-            let adjust = std::mem::take(&mut sc.curve.adjust_db);
-            sc.curve = setup_curve(ir, &sc.label, sc.curve.f_lo, laptop, close, cal);
+            // The Measure loop's adjustment stays with the curve through the re-read,
+            // except across bands replaced or cross-faded by close-mic bass (`< 2 * fc`).
+            let mut adjust = std::mem::take(&mut sc.curve.adjust_db);
+            let (curve, joined_fc) =
+                setup_curve_joined(ir, &sc.label, sc.curve.f_lo, laptop, close, cal);
+            sc.curve = curve;
+            if let Some(fc) = joined_fc {
+                let centres = flatfield_dsp::push::centres();
+                for (v, &c) in adjust.iter_mut().zip(&centres) {
+                    if c < 2.0 * fc {
+                        *v = 0.0;
+                    }
+                }
+            }
             sc.curve.adjust(&adjust);
         }
         self
+    }
+}
+
+/// Like [`setup_curve`], also returning the close-mic crossover frequency `fc` when
+/// [`join_close_mic`] replaced the bass below it.
+#[must_use]
+fn setup_curve_joined(
+    ir: &Ir,
+    label: &str,
+    f_lo: f64,
+    laptop: bool,
+    close: &[SpeakerCurve],
+    cal: Option<&Calibration>,
+) -> (MeasuredCurve, Option<f64>) {
+    if !laptop {
+        return (MeasuredCurve::from_ir_band(ir, cal, f_lo), None);
+    }
+    let c = MeasuredCurve::from_ir_room_free(ir, cal, f_lo);
+    match close
+        .iter()
+        .find(|x| x.label == label)
+        .and_then(|near| join_close_mic(&c, &near.curve, cal))
+    {
+        Some((joined, fc)) => (joined, Some(fc)),
+        None => (c, None),
     }
 }
 
@@ -771,15 +808,7 @@ pub fn setup_curve(
     close: &[SpeakerCurve],
     cal: Option<&Calibration>,
 ) -> MeasuredCurve {
-    if !laptop {
-        return MeasuredCurve::from_ir_band(ir, cal, f_lo);
-    }
-    let c = MeasuredCurve::from_ir_room_free(ir, cal, f_lo);
-    close
-        .iter()
-        .find(|x| x.label == label)
-        .and_then(|near| join_close_mic(&c, &near.curve, cal))
-        .map_or(c, |(joined, _)| joined)
+    setup_curve_joined(ir, label, f_lo, laptop, close, cal).0
 }
 
 /// Per-frequency mean (in dB) of curves on the same grid, with `cal` applied.
@@ -1005,5 +1034,191 @@ mod tests {
             }
         }
         std::fs::write(out, text).expect("write dump");
+    }
+
+    fn synth_capture(take: usize, spoiled: bool, adjust: Option<Vec<f64>>) -> SessionCapture {
+        const FS: f64 = 48_000.0;
+        const PRE: usize = 4_096;
+        let mut sp = SweepParams::laptop(FS);
+        sp.amplitude = 0.28;
+        let sweep = Sweep::new(sp);
+        let mut rp = RefParams::default_at(FS);
+        rp.amplitude = 0.28;
+        let reference = rp.signal();
+        let tail_s = 1.25;
+        let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, tail_s);
+        let stim = plan.render(&sweep, &reference).remove(0);
+        let mut sys = flatfield_dsp::sim::SimSystem::laptop(FS);
+        sys.latency_s = 0.05;
+        sys.snr_db = Some(70.0);
+        sys.seed = take as u64;
+        let y = sys.run(&stim, plan.len + (0.6 * FS) as usize);
+        let mut samples = vec![0.0f32; PRE];
+        samples.extend(y.iter().map(|&v| v as f32));
+        let mut entry = flatfield_session::CaptureEntry::sweep(
+            1,
+            "Left",
+            vec![0],
+            take,
+            48_000,
+            flatfield_session::StimulusParams::standard(sp, rp, tail_s, -11.0, -10.0),
+        );
+        entry.playback_start_sample = PRE;
+        entry.spoiled = spoiled;
+        entry.model_adjust_db = adjust;
+        SessionCapture::new(entry, samples)
+    }
+
+    #[test]
+    fn spoiled_take_model_adjust_is_ignored() {
+        let centres = flatfield_dsp::push::centres();
+        let mut bogus = vec![0.0; centres.len()];
+        for (v, &c) in bogus.iter_mut().zip(&centres) {
+            if (100.0..=220.0).contains(&c) {
+                *v = 25.0;
+            }
+        }
+        let clean = vec![synth_capture(1, false, None)];
+        let with_spoiled = vec![
+            synth_capture(1, false, None),
+            synth_capture(2, true, Some(bogus)),
+        ];
+        let base = SpotMeasurement::from_captures(1, &clean, None).expect("clean");
+        let got = SpotMeasurement::from_captures(1, &with_spoiled, None).expect("with spoiled");
+        assert!(
+            got.curves[0].curve.adjust_db.is_empty(),
+            "spoiled take's model_adjust_db must be ignored, got {:?}",
+            got.curves[0].curve.adjust_db
+        );
+        for (i, (&a, &b)) in base.curves[0]
+            .curve
+            .uncalibrated_db
+            .iter()
+            .zip(&got.curves[0].curve.uncalibrated_db)
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() < 1.0,
+                "spoiled take shifted curve at {} Hz: {a:.2} vs {b:.2}",
+                base.curves[0].curve.freqs_hz[i]
+            );
+        }
+    }
+
+    #[test]
+    fn close_mic_bass_is_not_corrupted_by_ear_model_adjust() {
+        const FS: f64 = 48_000.0;
+        let mut sp = SweepParams::laptop(FS);
+        sp.amplitude = 0.28;
+        let sweep = Sweep::new(sp);
+        let rp = RefParams::default_at(FS);
+        let reference = rp.signal();
+        let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, 1.25);
+        let stim = plan.render(&sweep, &reference).remove(0);
+
+        // Ear sweep with noisy sub-bass (high-passed at 350 Hz + room noise) so join_close_mic engages.
+        let mut ear_sys = flatfield_dsp::sim::SimSystem::laptop(FS);
+        ear_sys.speaker = flatfield_dsp::biquad::Cascade::from_specs(
+            &[flatfield_dsp::biquad::FilterSpec::Highpass {
+                f0: 350.0,
+                q: 0.707,
+            }],
+            FS,
+        );
+        ear_sys.gain *= 0.25;
+        ear_sys.snr_db = Some(35.0);
+        ear_sys.seed = 11;
+        let ear_y = ear_sys.run(&stim, plan.len + (0.6 * FS) as usize);
+        let ear_ir = timing::analyze(&ear_y, &plan, &sweep, &reference, &TimingConfig::default())
+            .expect("ear ir")
+            .ir;
+
+        // Clean close-mic sweep.
+        let mut near_sys = flatfield_dsp::sim::SimSystem::laptop(FS);
+        near_sys.speaker = ear_sys.speaker.clone();
+        near_sys.room_modes = flatfield_dsp::biquad::Cascade::default();
+        near_sys.gain *= 6.0;
+        near_sys.snr_db = Some(70.0);
+        near_sys.seed = 12;
+        let near_y = near_sys.run(&stim, plan.len + (0.6 * FS) as usize);
+        let near_ir = timing::analyze(&near_y, &plan, &sweep, &reference, &TimingConfig::default())
+            .expect("near ir")
+            .ir;
+        let near_curve = SpeakerCurve {
+            label: "Left".into(),
+            curve: MeasuredCurve::from_ir_band(&near_ir, None, crate::plot::NEARFIELD_F1_HZ),
+            ir: Some(Arc::new(near_ir)),
+        };
+
+        let ear_room_free =
+            MeasuredCurve::from_ir_room_free(&ear_ir, None, crate::plot::NEARFIELD_F1_HZ);
+        let (_, fc) = join_close_mic(&ear_room_free, &near_curve.curve, None)
+            .expect("join_close_mic must find a crossover");
+
+        let centres = flatfield_dsp::push::centres();
+        let mut adjust = vec![0.0; centres.len()];
+        for (v, &c) in adjust.iter_mut().zip(&centres) {
+            if c < fc {
+                *v = 14.69;
+            } else if c < 2.0 * fc {
+                *v = 8.06;
+            } else if (900.0..=1_100.0).contains(&c) {
+                *v = 2.5;
+            }
+        }
+
+        let base_curve = MeasuredCurve::from_ir_band(&ear_ir, None, crate::plot::NEARFIELD_F1_HZ);
+        let mut adj_curve = base_curve.clone();
+        adj_curve.adjust(&adjust);
+
+        let spot_base = SpotMeasurement {
+            curves: vec![SpeakerCurve {
+                label: "Left".into(),
+                curve: base_curve,
+                ir: Some(Arc::new(ear_ir.clone())),
+            }],
+            targets: Vec::new(),
+        }
+        .for_setup(true, std::slice::from_ref(&near_curve), None);
+
+        let spot_adj = SpotMeasurement {
+            curves: vec![SpeakerCurve {
+                label: "Left".into(),
+                curve: adj_curve,
+                ir: Some(Arc::new(ear_ir)),
+            }],
+            targets: Vec::new(),
+        }
+        .for_setup(true, &[near_curve], None);
+
+        let b = &spot_base.curves[0].curve;
+        let a = &spot_adj.curves[0].curve;
+        for (i, &f) in b.freqs_hz.iter().enumerate() {
+            if f < fc {
+                assert!(
+                    (a.uncalibrated_db[i] - b.uncalibrated_db[i]).abs() < 1e-6,
+                    "close-mic bass at {f:.1} Hz (< fc={fc:.1}) was corrupted: {:.2} vs {:.2}",
+                    a.uncalibrated_db[i],
+                    b.uncalibrated_db[i]
+                );
+            }
+            if f <= 1.5 * fc {
+                assert!(
+                    (a.uncalibrated_db[i] - b.uncalibrated_db[i]).abs() < 1e-6,
+                    "close-mic blend at {f:.1} Hz (< 2*fc={:.1}) was corrupted: {:.2} vs {:.2}",
+                    2.0 * fc,
+                    a.uncalibrated_db[i],
+                    b.uncalibrated_db[i]
+                );
+            }
+            if (985.0..=1_015.0).contains(&f) && 2.0 * fc < 900.0 {
+                assert!(
+                    (a.uncalibrated_db[i] - b.uncalibrated_db[i] - 2.5).abs() < 0.2,
+                    "ear-band adjustment above join at {f:.1} Hz should be kept: {:.2} vs {:.2}",
+                    a.uncalibrated_db[i] - b.uncalibrated_db[i],
+                    2.5
+                );
+            }
+        }
     }
 }

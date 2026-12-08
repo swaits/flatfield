@@ -2596,21 +2596,21 @@ fn proof_6_golden_limiter_settings() {
     }
 
     // Golden numeric pin for deterministic synthetic laptop, cleaner, and bandlimited fixtures
-    // (realized with Engine::EasyEffects).
-    assert_eq!(laptop.ee.correction.preamp_db, -4.15);
+    // (realized with Engine::EasyEffects and opposing-speaker pair balancing).
+    assert_eq!(laptop.ee.correction.preamp_db, -3.80);
     assert_eq!(
         laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-4.7711)
+        Some(-4.4211)
     );
-    assert_eq!(cleaner.ee.correction.preamp_db, -9.25);
+    assert_eq!(cleaner.ee.correction.preamp_db, -9.65);
     assert_eq!(
         cleaner.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-9.6265)
+        Some(-10.0265)
     );
-    assert_eq!(bandlimited.ee.correction.preamp_db, -7.10);
+    assert_eq!(bandlimited.ee.correction.preamp_db, -7.00);
     assert_eq!(
         bandlimited.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-7.6746)
+        Some(-7.5746)
     );
     assert_eq!(
         bandlimited.ee_json["output"]["filter#0"]["frequency"].as_f64(),
