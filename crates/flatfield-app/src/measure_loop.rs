@@ -1799,7 +1799,7 @@ fn chased_bands(s: &crate::review::SolvedReview, label: &str, centres: &[f64]) -
                         && s.freqs[i] < c * edge
                         && reg.in_range[i]
                         && reg.weight[i] > 0.0
-                        && s.freqs[i] > reg.lf_cutoff_hz
+                        && s.freqs[i] > reg.playable_low_hz
                 })
             })
         })
@@ -1973,7 +1973,8 @@ pub fn off_curve(
         return None;
     }
     let off = mid.iter().sum::<f64>() / mid.len() as f64;
-    let chased = |i: usize| reg.in_range[i] && reg.weight[i] > 0.0 && s.freqs[i] > reg.lf_cutoff_hz;
+    let chased =
+        |i: usize| reg.in_range[i] && reg.weight[i] > 0.0 && s.freqs[i] > reg.playable_low_hz;
     let (mut num, mut den) = (0.0, 0.0);
     for i in (0..n).filter(|&i| chased(i)) {
         num += reg.weight[i] * (x[i] - off).powi(2);

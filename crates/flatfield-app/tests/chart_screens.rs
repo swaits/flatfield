@@ -220,6 +220,87 @@ fn review_chips_and_cards_fit_a_narrow_window() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The recorded session's speakers play low enough that no band is beyond help, so
+/// its narrow-window test never covers a speaker with bass it cannot play. The
+/// synthetic laptop speaker is one (its drive stops at 150 Hz): measured here, the
+/// chip that says where it plays — the "Can't help — bass below N" chip's successor
+/// — and the can't-play-this-low note fit at phone width (360 px).
+#[test]
+fn unhelpable_speakers_chip_fits_at_phone_width() {
+    let dir = temp("unhelpable");
+    let mut h = harness(Vec2::new(360.0, 860.0), false, &dir);
+    h.state_mut().set_screen(Screen::Measure);
+    h.step();
+    h.get_all_by_label("Measure spot 1")
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .expect("Measure spot 1")
+        .click();
+    step_until(&mut h, "the spot", |s| {
+        s.measured_spots() == 1 && !s.is_measuring()
+    });
+    h.state_mut().set_screen(Screen::Review);
+    step_until(&mut h, "Review's solve", |s| {
+        !s.is_solving() && s.solved_review().is_some()
+    });
+    h.run_steps(3);
+    let s = h.state().solved_review().unwrap().clone();
+    // The synthetic speaker cannot play its lowest bands: the help stops above the
+    // sweep's start and a note says so.
+    for sp in &s.speaker_plots {
+        println!(
+            "{}: plays from {:.0} Hz, gaps {:?}",
+            sp.name, sp.lf_cutoff_hz, sp.gaps
+        );
+        assert!(
+            sp.lf_cutoff_hz > 20.0,
+            "{}: no unhelpable band below {:.0} Hz",
+            sp.name,
+            sp.lf_cutoff_hz
+        );
+    }
+    assert!(
+        s.speaker_plots
+            .iter()
+            .any(|sp| sp.gaps.iter().any(|g| g.contains("can't play this low"))),
+        "no can't-play-this-low note: {:?}",
+        s.speaker_plots
+            .iter()
+            .map(|sp| &sp.gaps)
+            .collect::<Vec<_>>()
+    );
+    let page = h.state().page_content_rect().expect("page drawn");
+    assert!(
+        page.right() <= 360.5,
+        "the page ends at {:.0}",
+        page.right()
+    );
+    let card = flatfield_app::theme::Tokens::dark().surface_card;
+    let cards: Vec<egui::Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == card && r.rect.height() > 300.0 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    assert!(!cards.is_empty(), "no speaker card found");
+    let chips: Vec<egui::Rect> = h
+        .query_all_by_label_contains("Plays ")
+        .map(|n| n.rect())
+        .collect();
+    assert!(!chips.is_empty(), "no Plays chip shown");
+    for chip in &chips {
+        let right = cards[0].right().min(360.0) - 10.0;
+        assert!(
+            chip.right() <= right,
+            "Plays chip ends at {:.0}, past {right:.0}",
+            chip.right()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Measure's live charts are Review's own chart: once the first solve lands, each
 /// speaker's chart paints Review's layers (Before, Target, After, the Correction lane)
 /// in Review's order, with Review's header number for that solve.

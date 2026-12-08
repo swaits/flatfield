@@ -1310,7 +1310,17 @@ fn realize_with(
         // A 0 dB peaking filter is no filter at all.
         fl.retain(|fi| fi.v[1] != 0.0);
     }
-    Some(build(freqs, channels, ideal, c, mode, &fl))
+    let mut realized = build(freqs, channels, ideal, c, mode, &fl);
+    if let Some((prev, _)) = previous
+        && !fixed.is_empty()
+        && fixed.iter().all(|&f| f)
+    {
+        // Kept exactly: the last correction as it was, level trims and preamp
+        // included. `build` recomputes the trims from the new measurements'
+        // anchors, which would move the correction under the floor.
+        realized.correction = prev.clone();
+    }
+    Some(realized)
 }
 
 /// Points per octave of the grid [`enforce_limits`] checks.
