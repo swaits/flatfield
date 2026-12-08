@@ -13,6 +13,7 @@ use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
     Result, StreamConfigDesc,
 };
+use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::sim::{Rng, SimSystem};
 use flatfield_session::{
     AutosaveSession, CURRENT_SCHEMA_VERSION, CaptureKind, ChannelLayout, Manifest, RecentSessions,
@@ -59,8 +60,10 @@ impl Laptop {
         Self::with(bark_on, None)
     }
 
-    /// As [`Laptop::new`]; while `shaky` is set, every stream's level is off by up to
-    /// ±3 dB, so no band settles and the spot takes every round.
+    /// As [`Laptop::new`]; while `shaky` is set, every stream's response is off by its
+    /// own random up to ±3 dB at each of [`SHAKY_HZ`] (a room that does not hold still:
+    /// a level change alone the loop takes out), so no band settles and the spot takes
+    /// every round.
     fn with(bark_on: Option<usize>, shaky: Option<Arc<AtomicBool>>) -> Arc<Self> {
         let mut level = FakeBackend::delay_gain(240, 0.092);
         level.ambient = (0..48_000)
@@ -82,11 +85,16 @@ impl Laptop {
                     *v += ROOM_NOISE * room.gaussian();
                 }
                 if shaky.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
-                    let g =
-                        10f64.powf(3.0 * Rng::new(7 + k as u64).gaussian().clamp(-1.0, 1.0) / 20.0);
-                    for v in &mut y {
-                        *v *= g;
-                    }
+                    let mut rng = Rng::new(7 + k as u64);
+                    let specs: Vec<FilterSpec> = SHAKY_HZ
+                        .iter()
+                        .map(|&f0| FilterSpec::Peaking {
+                            f0,
+                            q: 1.4,
+                            gain_db: 3.0 * rng.gaussian().clamp(-1.0, 1.0),
+                        })
+                        .collect();
+                    Cascade::from_specs(&specs, 48_000.0).process(&mut y);
                 }
                 if bark_on == Some(k) {
                     let mut rng = Rng::new(99);
@@ -137,6 +145,9 @@ impl Backend for Laptop {
 const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
 
 const FRAME_CAP: usize = 2_000_000;
+
+/// Where an unsettled room's response moves from stream to stream, Hz.
+const SHAKY_HZ: [f64; 7] = [150.0, 350.0, 800.0, 1_800.0, 3_500.0, 7_000.0, 12_000.0];
 
 /// Room noise in every capture (rms, full scale 1): about 60 dB under the laptop's
 /// plain sweep, as the sim's own noise was.

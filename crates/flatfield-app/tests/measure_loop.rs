@@ -395,42 +395,42 @@ fn plain_sweep(base: &MeasureRequest) -> Arc<(Sweep, StimulusPlan)> {
 }
 
 #[test]
-fn rounds_cycle_left_right_both_and_quiet_spot_stops_at_the_floor_round() {
+fn rounds_cycle_left_right_both_and_quiet_spot_stops_after_one_corrected_round() {
     let (spy, took, view, base) = run(0.0);
-    // Unfollowable means even the ideal per-band solve cannot reach the band
-    // (its own leftover over tolerance, and the round measured that leftover).
-    // On this noiseless linear fake that is 6 bands per speaker: the three under
-    // the speaker's 150 Hz high-pass, the 400 Hz comb dip and its neighbour, and
-    // 1.26 kHz. Every other band the ideal can reach, so it stays open while the
-    // realized fit (measured through the full fake, reflections included, which
-    // the windowed reading only partly sees) is still over tolerance there; those
-    // bands then stall, and the spot stops after round 5 (pinned). Before the
-    // ideal-based rule the realized fit's own prediction made 18 bands
-    // Unfollowable and the spot stopped after round 2.
+    // A noiseless linear laptop: the plain round gives everything, and the round
+    // through the correction measures just what was predicted (the through reading
+    // is the plain reading through the filters' exact response, at the solve's own
+    // level), so it is the last. Bands even the ideal leaves off (under the 150 Hz
+    // high-pass, the 400 Hz comb dip and the other dips the target lets be) are not
+    // judged; the rest are on the curve, but for the low end at its boost limit.
+    // Before the reading and level fixes: 5 rounds, 12 Unfollowable, 32 Stalled
+    // (the corrected curve re-levelled by its own mid band read +0.4 dB everywhere,
+    // and the corrected capture's window cut the filters' ringing, up to 0.5 dB).
     println!("blocked: {:?}", view.blocked);
     println!(
         "floor: {:?} dB, repeatability {:?} dB",
         view.floor_db, view.repeat_db
     );
-    assert_eq!(
-        view.rounds, 5,
-        "pinned: plain round, then rounds until every band stalls"
+    assert!(
+        view.rounds <= 2,
+        "a noiseless linear spot: the plain round and one through the correction, got {}",
+        view.rounds
     );
-    let unfollowable = view
-        .blocked
-        .iter()
-        .filter(|(_, _, why)| *why == flatfield_dsp::loop_model::State::Unfollowable)
-        .count();
-    assert_eq!(unfollowable, 12, "6 per speaker: {:?}", view.blocked);
-    for label in ["Left", "Right"] {
+    use flatfield_dsp::loop_model::State;
+    for why in [State::Unfollowable, State::Stalled] {
         assert!(
-            view.blocked.iter().any(|(l, hz, why)| l == label
-                && (hz / 400.0).log2().abs() <= 0.5
-                && *why == flatfield_dsp::loop_model::State::Unfollowable),
-            "{label}: the 400 Hz dip is blocked as one the filters cannot follow: {:?}",
+            !view.blocked.iter().any(|(_, _, w)| *w == why),
+            "no {why:?} band: {:?}",
             view.blocked
         );
     }
+    assert!(
+        view.blocked
+            .iter()
+            .all(|(_, hz, w)| *w == State::AtLimit && *hz < 150.0),
+        "only the low end at its boost limit is blocked: {:?}",
+        view.blocked
+    );
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
     let round = [(0, vec![]), (1, vec![]), (0, vec![1])];
@@ -559,6 +559,11 @@ fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
 /// lift is no longer capped by the room to play louder, no counter-cuts, only narrow
 /// spot disagreement is held back): it moved these numbers by up to 4.24 dB. The
 /// Measure loop does not run here.
+///
+/// Re-written again for the fit-to-ideal optimizer (the realized filters now follow the
+/// ideal curve): up to 3.60 dB from the numbers before, the same on the commit before the
+/// Measure-loop fixes (b3a71ac) to the last digit. Review's own error went from 1.49 to
+/// 1.20 dB; both corrections scored alike (level free, weighted): 0.97 before, 0.63 now.
 ///
 /// [`swept_from_hz`]: flatfield_app::review::swept_from_hz
 #[test]
@@ -796,30 +801,31 @@ fn steady_noise_through_a_quiet_correction_spoils_nothing() {
     assert!(view.rounds >= 2, "notes {:?}", seen.notes);
 }
 
-/// B2: a door slam over the Right speaker's start chirp in round 4, and over the
+/// B2: a door slam over the Right speaker's start chirp in round 2, and over the
 /// Both sweep's in the same round: each sweep is taken again and the spot goes on.
 #[test]
 fn a_noise_on_a_timing_chirp_retakes_that_sweep() {
     let hits = Arc::new(AtomicUsize::new(0));
     let h = Arc::clone(&hits);
     // Round r's calls: Left 3(r-1), Right 3(r-1)+1, Both 3(r-1)+2; the Right retake
-    // shifts the Both call by one.
+    // shifts the Both call by one. Round 2, the first through a correction: a
+    // noiseless spot whose level alone shakes may end after it.
     let hook: Box<Hook> = Box::new(move |k, _, _, y: &mut [f64]| {
-        if k == 10 || k == 12 {
+        if k == 4 || k == 6 {
             h.fetch_add(1, Ordering::SeqCst);
             slam_chirp(y, k as u64);
         }
     });
     let (spy, _, view, _, seen) = run_spy(Spy::with(0.0, true, Some(hook))).expect("spot");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert!(view.rounds >= 4, "{} rounds", view.rounds);
+    assert!(view.rounds >= 2, "{} rounds", view.rounds);
     let calls = spy.calls.lock().unwrap();
     let order: Vec<(usize, Vec<usize>)> = calls.iter().map(|c| (c.0, c.1.clone())).collect();
-    assert_eq!(order[10], (1, vec![]), "round 4 Right");
-    assert_eq!(order[11], (1, vec![]), "round 4 Right again");
-    assert_eq!(order[12], (0, vec![1]), "round 4 Both");
-    assert_eq!(order[13], (0, vec![1]), "round 4 Both again");
-    assert_eq!(calls[10].2, calls[11].2, "the same sweep again");
+    assert_eq!(order[4], (1, vec![]), "round 2 Right");
+    assert_eq!(order[5], (1, vec![]), "round 2 Right again");
+    assert_eq!(order[6], (0, vec![1]), "round 2 Both");
+    assert_eq!(order[7], (0, vec![1]), "round 2 Both again");
+    assert_eq!(calls[4].2, calls[5].2, "the same sweep again");
     assert_eq!(calls.len(), view.rounds * 3 + 2);
     assert!(
         seen.notes.iter().any(|n| n.contains("timing chirp")),

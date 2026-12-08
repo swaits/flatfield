@@ -24,15 +24,17 @@
 //! cannot predict leaves it and is stepped from its last measurement alone
 //! ([`LoopView::fallback`]). The stop is band by band (owner: the minimum number of
 //! sweeps): a band is done within tolerance of the curve, and blocked at its lift
-//! limit, where it measured just what even the ideal per-band solve would leave
-//! (no correction can follow the band), or when two rounds brought it no closer
+//! limit, where a raise in its gain came through at less than half (its gain is held
+//! at what came through), or when two rounds brought it no closer
 //! ([`LoopView::blocked`], which lists only bands off by more than the
 //! repeatability floor); the round in which every chased band is done or blocked
 //! is the last, with no extra round to confirm it. Each solve from the second
 //! starts from the last round's correction, kept unless the new fit beats it by
 //! more than that floor ([`flatfield_dsp::optimize::solve_from`],
-//! [`flatfield_dsp::repeats::floor_db`]). Each
-//! round's measured distance from the curve is [`Chart::measured`].
+//! [`flatfield_dsp::repeats::floor_db`]). The spot's last solve starts from nothing,
+//! exactly as Review solves it, so Measure ends on the chart and the correction Review
+//! shows and exports. Each round's measured distance from the curve is
+//! [`Chart::measured`].
 //!
 //! The loop also finds how far each band may be boosted ([`flatfield_dsp::push`]): every
 //! solve may boost each band up to its next try, the next round plays it, and the band
@@ -79,7 +81,7 @@ use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::loop_model::{Model, State};
 use flatfield_dsp::optimize::{REPEAT_FLOOR_DB, Realized};
 use flatfield_dsp::push::{self, Limits as BandLimits};
-use flatfield_dsp::refine::{remove, through};
+use flatfield_dsp::refine::remove;
 use flatfield_dsp::repeats::{
     CombineConfig, PlayedTake, TakeReport, Verdict, band_repeat_db, combine_played, floor_db,
     played_level_db,
@@ -365,13 +367,18 @@ impl Take {
         calibrated(self.raw_curve.get_or_init(|| read(&self.raw)), cal)
     }
 
-    /// The reading of the capture through the correction, the correction's gain taken
-    /// out; `None` for a plain sweep.
+    /// The capture through the correction, the correction's gain taken out: the
+    /// speaker's own reading from it (the correction divided out, [`remove`]) through
+    /// the correction's exact response; `None` for a plain sweep. Not the reading of
+    /// the corrected capture itself: the reading's time window cuts the filters'
+    /// ringing, so it differs from the plain reading through the filters by up to
+    /// 0.5 dB on a noiseless linear laptop (300 Hz to 1.3 kHz), and the loop would
+    /// compare its prediction with a different window's reading.
     fn through_curve(&self, read: &Read, cal: Option<&Calibration>) -> Option<MeasuredCurve> {
         let (ir, f) = self.through.as_ref()?;
         let curve = self
             .through_curve
-            .get_or_init(|| read(&through(ir, &[], -f.gain_db)));
+            .get_or_init(|| through_filters(&read(&self.raw), f, ir.fs));
         Some(calibrated(curve, cal))
     }
 }
@@ -591,28 +598,7 @@ fn repeat_floor(freqs: &[f64], spots: &[Vec<Vec<f64>>]) -> f64 {
     if freqs.is_empty() {
         return REPEAT_FLOOR_DB;
     }
-    let matched: Vec<Vec<Vec<f64>>> = spots
-        .iter()
-        .map(|s| {
-            s.iter()
-                .filter(|m| m.len() == freqs.len())
-                .map(|m| {
-                    let mid: Vec<f64> = freqs
-                        .iter()
-                        .zip(m)
-                        .filter(|(f, v)| (500.0..=2_000.0).contains(*f) && v.is_finite())
-                        .map(|(_, v)| *v)
-                        .collect();
-                    let off = if mid.is_empty() {
-                        0.0
-                    } else {
-                        mid.iter().sum::<f64>() / mid.len() as f64
-                    };
-                    m.iter().map(|v| v - off).collect()
-                })
-                .collect()
-        })
-        .collect();
+    let matched: Vec<Vec<Vec<f64>>> = spots.iter().map(|s| level_matched(freqs, s)).collect();
     let zeros = vec![0.0; freqs.len()];
     let takes: Vec<Vec<PlayedTake<'_>>> = matched
         .iter()
@@ -633,6 +619,85 @@ fn repeat_floor(freqs: &[f64], spots: &[Vec<Vec<f64>>]) -> f64 {
     floor_db(&band_repeat_db(freqs, &takes, &bands))
         .filter(|f| f.is_finite() && *f >= 0.0)
         .unwrap_or(REPEAT_FLOOR_DB)
+}
+
+/// One speaker's `rounds` (curves on `freqs`; one of another length is left out), each
+/// less its mean over 500 Hz to 2 kHz: rounds play at different levels (the louder
+/// level, the safe ceiling), and a level difference is not measurement spread.
+fn level_matched(freqs: &[f64], rounds: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    rounds
+        .iter()
+        .filter(|m| m.len() == freqs.len())
+        .map(|m| {
+            let mid: Vec<f64> = freqs
+                .iter()
+                .zip(m)
+                .filter(|(f, v)| (500.0..=2_000.0).contains(*f) && v.is_finite())
+                .map(|(_, v)| *v)
+                .collect();
+            let off = if mid.is_empty() {
+                0.0
+            } else {
+                mid.iter().sum::<f64>() / mid.len() as f64
+            };
+            m.iter().map(|v| v - off).collect()
+        })
+        .collect()
+}
+
+/// How far one speaker's kept `rounds` (raw readings on `freqs`, as [`repeat_floor`]
+/// takes them) differ in each 1/3-octave band around `centres`, level matched, dB
+/// ([`band_repeat_db`]): the measured repeatability of that band. `NaN` for a band
+/// before two rounds, or with no grid point.
+fn band_repeat_of(freqs: &[f64], rounds: &[Vec<f64>], centres: &[f64]) -> Vec<f64> {
+    let matched = level_matched(freqs, rounds);
+    let zeros = vec![0.0; freqs.len()];
+    let takes = vec![
+        matched
+            .iter()
+            .map(|m| PlayedTake {
+                measured_db: m,
+                played_db: &zeros,
+            })
+            .collect::<Vec<_>>(),
+    ];
+    let edge = 2f64.powf(1.0 / 6.0);
+    let bands: Vec<(f64, f64)> = centres.iter().map(|&c| (c / edge, c * edge)).collect();
+    band_repeat_db(freqs, &takes, &bands)
+        .into_iter()
+        .map(|r| r.unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Review's solve of every spot so far with this one measured as `m`: `pushing` (each
+/// band may boost to its next try) while the loop goes on; without it, and without a
+/// `previous` correction to start from, exactly as Review solves it.
+fn solve_spot(
+    req: &LoopRequest,
+    sh: &Shared<'_>,
+    proven: &[(String, BandLimits)],
+    m: &SpotMeasurement,
+    pushing: bool,
+    previous: Option<Realized>,
+    floor_db: f64,
+) -> Result<crate::review::SolvedReview, MeasureError> {
+    let mut spots = req.spots.clone();
+    if let Some(s) = spots.get_mut(req.spot) {
+        *s = Some(m.clone());
+    }
+    let channels = build_channel_measurements(&spots, &req.weights, req.cal.as_ref());
+    let n_spots = spots.iter().flatten().count();
+    sh.update(|v| {
+        v.work = Work::Solving {
+            speakers: channels.len(),
+            spots: n_spots,
+        };
+    });
+    let mut decisions = req.decisions.clone();
+    decisions.set_proven(proven, pushing);
+    decisions.swept_from_hz = swept_from_hz(&spots);
+    decisions.room_free_from_hz = room_free_from_hz(&spots);
+    solve_stoppable(req, decisions, channels, previous, floor_db)
 }
 
 /// Solve on a thread of its own, waiting with Stop checked every 10 ms: Stop is
@@ -928,7 +993,24 @@ pub fn run_spot(
             Err(e) if is_timing(&e) => {
                 let Some(m) = last.take() else { return Err(e) };
                 let done = round - 1;
+                let s = solve_spot(req, &sh, &proven, &m, false, None, REPEAT_FLOOR_DB)?;
+                for (li, ch) in req.channels.iter().enumerate() {
+                    if let (Some((_, after)), Some(shown)) =
+                        (review_miss(&s, &ch.label), off[li].last_mut())
+                    {
+                        *shown = after;
+                    }
+                }
+                let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
+                let shown = Arc::new(s);
                 sh.update(|v| {
+                    set_targets(&mut v.charts, &shown, prior, cal);
+                    for chart in &mut v.charts {
+                        if let Some(li) = labels.iter().position(|l| *l == chart.label) {
+                            chart.errors.clone_from(&off[li]);
+                        }
+                    }
+                    v.solve = Some(Arc::clone(&shown));
                     v.work = Work::Idle;
                     v.notes.push(format!(
                         "Stopped after {done} round{}: a noise kept covering the timing chirp \
@@ -963,6 +1045,8 @@ pub fn run_spot(
         // Each speaker's kept rounds' raw readings, for the repeatability floor.
         let mut repeat_spots: Vec<Vec<Vec<f64>>> = Vec::new();
         let mut repeat_freqs: Vec<f64> = Vec::new();
+        // Per speaker, how well its rounds repeat in each band (NaN before two rounds).
+        let mut band_repeat: Vec<Vec<f64>> = vec![Vec::new(); req.channels.len()];
         let mut band_rounds: Vec<Vec<Vec<f64>>> = Vec::new();
         let mut charts = Vec::new();
         let mut spoiled_notes = Vec::new();
@@ -1033,14 +1117,14 @@ pub fn run_spot(
                 {
                     repeat_freqs.clone_from(&c.freqs_hz);
                 }
-                repeat_spots.push(
-                    per_round
-                        .iter()
-                        .zip(&comb.takes)
-                        .filter(|(_, k)| k.verdict == Verdict::Kept)
-                        .map(|(c, _)| c.uncalibrated_db.clone())
-                        .collect(),
-                );
+                let kept: Vec<Vec<f64>> = per_round
+                    .iter()
+                    .zip(&comb.takes)
+                    .filter(|(_, k)| k.verdict == Verdict::Kept)
+                    .map(|(c, _)| c.uncalibrated_db.clone())
+                    .collect();
+                band_repeat[li] = band_repeat_of(&repeat_freqs, &kept, &centres);
+                repeat_spots.push(kept);
             }
             let steady = read_cal(li, &comb.ir);
             let mut chart = Chart {
@@ -1069,7 +1153,7 @@ pub fn run_spot(
                 // Shapes, not levels: the correction's overall level (preamp and trim)
                 // is left out of both lines, as Review's plot does, so they compare
                 // with the target.
-                let pred = read_cal(li, &through(&comb.ir, &f.filters, 0.0));
+                let pred = through_filters(&read_cal(li, &comb.ir), f, fs);
                 let mb = stopping::band_levels(&meas.freqs_hz, &meas.uncalibrated_db, &bands);
                 let pb = stopping::band_levels(&pred.freqs_hz, &pred.uncalibrated_db, &bands);
                 if let Some((hz, d)) = bands
@@ -1138,10 +1222,23 @@ pub fn run_spot(
             // Predicted against measured: the model takes the difference in.
             let model = models[li].get_or_insert_with(|| Model::new(&band_read(&plain, &centres)));
             let gain = band_gain(&f.filters, fs, &meas.freqs_hz, &centres);
+            // The correction's shape on the solve's grid, for the solve's level.
+            let cascade = Cascade::from_specs(&f.filters, fs);
+            let played_shape: Vec<f64> = sv
+                .freqs
+                .iter()
+                .map(|&hz| {
+                    20.0 * cascade
+                        .response(hz.min(0.45 * fs))
+                        .norm()
+                        .max(1e-12)
+                        .log10()
+                })
+                .collect();
             model.observe(&gain, &band_read(&meas, &centres), &level_bands);
-            if let Some((rms, shortfall)) = off_curve(sv, &ch.label, &meas, cal) {
-                let p = proven[li].1.pending(&shortfall);
-                now_pending = Some(now_pending.unwrap_or(false) || p);
+            if let Some((rms, shortfall)) =
+                off_curve(sv, &ch.label, &meas, Some(&played_shape), cal)
+            {
                 measured_off[li].push(rms);
                 let chased = chased_bands(sv, &ch.label, &centres);
                 let err: Vec<f64> = shortfall
@@ -1152,8 +1249,8 @@ pub fn run_spot(
                 let cap: Vec<f64> = (0..centres.len()).map(|b| before.try_db(b)).collect();
                 // What even the ideal per-band solve would leave: the estimate it was
                 // given, plus the ideal's own correction curve for this speaker (on
-                // the same grid). A band is Unfollowable only when the ideal also
-                // cannot reach it; one the realized fit alone left off stays open.
+                // the same grid). A band that measured just that leftover is where the
+                // target's own rules put it, and is not judged.
                 let ideal_db = sv
                     .regions
                     .iter()
@@ -1170,7 +1267,7 @@ pub fn run_spot(
                             }
                             let mut p = c.curve.clone();
                             p.add_db(ideal_db);
-                            off_curve(sv, &ch.label, &p, cal)
+                            off_curve(sv, &ch.label, &p, Some(ideal_db), cal)
                         })
                         .map_or_else(
                             || vec![f64::NAN; centres.len()],
@@ -1178,14 +1275,31 @@ pub fn run_spot(
                         ),
                     _ => vec![f64::NAN; centres.len()],
                 };
-                model_open |= !model.judge(&err, &predicted, played_b, &cap, &chased);
+                model_open |=
+                    !model.judge(&err, &predicted, played_b, &cap, &chased, &band_repeat[li]);
                 judged[li] = true;
+                // A band that does not follow, or has stopped coming closer, has no
+                // boost worth another round, whatever its limit still allows.
+                let push: Vec<f64> = shortfall
+                    .iter()
+                    .zip(&model.state)
+                    .map(|(&d, s)| {
+                        if matches!(s, State::Unfollowable | State::Stalled) {
+                            0.0
+                        } else {
+                            d
+                        }
+                    })
+                    .collect();
+                let p = proven[li].1.pending(&push);
+                now_pending = Some(now_pending.unwrap_or(false) || p);
                 let mut want = vec![0.0; centres.len()];
                 model.plan(&err, &mut want);
-                // A band at its limit, or one the filters cannot follow, is the solve's
-                // own doing: the estimate stays as measured there.
+                // A band at its limit, or one the target's own rules leave where it
+                // is, is the solve's own doing: the estimate stays as measured there.
+                // (A band that does not follow keeps the gain the plan holds it at.)
                 for (w, s) in want.iter_mut().zip(&model.state) {
-                    if matches!(s, State::AtLimit | State::Unfollowable) {
+                    if matches!(s, State::AtLimit | State::Out) {
                         *w = f64::NAN;
                     }
                 }
@@ -1194,24 +1308,56 @@ pub fn run_spot(
         }
         // The solve is given each speaker's estimate reshaped so that its correction
         // is the gain the model wants next.
+        let plain_curves = measurement.curves.clone();
         if let Some(sv) = &solved {
+            reshape(
+                sv,
+                &req.channels,
+                &wants,
+                &plain_curves,
+                &mut measurement.curves,
+                &mut charts,
+                cal,
+            );
+        }
+        // A solve that refused a band the gain the model wanted (under both that and
+        // what the band plays now: [`refused`]) is solved once more with the band kept
+        // at the gain it plays.
+        let honour = |s: &crate::review::SolvedReview,
+                      wants: &mut [Option<(Vec<f64>, Vec<bool>)>],
+                      curves: &[SpeakerCurve]|
+         -> bool {
+            let sweep = sweep_filters(&s.primary.correction, &req.channels);
+            let mut any = false;
             for (li, ch) in req.channels.iter().enumerate() {
-                let (Some((want, chased)), Some(curve), Some(chart)) = (
-                    &wants[li],
-                    measurement.curves.iter_mut().find(|c| c.label == ch.label),
-                    charts.iter_mut().find(|c| c.label == ch.label),
+                let (Some((want, _)), Some(Some(model)), Some(f), Some(curve)) = (
+                    wants[li].as_mut(),
+                    models.get(li),
+                    sweep.get(li),
+                    curves.iter().find(|c| c.label == ch.label),
                 ) else {
                     continue;
                 };
-                let Some((_, shortfall)) = off_curve(sv, &ch.label, &curve.curve, cal) else {
-                    continue;
-                };
-                curve
-                    .curve
-                    .adjust(&adjust_for(want, &shortfall, chased, &centres));
-                chart.steady = Some(curve.curve.clone());
+                let no = refused(
+                    &f.filters,
+                    fs,
+                    &curve.curve.freqs_hz,
+                    &level_bands,
+                    want,
+                    &model.c,
+                    model.tolerance_db(),
+                );
+                for (w, (n, c)) in want.iter_mut().zip(no.iter().zip(&model.c)) {
+                    // (A band already asked for the gain it plays: solving
+                    // again would change nothing.)
+                    if *n && *w != *c {
+                        *w = *c;
+                        any = true;
+                    }
+                }
             }
-        }
+            any
+        };
         let fallback: Vec<(String, f64)> = req
             .channels
             .iter()
@@ -1363,30 +1509,6 @@ pub fn run_spot(
                 .filter_map(|(ch, m)| Some((ch.label.clone(), m.clone()?)))
                 .collect();
         });
-        // Review's solve of every spot so far with this one's estimate: pushing (each
-        // band may boost to its next try) while the loop goes on; as Review solves it
-        // once the spot is done. From the second solve it starts from the last
-        // round's correction, kept unless beaten by more than the floor.
-        let previous = solved.as_ref().map(|s| s.primary.clone());
-        let solve_now = |m: &SpotMeasurement, pushing: bool| {
-            let mut spots = req.spots.clone();
-            if let Some(s) = spots.get_mut(req.spot) {
-                *s = Some(m.clone());
-            }
-            let channels = build_channel_measurements(&spots, &req.weights, cal);
-            let n_spots = spots.iter().flatten().count();
-            sh.update(|v| {
-                v.work = Work::Solving {
-                    speakers: channels.len(),
-                    spots: n_spots,
-                };
-            });
-            let mut decisions = req.decisions.clone();
-            decisions.set_proven(&proven, pushing);
-            decisions.swept_from_hz = swept_from_hz(&spots);
-            decisions.room_free_from_hz = room_free_from_hz(&spots);
-            solve_stoppable(req, decisions, channels, previous.clone(), floor)
-        };
         // Each speaker's error is Review's, from Review's solve.
         let review_errors = |s: &crate::review::SolvedReview, off: &mut [Vec<f64>]| {
             for (li, ch) in req.channels.iter().enumerate() {
@@ -1401,7 +1523,40 @@ pub fn run_spot(
         if !more {
             // The spot as Review will show it: its error with the correction it solves
             // from these measurements.
-            let s = solve_now(&measurement, false)?;
+            // Solved exactly as Review solves it, from nothing: a start from the last
+            // round's correction would keep that one within the floor, and Review
+            // (which never has it) would show and export another.
+            let mut s = solve_spot(
+                req,
+                &sh,
+                &proven,
+                &measurement,
+                false,
+                None,
+                REPEAT_FLOOR_DB,
+            )?;
+            if let Some(sv) = &solved
+                && honour(&s, &mut wants, &measurement.curves)
+            {
+                reshape(
+                    sv,
+                    &req.channels,
+                    &wants,
+                    &plain_curves,
+                    &mut measurement.curves,
+                    &mut charts,
+                    cal,
+                );
+                s = solve_spot(
+                    req,
+                    &sh,
+                    &proven,
+                    &measurement,
+                    false,
+                    None,
+                    REPEAT_FLOOR_DB,
+                )?;
+            }
             review_errors(&s, &mut off);
             let prior = req.spots[..req.spot].iter().filter(|m| m.is_some()).count();
             set_targets(&mut charts, &s, prior, cal);
@@ -1425,7 +1580,32 @@ pub fn run_spot(
         // Solve again with everything measured so far.
         let estimates: Vec<Option<Arc<Ir>>> =
             measurement.curves.iter().map(|c| c.ir.clone()).collect();
-        let s = solve_now(&measurement, true)?;
+        // From the second solve it starts from the last round's correction, kept
+        // unless beaten by more than the floor.
+        let previous = solved.as_ref().map(|s| s.primary.clone());
+        let mut s = solve_spot(
+            req,
+            &sh,
+            &proven,
+            &measurement,
+            true,
+            previous.clone(),
+            floor,
+        )?;
+        if let Some(sv) = &solved
+            && honour(&s, &mut wants, &measurement.curves)
+        {
+            reshape(
+                sv,
+                &req.channels,
+                &wants,
+                &plain_curves,
+                &mut measurement.curves,
+                &mut charts,
+                cal,
+            );
+            s = solve_spot(req, &sh, &proven, &measurement, true, previous, floor)?;
+        }
         last = Some(measurement);
         if round == 1 {
             // The plain sweep's distance from the curve, now that a solve says where the
@@ -1436,7 +1616,9 @@ pub fn run_spot(
                     .iter()
                     .find(|c| c.label == ch.label)
                     .and_then(|c| c.steady.as_ref());
-                if let Some((_, shortfall)) = est.and_then(|e| off_curve(&s, &ch.label, e, cal)) {
+                if let Some((_, shortfall)) =
+                    est.and_then(|e| off_curve(&s, &ch.label, e, None, cal))
+                {
                     any |= proven[li].1.pending(&shortfall);
                 }
             }
@@ -1473,7 +1655,7 @@ pub fn run_spot(
             };
             let shows = chart.label != TOGETHER_LABEL || !f.filters.is_empty();
             let li = labels.iter().position(|l| *l == chart.label).unwrap_or(0);
-            chart.predicted = shows.then(|| read_cal(li, &through(ir, &f.filters, 0.0)));
+            chart.predicted = shows.then(|| through_filters(&read_cal(li, ir), &f, fs));
             // A speaker with a model: the solve was given the model's estimate.
             if let (Some(Some(_)), Some(p), Some(est)) = (
                 models.get(li),
@@ -1500,6 +1682,69 @@ pub fn run_spot(
         correction = Some(corr);
         solved = Some(s);
     }
+}
+
+/// Each speaker's estimate in `plain` (as measured) reshaped into `curves` so that the
+/// solve's correction is the gain the model wants next ([`adjust_for`], against the
+/// last solve `sv`); its chart shows the estimate the solve is given.
+fn reshape(
+    sv: &crate::review::SolvedReview,
+    channels: &[SpotChannel],
+    wants: &[Option<(Vec<f64>, Vec<bool>)>],
+    plain: &[SpeakerCurve],
+    curves: &mut [SpeakerCurve],
+    charts: &mut [Chart],
+    cal: Option<&Calibration>,
+) {
+    let centres = push::centres();
+    for (li, ch) in channels.iter().enumerate() {
+        let (Some((want, chased)), Some(p), Some(curve), Some(chart)) = (
+            &wants[li],
+            plain.iter().find(|c| c.label == ch.label),
+            curves.iter_mut().find(|c| c.label == ch.label),
+            charts.iter_mut().find(|c| c.label == ch.label),
+        ) else {
+            continue;
+        };
+        let Some((_, shortfall)) = off_curve(sv, &ch.label, &p.curve, None, cal) else {
+            continue;
+        };
+        curve.curve = p.curve.clone();
+        curve
+            .curve
+            .adjust(&adjust_for(want, &shortfall, chased, &centres));
+        chart.steady = Some(curve.curve.clone());
+    }
+}
+
+/// Per band around [`push::centres`]: whether a solve refused the gain the model
+/// wanted. The gain `filters` give the band (over the median gain of the `level`
+/// bands, as [`Model::c`] counts gains) came out under both `want` and the gain the
+/// band plays now (`played`) by more than `tol`: the solve's own rules turned the
+/// request down (a narrow dip in the reshaped estimate is not filled:
+/// [`flatfield_dsp::target::prepare`]), and playing it would give up what the band
+/// already delivers.
+fn refused(
+    filters: &[flatfield_dsp::biquad::FilterSpec],
+    fs: f64,
+    freqs: &[f64],
+    level: &[bool],
+    want: &[f64],
+    played: &[f64],
+    tol: f64,
+) -> Vec<bool> {
+    let centres = push::centres();
+    let g = band_gain(filters, fs, freqs, &centres);
+    let mut scratch = vec![0.0; g.len()];
+    let mid = flatfield_dsp::loop_model::median_of(&g, level, &mut scratch);
+    (0..centres.len())
+        .map(|b| {
+            want[b].is_finite()
+                && played[b].is_finite()
+                && g[b].is_finite()
+                && g[b] - mid < want[b].min(played[b]) - tol
+        })
+        .collect()
 }
 
 /// `curve`'s level in each 1/3-octave band around `centres`, dB (`NaN` for a band with a
@@ -1694,13 +1939,22 @@ pub fn short_db(
 
 /// How far `curve` (one measurement of speaker `label` at a spot) is off the house curve
 /// in solve `s`: the RMS over the range the correction aims at, weighted as Review's own
-/// error is, with the curve's mid-band level matched to the target's, dB; and per push
-/// band ([`push::centres`]) how far below the curve it sits on average (positive: short).
+/// error is, dB; and per push band ([`push::centres`]) how far below the curve it sits on
+/// average (positive: short).
+///
+/// The level is the solve's own: the target is anchored to the speaker's mid-band
+/// mean, so `curve` is matched by its mid-band mean with `played` (the shape of the
+/// correction it was measured through, dB on the solve's grid; `None`: none) taken
+/// out. Matching the corrected curve by its own mid-band mean instead would read a
+/// correction that cuts the mid-band peaks and leaves its dips as a level change: on
+/// a noiseless linear laptop with two dips there the ideal correction read +0.4 dB
+/// in every band, and the loop chased that offset round after round.
 #[must_use]
 pub fn off_curve(
     s: &crate::review::SolvedReview,
     label: &str,
     curve: &MeasuredCurve,
+    played: Option<&[f64]>,
     cal: Option<&Calibration>,
 ) -> Option<(f64, Vec<f64>)> {
     let reg = s.regions.iter().find(|r| r.name == label)?;
@@ -1713,7 +1967,7 @@ pub fn off_curve(
         .collect();
     let mid: Vec<f64> = (0..n)
         .filter(|&i| (500.0..=2_000.0).contains(&s.freqs[i]))
-        .map(|i| x[i])
+        .map(|i| x[i] - played.and_then(|p| p.get(i)).copied().unwrap_or(0.0))
         .collect();
     if mid.is_empty() {
         return None;

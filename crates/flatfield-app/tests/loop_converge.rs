@@ -120,7 +120,8 @@ fn speaker(stuck_hz: Option<f64>) -> FakeBackend {
                     if let Some(hz) = stuck_hz
                         && (f / hz).log2().abs() < 0.5
                     {
-                        d += lift.min(2.0) - lift.max(0.0).max(lift.min(2.0)).min(lift);
+                        // (This once also took `lift - 2` out, so the band got
+                        // quieter the harder it was driven: no stuck driver does.)
                         d += delivered(lift.max(0.0)).min(2.0) - delivered(lift.max(0.0));
                     }
                     (at_i, d)
@@ -326,27 +327,31 @@ fn table(ran: &Ran) -> Vec<(usize, String, f64)> {
 fn trace(ran: &Ran) {
     let centres = push::centres();
     for (r, v) in ran.ended.iter().enumerate() {
-        let Some((_, m)) = v.models.iter().find(|(l, _)| l == "Left") else {
-            continue;
-        };
-        println!(
-            "round {}: Left, band: asked / delivered / share / gap / state",
-            r + 1
-        );
-        for (b, hz) in centres.iter().enumerate().filter(|(_, hz)| **hz >= 2_400.0) {
+        for spk in ["Left", "Right"] {
+            let Some((_, m)) = v.models.iter().find(|(l, _)| l == spk) else {
+                continue;
+            };
             println!(
-                "  {hz:>7.0} Hz: {:+6.2} / {:+6.2} / {:.2} / {:+5.2} / {:?}{}",
-                m.c[b],
-                m.m[b] - m.raw[b],
-                m.e[b],
-                m.gap[b],
-                m.state[b],
-                if m.fallback[b] {
-                    " (measured-only)"
-                } else {
-                    ""
-                }
+                "round {}: {spk}, band: asked / delivered / share / gap / err / hold / state",
+                r + 1
             );
+            for (b, hz) in centres.iter().enumerate().filter(|(_, hz)| **hz >= 2_400.0) {
+                println!(
+                    "  {hz:>7.0} Hz: {:+6.2} / {:+6.2} / {:.2} / {:+5.2} / {:+5.2} / {:+5.2} / {:?}{}",
+                    m.c[b],
+                    m.m[b] - m.raw[b],
+                    m.e[b],
+                    m.gap[b],
+                    m.err[b],
+                    m.hold[b],
+                    m.state[b],
+                    if m.fallback[b] {
+                        " (measured-only)"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
     }
 }
@@ -415,8 +420,8 @@ fn loop_reaches_the_noise_floor_on_a_speaker_that_compresses() {
             );
         }
     }
-    // It stops once there: no sweeps spent after the floor is reached and confirmed.
-    assert!(view.rounds <= ROUNDS + 1, "{} rounds", view.rounds);
+    // It stops once there: what is left off by then is how sweeps differ.
+    assert!(view.rounds <= ROUNDS, "{} rounds", view.rounds);
 }
 
 /// A band the model cannot predict (no lift past 2 dB comes out at 5 kHz, where the
@@ -425,6 +430,7 @@ fn loop_reaches_the_noise_floor_on_a_speaker_that_compresses() {
 #[test]
 fn a_band_the_model_cannot_predict_falls_back_to_measured_only() {
     let ran = run(speaker(Some(5_000.0)));
+    trace(&ran);
     let rows = table(&ran);
     let view = &ran.view;
     println!("rounds: {}; fallback: {:?}", view.rounds, view.fallback);
@@ -449,5 +455,21 @@ fn a_band_the_model_cannot_predict_falls_back_to_measured_only() {
         "{:?}",
         view.fallback
     );
-    assert!(!rows.is_empty());
+    // Pushing a band that does not give more never takes the speaker further from
+    // the curve: from the second round through a correction on, no round measures
+    // worse than the one before by more than two sweeps differ.
+    let repeat = view.repeat_db.expect("a measured repeatability");
+    for label in ["Left", "Right"] {
+        let of: Vec<f64> = rows.iter().filter(|r| r.1 == label).map(|r| r.2).collect();
+        println!("{label}: by round from 2: {of:.3?} (repeatability {repeat:.3})");
+        assert!(!of.is_empty());
+        for w in of.windows(2).skip(1) {
+            assert!(
+                w[1] <= w[0] + repeat,
+                "{label}: bounced from {:.3} to {:.3} dB: {of:.3?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
 }
