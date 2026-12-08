@@ -97,23 +97,56 @@ pub fn predict(raw: &[f64], r: &[f64], e: &[f64], c: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Fast O(n) median of `s` where every element is already known to be finite.
+#[inline]
+fn median_finite(s: &mut [f64]) -> f64 {
+    let n = s.len();
+    match n {
+        0 => 0.0,
+        1 => s[0],
+        2 => 0.5 * (s[0] + s[1]),
+        _ => {
+            let cmp = |a: &f64, b: &f64| {
+                if a < b {
+                    std::cmp::Ordering::Less
+                } else if a > b {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            };
+            let mid = n / 2;
+            let (left, &mut hi, _) = s.select_nth_unstable_by(mid, cmp);
+            if n % 2 == 1 {
+                hi
+            } else {
+                let mut lo = f64::NEG_INFINITY;
+                for &x in left.iter() {
+                    if x > lo {
+                        lo = x;
+                    }
+                }
+                0.5 * (lo + hi)
+            }
+        }
+    }
+}
+
 /// The median of the values of `v` that `on` marks and are finite (0 with none);
 /// `scratch` (as long as `v`) holds the working copy.
 pub fn median_of(v: &[f64], on: &[bool], scratch: &mut [f64]) -> f64 {
-    let mut n = 0;
-    for i in 0..v.len() {
-        if on[i] && v[i].is_finite() {
-            scratch[n] = v[i];
-            n += 1;
+    let n = v.len();
+    let on = &on[..n];
+    let scratch = &mut scratch[..n];
+    let mut k = 0;
+    for i in 0..n {
+        let vi = v[i];
+        if on[i] && vi.is_finite() {
+            scratch[k] = vi;
+            k += 1;
         }
     }
-    let s = &mut scratch[..n];
-    s.sort_unstable_by(f64::total_cmp);
-    match n {
-        0 => 0.0,
-        n if n % 2 == 1 => s[n / 2],
-        n => 0.5 * (s[n / 2 - 1] + s[n / 2]),
-    }
+    median_finite(&mut scratch[..k])
 }
 
 /// How much of a gain change a band delivers: the least-squares slope of measured
@@ -216,10 +249,15 @@ pub struct Model {
     pub repeat_db: f64,
     /// Rounds observed.
     pub rounds: usize,
-    /// Each remembered round's gain and level, `held` rows of a value per band.
-    hist_c: Vec<f64>,
-    hist_m: Vec<f64>,
+    /// Each remembered round's gain and level minus `raw`, stored band-major (one cache
+    /// line per band) so per-band regression scans contiguous memory, plus running O(1)
+    /// regression sums `[sc, sdm, scc, scm]` per band.
+    hist_c: Vec<[f64; MEMORY]>,
+    hist_dm: Vec<[f64; MEMORY]>,
+    sums: Vec<[f64; 4]>,
     held: usize,
+    /// Ring-buffer write cursor (slot of the oldest entry once `held == MEMORY`).
+    ring_pos: usize,
     flips: Vec<u8>,
     prev_gap: Vec<f64>,
     prev_err: Vec<f64>,
@@ -248,9 +286,11 @@ impl Model {
             err: vec![f64::NAN; n],
             repeat_db: f64::INFINITY,
             rounds: 0,
-            hist_c: vec![0.0; n * MEMORY],
-            hist_m: vec![0.0; n * MEMORY],
+            hist_c: vec![[0.0; MEMORY]; n],
+            hist_dm: vec![[0.0; MEMORY]; n],
+            sums: vec![[0.0; 4]; n],
             held: 0,
+            ring_pos: 0,
             flips: vec![0; n],
             prev_gap: vec![f64::NAN; n],
             prev_err: vec![f64::NAN; n],
@@ -278,107 +318,172 @@ impl Model {
     /// `measured` is not finite (too quiet to read) is left as it was.
     pub fn observe(&mut self, c: &[f64], measured: &[f64], level: &[bool]) {
         let n = self.raw.len();
+        let c = &c[..n];
+        let measured = &measured[..n];
+        let level = &level[..n];
         let c0 = median_of(c, level, &mut self.scratch);
+
+        let raw = &self.raw[..n];
+        let r_arr = &mut self.r[..n];
+        let e_arr = &mut self.e[..n];
+        let c_arr = &mut self.c[..n];
+        let gap_arr = &mut self.gap[..n];
+        let m_arr = &mut self.m[..n];
+        let scratch = &mut self.scratch[..n];
+
+        let mut lvl_cnt = 0;
+        let mut any_level = false;
         for i in 0..n {
-            self.c[i] = c[i] - c0;
-            self.gap[i] = measured[i] - (self.raw[i] + self.r[i] + self.e[i] * self.c[i]);
+            let ci = c[i] - c0;
+            c_arr[i] = ci;
+            let gi = measured[i] - (raw[i] + r_arr[i] + e_arr[i] * ci);
+            gap_arr[i] = gi;
+            if level[i] {
+                any_level = true;
+                if gi.is_finite() {
+                    scratch[lvl_cnt] = gi;
+                    lvl_cnt += 1;
+                }
+            }
         }
-        let lvl = median_of(&self.gap, level, &mut self.scratch);
+        let lvl = median_finite(&mut scratch[..lvl_cnt]);
+        let mut abs_cnt = 0;
         for i in 0..n {
-            self.gap[i] -= lvl;
-            self.m[i] = measured[i] - lvl;
+            let gi = gap_arr[i] - lvl;
+            gap_arr[i] = gi;
+            m_arr[i] = measured[i] - lvl;
+            if level[i] && gi.is_finite() {
+                scratch[abs_cnt] = gi.abs();
+                abs_cnt += 1;
+            }
         }
-        for g in &mut self.gap {
-            *g = g.abs();
-        }
-        let spread = 1.4826 * median_of(&self.gap, level, &mut self.scratch);
-        for i in 0..n {
-            self.gap[i] = self.m[i] - (self.raw[i] + self.r[i] + self.e[i] * self.c[i]);
-        }
-        if level.iter().any(|l| *l) {
+        let spread = 1.4826 * median_finite(&mut scratch[..abs_cnt]);
+        if any_level {
             self.repeat_db = self.repeat_db.min(spread);
         }
-        // Remember the round (the oldest goes when the memory is full).
-        if self.held == MEMORY {
-            self.hist_c.copy_within(n.., 0);
-            self.hist_m.copy_within(n.., 0);
-            self.held -= 1;
-        }
-        let at = self.held * n;
-        self.hist_c[at..at + n].copy_from_slice(&self.c);
-        self.hist_m[at..at + n].copy_from_slice(&self.m);
-        self.held += 1;
+        let full = self.held == MEMORY;
+        let slot = self.ring_pos;
+        let prev_slot = if slot == 0 { MEMORY - 1 } else { slot - 1 };
+        let held = if full { MEMORY } else { self.held + 1 };
+        self.held = held;
+        self.ring_pos = if slot + 1 == MEMORY { 0 } else { slot + 1 };
         // A gap under the tolerance is noise; one must be twice that before it can
         // send a band out of the model.
         let tol = self.tolerance_db();
         let floor = 2.0 * tol;
+        let inv_k = 1.0 / (held + 1) as f64;
+        let has_prev = held >= 2;
+
+        let hist_c = &mut self.hist_c[..n];
+        let hist_dm = &mut self.hist_dm[..n];
+        let sums = &mut self.sums[..n];
+        let prev_gap = &mut self.prev_gap[..n];
+        let fallback = &mut self.fallback[..n];
+        let flips = &mut self.flips[..n];
+        let hold = &mut self.hold[..n];
+        let raw = &self.raw[..n];
+        let c_arr = &self.c[..n];
+        let m_arr = &self.m[..n];
+        let gap_arr = &self.gap[..n];
+        let e_arr = &mut self.e[..n];
+        let r_arr = &mut self.r[..n];
+
         for i in 0..n {
-            let g = self.gap[i];
+            let ci = c_arr[i];
+            let dmi = m_arr[i] - raw[i];
+            let hc = &mut hist_c[i];
+            let hdm = &mut hist_dm[i];
+            let sum_i = &mut sums[i];
+            let mut needs_recompute = !dmi.is_finite() || !sum_i[1].is_finite();
+            if full {
+                let oc = hc[slot];
+                let odm = hdm[slot];
+                if !oc.is_finite() || !odm.is_finite() {
+                    needs_recompute = true;
+                } else if !needs_recompute {
+                    sum_i[0] -= oc;
+                    sum_i[1] -= odm;
+                    sum_i[2] -= oc * oc;
+                    sum_i[3] -= oc * odm;
+                }
+            }
+            hc[slot] = ci;
+            hdm[slot] = dmi;
+            if needs_recompute {
+                let (mut sc, mut sdm, mut scc, mut scm) = (0.0, 0.0, 0.0, 0.0);
+                for h in 0..held {
+                    let x = hc[h];
+                    let y = hdm[h];
+                    sc += x;
+                    sdm += y;
+                    scc += x * x;
+                    scm += x * y;
+                }
+                *sum_i = [sc, sdm, scc, scm];
+            } else {
+                sum_i[0] += ci;
+                sum_i[1] += dmi;
+                sum_i[2] += ci * ci;
+                sum_i[3] += ci * dmi;
+            }
+
+            let g = gap_arr[i];
             if !g.is_finite() {
                 continue;
             }
-            let p = self.prev_gap[i];
-            if p.is_finite() && g.abs() > floor {
-                if g.abs() > SHRINK * p.abs() {
-                    self.fallback[i] = true;
+            let p = prev_gap[i];
+            let g_abs = g.abs();
+            if p.is_finite() && g_abs > floor {
+                let p_abs = p.abs();
+                if g_abs > SHRINK * p_abs {
+                    fallback[i] = true;
                 }
-                if p.abs() > floor && (g > 0.0) != (p > 0.0) {
-                    self.flips[i] += 1;
-                    if self.flips[i] >= 2 {
-                        self.fallback[i] = true;
+                if p_abs > floor && (g > 0.0) != (p > 0.0) {
+                    flips[i] += 1;
+                    if flips[i] >= 2 {
+                        fallback[i] = true;
                     }
                 }
             }
-            self.prev_gap[i] = g;
+            prev_gap[i] = g;
             // Whether the latest raise came through: against the round before (the
-            // plain sweep, at gain 0, before the second round). A raise, or a
-            // shortfall, no bigger than the tolerance says nothing: it is noise.
-            let (pc, pm) = if self.held >= 2 {
-                let h = (self.held - 2) * n;
-                (self.hist_c[h + i], self.hist_m[h + i])
+            // plain sweep, at gain 0 and dm 0, before the second round).
+            let (pc, pdm) = if has_prev {
+                (hc[prev_slot], hdm[prev_slot])
             } else {
-                (0.0, self.raw[i])
+                (0.0, 0.0)
             };
-            let (dc, dm) = (self.c[i] - pc, self.m[i] - pm);
+            let dc = ci - pc;
+            let dm = dmi - pdm;
             if dc > tol && dc - dm > tol && dm < FOLLOWS * dc {
-                self.hold[i] = pc + dm.max(0.0);
+                hold[i] = pc + dm.max(0.0);
             }
-            // Slope over every round and the plain sweep (gain 0, level `raw`).
-            let k = (self.held + 1) as f64;
-            let (mut sc, mut sm) = (0.0, self.raw[i]);
-            for h in 0..self.held {
-                sc += self.hist_c[h * n + i];
-                sm += self.hist_m[h * n + i];
-            }
-            let (mc, mm) = (sc / k, sm / k);
-            let (mut sxx, mut sxy) = (mc * mc, -mc * (self.raw[i] - mm));
-            for h in 0..self.held {
-                let dc = self.hist_c[h * n + i] - mc;
-                sxx += dc * dc;
-                sxy += dc * (self.hist_m[h * n + i] - mm);
-            }
+            // O(1) slope over every remembered round and the plain sweep (gain 0, dm 0).
+            let (sc, sdm, scc, scm) = (sum_i[0], sum_i[1], sum_i[2], sum_i[3]);
+            let sxx = (scc - sc * (sc * inv_k)).max(0.0);
+            let sxy = scm - sc * (sdm * inv_k);
             // With one round through a correction, whatever the plain sweep missed
             // looks like gain delivered: nothing is taken to deliver more than asked
             // until a second round can tell the two apart.
             let mut e = slope(sxx, sxy);
-            if self.held < 2 {
+            if !has_prev {
                 e = e.min(1.0);
             }
-            self.e[i] = e;
+            e_arr[i] = e;
             // The line goes through the latest round, and through the mean of the
             // rounds that agree with it while the model holds.
-            let latest = self.m[i] - e * self.c[i];
+            let latest = dmi - e * ci;
             let (mut sum, mut cnt) = (0.0, 0.0);
-            if !self.fallback[i] {
-                for h in 0..self.held {
-                    let v = self.hist_m[h * n + i] - e * self.hist_c[h * n + i];
+            if !fallback[i] {
+                for h in 0..held {
+                    let v = hdm[h] - e * hc[h];
                     if (v - latest).abs() <= tol {
                         sum += v;
                         cnt += 1.0;
                     }
                 }
             }
-            self.r[i] = if cnt > 0.0 { sum / cnt } else { latest } - self.raw[i];
+            r_arr[i] = if cnt > 0.0 { sum / cnt } else { latest };
         }
         self.rounds += 1;
     }
@@ -391,30 +496,44 @@ impl Model {
     /// the band and bends the filters around it. A band that does not follow
     /// ([`State::Unfollowable`]) goes back to [`Self::hold`].
     pub fn plan(&mut self, err: &[f64], out: &mut [f64]) {
+        let n = out.len();
         let tol = self.tolerance_db();
-        for i in 0..out.len() {
-            let (x, c) = (err[i], self.c[i]);
-            if self.state[i] == State::Unfollowable && self.hold[i].is_finite() {
-                out[i] = self.hold[i];
+        let err = &err[..n];
+        let c_arr = &self.c[..n];
+        let m_arr = &self.m[..n];
+        let raw_arr = &self.raw[..n];
+        let r_arr = &self.r[..n];
+        let e_arr = &self.e[..n];
+        let state_arr = &self.state[..n];
+        let hold_arr = &self.hold[..n];
+        let fb_arr = &self.fallback[..n];
+        let under = &mut self.under[..n];
+        let over = &mut self.over[..n];
+        for i in 0..n {
+            let x = err[i];
+            let c = c_arr[i];
+            let st = state_arr[i];
+            if st == State::Unfollowable && hold_arr[i].is_finite() {
+                out[i] = hold_arr[i];
                 continue;
             }
-            if !x.is_finite() || !self.m[i].is_finite() || self.state[i].blocked() {
+            if !x.is_finite() || !m_arr[i].is_finite() || st.blocked() {
                 out[i] = c;
                 continue;
             }
             if x < 0.0 {
-                self.under[i] = (c, x);
+                under[i] = (c, x);
             } else if x > 0.0 {
-                self.over[i] = (c, x);
+                over[i] = (c, x);
             }
             // The target in the model's level is `m − err`.
-            let e = self.e[i];
-            let want = if self.fallback[i] {
-                step_db(c, x, e, f64::NEG_INFINITY, f64::INFINITY)
+            let e = e_arr[i];
+            let want = if fb_arr[i] {
+                c - x / e
             } else {
-                (self.m[i] - x - self.raw[i] - self.r[i]) / e
+                (m_arr[i] - x - raw_arr[i] - r_arr[i]) / e
             };
-            out[i] = safeguard(want, c, x, tol, self.under[i], self.over[i]);
+            out[i] = safeguard(want, c, x, tol, under[i], over[i]);
         }
     }
 
@@ -445,53 +564,68 @@ impl Model {
         chased: &[bool],
         repeat: &[f64],
     ) -> bool {
+        let n = err.len();
         let tol = self.tolerance_db();
         let better = if self.repeat_db.is_finite() {
             IMPROVE_DB.max(self.repeat_db)
         } else {
             IMPROVE_DB
         };
+        let has_prev = self.held >= 2;
+        // `ring_pos` points one past the latest slot; two before `ring_pos` is the previous round.
+        let prev_idx = (self.ring_pos + MEMORY - 2) % MEMORY;
+        let predicted = &predicted[..n];
+        let c = &c[..n];
+        let hi = &hi[..n];
+        let chased = &chased[..n];
+        let self_c = &self.c[..n];
+        let self_e = &self.e[..n];
+        let hold = &self.hold[..n];
+        let hist_c = &self.hist_c[..n];
+        let state = &mut self.state[..n];
+        let self_err = &mut self.err[..n];
+        let prev_err = &mut self.prev_err[..n];
+        let prev2_err = &mut self.prev2_err[..n];
+        let rep_len = repeat.len();
         let mut done = true;
-        for i in 0..err.len() {
+        for i in 0..n {
             let x = err[i];
-            self.err[i] = x;
-            let was = self.state[i];
-            // On the curve a round ago, and off now by no more than the band's own
-            // rounds differ, with its gain all but unchanged: how sweeps differ, which
-            // no further round takes out. The drift is the error's change less what
-            // the (small) change of gain delivered: the measurement's own.
-            let dc = if self.held >= 2 {
-                self.c[i] - self.hist_c[(self.held - 2) * err.len() + i]
-            } else {
-                f64::NAN
-            };
-            let drift = x - self.prev_err[i] - self.e[i] * dc;
-            let drifted = was == State::Within
-                && dc.abs() <= tol
-                && repeat.get(i).is_some_and(|r| drift.abs() <= *r);
-            self.state[i] = if !chased[i] || !x.is_finite() {
+            self_err[i] = x;
+            let was = state[i];
+            let st = if !chased[i] || !x.is_finite() {
                 State::Out
-            } else if x.abs() <= tol {
-                State::Within
-            } else if self.hold[i].is_finite() {
-                State::Unfollowable
-            } else if x < 0.0 && c[i] >= hi[i] - AT_LIMIT_DB {
-                State::AtLimit
-            } else if predicted[i].abs() > tol && (x - predicted[i]).abs() <= tol {
-                State::Out
-            } else if was == State::Stalled
-                || drifted
-                || (self.prev2_err[i].is_finite() && x.abs() > self.prev2_err[i].abs() - better)
-            {
-                State::Stalled
             } else {
-                State::Open
+                let x_abs = x.abs();
+                if x_abs <= tol {
+                    State::Within
+                } else if hold[i].is_finite() {
+                    State::Unfollowable
+                } else if x < 0.0 && c[i] >= hi[i] - AT_LIMIT_DB {
+                    State::AtLimit
+                } else if predicted[i].abs() > tol && (x - predicted[i]).abs() <= tol {
+                    State::Out
+                } else if was == State::Stalled
+                    || (prev2_err[i].is_finite() && x_abs > prev2_err[i].abs() - better)
+                {
+                    State::Stalled
+                } else if was == State::Within && has_prev && i < rep_len {
+                    let dc = self_c[i] - hist_c[i][prev_idx];
+                    let drift = x - prev_err[i] - self_e[i] * dc;
+                    if dc.abs() <= tol && drift.abs() <= repeat[i] {
+                        State::Stalled
+                    } else {
+                        State::Open
+                    }
+                } else {
+                    State::Open
+                }
             };
+            state[i] = st;
             if chased[i] && x.is_finite() {
-                self.prev2_err[i] = self.prev_err[i];
-                self.prev_err[i] = x;
+                prev2_err[i] = prev_err[i];
+                prev_err[i] = x;
             }
-            done &= self.state[i] != State::Open;
+            done &= st != State::Open;
         }
         done
     }

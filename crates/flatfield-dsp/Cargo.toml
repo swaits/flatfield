@@ -24,3 +24,7 @@ gungraun.workspace = true
 [[bench]]
 name = "dsp"
 harness = false
+
+[[bench]]
+name = "evaluator"
+harness = false

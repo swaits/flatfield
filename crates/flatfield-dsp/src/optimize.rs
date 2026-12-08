@@ -22,6 +22,10 @@
 
 use crate::biquad::{Biquad, FilterSpec};
 use crate::correction::{ChannelCorrection, ChannelMode, Constraints, Correction};
+use crate::fast_eval::{
+    Mag2Poly, add_scaled_curve_exact, dot4_exact, eval_polys_db, filter_db_u_exact,
+    filter_mag2_u_exact, four_sin2_scalar, gram_weighted_exact, ten_log10_scalar,
+};
 use crate::response::log_grid;
 use crate::target::{BankDensity, ChannelRegion, WEIGHT_FLOOR};
 
@@ -158,60 +162,63 @@ impl Filt {
     }
 }
 
-/// `u = e^{−jω} − 1` and `u²` at each grid point for one sample rate.
+/// `u = e^{−jω} − 1` and `u²` at each grid point for one sample rate, stored SoA for AVX2.
 struct Grid {
     fs: f64,
-    u: Vec<(f64, f64)>,
-    u2: Vec<(f64, f64)>,
+    u0: Vec<f64>,
+    u1: Vec<f64>,
+    u2: Vec<f64>,
+    u3: Vec<f64>,
 }
 
 impl Grid {
     fn new(freqs: &[f64], fs: f64) -> Self {
-        let u: Vec<(f64, f64)> = freqs
-            .iter()
-            .map(|&f| {
-                let w = 2.0 * std::f64::consts::PI * f / fs;
-                (-2.0 * (0.5 * w).sin().powi(2), -w.sin())
-            })
-            .collect();
-        let u2 = u
-            .iter()
-            .map(|&(r, i)| (r * r - i * i, 2.0 * r * i))
-            .collect();
-        Grid { fs, u, u2 }
+        let n = freqs.len();
+        let (mut u0, mut u1, mut u2, mut u3) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for &f in freqs {
+            let w = 2.0 * std::f64::consts::PI * f / fs;
+            let (r, i) = (-2.0 * (0.5 * w).sin().powi(2), -w.sin());
+            u0.push(r);
+            u1.push(i);
+            u2.push(r * r - i * i);
+            u3.push(2.0 * r * i);
+        }
+        Grid { fs, u0, u1, u2, u3 }
     }
 
     fn len(&self) -> usize {
-        self.u.len()
+        self.u0.len()
     }
 }
 
-/// Magnitude in dB of one cookbook section at every grid point. Each polynomial
-/// `c0 + c1·z⁻¹ + c2·z⁻²` is evaluated as `(c0+c1+c2) + (c1+2c2)·u + c2·u²` with
-/// `u = z⁻¹ − 1`: low-frequency sections have their zeros and poles near `z = 1`, where the
-/// plain `cos ω` form loses most of its digits (a 40 Hz section at 192 kHz came out with
-/// ~1e-3 dB of noise, enough to stall the optimizer); this form keeps them.
+#[inline]
+fn poly_sums(spec: FilterSpec, fs: f64) -> [f64; 6] {
+    let b = Biquad::new(spec, fs);
+    [
+        b.b0 + b.b1 + b.b2,
+        b.b1 + 2.0 * b.b2,
+        b.b2,
+        1.0 + b.a1 + b.a2,
+        b.a1 + 2.0 * b.a2,
+        b.a2,
+    ]
+}
+
+/// Magnitude in dB of one cookbook section at every grid point.
 fn filt_db(spec: FilterSpec, g: &Grid, out: &mut [f64]) {
-    filt_mag2(spec, g, out);
-    for o in out.iter_mut() {
-        *o = 10.0 * o.log10();
-    }
+    let c = poly_sums(spec, g.fs);
+    filter_db_u_exact(c, &g.u0, &g.u1, &g.u2, &g.u3, out);
 }
 
 /// `|H|²` of one section at every grid point (see [`filt_db`]).
 fn filt_mag2(spec: FilterSpec, g: &Grid, out: &mut [f64]) {
-    let b = Biquad::new(spec, g.fs);
-    let mag2 = |c0: f64, c1: f64, c2: f64, u: (f64, f64), u2: (f64, f64)| {
-        let (s0, s1) = (c0 + c1 + c2, c1 + 2.0 * c2);
-        let re = s0 + s1 * u.0 + c2 * u2.0;
-        let im = s1 * u.1 + c2 * u2.1;
-        re * re + im * im
-    };
-    for ((o, &u), &u2) in out.iter_mut().zip(&g.u).zip(&g.u2) {
-        let num = mag2(b.b0, b.b1, b.b2, u, u2);
-        let den = mag2(1.0, b.a1, b.a2, u, u2);
-        *o = num / den;
-    }
+    let c = poly_sums(spec, g.fs);
+    filter_mag2_u_exact(c, &g.u0, &g.u1, &g.u2, &g.u3, out);
 }
 
 /// One channel's error as per-frequency moments: cost at `f` for correction `c` is
@@ -344,33 +351,43 @@ fn curves(n_regions: usize, fl: &[Filt], lin: &[Vec<f64>], n: usize) -> Vec<Vec<
         .collect()
 }
 
-/// Solve the symmetric positive-definite `m·x = rhs` by Cholesky; `None` if not PD.
-fn cholesky_solve(m: &mut [f64], rhs: &[f64], n: usize) -> Option<Vec<f64>> {
+/// Solve the symmetric positive-definite `m·x = rhs` by Cholesky into `y`; `false` if not PD.
+/// Hoists row slices so the inner `O(n³)` loops are bounds-check-free while preserving exact
+/// left-to-right IEEE-754 subtraction order (0-ULP bit-identical).
+fn cholesky_solve_into(m: &mut [f64], rhs: &[f64], y: &mut [f64], n: usize) -> bool {
+    let m = &mut m[..n * n];
+    let rhs = &rhs[..n];
+    let y = &mut y[..n];
     for j in 0..n {
-        let mut s = m[j * n + j];
-        for k in 0..j {
-            s -= m[j * n + k] * m[j * n + k];
+        let row_j = j * n;
+        let mut s = m[row_j + j];
+        for &v in &m[row_j..row_j + j] {
+            s -= v * v;
         }
         if s.is_nan() || s <= 0.0 {
-            return None;
+            return false;
         }
         let d = s.sqrt();
-        m[j * n + j] = d;
+        m[row_j + j] = d;
         for i in j + 1..n {
-            let mut s = m[i * n + j];
-            for k in 0..j {
-                s -= m[i * n + k] * m[j * n + k];
+            let row_i = i * n;
+            let mut s = m[row_i + j];
+            let (top, bot) = m.split_at_mut(row_i);
+            let rj = &top[row_j..row_j + j];
+            let ri = &bot[..j];
+            for (&a, &b) in ri.iter().zip(rj) {
+                s -= a * b;
             }
-            m[i * n + j] = s / d;
+            bot[j] = s / d;
         }
     }
-    let mut y = vec![0.0; n];
     for i in 0..n {
+        let row_i = i * n;
         let mut s = rhs[i];
-        for k in 0..i {
-            s -= m[i * n + k] * y[k];
+        for (&a, &b) in m[row_i..row_i + i].iter().zip(&y[..i]) {
+            s -= a * b;
         }
-        y[i] = s / m[i * n + i];
+        y[i] = s / m[row_i + i];
     }
     for i in (0..n).rev() {
         let mut s = y[i];
@@ -379,20 +396,7 @@ fn cholesky_solve(m: &mut [f64], rhs: &[f64], n: usize) -> Option<Vec<f64>> {
         }
         y[i] = s / m[i * n + i];
     }
-    y.iter().all(|x| x.is_finite()).then_some(y)
-}
-
-/// Dot product with four independent accumulators (lets the compiler vectorize).
-fn dot4(a: &[f64], b: &[f64]) -> f64 {
-    let mut acc = [0.0; 4];
-    let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
-    let tail: f64 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.iter().zip(cb) {
-        for k in 0..4 {
-            acc[k] += x[k] * y[k];
-        }
-    }
-    acc.iter().sum::<f64>() + tail
+    y.iter().all(|x| x.is_finite())
 }
 
 /// Deterministic xorshift64* generator (test fixtures).
@@ -472,133 +476,202 @@ fn solve_gains(
     stop: Stop<'_>,
 ) -> bool {
     let (nf, n) = (fl.len(), g.len());
+    let nreg = regions.len();
     if nf == 0 {
         return !stop();
     }
-    let applies: Vec<Vec<usize>> = (0..regions.len())
+    let applies: Vec<Vec<usize>> = (0..nreg)
         .map(|r| (0..nf).filter(|&k| fl[k].applies(r)).collect())
         .collect();
     let (lo, hi): (Vec<f64>, Vec<f64>) = fl.iter().map(|f| (f.lo[1], f.hi[1])).unzip();
-    let sum = |db: &[Vec<f64>], idx: &[usize]| -> Vec<f64> {
-        let mut c = vec![0.0; n];
-        for &k in idx {
-            for (ci, x) in c.iter_mut().zip(&db[k]) {
-                *ci += x;
+
+    let eval_db_and_curves = |x: &[f64], db_buf: &mut [f64], cs: &mut [Vec<f64>]| {
+        for k in 0..nf {
+            let f = &fl[k];
+            let spec = Filt {
+                v: [f.v[0], x[k], f.v[2]],
+                ..*f
+            }
+            .spec();
+            filt_db(spec, g, &mut db_buf[k * n..(k + 1) * n]);
+        }
+        for r in 0..nreg {
+            let c = &mut cs[r];
+            c.fill(0.0);
+            for &k in &applies[r] {
+                let dk = &db_buf[k * n..(k + 1) * n];
+                for i in 0..n {
+                    c[i] += dk[i];
+                }
             }
         }
-        c
     };
-    // Cost of per-filter dB responses `db` (true or modelled) at gains `x`.
-    let cost = |db: &[Vec<f64>], x: &[f64], pen: f64| -> f64 {
+
+    let cost_curves = |cs: &[Vec<f64>], x: &[f64], pen: f64| -> f64 {
         let d: f64 = chains
             .iter()
             .flat_map(|ch| ch.windows(2).map(|w| (x[w[1]] - x[w[0]]).powi(2)))
             .sum();
         let mut t = rg * x.iter().map(|v| v * v).sum::<f64>() + rd * d;
-        for (r, reg) in regions.iter().enumerate() {
-            let c = sum(db, &applies[r]);
+        for (reg, c) in regions.iter().zip(cs) {
             t += (0..n).map(|i| reg.cost_at(i, c[i], pen)).sum::<f64>();
         }
         t
     };
-    let db_of = |x: &[f64]| -> Vec<Vec<f64>> {
-        fl.iter()
-            .zip(x)
-            .map(|(f, &gain)| {
-                Filt {
-                    v: [f.v[0], gain, f.v[2]],
-                    ..*f
-                }
-                .db(g)
-            })
-            .collect()
-    };
+
+    let mut db = vec![0.0; nf * n];
+    let mut tdb = vec![0.0; nf * n];
     let mut jac = vec![0.0; nf * n];
+    let mut tmp1 = vec![0.0; n];
+    let mut tmp2 = vec![0.0; n];
+    let mut a_base = vec![0.0; nf * nf];
     let mut a = vec![0.0; nf * nf];
     let mut grad = vec![0.0; nf];
+    let mut neg = vec![0.0; nf];
+    let mut step = vec![0.0; nf];
+    let mut trial = vec![0.0; nf];
+    let mut curv = vec![0.0; nf];
     let mut hj = vec![0.0; n];
+    let mut hv = vec![0.0; n];
+    let mut gv = vec![0.0; n];
+    let mut c_x: Vec<Vec<f64>> = vec![vec![0.0; n]; nreg];
+    let mut c_y: Vec<Vec<f64>> = vec![vec![0.0; n]; nreg];
+    let mut c_try: Vec<Vec<f64>> = vec![vec![0.0; n]; nreg];
+    let mut gv_all: Vec<Vec<f64>> = vec![vec![0.0; n]; nreg];
     let mut x: Vec<f64> = fl.iter().map(|f| f.v[1]).collect();
+    let mut y = vec![0.0; nf];
+
+    eval_db_and_curves(&x, &mut db, &mut c_x);
     for pen in [SOFT, STIFF] {
-        let mut db = db_of(&x);
-        let mut now = cost(&db, &x, pen);
+        let mut now = cost_curves(&c_x, &x, pen);
         for _ in 0..BANK_ITERS {
             if stop() {
                 return false;
             }
             const H: f64 = 1e-4;
-            let up: Vec<f64> = x.iter().map(|v| v + H).collect();
-            let db1 = db_of(&up);
             for k in 0..nf {
-                for ((o, a), b) in jac[k * n..(k + 1) * n].iter_mut().zip(&db1[k]).zip(&db[k]) {
-                    *o = (a - b) / H;
+                let f = &fl[k];
+                let spec_h = Filt {
+                    v: [f.v[0], x[k] + H, f.v[2]],
+                    ..*f
+                }
+                .spec();
+                filt_db(spec_h, g, &mut tmp1);
+                let dk = &db[k * n..(k + 1) * n];
+                let jk = &mut jac[k * n..(k + 1) * n];
+                for i in 0..n {
+                    jk[i] = (tmp1[i] - dk[i]) / H;
                 }
             }
-            // Each filter's own second-order term (its response depends on its gain
-            // alone), weighted by the residual: with it the steps are Newton steps, not
-            // Gauss–Newton ones, which crawl where the residual stays large (positions
-            // that disagree). Only its convex part is kept, so every model stays convex.
             const H2: f64 = 1e-2;
-            let (dp, dm) = (
-                db_of(&x.iter().map(|v| v + H2).collect::<Vec<_>>()),
-                db_of(&x.iter().map(|v| v - H2).collect::<Vec<_>>()),
-            );
-            let d2 = |k: usize, i: usize| (dp[k][i] - 2.0 * db[k][i] + dm[k][i]) / (H2 * H2);
-            let mut curv = vec![0.0; nf];
+            curv.fill(0.0);
             for (r, reg) in regions.iter().enumerate() {
-                let c = sum(&db, &applies[r]);
-                let gv: Vec<f64> = (0..n).map(|i| reg.normal_at(i, c[i], pen).1).collect();
-                for &k in &applies[r] {
-                    curv[k] += (0..n).map(|i| gv[i] * d2(k, i)).sum::<f64>();
+                let cr = &c_x[r];
+                let gvr = &mut gv_all[r];
+                for i in 0..n {
+                    gvr[i] = reg.normal_at(i, cr[i], pen).1;
                 }
             }
-            for v in &mut curv {
-                *v = v.max(0.0);
+            // Evaluate `filt_db(x ± H2)` once per filter instead of once per (region, filter).
+            for k in 0..nf {
+                let f = &fl[k];
+                let sp = Filt {
+                    v: [f.v[0], x[k] + H2, f.v[2]],
+                    ..*f
+                }
+                .spec();
+                let sm = Filt {
+                    v: [f.v[0], x[k] - H2, f.v[2]],
+                    ..*f
+                }
+                .spec();
+                filt_db(sp, g, &mut tmp1);
+                filt_db(sm, g, &mut tmp2);
+                let dk = &db[k * n..(k + 1) * n];
+                for i in 0..n {
+                    tmp1[i] = (tmp1[i] - 2.0 * dk[i] + tmp2[i]) / (H2 * H2);
+                }
+                let mut ck = 0.0;
+                for (r, gvr) in gv_all.iter().enumerate() {
+                    if fl[k].applies(r) {
+                        let mut crk = 0.0;
+                        for i in 0..n {
+                            crk += gvr[i] * tmp1[i];
+                        }
+                        ck += crk;
+                    }
+                }
+                curv[k] = ck.max(0.0);
             }
+            // Precompute the constant part of the Gauss–Newton Hessian `J^T diag(v) J`
+            // ONCE per outer iteration using the 4-column tiled AVX2 kernel.
+            a_base.fill(0.0);
+            grad.fill(0.0);
+            gv.fill(0.0);
+            for (r, reg) in regions.iter().enumerate() {
+                gram_weighted_exact(
+                    &jac,
+                    &applies[r],
+                    &reg.v,
+                    &gv,
+                    &mut hj,
+                    n,
+                    &mut a_base,
+                    &mut grad,
+                    nf,
+                );
+            }
+
             let bend =
-                |y: &[f64]| -> f64 { (0..nf).map(|k| curv[k] * (y[k] - x[k]).powi(2)).sum() };
-            // The model: filter k's response is `db[k] + jac[k]·(y[k] − x[k])`.
-            let model = |y: &[f64]| -> Vec<Vec<f64>> {
-                (0..nf)
-                    .map(|k| {
-                        let d = y[k] - x[k];
-                        db[k]
-                            .iter()
-                            .zip(&jac[k * n..(k + 1) * n])
-                            .map(|(b, j)| b + j * d)
-                            .collect()
-                    })
-                    .collect()
-            };
-            let mut y = x.clone();
-            let mut mdb = db.clone();
+                |yv: &[f64]| -> f64 { (0..nf).map(|k| curv[k] * (yv[k] - x[k]).powi(2)).sum() };
+            y.copy_from_slice(&x);
+            for r in 0..nreg {
+                c_y[r].copy_from_slice(&c_x[r]);
+            }
             let mut mnow = now;
             for _ in 0..INNER_ITERS {
                 if stop() {
                     return false;
                 }
-                a.fill(0.0);
                 grad.fill(0.0);
-                let mut add = |idx: &[usize], hv: &[f64], gv: &[f64]| {
-                    for (p, &k) in idx.iter().enumerate() {
-                        let jk = &jac[k * n..(k + 1) * n];
-                        grad[k] += dot4(jk, gv);
-                        for ((o, j), h) in hj.iter_mut().zip(jk).zip(hv) {
-                            *o = j * h;
-                        }
-                        for &m in &idx[p..] {
-                            let v = dot4(&hj, &jac[m * n..(m + 1) * n]);
-                            a[k * nf + m] += v;
-                            if m != k {
-                                a[m * nf + k] += v;
-                            }
+                let mut any_viol = false;
+                for (r, reg) in regions.iter().enumerate() {
+                    let cr = &c_y[r];
+                    for (i, &cv) in cr.iter().enumerate() {
+                        if reg.violation(i, cv) != 0.0 {
+                            any_viol = true;
+                            break;
                         }
                     }
-                };
-                for (r, reg) in regions.iter().enumerate() {
-                    let c = sum(&mdb, &applies[r]);
-                    let (hv, gv): (Vec<f64>, Vec<f64>) =
-                        (0..n).map(|i| reg.normal_at(i, c[i], pen)).unzip();
-                    add(&applies[r], &hv, &gv);
+                    if any_viol {
+                        break;
+                    }
+                }
+                if !any_viol {
+                    a.copy_from_slice(&a_base);
+                    for (r, reg) in regions.iter().enumerate() {
+                        let idx = &applies[r];
+                        let cr = &c_y[r];
+                        for i in 0..n {
+                            gv[i] = reg.b[i] + reg.v[i] * cr[i];
+                        }
+                        for &k in idx {
+                            let jk = &jac[k * n..(k + 1) * n];
+                            grad[k] += dot4_exact(jk, &gv);
+                        }
+                    }
+                } else {
+                    a.fill(0.0);
+                    for (r, reg) in regions.iter().enumerate() {
+                        let idx = &applies[r];
+                        let cr = &c_y[r];
+                        for i in 0..n {
+                            let (h, g_val) = reg.normal_at(i, cr[i], pen);
+                            hv[i] = h;
+                            gv[i] = g_val;
+                        }
+                        gram_weighted_exact(&jac, idx, &hv, &gv, &mut hj, n, &mut a, &mut grad, nf);
+                    }
                 }
                 for k in 0..nf {
                     a[k * nf + k] += rg + curv[k];
@@ -628,31 +701,46 @@ fn solve_gains(
                         grad[k] = 0.0;
                     }
                 }
-                let neg: Vec<f64> = grad.iter().map(|v| -v).collect();
-                let Some(step) = cholesky_solve(&mut a, &neg, nf) else {
+                for k in 0..nf {
+                    neg[k] = -grad[k];
+                }
+                if !cholesky_solve_into(&mut a, &neg, &mut step, nf) {
                     break;
-                };
-                // Backtrack on the model (cheap: no filter is evaluated).
+                }
+                // Backtrack on the model (cheap: no filter is evaluated, zero allocations).
                 let mut t = 1.0;
                 let accepted = loop {
-                    let trial: Vec<f64> = (0..nf)
-                        .map(|k| (y[k] + t * step[k]).clamp(lo[k], hi[k]))
-                        .collect();
-                    let tdb = model(&trial);
-                    let tc = cost(&tdb, &trial, pen) + bend(&trial);
+                    for k in 0..nf {
+                        trial[k] = (y[k] + t * step[k]).clamp(lo[k], hi[k]);
+                    }
+                    for r in 0..nreg {
+                        let cr = &mut c_try[r];
+                        cr.fill(0.0);
+                        for &k in &applies[r] {
+                            let dk_val = trial[k] - x[k];
+                            let dbk = &db[k * n..(k + 1) * n];
+                            let jk = &jac[k * n..(k + 1) * n];
+                            add_scaled_curve_exact(cr, dbk, jk, dk_val);
+                        }
+                    }
+                    let tc = cost_curves(&c_try, &trial, pen) + bend(&trial);
                     if tc < mnow {
-                        break Some((trial, tdb, tc));
+                        break Some(tc);
                     }
                     t *= 0.5;
                     if t < 1e-6 {
                         break None;
                     }
                 };
-                let Some((trial, tdb, tc)) = accepted else {
+                let Some(tc) = accepted else {
                     break;
                 };
                 let moved = (0..nf).map(|k| (trial[k] - y[k]).abs()).fold(0.0, f64::max);
-                (y, mdb, mnow) = (trial, tdb, tc);
+                y.copy_from_slice(&trial);
+                for r in 0..nreg {
+                    c_y[r].copy_from_slice(&c_try[r]);
+                }
+                mnow = tc;
                 if moved < 1e-9 {
                     break;
                 }
@@ -660,22 +748,29 @@ fn solve_gains(
             // Step to the model's minimum on the true responses, backtracking.
             let mut t = 1.0;
             let accepted = loop {
-                let trial: Vec<f64> = (0..nf).map(|k| x[k] + t * (y[k] - x[k])).collect();
-                let tdb = db_of(&trial);
-                let tc = cost(&tdb, &trial, pen);
+                for k in 0..nf {
+                    trial[k] = x[k] + t * (y[k] - x[k]);
+                }
+                eval_db_and_curves(&trial, &mut tdb, &mut c_try);
+                let tc = cost_curves(&c_try, &trial, pen);
                 if tc < now {
-                    break Some((trial, tdb, tc));
+                    break Some(tc);
                 }
                 t *= 0.5;
                 if t < 1e-4 {
                     break None;
                 }
             };
-            let Some((trial, tdb, tc)) = accepted else {
+            let Some(tc) = accepted else {
                 break;
             };
             let moved = (0..nf).map(|k| (trial[k] - x[k]).abs()).fold(0.0, f64::max);
-            (x, db, now) = (trial, tdb, tc);
+            x.copy_from_slice(&trial);
+            db.copy_from_slice(&tdb);
+            for r in 0..nreg {
+                c_x[r].copy_from_slice(&c_try[r]);
+            }
+            now = tc;
             if moved < 1e-7 {
                 break;
             }
@@ -1378,6 +1473,7 @@ fn enforce_limits(
     // Steps per dB of the output's gain rounding (as `Constraints::quantize` rounds).
     let per_db = c.gain_decimals.map(|d| 10f64.powi(d as i32));
     let mut db: Vec<Vec<f64>> = fl.iter().map(|fi| fi.db(&g)).collect();
+    let mut total = vec![0.0; n];
     for _ in 0..4 * fl.len() + 64 {
         if stop() {
             return;
@@ -1388,7 +1484,7 @@ fn enforce_limits(
             if fixed[ci] {
                 continue;
             }
-            let mut total = vec![0.0; n];
+            total.fill(0.0);
             for (fi, d) in fl.iter().zip(&db) {
                 if fi.applies(ci) {
                     for (t, x) in total.iter_mut().zip(d) {
@@ -1524,15 +1620,33 @@ pub fn preamp_db(corr: &Correction, fs: f64, f_lo: f64) -> f64 {
     probe.retain(|&f| f > 0.0 && f < 0.5 * fs);
     probe.sort_by(f64::total_cmp);
     probe.dedup();
-    let flat = Correction {
-        preamp_db: 0.0,
-        ..corr.clone()
-    };
     let mut peak: f64 = 0.0;
     for ch in 0..corr.channels.len() {
-        let at = |f: f64| flat.response_db(ch, fs, &[f])[0];
+        let ch_filters = &corr.channels[ch].filters;
+        let mut polys = Vec::with_capacity(corr.shared.len() + ch_filters.len());
+        for &s in &corr.shared {
+            polys.push(Mag2Poly::from_biquad(Biquad::new(s, fs)));
+        }
+        for &s in ch_filters {
+            polys.push(Mag2Poly::from_biquad(Biquad::new(s, fs)));
+        }
+        let trim = corr.channels[ch].gain_db;
+        let at = |f: f64| -> f64 {
+            let ti = four_sin2_scalar(f, fs);
+            let mut ratio = 1.0;
+            for chunk in polys.chunks(8) {
+                let (mut num, mut den) = (1.0, 1.0);
+                for p in chunk {
+                    let (nn, dd) = p.eval_pair(ti);
+                    num *= nn;
+                    den *= dd;
+                }
+                ratio *= num / den;
+            }
+            ten_log10_scalar(ratio) + trim
+        };
         peak = peak.max(at(0.0)).max(at(0.5 * fs));
-        let r = flat.response_db(ch, fs, &probe);
+        let r = eval_polys_db(&polys, &probe, fs, trim);
         for i in 0..r.len() {
             peak = peak.max(r[i]);
             let left = i == 0 || r[i] >= r[i - 1];

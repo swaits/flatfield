@@ -227,22 +227,26 @@ impl EasyEffectsPreset {
     ) -> Result<Vec<Complex64>, Unsupported> {
         let sections = self.sections(side, fs)?;
         let g = self.gain(side);
-        Ok(freqs
-            .iter()
-            .map(|&f| {
-                sections
-                    .iter()
-                    .fold(Complex64::new(g, 0.0), |acc, s| acc * s.response(f))
-            })
-            .collect())
+        let cascade = crate::biquad::Cascade::new(sections);
+        Ok(freqs.iter().map(|&f| cascade.response(f) * g).collect())
     }
 
     /// Magnitude response of one side in dB at each frequency in `freqs`.
     pub fn response_db(&self, side: Side, fs: f64, freqs: &[f64]) -> Result<Vec<f64>, Unsupported> {
-        Ok(self
-            .response(side, fs, freqs)?
-            .iter()
-            .map(|h| 20.0 * h.norm().log10())
-            .collect())
+        let bands = match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        };
+        let mut polys = Vec::with_capacity(bands.len() + usize::from(self.high_pass_hz.is_some()));
+        for &s in bands {
+            polys.push(crate::fast_eval::Mag2Poly::from_biquad(engine_section(
+                s, fs,
+            )?));
+        }
+        if let Some(f) = self.high_pass_hz {
+            polys.push(crate::fast_eval::Mag2Poly::from_biquad(bwc_highpass(f, fs)));
+        }
+        let g_db = 20.0 * self.gain(side).log10();
+        Ok(crate::fast_eval::eval_polys_db(&polys, freqs, fs, g_db))
     }
 }

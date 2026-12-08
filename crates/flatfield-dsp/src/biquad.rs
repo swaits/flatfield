@@ -239,11 +239,24 @@ impl Biquad {
     }
 
     /// Exact complex response `H(e^{jω})` at frequency `f` Hz.
+    #[inline]
     pub fn response(&self, f: f64) -> Complex64 {
         let w = 2.0 * PI * f / self.fs;
-        let z1 = Complex64::from_polar(1.0, -w);
-        let z2 = z1 * z1;
-        (self.b0 + self.b1 * z1 + self.b2 * z2) / (1.0 + self.a1 * z1 + self.a2 * z2)
+        let (sw, cw) = (-w).sin_cos();
+        let z1 = Complex64::new(cw, sw);
+        let z2 = Complex64::new(cw * cw - sw * sw, 2.0 * cw * sw);
+        self.response_at_z(z1, z2)
+    }
+
+    /// Exact complex response given precomputed `z1 = e^{-jω}` and `z2 = e^{-2jω}`.
+    #[inline]
+    pub(crate) fn response_at_z(&self, z1: Complex64, z2: Complex64) -> Complex64 {
+        let nr = self.b0 + self.b1 * z1.re + self.b2 * z2.re;
+        let ni = self.b1 * z1.im + self.b2 * z2.im;
+        let dr = 1.0 + self.a1 * z1.re + self.a2 * z2.re;
+        let di = self.a1 * z1.im + self.a2 * z2.im;
+        let inv = 1.0 / (dr * dr + di * di);
+        Complex64::new((nr * dr + ni * di) * inv, (ni * dr - nr * di) * inv)
     }
 
     /// Filter `x` in place (Transposed Direct Form II, zero initial state).
@@ -279,6 +292,22 @@ impl Cascade {
 
     /// Product of the section responses at `f` Hz.
     pub fn response(&self, f: f64) -> Complex64 {
+        let Some(first) = self.sections.first() else {
+            return Complex64::new(1.0, 0.0);
+        };
+        let fs = first.fs;
+        let w = 2.0 * PI * f / fs;
+        let (sw, cw) = (-w).sin_cos();
+        let (z1r, z1i) = (cw, sw);
+        let (z2r, z2i) = (cw * cw - sw * sw, 2.0 * cw * sw);
+        // Fast path when every section shares the same sample rate (the normal case):
+        // compute sin/cos once and evaluate 4 sections at a time in AVX2+FMA with one
+        // complex division per batch of 8 sections.
+        if let Some(h) =
+            crate::fast_eval::cascade_response_same_fs(&self.sections, fs, z1r, z1i, z2r, z2i)
+        {
+            return h;
+        }
         self.sections
             .iter()
             .fold(Complex64::new(1.0, 0.0), |acc, s| acc * s.response(f))

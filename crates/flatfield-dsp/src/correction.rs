@@ -6,8 +6,8 @@
 //! `preamp_db` → `shared` filters → `channels[c].filters` → `channels[c].gain_db` →
 //! `channels[c].delay_ms`.
 
-use crate::biquad::{Cascade, FilterSpec};
-use crate::response::db;
+use crate::biquad::{Biquad, FilterSpec};
+use crate::fast_eval::{Mag2Poly, eval_polys_db};
 
 /// How the correction is split between channels (SPEC §7.5.1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,12 +58,16 @@ impl Correction {
     /// Magnitude in dB of channel `ch`'s whole correction (preamp, filters, trim) at each
     /// frequency, evaluated at sample rate `fs`. Delay does not change magnitude.
     pub fn response_db(&self, ch: usize, fs: f64, freqs: &[f64]) -> Vec<f64> {
-        let cascade = Cascade::from_specs(&self.filters_for(ch), fs);
+        let ch_filters = &self.channels[ch].filters;
+        let mut polys = Vec::with_capacity(self.shared.len() + ch_filters.len());
+        for &s in &self.shared {
+            polys.push(Mag2Poly::from_biquad(Biquad::new(s, fs)));
+        }
+        for &s in ch_filters {
+            polys.push(Mag2Poly::from_biquad(Biquad::new(s, fs)));
+        }
         let offset = self.preamp_db + self.channels[ch].gain_db;
-        freqs
-            .iter()
-            .map(|&f| db(cascade.response(f)) + offset)
-            .collect()
+        eval_polys_db(&polys, freqs, fs, offset)
     }
 }
 

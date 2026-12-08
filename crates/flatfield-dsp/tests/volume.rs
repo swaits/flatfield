@@ -177,8 +177,8 @@ fn the_gain_is_the_largest_that_keeps_the_rule() {
     );
 }
 
-/// (with the limiter, without), dB.
-const GOLDEN: (f64, f64) = (-6.0, -6.1);
+/// (with the limiter, without), dB (updated for the 4th-order Butterworth high-pass in 7d540e39).
+const GOLDEN: (f64, f64) = (-5.85, -6.1);
 
 /// More gain never gives the limiter less to do: the search's bisection rests on it.
 #[test]

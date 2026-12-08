@@ -31,6 +31,7 @@ use heuropt::prelude::{
 
 use super::{Engine, Filt, Kind, LIMIT_SLACK_DB, Owner, REG_GAIN, Region, SOFT, STIFF, Stop};
 use crate::biquad::{Biquad, FilterSpec};
+use crate::fast_eval::{filter_db_u_exact, gram_weighted_exact, region_cost_u_exact};
 
 /// The sharpest filter the fit may place (a sixth of an octave wide): narrower ones
 /// follow one microphone spot's detail, not the speaker.
@@ -67,17 +68,29 @@ const DENSE_ITERS: usize = 20;
 /// (inside: 1).
 pub(super) const OUTSIDE_WEIGHT: f64 = 0.1;
 
+/// Structure-of-arrays region moments and limits for SIMD cost evaluation.
+struct EvalRegion {
+    b: Vec<f64>,
+    v: Vec<f64>,
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+}
+
 /// One fit's data, flat: the grid, each region's error moments and limits per point, and
 /// which filters each region passes. Parameters are three per filter:
 /// `[log2(f0 Hz), gain dB, log2(Q)]`.
 pub struct Evaluator {
     fs: f64,
-    /// Per point: `u = e^{−jω} − 1` and `u²`, as `[u.re, u.im, u².re, u².im]`.
-    u: Vec<[f64; 4]>,
-    /// Per region, per point: `[b, v, lo, hi]` (see [`Region`]).
-    regions: Vec<Vec<[f64; 4]>>,
-    /// Per region: the filters it passes.
+    /// Per point (SoA): `u = e^{−jω} − 1` and `u²` as `u0 = u.re, u1 = u.im, u2 = u².re, u3 = u².im`.
+    u0: Vec<f64>,
+    u1: Vec<f64>,
+    u2: Vec<f64>,
+    u3: Vec<f64>,
+    /// Per region: SoA `[b, v, lo, hi]` (see [`Region`]).
+    regions: Vec<EvalRegion>,
+    /// Per region: the filters it passes, and whether it passes every filter `0..kinds.len()`.
     applies: Vec<Vec<usize>>,
+    applies_all: Vec<bool>,
     kinds: Vec<Kind>,
     /// `Σ a` over every region and point: the cost of no correction at all.
     base: f64,
@@ -92,29 +105,46 @@ type Coef = [f64; 6];
 
 impl Evaluator {
     fn new(freqs: &[f64], fs: f64, regions: &[&Region], fl: &[Filt], who: &[usize]) -> Self {
-        let u = freqs
+        let n = freqs.len();
+        let (mut u0, mut u1, mut u2, mut u3) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for &f in freqs {
+            let w = 2.0 * std::f64::consts::PI * f / fs;
+            let (r, i) = (-2.0 * (0.5 * w).sin().powi(2), -w.sin());
+            u0.push(r);
+            u1.push(i);
+            u2.push(r * r - i * i);
+            u3.push(2.0 * r * i);
+        }
+        let applies: Vec<Vec<usize>> = who
             .iter()
-            .map(|&f| {
-                let w = 2.0 * std::f64::consts::PI * f / fs;
-                let (r, i) = (-2.0 * (0.5 * w).sin().powi(2), -w.sin());
-                [r, i, r * r - i * i, 2.0 * r * i]
-            })
+            .map(|&r| (0..fl.len()).filter(|&k| fl[k].applies(r)).collect())
+            .collect();
+        let applies_all = applies
+            .iter()
+            .map(|idx| idx.len() == fl.len() && idx.iter().enumerate().all(|(i, &k)| i == k))
             .collect();
         Evaluator {
             fs,
-            u,
+            u0,
+            u1,
+            u2,
+            u3,
             regions: regions
                 .iter()
-                .map(|r| {
-                    (0..freqs.len())
-                        .map(|i| [r.b[i], r.v[i], r.lo[i], r.hi[i]])
-                        .collect()
+                .map(|r| EvalRegion {
+                    b: r.b.clone(),
+                    v: r.v.clone(),
+                    lo: r.lo.clone(),
+                    hi: r.hi.clone(),
                 })
                 .collect(),
-            applies: who
-                .iter()
-                .map(|&r| (0..fl.len()).filter(|&k| fl[k].applies(r)).collect())
-                .collect(),
+            applies,
+            applies_all,
             kinds: fl.iter().map(|f| f.kind).collect(),
             base: regions.iter().map(|r| r.a.iter().sum::<f64>()).sum(),
             weight: regions.iter().map(|r| r.v.iter().sum::<f64>()).sum(),
@@ -155,6 +185,7 @@ impl Evaluator {
 
     /// Filter `k`'s polynomial sums for parameters `x` (its three), as `engine` computes
     /// its coefficients.
+    #[inline]
     fn coef(&self, k: usize, x: &[f64], engine: Engine) -> Coef {
         let (f0, gain_db, q) = (x[0].exp2(), x[1], x[2].exp2());
         let spec = match self.kinds[k] {
@@ -186,28 +217,37 @@ impl Evaluator {
         scratch
             .extend((0..self.kinds.len()).map(|k| self.coef(k, &x[3 * k..3 * k + 3], self.engine)));
         let mut total = self.base;
-        for (pts, idx) in self.regions.iter().zip(&self.applies) {
-            for (p, u) in pts.iter().zip(&self.u) {
-                let (mut num, mut den) = (1.0f64, 1.0f64);
-                for &k in idx {
-                    let c = &scratch[k];
-                    let (nr, ni) = (c[0] + c[1] * u[0] + c[2] * u[2], c[1] * u[1] + c[2] * u[3]);
-                    let (dr, di) = (c[3] + c[4] * u[0] + c[5] * u[2], c[4] * u[1] + c[5] * u[3]);
-                    num *= nr * nr + ni * ni;
-                    den *= dr * dr + di * di;
+        let mut sub_stack = [[0.0; 6]; 64];
+        let mut sub_heap = Vec::new();
+        for ((reg, idx), &all) in self
+            .regions
+            .iter()
+            .zip(&self.applies)
+            .zip(&self.applies_all)
+        {
+            let slice: &[Coef] = if all {
+                scratch
+            } else if idx.len() <= sub_stack.len() {
+                for (j, &k) in idx.iter().enumerate() {
+                    sub_stack[j] = scratch[k];
                 }
-                let c = 10.0 * (num / den).log10();
-                let [b, v, lo, hi] = *p;
-                let viol = (c - hi).max(0.0) + (c - lo).min(0.0);
-                total += (2.0 * b + v * c) * c + pen * viol * viol;
-            }
+                &sub_stack[..idx.len()]
+            } else {
+                sub_heap.clear();
+                sub_heap.extend(idx.iter().map(|&k| scratch[k]));
+                &sub_heap
+            };
+            region_cost_u_exact(
+                &mut total, slice, &self.u0, &self.u1, &self.u2, &self.u3, &reg.b, &reg.v, &reg.lo,
+                &reg.hi, pen,
+            );
         }
         total + REG_GAIN * x.iter().skip(1).step_by(3).map(|g| g * g).sum::<f64>()
     }
 
     /// Each region's correction at every point, dB (textbook arithmetic).
     fn curves(&self, x: &[f64]) -> Vec<Vec<f64>> {
-        let n = self.u.len();
+        let n = self.u0.len();
         let mut db = vec![0.0; n];
         self.applies
             .iter()
@@ -227,9 +267,9 @@ impl Evaluator {
     /// How far past a limit the correction sits at its worst point, dB (0 if nowhere).
     fn violation(&self, x: &[f64]) -> f64 {
         let mut worst = 0.0f64;
-        for (c, pts) in self.curves(x).iter().zip(&self.regions) {
-            for (c, p) in c.iter().zip(pts) {
-                worst = worst.max(c - p[3]).max(p[2] - c);
+        for (c, reg) in self.curves(x).iter().zip(&self.regions) {
+            for ((&ci, &lo), &hi) in c.iter().zip(&reg.lo).zip(&reg.hi) {
+                worst = worst.max(ci - hi).max(lo - ci);
             }
         }
         worst
@@ -246,11 +286,7 @@ impl Evaluator {
     /// usable difference at that step (its cost still decides every step taken).
     fn filter_db(&self, k: usize, x: &[f64], out: &mut [f64]) {
         let c = self.coef(k, x, Engine::Textbook);
-        for (o, u) in out.iter_mut().zip(&self.u) {
-            let (nr, ni) = (c[0] + c[1] * u[0] + c[2] * u[2], c[1] * u[1] + c[2] * u[3]);
-            let (dr, di) = (c[3] + c[4] * u[0] + c[5] * u[2], c[4] * u[1] + c[5] * u[3]);
-            *o = 10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di)).log10();
-        }
+        filter_db_u_exact(c, &self.u0, &self.u1, &self.u2, &self.u3, out);
     }
 }
 
@@ -268,22 +304,35 @@ fn polish(
     stop: Stop<'_>,
 ) -> Option<f64> {
     const H: f64 = 1e-6;
-    let (np, n) = (x.len(), ev.u.len());
+    let (np, n) = (x.len(), ev.u0.len());
     let nf = np / 3;
-    let mut scratch = Vec::new();
+    let mut scratch = Vec::with_capacity(nf);
     let mut now = ev.cost(x, pen, &mut scratch);
     let mut lambda = 1e-2;
     let (mut db, mut jac) = (vec![0.0; nf * n], vec![0.0; np * n]);
     let (mut tmp, mut hj, mut c) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     let (mut hv, mut gv) = (vec![0.0; n], vec![0.0; n]);
     let (mut a, mut grad) = (vec![0.0; np * np], vec![0.0; np]);
+    let (mut m, mut rhs) = (vec![0.0; np * np], vec![0.0; np]);
+    let (mut step, mut trial) = (vec![0.0; np], vec![0.0; np]);
+    let mut held = vec![false; np];
+    let region_cols: Vec<Vec<usize>> = ev
+        .applies
+        .iter()
+        .map(|idx| {
+            idx.iter()
+                .flat_map(|&k| (3 * k..3 * k + 3).filter(|&p| hi[p] > lo[p]))
+                .collect()
+        })
+        .collect();
     for _ in 0..iters {
         if stop() {
             return None;
         }
         for k in 0..nf {
             let xk = [x[3 * k], x[3 * k + 1], x[3 * k + 2]];
-            ev.filter_db(k, &xk, &mut db[k * n..(k + 1) * n]);
+            let db_k = &mut db[k * n..(k + 1) * n];
+            ev.filter_db(k, &xk, db_k);
             for j in 0..3 {
                 let p = 3 * k + j;
                 let col = &mut jac[p * n..(p + 1) * n];
@@ -301,54 +350,39 @@ fn polish(
         }
         a.fill(0.0);
         grad.fill(0.0);
-        for (pts, idx) in ev.regions.iter().zip(&ev.applies) {
+        for ((reg, idx), cols) in ev.regions.iter().zip(&ev.applies).zip(&region_cols) {
             c.fill(0.0);
             for &k in idx {
-                for (ci, d) in c.iter_mut().zip(&db[k * n..(k + 1) * n]) {
-                    *ci += d;
+                let dk = &db[k * n..(k + 1) * n];
+                for i in 0..n {
+                    c[i] += dk[i];
                 }
             }
             for i in 0..n {
-                let [b, v, l, h] = pts[i];
-                let viol = (c[i] - h).max(0.0) + (c[i] - l).min(0.0);
-                hv[i] = v + if viol == 0.0 { 0.0 } else { pen };
-                gv[i] = b + v * c[i] + pen * viol;
+                let ci = c[i];
+                let vi = reg.v[i];
+                let viol = (ci - reg.hi[i]).max(0.0) + (ci - reg.lo[i]).min(0.0);
+                hv[i] = vi + if viol == 0.0 { 0.0 } else { pen };
+                gv[i] = reg.b[i] + vi * ci + pen * viol;
             }
-            let cols: Vec<usize> = idx
-                .iter()
-                .flat_map(|&k| (3 * k..3 * k + 3).filter(|&p| hi[p] > lo[p]))
-                .collect();
-            for (q, &p) in cols.iter().enumerate() {
-                let jp = &jac[p * n..(p + 1) * n];
-                grad[p] += super::dot4(jp, &gv);
-                for ((o, j), h) in hj.iter_mut().zip(jp).zip(&hv) {
-                    *o = j * h;
-                }
-                for &m in &cols[q..] {
-                    let v = super::dot4(&hj, &jac[m * n..(m + 1) * n]);
-                    a[p * np + m] += v;
-                    if m != p {
-                        a[m * np + p] += v;
-                    }
-                }
-            }
+            gram_weighted_exact(&jac, cols, &hv, &gv, &mut hj, n, &mut a, &mut grad, np);
         }
         for k in 0..nf {
             let p = 3 * k + 1;
             a[p * np + p] += REG_GAIN;
             grad[p] += REG_GAIN * x[p];
         }
-        let held: Vec<bool> = (0..np)
-            .map(|p| {
-                hi[p] <= lo[p]
-                    || (x[p] <= lo[p] && grad[p] > 0.0)
-                    || (x[p] >= hi[p] && grad[p] < 0.0)
-            })
-            .collect();
+        for p in 0..np {
+            held[p] = hi[p] <= lo[p]
+                || (x[p] <= lo[p] && grad[p] > 0.0)
+                || (x[p] >= hi[p] && grad[p] < 0.0);
+        }
         let mut accepted = None;
         for _ in 0..12 {
-            let mut m = a.clone();
-            let mut rhs: Vec<f64> = grad.iter().map(|g| -g).collect();
+            m.copy_from_slice(&a);
+            for p in 0..np {
+                rhs[p] = -grad[p];
+            }
             for p in 0..np {
                 if held[p] {
                     for q in 0..np {
@@ -361,20 +395,20 @@ fn polish(
                     m[p * np + p] += lambda * (a[p * np + p] + 1e-9);
                 }
             }
-            if let Some(step) = super::cholesky_solve(&mut m, &rhs, np) {
-                let trial: Vec<f64> = (0..np)
-                    .map(|p| (x[p] + step[p]).clamp(lo[p], hi[p]))
-                    .collect();
+            if super::cholesky_solve_into(&mut m, &rhs, &mut step, np) {
+                for p in 0..np {
+                    trial[p] = (x[p] + step[p]).clamp(lo[p], hi[p]);
+                }
                 let tc = ev.cost(&trial, pen, &mut scratch);
                 if tc < now {
-                    accepted = Some((trial, tc));
+                    accepted = Some(tc);
                     lambda = (lambda / 3.0).max(1e-9);
                     break;
                 }
             }
             lambda *= 4.0;
         }
-        let Some((trial, tc)) = accepted else {
+        let Some(tc) = accepted else {
             break;
         };
         let gain = now - tc;
@@ -636,10 +670,10 @@ impl Fit<'_> {
             }
             let i = grid.partition_point(|&g| g < f.v[0]).min(grid.len() - 1);
             let (mut t, mut w) = (0.0, 0.0);
-            for (r, pts) in self.aim.regions.iter().enumerate() {
+            for (r, reg) in self.aim.regions.iter().enumerate() {
                 if self.aim.applies[r].contains(&k) {
-                    t -= pts[i][0];
-                    w += pts[i][1];
+                    t -= reg.b[i];
+                    w += reg.v[i];
                 }
             }
             if w > 0.0 { t / w / OVERLAP } else { 0.0 }
@@ -732,10 +766,10 @@ impl Fit<'_> {
                 if !self.aim.applies[r].contains(&k) {
                     continue;
                 }
+                let reg = &self.aim.regions[r];
                 for i in 0..n {
-                    let [b, v, _, _] = self.aim.regions[r][i];
-                    res[i] += -b - v * c[i];
-                    w[i] += v;
+                    res[i] += -reg.b[i] - reg.v[i] * c[i];
+                    w[i] += reg.v[i];
                 }
             }
             for i in 0..n {

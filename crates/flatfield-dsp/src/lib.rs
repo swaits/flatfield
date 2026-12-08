@@ -7,6 +7,7 @@ pub mod correction;
 pub mod curves;
 pub mod deconv;
 pub mod engine_model;
+pub(crate) mod fast_eval;
 pub mod fdw;
 pub mod fft;
 pub mod gate;

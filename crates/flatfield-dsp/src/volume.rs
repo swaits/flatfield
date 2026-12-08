@@ -133,7 +133,7 @@ fn irfft(spec: &[Complex64], n: usize) -> Vec<f64> {
 }
 
 fn lin(db: f64) -> f64 {
-    10f64.powf(db / 20.0)
+    (db * (std::f64::consts::LN_10 / 20.0)).exp()
 }
 
 fn db(x: f64) -> f64 {
@@ -280,40 +280,71 @@ pub fn programs(fs: f64) -> Arc<Programs> {
 
 // ------------------------------------------------------------------- the linear chain
 
+/// Cached `ln(k)` for FFT bin indices `k = 0..=N/2` so `at_bins` never calls `ln` per bin.
+fn ln_bins() -> &'static [f64] {
+    static LN_K: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    LN_K.get_or_init(|| (0..=N / 2).map(|k| (k as f64).ln()).collect())
+}
+
 /// `db` (at `freqs`, ascending) at each of the FFT's bins: straight lines over log
 /// frequency, the end values held beyond the ends.
 fn at_bins(freqs: &[f64], db: &[f64], fs: f64) -> Vec<f64> {
-    let mut j = 0;
-    (0..=N / 2)
-        .map(|k| {
-            let f = k as f64 * fs / N as f64;
-            while j + 1 < freqs.len() && freqs[j + 1] < f {
-                j += 1;
-            }
-            if f <= freqs[0] || freqs.len() == 1 {
-                db[0]
-            } else if j + 1 >= freqs.len() {
-                db[db.len() - 1]
-            } else {
-                let t = (f / freqs[j]).ln() / (freqs[j + 1] / freqs[j]).ln();
-                db[j] + t.clamp(0.0, 1.0) * (db[j + 1] - db[j])
-            }
-        })
-        .collect()
+    let m = freqs.len();
+    let total = N / 2 + 1;
+    let mut out = vec![0.0; total];
+    if m <= 1 {
+        out.fill(db[0]);
+        return out;
+    }
+    let df = fs / N as f64;
+    let inv_df = N as f64 / fs;
+    let ln_df = df.ln();
+    let ln_k = ln_bins();
+    let k_start = ((freqs[0] * inv_df).floor() as usize + 1).min(total);
+    out[..k_start].fill(db[0]);
+    let mut k = k_start;
+    for j in 0..m - 1 {
+        let f_hi = freqs[j + 1];
+        let k_end = ((f_hi * inv_df).ceil() as usize).min(total);
+        if k >= k_end {
+            continue;
+        }
+        let ln_f0 = freqs[j].ln();
+        let inv_dln = 1.0 / (f_hi.ln() - ln_f0);
+        let d0 = db[j];
+        let dd = db[j + 1] - d0;
+        let base = ln_df - ln_f0;
+        let ln_slice = &ln_k[k..k_end];
+        let out_slice = &mut out[k..k_end];
+        for (o, &lk) in out_slice.iter_mut().zip(ln_slice) {
+            let t = ((lk + base) * inv_dln).clamp(0.0, 1.0);
+            *o = d0 + t * dd;
+        }
+        k = k_end;
+        if k >= total {
+            break;
+        }
+    }
+    if k < total {
+        out[k..].fill(db[db.len() - 1]);
+    }
+    out
 }
 
 /// The minimum-phase response with magnitude `db_bins` (folded real cepstrum).
 fn min_phase(db_bins: &[f64]) -> Vec<Complex64> {
+    let scale = std::f64::consts::LN_10 / 20.0;
     let ln: Vec<Complex64> = db_bins
         .iter()
-        .map(|d| Complex64::new(d * std::f64::consts::LN_10 / 20.0, 0.0))
+        .map(|d| Complex64::new(d * scale, 0.0))
         .collect();
     let mut c = irfft(&ln, N);
     for v in &mut c[1..N / 2] {
         *v *= 2.0;
     }
-    c[N / 2 + 1..].iter_mut().for_each(|v| *v = 0.0);
-    rfft(&c, N).iter().map(|v| v.exp()).collect()
+    c[N / 2 + 1..].fill(0.0);
+    let spec = rfft(&c, N);
+    crate::fast_eval::complex_exp_slice(&spec)
 }
 
 /// One program at full scale through the chain's linear part (equalizer, high-pass) at
@@ -369,10 +400,25 @@ fn linear(p: &Programs, eq: &Eq, high_pass_hz: Option<f64>) -> Vec<Linear> {
         let mut side = vec![0.0f64; N];
         for c in &channels {
             let up = oversampled(c);
-            for (i, s) in side.iter_mut().enumerate() {
-                let around = (4 * i).saturating_sub(2)..(4 * i + 3).min(4 * N);
-                *s = up[around].iter().fold(*s, |a, v| a.max(v.abs()));
+            // Boundary samples i = 0 and i = N - 1; middle loop is bounds-check-free.
+            side[0] = up[0..3].iter().fold(side[0], |a, v| a.max(v.abs()));
+            for (i, slot) in side.iter_mut().enumerate().take(N - 1).skip(1) {
+                let base = 4 * i - 2;
+                let w = &up[base..base + 5];
+                let m = w[0]
+                    .abs()
+                    .max(w[1].abs())
+                    .max(w[2].abs())
+                    .max(w[3].abs())
+                    .max(w[4].abs());
+                if m > *slot {
+                    *slot = m;
+                }
             }
+            let last_start = 4 * (N - 1) - 2;
+            side[N - 1] = up[last_start..4 * N]
+                .iter()
+                .fold(side[N - 1], |a, v| a.max(v.abs()));
         }
         let peak = side.iter().fold(0.0f64, |a, v| a.max(*v));
         Linear {
@@ -408,22 +454,39 @@ fn linear(p: &Programs, eq: &Eq, high_pass_hz: Option<f64>) -> Vec<Linear> {
 pub fn limiter_gain(side: &[f64], scale: f64, lim: &Limiter, fs: f64) -> Option<Vec<f64>> {
     let thr = lin(lim.threshold_db) / scale;
     let n = side.len();
-    let mut gain: Option<Vec<f64>> = None;
+    // Only indices where `side[i] > thr` can ever exceed `thr` (since `g[i] <= 1`).
+    let mut over: Vec<usize> = Vec::new();
+    for (i, &s) in side.iter().enumerate() {
+        if s > thr {
+            over.push(i);
+        }
+    }
+    if over.is_empty() {
+        return None;
+    }
+    let mut g = vec![1.0f64; n];
     let attack = ((lim.attack_ms.min(lim.lookahead_ms) * 1e-3 * fs).round() as usize).max(1);
     // Measured on the real plugin (tests/limiter_real.rs): in "Herm Thin" the gain comes
     // back over the attack time, mirrored around the peak; the release setting changes
     // nothing (1 to 20 ms tried), nor does a lookahead longer than the attack.
     let release = attack;
     let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    // Forward-ordered attack table so both attack and release loops walk forward in AVX2.
+    let att_curve_fwd: Vec<f64> = (0..=attack)
+        .map(|j| smooth(1.0 - (attack - j) as f64 / attack as f64))
+        .collect();
+    let rel_curve: Vec<f64> = (0..release.saturating_sub(1))
+        .map(|d| 1.0 - smooth((d + 1) as f64 / release as f64))
+        .collect();
+    let thr_tol = thr * (1.0 + 1e-9);
+    let mut active = over.clone();
+    let mut next_active = Vec::with_capacity(active.len());
     for _pass in 0..32 {
         let mut any = false;
-        for i in 0..n {
-            if side[i] <= thr {
-                continue;
-            }
-            let g = gain.get_or_insert_with(|| vec![1.0; n]);
+        next_active.clear();
+        for &i in &active {
             let v = side[i] * g[i];
-            if v <= thr * (1.0 + 1e-9) {
+            if v <= thr_tol {
                 continue;
             }
             let before = if i > 0 { side[i - 1] * g[i - 1] } else { 0.0 };
@@ -434,28 +497,40 @@ pub fn limiter_gain(side: &[f64], scale: f64, lim: &Limiter, fs: f64) -> Option<
             };
             if v < before || v < after {
                 any = true; // a flank: its peak is turned down first, then it is looked at again
+                next_active.push(i);
                 continue;
             }
             let k = 1.0 - thr / v;
-            for (d, gj) in g[i.saturating_sub(attack)..=i].iter_mut().rev().enumerate() {
-                *gj *= 1.0 - k * smooth(1.0 - d as f64 / attack as f64);
-            }
-            for (d, gj) in g[i + 1..(i + release).min(n)].iter_mut().enumerate() {
-                *gj *= 1.0 - k * (1.0 - smooth((d + 1) as f64 / release as f64));
+            let lo = i.saturating_sub(attack);
+            let len_att = i - lo + 1;
+            crate::fast_eval::mul_one_minus_k_exact(
+                &mut g[lo..=i],
+                &att_curve_fwd[attack + 1 - len_att..],
+                k,
+            );
+            let hi = (i + release).min(n);
+            let len_rel = hi.saturating_sub(i + 1);
+            if len_rel > 0 {
+                crate::fast_eval::mul_one_minus_k_exact(
+                    &mut g[i + 1..hi],
+                    &rel_curve[..len_rel],
+                    k,
+                );
             }
             any = true;
         }
         if !any {
             break;
         }
+        std::mem::swap(&mut active, &mut next_active);
     }
-    if let Some(g) = &mut gain {
-        // Whatever 32 passes left over (never seen): the ceiling holds regardless.
-        for (gi, s) in g.iter_mut().zip(side) {
-            *gi = gi.min(thr / s.max(1e-30));
-        }
+    // Whatever 32 passes left over (never seen): the ceiling holds regardless.
+    // For indices with `side[i] <= thr`, `thr / side[i] >= 1.0 >= g[i]`, so only `over`
+    // can ever be clamped.
+    for &i in &over {
+        g[i] = g[i].min(thr / side[i].max(1e-30));
     }
-    gain
+    Some(g)
 }
 
 /// True peak of `x` (4× oversampled, band-limited; `x` is one test program long), linear.
@@ -466,9 +541,18 @@ pub fn true_peak(x: &[f64]) -> f64 {
 /// `x` at four times its rate (band-limited interpolation).
 fn oversampled(x: &[f64]) -> Vec<f64> {
     let mut spec = rfft(x, N);
+    // Fold `4.0 / (4 * N) = 1.0 / N` into the input spectrum to skip a 524k post-scale pass.
+    let scale = 1.0 / N as f64;
+    for v in &mut spec {
+        *v *= scale;
+    }
+    spec[0].im = 0.0;
+    spec[N / 2].im = 0.0;
     spec.resize(2 * N + 1, Complex64::new(0.0, 0.0));
-    let mut up = irfft(&spec, 4 * N);
-    up.iter_mut().for_each(|v| *v *= 4.0);
+    let plan = plans().plan_fft_inverse(4 * N);
+    let mut up = plan.make_output_vec();
+    plan.process(&mut spec, &mut up)
+        .expect("irfft: buffer sizes are set by the plan");
     up
 }
 
@@ -498,6 +582,7 @@ pub fn shape_change(a: &[f64], b: &[f64], fs: f64, playable: (f64, f64)) -> f64 
 
 /// Each spot's response per speaker at the FFT's bins (linear), with its weight.
 fn spot_gains(speaker: &Speaker, speakers: usize, fs: f64) -> Vec<(f64, Vec<Vec<f64>>)> {
+    let db_to_ln = std::f64::consts::LN_10 / 20.0;
     speaker
         .spots
         .iter()
@@ -507,10 +592,8 @@ fn spot_gains(speaker: &Speaker, speakers: usize, fs: f64) -> Vec<(f64, Vec<Vec<
                     let r = &spot.response_db[ch.min(spot.response_db.len() - 1)];
                     // Only the shape matters: take the level out, so the gate sees programme level.
                     let mean = r.iter().sum::<f64>() / r.len() as f64;
-                    at_bins(&speaker.freqs_hz, r, fs)
-                        .iter()
-                        .map(|d| lin(d - mean))
-                        .collect()
+                    let bins = at_bins(&speaker.freqs_hz, r, fs);
+                    crate::fast_eval::exp_offset_scaled(&bins, mean, db_to_ln)
                 })
                 .collect();
             (spot.weight, gains)
@@ -518,44 +601,198 @@ fn spot_gains(speaker: &Speaker, speakers: usize, fs: f64) -> Vec<(f64, Vec<Vec<
         .collect()
 }
 
-/// ΔV of `out` (each speaker's signal after the chain) against `program` at `level`
-/// (linear) played straight, through `spots`.
-fn delta_v(
+/// Precomputed uncorrected speaker loudness per spot: `(all-speakers LUFS, per-speaker LUFS)`.
+struct BeforeLoudness {
+    spots: Vec<(f64, Vec<f64>)>,
+    weight: f64,
+}
+
+/// Reusable workspace for batched spot loudness evaluation (4 channels filtered simultaneously
+/// in AVX2 K-weighting, with `1 / N` folded into the spectrum before `irfft`).
+struct LoudnessScratch {
+    in_buf: Vec<Complex64>,
+    out_bufs: [Vec<f64>; 4],
+    fft_scratch: Vec<Complex64>,
+}
+
+impl LoudnessScratch {
+    fn new(inv_plan: &Arc<dyn realfft::ComplexToReal<f64>>) -> Self {
+        LoudnessScratch {
+            in_buf: Vec::with_capacity(N / 2 + 1),
+            out_bufs: [
+                inv_plan.make_output_vec(),
+                inv_plan.make_output_vec(),
+                inv_plan.make_output_vec(),
+                inv_plan.make_output_vec(),
+            ],
+            fft_scratch: inv_plan.make_scratch_vec(),
+        }
+    }
+}
+
+fn spots_loudness(
+    specs: &[&[Complex64]],
+    spots: &[(f64, Vec<Vec<f64>>)],
+    scale: f64,
+    stages: &[lufs::Coeffs; 2],
+    fs: f64,
+    inv_plan: &Arc<dyn realfft::ComplexToReal<f64>>,
+    ws: &mut LoudnessScratch,
+) -> Vec<(f64, Vec<f64>)> {
+    let sc = scale / N as f64;
+    let total_ch: usize = spots.iter().map(|(_, g)| g.len()).sum();
+    let mut flat: Vec<(usize, usize, &[f64])> = Vec::with_capacity(total_ch);
+    for (s_idx, (_, gains)) in spots.iter().enumerate() {
+        for (ch, g) in gains.iter().enumerate() {
+            flat.push((s_idx, ch, g.as_slice()));
+        }
+    }
+    let mut sum_powers: Vec<Vec<f64>> = vec![Vec::new(); spots.len()];
+    let mut per_ch: Vec<Vec<f64>> = spots.iter().map(|(_, g)| vec![-70.0; g.len()]).collect();
+
+    let run_irfft = |spec: &[Complex64],
+                     g: &[f64],
+                     dst: &mut Vec<f64>,
+                     in_buf: &mut Vec<Complex64>,
+                     fft_scratch: &mut Vec<Complex64>| {
+        in_buf.clear();
+        in_buf.extend(spec.iter().zip(g).map(|(x, &gi)| x * (gi * sc)));
+        in_buf[0].im = 0.0;
+        in_buf[N / 2].im = 0.0;
+        inv_plan
+            .process_with_scratch(in_buf, dst, fft_scratch)
+            .expect("irfft: buffer sizes are set by the plan");
+    };
+
+    let mut record = |s_idx: usize, ch: usize, p: Vec<f64>| {
+        per_ch[s_idx][ch] = lufs::integrated_from_powers(&p).unwrap_or(-70.0);
+        if sum_powers[s_idx].is_empty() {
+            sum_powers[s_idx] = p;
+        } else {
+            for (dst, src) in sum_powers[s_idx].iter_mut().zip(&p) {
+                *dst += *src;
+            }
+        }
+    };
+
+    let mut idx = 0;
+    while idx + 4 <= flat.len() {
+        for lane in 0..4 {
+            let (_, ch, g) = flat[idx + lane];
+            let spec = specs[ch.min(specs.len() - 1)];
+            run_irfft(
+                spec,
+                g,
+                &mut ws.out_bufs[lane],
+                &mut ws.in_buf,
+                &mut ws.fft_scratch,
+            );
+        }
+        let chs = [
+            ws.out_bufs[0].as_slice(),
+            ws.out_bufs[1].as_slice(),
+            ws.out_bufs[2].as_slice(),
+            ws.out_bufs[3].as_slice(),
+        ];
+        if let Some(powers) = lufs::channel_block_powers_4(chs, N, stages, fs) {
+            for (lane, p) in powers.into_iter().enumerate() {
+                let (s_idx, ch, _) = flat[idx + lane];
+                record(s_idx, ch, p);
+            }
+        }
+        idx += 4;
+    }
+    while idx + 2 <= flat.len() {
+        for lane in 0..2 {
+            let (_, ch, g) = flat[idx + lane];
+            let spec = specs[ch.min(specs.len() - 1)];
+            run_irfft(
+                spec,
+                g,
+                &mut ws.out_bufs[lane],
+                &mut ws.in_buf,
+                &mut ws.fft_scratch,
+            );
+        }
+        let chs = [ws.out_bufs[0].as_slice(), ws.out_bufs[1].as_slice()];
+        if let Some(powers) = lufs::channel_block_powers_2(chs, N, stages, fs) {
+            for (lane, p) in powers.into_iter().enumerate() {
+                let (s_idx, ch, _) = flat[idx + lane];
+                record(s_idx, ch, p);
+            }
+        }
+        idx += 2;
+    }
+    while idx < flat.len() {
+        let (s_idx, ch, g) = flat[idx];
+        let spec = specs[ch.min(specs.len() - 1)];
+        run_irfft(
+            spec,
+            g,
+            &mut ws.out_bufs[0],
+            &mut ws.in_buf,
+            &mut ws.fft_scratch,
+        );
+        if let Some(p) = lufs::channel_block_powers(&ws.out_bufs[0], N, stages, fs) {
+            record(s_idx, ch, p);
+        }
+        idx += 1;
+    }
+
+    sum_powers
+        .into_iter()
+        .zip(per_ch)
+        .map(|(sp, pc)| {
+            let sound = if sp.is_empty() {
+                -70.0
+            } else {
+                lufs::integrated_from_powers(&sp).unwrap_or(-70.0)
+            };
+            (sound, pc)
+        })
+        .collect()
+}
+
+fn before_loudness(
     program: &Program,
     level: f64,
+    spots: &[(f64, Vec<Vec<f64>>)],
+    stages: &[lufs::Coeffs; 2],
+    fs: f64,
+    inv_plan: &Arc<dyn realfft::ComplexToReal<f64>>,
+    ws: &mut LoudnessScratch,
+) -> BeforeLoudness {
+    let spec = [&program.spectrum[..]];
+    let weight: f64 = spots.iter().map(|(w, _)| *w).sum();
+    let out = spots_loudness(&spec, spots, level, stages, fs, inv_plan, ws);
+    BeforeLoudness { spots: out, weight }
+}
+
+/// ΔV of `out` (each speaker's signal after the chain) against `before` through `spots`.
+fn delta_v_against(
+    before: &BeforeLoudness,
     out: &[Vec<f64>],
     spots: &[(f64, Vec<Vec<f64>>)],
+    stages: &[lufs::Coeffs; 2],
     fs: f64,
+    inv_plan: &Arc<dyn realfft::ComplexToReal<f64>>,
+    ws: &mut LoudnessScratch,
 ) -> DeltaV {
-    let through = |spec: &[Complex64], g: &[f64], scale: f64| -> Vec<f64> {
-        let s: Vec<Complex64> = spec.iter().zip(g).map(|(x, g)| x * g * scale).collect();
-        irfft(&s, N)
-    };
     let out_specs: Vec<Vec<Complex64>> = out.iter().map(|y| rfft(y, N)).collect();
+    let spec_refs: Vec<&[Complex64]> = out_specs.iter().map(Vec::as_slice).collect();
+    let after = spots_loudness(&spec_refs, spots, 1.0, stages, fs, inv_plan, ws);
     let mut sound = 0.0;
     let mut per_speaker = vec![0.0; out.len()];
-    let mut weight = 0.0;
-    for (w, gains) in spots {
-        let before: Vec<Vec<f64>> = gains
-            .iter()
-            .map(|g| through(&program.spectrum, g, level))
-            .collect();
-        let after: Vec<Vec<f64>> = out_specs
-            .iter()
-            .zip(gains)
-            .map(|(s, g)| through(s, g, 1.0))
-            .collect();
-        let loud = |x: &[&[f64]]| lufs::integrated(x, fs).unwrap_or(-70.0);
-        let refs = |x: &[Vec<f64>]| loud(&x.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        sound += w * (refs(&after) - refs(&before));
-        for (ch, d) in per_speaker.iter_mut().enumerate() {
-            *d += w * (loud(&[&after[ch]]) - loud(&[&before[ch]]));
+    for (((w, _), (a_sound, a_ch)), (b_sound, b_ch)) in spots.iter().zip(&after).zip(&before.spots)
+    {
+        sound += w * (a_sound - b_sound);
+        for ch in 0..per_speaker.len() {
+            per_speaker[ch] += w * (a_ch[ch] - b_ch[ch]);
         }
-        weight += w;
     }
     DeltaV {
-        sound_lu: sound / weight,
-        per_speaker_lu: per_speaker.iter().map(|d| d / weight).collect(),
+        sound_lu: sound / before.weight,
+        per_speaker_lu: per_speaker.iter().map(|d| d / before.weight).collect(),
     }
 }
 
@@ -805,6 +1042,8 @@ pub fn output_gain(
     let unlimited_db = step(((peak_room / STEP_DB).floor() as i64).min(lo));
 
     let spots = spot_gains(speaker, eq.gain_db.len(), fs);
+    let stages = lufs::k_weighting(fs);
+    let inv_plan = plans().plan_fft_inverse(N);
     let results: Vec<ProgramResult> = std::thread::scope(|scope| {
         let handles: Vec<_> = programs
             .programs
@@ -812,8 +1051,19 @@ pub fn output_gain(
             .zip(&linear)
             .map(|(p, l)| {
                 let spots = &spots;
+                let inv_plan = &inv_plan;
                 scope.spawn(move || {
-                    let idle_dv = delta_v(p, 1.0, &l.channels, spots, fs);
+                    let mut ws = LoudnessScratch::new(inv_plan);
+                    let before = before_loudness(p, 1.0, spots, &stages, fs, inv_plan, &mut ws);
+                    let idle_dv = delta_v_against(
+                        &before,
+                        &l.channels,
+                        spots,
+                        &stages,
+                        fs,
+                        inv_plan,
+                        &mut ws,
+                    );
                     let (work, gain) = work_of(p.name, l, limited_db, threshold_db, fs);
                     let (true_peak_db, dv) = match gain {
                         None => (db(l.peak) + limited_db, shifted(&idle_dv, limited_db)),
@@ -826,7 +1076,9 @@ pub fn output_gain(
                                 .collect();
                             (
                                 db(out.iter().fold(0.0f64, |a, y| a.max(true_peak(y)))),
-                                delta_v(p, 1.0, &out, spots, fs),
+                                delta_v_against(
+                                    &before, &out, spots, &stages, fs, inv_plan, &mut ws,
+                                ),
                             )
                         }
                     };
