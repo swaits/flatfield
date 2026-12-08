@@ -11,9 +11,9 @@
 
 use egui::Vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use egui_kittest::kittest::Queryable as _;
 use flatfield_app::review::{SolvedReview, curves_for};
-use flatfield_app::{FlatfieldApp, RecentSessions, synthetic_laptop_backend};
+use flatfield_app::{FlatfieldApp, RecentSessions, TargetPreset, synthetic_laptop_backend};
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_export::{export_named, read_back_response_db};
 use flatfield_session::model::ScenarioKind;
@@ -31,23 +31,6 @@ fn wait(h: &mut Harness<'_, FlatfieldApp>, what: &str, done: impl Fn(&FlatfieldA
         assert!(started.elapsed().as_secs() < 900, "{what} did not finish");
     }
     h.step();
-}
-
-fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
-    h.get_all_by_label(label)
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .unwrap_or_else(|| panic!("no {label} button"))
-        .click();
-    h.step();
-    h.step();
-}
-
-fn label(curve: HouseCurve, default: HouseCurve) -> String {
-    if curve == default {
-        format!("{} (recommended)", curve.name())
-    } else {
-        curve.name().to_string()
-    }
 }
 
 /// Per curve and speaker: target, correction and prediction at the summary points.
@@ -158,12 +141,17 @@ fn owner_session_curve_dump() {
     ];
     let mut summary: Vec<Row> = Vec::new();
 
-    // Click each curve (default last, so every click is a change).
+    // Solve each curve via set_decisions (Review locks the single measured curve in UI).
     let mut order = curves[1..].to_vec();
     order.push(default);
     for curve in order {
-        click_button(&mut h, &label(curve, default));
-        wait(&mut h, "switch", |a| !a.is_solving());
+        let mut d = h.state().decisions().clone();
+        d.target = TargetPreset::from_curve(curve);
+        h.state_mut().set_decisions(d);
+        h.step();
+        wait(&mut h, "switch", |a| {
+            !a.is_solving() && a.solved_review().is_some_and(|s| s.curve() == curve)
+        });
         let app = h.state();
         let shown = app.solved_review().expect("solved").clone();
         assert_eq!(
@@ -379,7 +367,15 @@ fn owner_session_flat_screenshots() {
         wait(&mut h, "every curve", |a| {
             !a.is_solving() && a.review_state().all_curves_ready()
         });
-        click_button(&mut h, "Flat");
+        let mut d = h.state().decisions().clone();
+        d.target = TargetPreset::Flat;
+        h.state_mut().set_decisions(d);
+        h.step();
+        wait(&mut h, "flat solve", |a| {
+            !a.is_solving()
+                && a.solved_review()
+                    .is_some_and(|s| s.curve() == HouseCurve::Flat)
+        });
         h.run_steps(3);
         let out = out_dir.join(format!("review-flat-{w}x{hgt}.png"));
         h.render().expect("render").save(&out).unwrap();

@@ -88,7 +88,7 @@ fn volume_step(high_pass: bool) -> Step {
 /// What every convolver needs to know about the filter files.
 fn convolver_notes() -> Vec<String> {
     vec![
-        "**Which filter file:** each sound has a filter file for 48 kHz audio and one for 44.1 kHz (the name says which): use the one your audio runs at (most computers run at 48 kHz). Apps that need the rate to match exactly (Equalizer APO, CamillaDSP, most plugins) play nothing, or play wrong, with the other one.".to_string(),
+        "**Which filter file:** there is a filter file for 48 kHz audio and one for 44.1 kHz (the name says which): use the one your audio runs at (most computers run at 48 kHz). Apps that need the rate to match exactly (Equalizer APO, CamillaDSP, most plugins) play nothing, or play wrong, with the other one.".to_string(),
         "**The \"low CPU\" files** are a shorter filter: a little less accurate in the deep bass, and less work for the processor (a slow computer or a small DSP). Use the others unless the app struggles.".to_string(),
         "**One file holds every speaker:** channel 1 is the left speaker's filter, channel 2 the right's. Load it as a stereo impulse (not \"true stereo\"), with no automatic gain or normalizing and fully wet (no dry signal mixed in).".to_string(),
         "**Hardware DSPs with FIR filters** (for example miniDSP): each model wants its own sample rate, length and file layout, and Flatfield does not write those yet; use the EQ files for those boxes.".to_string(),

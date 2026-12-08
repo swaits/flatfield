@@ -686,25 +686,14 @@ impl ExportState {
             .iter()
             .map(|p| p.name.as_str())
             .collect();
-        let order = self.export_order(solved);
-        let recommended = order.first().copied().unwrap_or_else(|| solved.curve());
+        let curve = solved.curve();
         let curves_intro = format!(
-            "## Which sound to pick\n\nEvery app's folder has a file (or preset) for each \
-             sound, named after it. Start with **{}**: it is the one recommended for your {}. \
-             Switching later is just loading another of the files the same way, nothing \
-             to measure again.",
-            recommended.name(),
+            "## Target curve\n\nThis correction was measured and tuned to **{}** for your {}. \
+             Every app's folder contains the files for this measured target curve.",
+            curve.name(),
             self.kind.title().to_lowercase(),
         );
-        let mut curves_md = String::new();
-        for c in &order {
-            let tag = if *c == recommended {
-                " (recommended)"
-            } else {
-                ""
-            };
-            curves_md.push_str(&format!("- **{}**{tag}: {}.\n", c.name(), c.sounds_like()));
-        }
+        let curves_md = format!("- **{}**: {}.\n", curve.name(), curve.sounds_like());
         let sub_md = if self.has_subwoofer {
             "You have a subwoofer: keep it on, at the volume it was measured at. The \
              exported presets have **no high-pass filter** here, so the \
@@ -742,14 +731,10 @@ impl ExportState {
         }
     }
 
-    /// The curves to save, the recommended one first: those Review solved, or just the
-    /// one shown when Review offered no others.
+    /// The single measured target curve to save.
     fn export_order(&self, solved: &SolvedReview) -> Vec<HouseCurve> {
-        if self.curve_order.is_empty() {
-            export_curves(solved)
-        } else {
-            self.curve_order.clone()
-        }
+        let _ = &self.curve_order;
+        export_curves(solved)
     }
 
     /// How close an app can get to the best possible correction, from `realize` with that
@@ -843,6 +828,18 @@ impl ExportState {
                 .text_style(TextStyle::Small)
                 .color(tokens.text_muted),
             );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                paint_status_dot(ui, 6.0, tokens.ok);
+                ui.label(
+                    RichText::new(format!(
+                        "Target: {} — measured & verified",
+                        solved.curve().name()
+                    ))
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text),
+                );
+            });
             ui.add_space(SPACE_SM);
 
             ui.horizontal(|ui| {
@@ -1162,19 +1159,9 @@ fn status_row(ui: &mut egui::Ui, tokens: &Tokens, working: Option<(&str, &str)>)
         });
 }
 
-/// The curves of a solve, the scenario's recommended one first.
+/// The single empirically measured target curve to export (never unmeasured curves).
 fn export_curves(solved: &SolvedReview) -> Vec<HouseCurve> {
-    let mut order = solved.curves.order.clone();
-    if order.is_empty() {
-        order.push(solved.curve());
-    }
-    if let Some(rec) = solved.curves.recommended
-        && let Some(i) = order.iter().position(|&c| c == rec)
-    {
-        let c = order.remove(i);
-        order.insert(0, c);
-    }
-    order
+    vec![solved.curve()]
 }
 
 /// Write every app's files, check each, then write the web pages and the README. Runs off
@@ -1214,6 +1201,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         let mut output_gains_db: Vec<(String, f64)> = Vec::new();
         let mut curve_lines = String::new();
         let mut both_kinds = false;
+        let single = app.corrections.len() == 1;
         for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
             let name = curve.name();
             let file_name = flatfield_export::export_name(&job.device, name);
@@ -1317,7 +1305,11 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         .collect();
                     curve_lines.push_str(&format!(
                         "- {name}{}: {} (check: {})\n",
-                        if idx == 0 { " (recommended)" } else { "" },
+                        if !single && idx == 0 {
+                            " (recommended)"
+                        } else {
+                            ""
+                        },
                         rels.iter()
                             .map(|r| format!("`{r}`"))
                             .collect::<Vec<_>>()
@@ -1392,6 +1384,9 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     )
                 };
                 let steps_note = match &steps_curve {
+                    Some((c, true)) if single => {
+                        format!("The steps below use your measured **{c}** target curve.")
+                    }
                     Some((c, true)) => format!(
                         "The steps below use **{c}** (recommended); for another sound, use its file instead in the same way."
                     ),

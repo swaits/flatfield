@@ -21,7 +21,7 @@
 use egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use flatfield_app::review::{curves_for, one_eq};
+use flatfield_app::review::one_eq;
 use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
 use flatfield_dsp::fft;
 use flatfield_dsp::sweep::{Sweep, SweepParams};
@@ -31,7 +31,6 @@ use flatfield_dsp::target::{
 use flatfield_export::{
     FormatId, export_named, export_one_eq, is_one_eq, log_grid_48ppo, read_back_response_db,
 };
-use flatfield_session::model::ScenarioKind;
 use std::path::{Path, PathBuf};
 
 const BANDS: [f64; 9] = [
@@ -626,7 +625,7 @@ fn owner_session_export() {
     let solved = app.solved_review().expect("solved");
     let freqs = log_grid_48ppo(20.0, 20_000.0);
     let fs = 48_000.0;
-    let curves = curves_for(ScenarioKind::Laptop);
+    let curves = [solved.curve()];
     println!(
         "shown curve {}, {} spots in the correction; {}",
         solved.curve().name(),
@@ -885,7 +884,7 @@ fn owner_session_volume() {
         !a.is_solving() && a.solved_review().is_some()
     });
     let solved = h.state().solved_review().expect("solved");
-    for curve in curves_for(ScenarioKind::Laptop) {
+    for curve in [solved.curve()] {
         let Some(s) = solved.for_curve(curve) else {
             continue;
         };

@@ -21,7 +21,7 @@ const COMBINED: &str =
     "Same EQ both speakers (for apps that only have one EQ; loses the left/right level match)";
 const SAME_EQ: &str = " – same EQ both speakers";
 const WHICH_KIND: &str = "Which kind to pick: a separate EQ per speaker is best if your app supports it; the file marked \"same EQ both speakers\" is for apps with only one EQ, and it cannot keep the left/right level match, so it is a compromise when your speakers differ.";
-const SOUNDS: [&str; 5] = ["Laptop", "Flat", "Harman room", "B&K", "Gentle tilt"];
+const SOUNDS: [&str; 1] = ["Laptop"];
 
 /// The sound a saved file's name says.
 fn sound_of(file: &str) -> &'static str {
@@ -160,7 +160,7 @@ fn click_scrolled(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
     h.step();
 }
 
-/// Two measured spots, reviewed, on the Export screen with every curve and app ready.
+/// Measured spots through the guided flow, reviewed, on the Export screen with every app ready.
 fn app_on_export() -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
         .with_size(Vec2::new(960.0, 700.0))
@@ -171,29 +171,36 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
         });
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
+    click(&mut h, "New measurement");
+    click(&mut h, "Next: Connect");
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    h.get_all_by_label("Measure")
-        .next()
-        .expect("Measure")
-        .click();
     h.step();
-    h.step();
-    for _ in 0..2 {
-        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
-        click(&mut h, &lbl);
+    click(&mut h, "Next: Level");
+    click(&mut h, "Next: Measure");
+    assert_eq!(h.state().screen(), Screen::Measure);
+    let total = h.state().spot_count();
+    for spot in 1..=total {
+        if spot > 1 {
+            click(&mut h, "Next spot");
+        }
+        click(&mut h, &format!("Measure spot {spot}"));
         step_until(&mut h, |s| !s.is_measuring());
         h.step();
-        click(&mut h, "Next spot");
     }
-    h.get_all_by_label("Review").next().expect("Review").click();
-    h.step();
-    h.step();
+    while let Some(label) = h.state().close_mic_next() {
+        click(
+            &mut h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+        );
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+    }
+    click(&mut h, "Next: Review");
+    assert_eq!(h.state().screen(), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     step_until(&mut h, |s| s.review_state().all_curves_ready());
     h.step();
-    h.get_all_by_label("Export").next().expect("Export").click();
-    h.step();
-    h.step();
+    click(&mut h, "Next: Export");
     assert_eq!(h.state().screen(), Screen::Export);
     step_until(&mut h, |s| {
         s.solved_review()
@@ -424,9 +431,16 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         }
         assert!(files >= ok.written_files.len());
         let text = visible_text(&page);
-        let rec = text.find("Recommended").expect("recommended marked");
-        let others = text.find("Other sounds").expect("others listed after");
-        assert!(rec < others, "{}: recommended first", res.plain_name);
+        assert!(
+            text.contains("Measured"),
+            "{}: single measured curve marked",
+            res.plain_name
+        );
+        assert!(
+            !text.contains("Other sounds"),
+            "{}: single-curve export must not show 'Other sounds'",
+            res.plain_name
+        );
 
         // One source of text: every sentence of this app's README steps is on its page.
         let start = readme
@@ -516,23 +530,31 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
             );
             continue;
         }
-        let mut one_eq: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
+        let mut one_eq: Vec<String> = ok
+            .written_files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .filter(|n| n.contains(SAME_EQ))
             .collect();
         one_eq.sort();
-        let wrote = ok
-            .written_files
-            .iter()
-            .filter(|f| f.to_string_lossy().contains(SAME_EQ))
-            .count();
         assert_eq!(
-            wrote,
+            one_eq.len(),
             SOUNDS.len(),
-            "{}: one one-EQ file per sound: {one_eq:?}",
+            "{}: one one-EQ file for the single measured curve: {one_eq:?}",
             res.plain_name
         );
+        if res.plain_name == list_folder {
+            // The planted file from another curve stays under "Other files in this folder".
+            let text = visible_text(&page);
+            assert!(
+                text.contains("Other files in this folder"),
+                "planted user file listed under Other files: {text}"
+            );
+            assert!(
+                page.contains(&format!("href=\"{}\"", percent_encode(planted))),
+                "planted user file linked"
+            );
+        }
         for file in &one_eq {
             let encoded = percent_encode(file);
             let item = visible_text(&format!("<body>{}", item_of(&page, &encoded)));
@@ -622,53 +644,9 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
 /// alone should know what the file is for.
 const GOLDEN_TREE: &[&str] = &[
     ".flatfield-files",
-    "CamillaDSP/Framework 13 – B&K sound – for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – B&K sound – same EQ both speakers, for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – Flat sound – for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – Flat sound – same EQ both speakers, for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – Gentle tilt sound – for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – Gentle tilt sound – same EQ both speakers, for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – Harman room sound – for CamillaDSP.yml",
-    "CamillaDSP/Framework 13 – Harman room sound – same EQ both speakers, for CamillaDSP.yml",
     "CamillaDSP/Framework 13 – Laptop sound – for CamillaDSP.yml",
     "CamillaDSP/Framework 13 – Laptop sound – same EQ both speakers, for CamillaDSP.yml",
     "CamillaDSP/index.html",
-    "Convolver/Framework 13 – B&K sound – 44.1 kHz, low CPU.wav",
-    "Convolver/Framework 13 – B&K sound – 44.1 kHz.wav",
-    "Convolver/Framework 13 – B&K sound – 48 kHz, for EasyEffects.irs",
-    "Convolver/Framework 13 – B&K sound – 48 kHz, low CPU.wav",
-    "Convolver/Framework 13 – B&K sound – 48 kHz.wav",
-    "Convolver/Framework 13 – B&K sound – convolver, for CamillaDSP.yml",
-    "Convolver/Framework 13 – B&K sound – convolver, for Equalizer APO.txt",
-    "Convolver/Framework 13 – B&K sound – convolver, for PipeWire.conf",
-    "Convolver/Framework 13 – B&K sound – convolver.json",
-    "Convolver/Framework 13 – Flat sound – 44.1 kHz, low CPU.wav",
-    "Convolver/Framework 13 – Flat sound – 44.1 kHz.wav",
-    "Convolver/Framework 13 – Flat sound – 48 kHz, for EasyEffects.irs",
-    "Convolver/Framework 13 – Flat sound – 48 kHz, low CPU.wav",
-    "Convolver/Framework 13 – Flat sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Flat sound – convolver, for CamillaDSP.yml",
-    "Convolver/Framework 13 – Flat sound – convolver, for Equalizer APO.txt",
-    "Convolver/Framework 13 – Flat sound – convolver, for PipeWire.conf",
-    "Convolver/Framework 13 – Flat sound – convolver.json",
-    "Convolver/Framework 13 – Gentle tilt sound – 44.1 kHz, low CPU.wav",
-    "Convolver/Framework 13 – Gentle tilt sound – 44.1 kHz.wav",
-    "Convolver/Framework 13 – Gentle tilt sound – 48 kHz, for EasyEffects.irs",
-    "Convolver/Framework 13 – Gentle tilt sound – 48 kHz, low CPU.wav",
-    "Convolver/Framework 13 – Gentle tilt sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Gentle tilt sound – convolver, for CamillaDSP.yml",
-    "Convolver/Framework 13 – Gentle tilt sound – convolver, for Equalizer APO.txt",
-    "Convolver/Framework 13 – Gentle tilt sound – convolver, for PipeWire.conf",
-    "Convolver/Framework 13 – Gentle tilt sound – convolver.json",
-    "Convolver/Framework 13 – Harman room sound – 44.1 kHz, low CPU.wav",
-    "Convolver/Framework 13 – Harman room sound – 44.1 kHz.wav",
-    "Convolver/Framework 13 – Harman room sound – 48 kHz, for EasyEffects.irs",
-    "Convolver/Framework 13 – Harman room sound – 48 kHz, low CPU.wav",
-    "Convolver/Framework 13 – Harman room sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Harman room sound – convolver, for CamillaDSP.yml",
-    "Convolver/Framework 13 – Harman room sound – convolver, for Equalizer APO.txt",
-    "Convolver/Framework 13 – Harman room sound – convolver, for PipeWire.conf",
-    "Convolver/Framework 13 – Harman room sound – convolver.json",
     "Convolver/Framework 13 – Laptop sound – 44.1 kHz, low CPU.wav",
     "Convolver/Framework 13 – Laptop sound – 44.1 kHz.wav",
     "Convolver/Framework 13 – Laptop sound – 48 kHz, for EasyEffects.irs",
@@ -679,63 +657,19 @@ const GOLDEN_TREE: &[&str] = &[
     "Convolver/Framework 13 – Laptop sound – convolver, for PipeWire.conf",
     "Convolver/Framework 13 – Laptop sound – convolver.json",
     "Convolver/index.html",
-    "EasyEffects/Framework 13 – B&K sound.json",
-    "EasyEffects/Framework 13 – Flat sound.json",
-    "EasyEffects/Framework 13 – Gentle tilt sound.json",
-    "EasyEffects/Framework 13 – Harman room sound.json",
     "EasyEffects/Framework 13 – Laptop sound.json",
     "EasyEffects/index.html",
-    "Equalizer APO/Framework 13 – B&K sound – for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – B&K sound – same EQ both speakers, for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – Flat sound – for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – Flat sound – same EQ both speakers, for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – Gentle tilt sound – for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – Gentle tilt sound – same EQ both speakers, for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – Harman room sound – for Equalizer APO.txt",
-    "Equalizer APO/Framework 13 – Harman room sound – same EQ both speakers, for Equalizer APO.txt",
     "Equalizer APO/Framework 13 – Laptop sound – for Equalizer APO.txt",
     "Equalizer APO/Framework 13 – Laptop sound – same EQ both speakers, for Equalizer APO.txt",
     "Equalizer APO/index.html",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – B&K sound – left speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – B&K sound – right speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – B&K sound – same EQ both speakers, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Flat sound – left speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Flat sound – right speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Flat sound – same EQ both speakers, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Gentle tilt sound – left speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Gentle tilt sound – right speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Gentle tilt sound – same EQ both speakers, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Harman room sound – left speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Harman room sound – right speaker, for Wavelet and Poweramp.txt",
-    "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Harman room sound – same EQ both speakers, for Wavelet and Poweramp.txt",
     "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Laptop sound – left speaker, for Wavelet and Poweramp.txt",
     "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Laptop sound – right speaker, for Wavelet and Poweramp.txt",
     "Graphic EQ (Wavelet, Poweramp)/Framework 13 – Laptop sound – same EQ both speakers, for Wavelet and Poweramp.txt",
     "Graphic EQ (Wavelet, Poweramp)/index.html",
-    "Other equalizer apps (text list)/Framework 13 – B&K sound – left speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – B&K sound – right speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – B&K sound – same EQ both speakers, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Flat sound – left speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Flat sound – right speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Flat sound – same EQ both speakers, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Gentle tilt sound – left speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Gentle tilt sound – right speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Gentle tilt sound – same EQ both speakers, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Harman room sound – left speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Harman room sound – right speaker, EQ filter list.txt",
-    "Other equalizer apps (text list)/Framework 13 – Harman room sound – same EQ both speakers, EQ filter list.txt",
     "Other equalizer apps (text list)/Framework 13 – Laptop sound – left speaker, EQ filter list.txt",
     "Other equalizer apps (text list)/Framework 13 – Laptop sound – right speaker, EQ filter list.txt",
     "Other equalizer apps (text list)/Framework 13 – Laptop sound – same EQ both speakers, EQ filter list.txt",
     "Other equalizer apps (text list)/index.html",
-    "PipeWire/Framework 13 – B&K sound – for PipeWire.conf",
-    "PipeWire/Framework 13 – B&K sound – same EQ both speakers, for PipeWire.conf",
-    "PipeWire/Framework 13 – Flat sound – for PipeWire.conf",
-    "PipeWire/Framework 13 – Flat sound – same EQ both speakers, for PipeWire.conf",
-    "PipeWire/Framework 13 – Gentle tilt sound – for PipeWire.conf",
-    "PipeWire/Framework 13 – Gentle tilt sound – same EQ both speakers, for PipeWire.conf",
-    "PipeWire/Framework 13 – Harman room sound – for PipeWire.conf",
-    "PipeWire/Framework 13 – Harman room sound – same EQ both speakers, for PipeWire.conf",
     "PipeWire/Framework 13 – Laptop sound – for PipeWire.conf",
     "PipeWire/Framework 13 – Laptop sound – same EQ both speakers, for PipeWire.conf",
     "PipeWire/index.html",
@@ -781,11 +715,11 @@ fn saved_files_have_exactly_these_names() {
     assert_eq!(got, GOLDEN_TREE, "got:\n{}", got.join("\n"));
 
     let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
-    let start = readme.find("## Which sound to pick").expect("section");
+    let start = readme.find("## Target curve").expect("section");
     let pick = &readme[start..start + readme[start + 3..].find("\n## ").unwrap() + 3];
     assert!(
         pick.contains("`Framework 13 – Laptop sound.json`"),
-        "names the recommended file: {pick}"
+        "names the measured preset file: {pick}"
     );
     // Every file the README or a page names exists, and every file is named.
     for rel in GOLDEN_TREE

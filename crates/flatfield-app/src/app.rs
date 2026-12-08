@@ -1200,12 +1200,28 @@ impl FlatfieldApp {
         self.loop_views.clear();
         // A new measurement is the setup its card on the picker says.
         self.kind = self.scenario().to_session_kind();
+        self.review.set_scenario(self.kind);
+        self.review
+            .set_decisions(Decisions::for_scenario(self.kind));
         self.export = ExportState::new(self.kind);
         if self.retry != Some(Retry::Devices) {
             self.error_message = None;
             self.retry = None;
         }
         self.screen = Screen::Scenario;
+    }
+
+    /// Return to "What you're tuning" to pick a different target curve and run a fresh
+    /// measurement for it (invoked from Review's "Change target & re-measure" button).
+    pub fn change_target_and_remeasure(&mut self) {
+        if self.is_measuring() || self.is_opening() {
+            return;
+        }
+        let prev_curve = self.review.decisions().target.curve();
+        self.start_new_measurement();
+        if crate::review::curves_for(self.kind).contains(&prev_curve) {
+            self.review.set_target_curve(prev_curve);
+        }
     }
 
     /// Open a `.flatfield` session (or resume an unfinished `.flatfield.work`
@@ -1302,6 +1318,8 @@ impl FlatfieldApp {
         self.kind = session.manifest.scenario;
         self.sub_answer = session.manifest.has_subwoofer;
         self.review.set_scenario(self.kind);
+        self.review
+            .set_decisions(Decisions::for_scenario(self.kind));
         self.export.sync_scenario(self.kind);
         self.scenario_confirmed = true;
         self.connect_confirmed = true;
@@ -1321,9 +1339,11 @@ impl FlatfieldApp {
         discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.close_mic = loaded.close_mic;
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
-        // The boost limits its measurements proved (none in files saved before them).
+        // Restore the saved target curve and measured boost limits (legacy files with `{}`
+        // keep the scenario's default target curve).
         if let Ok(saved) = serde_json::from_value::<Decisions>(session.decisions.clone()) {
             let mut d = self.review.decisions().clone();
+            d.target = saved.target;
             d.proven = saved.proven;
             self.review.set_decisions(d);
         }
@@ -3682,6 +3702,7 @@ impl FlatfieldApp {
     fn draw_scenario_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
         let gap = if compact { 12.0 } else { CARD_GUTTER };
         let w = ui.available_width();
+        let target_locked = self.measured_spots() > 0 || self.opened_from_disk;
         // One column on a phone: two leave no room for the words.
         let columns = if w < 480.0 { 1 } else { 2 };
         let card_w = ((w - gap * (columns - 1) as f32) / columns as f32).floor();
@@ -3704,7 +3725,11 @@ impl FlatfieldApp {
                                 .flatten();
                             self.kind = sc.to_session_kind();
                             self.export.sync_scenario(self.kind);
-                            self.review.set_scenario(self.kind);
+                            if target_locked {
+                                self.review.set_scenario_keep_target(self.kind);
+                            } else {
+                                self.review.set_scenario(self.kind);
+                            }
                         }
                         self.sync_cal_store();
                     }
@@ -3712,6 +3737,9 @@ impl FlatfieldApp {
             });
             ui.add_space(gap);
         }
+        // Target curve selector: chosen up front, locked through Measure and Review.
+        self.draw_target_curve_card(ui, tokens, compact, target_locked);
+        ui.add_space(gap);
         // The subwoofer: a fixed slot, empty for a laptop.
         let w = ui.available_width();
         let mut answer = None;
@@ -3749,6 +3777,98 @@ impl FlatfieldApp {
                 });
             }
         });
+    }
+
+    fn draw_target_curve_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        tokens: &Tokens,
+        compact: bool,
+        target_locked: bool,
+    ) {
+        let pad = if compact { 12 } else { 16 };
+        let mut curves = crate::review::curves_for(self.kind);
+        let default = crate::review::default_curve(self.kind);
+        let active = self.review.decisions().target.curve();
+        if !curves.contains(&active) {
+            curves.push(active);
+        }
+        let mut picked = None;
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Target curve")
+                    .text_style(heading_style())
+                    .color(tokens.text),
+            );
+            ui.add_space(2.0);
+            let note = if target_locked {
+                "Locked to this measurement. Use \"Change target & re-measure\" on Review to tune to another curve."
+            } else {
+                "Flatfield measures and tunes your speakers directly to this curve."
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(note)
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
+                for &curve in &curves {
+                    let text = if curve == default {
+                        format!("{} (recommended)", curve.name())
+                    } else {
+                        curve.name().to_string()
+                    };
+                    let btn = egui::Button::selectable(active == curve, text)
+                        .min_size(vec2(0.0, MIN_HIT_TARGET));
+                    let resp = ui
+                        .add_enabled(!target_locked, btn)
+                        .on_hover_text(curve.sounds_like())
+                        .on_disabled_hover_text(
+                            "Locked to this measurement. Use \"Change target & re-measure\" on Review to pick another curve.",
+                        );
+                    if resp.clicked() {
+                        picked = Some(curve);
+                    }
+                }
+            });
+            ui.add_space(SPACE_XS);
+            // Fixed height slot sized to the tallest offered curve's description at this
+            // width, so switching curves never changes the page height (desktop or phone).
+            let w = ui.available_width();
+            let font = TextStyle::Small.resolve(ui.style());
+            let min_h = ui.text_style_height(&TextStyle::Small);
+            let max_h = curves
+                .iter()
+                .map(|c| {
+                    let text = format!("{}: {}.", c.name(), c.sounds_like());
+                    ui.painter()
+                        .layout(text, font.clone(), tokens.text_muted, w)
+                        .size()
+                        .y
+                })
+                .fold(min_h, f32::max);
+            let desc = format!("{}: {}.", active.name(), active.sounds_like());
+            ui.allocate_ui_with_layout(vec2(w, max_h), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_size(vec2(w, max_h));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(desc)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+        if let Some(curve) = picked {
+            self.review.set_target_curve(curve);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn draw_connect_screen(
@@ -4476,7 +4596,10 @@ impl FlatfieldApp {
         }
         self.draw_missing_sub(ui, tokens);
         let cal = self.calibration.as_ref().map(|c| &c.cal);
-        self.review.draw(ui, ctx, tokens, &self.spots, cal, compact);
+        if self.review.draw(ui, ctx, tokens, &self.spots, cal, compact) {
+            self.change_target_and_remeasure();
+            ctx.request_discard("change target and re-measure");
+        }
     }
 
     fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {

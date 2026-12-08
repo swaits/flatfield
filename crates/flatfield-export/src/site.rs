@@ -138,7 +138,7 @@ fn who_for(format: FormatId) -> &'static str {
             "For apps that take a GraphicEQ curve, such as Wavelet or Poweramp on Android."
         }
         FormatId::Convolver => {
-            "For convolvers: EasyEffects' Convolver, PipeWire, Equalizer APO, CamillaDSP and convolution plugins in music apps. The same correction as a filter file per sound."
+            "For convolvers: EasyEffects' Convolver, PipeWire, Equalizer APO, CamillaDSP and convolution plugins in music apps. The same correction as a WAV filter file."
         }
     }
 }
@@ -256,7 +256,12 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
         escape(&saved.check)
     );
 
-    body.push_str("<h2>Which file to pick</h2>\n");
+    let single = site.sounds.len() == 1;
+    body.push_str(if single {
+        "<h2>Files</h2>\n"
+    } else {
+        "<h2>Which file to pick</h2>\n"
+    });
     if files.iter().any(|f| is_same_eq(&f.to_string_lossy())) {
         let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
     }
@@ -270,7 +275,9 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
         if groups.by_sound[i].is_empty() && reason.is_none() {
             continue;
         }
-        let (class, tag) = if recommended {
+        let (class, tag) = if single {
+            ("sound rec", " <span class=\"tag\">Measured</span>")
+        } else if recommended {
             ("sound rec", " <span class=\"tag\">Recommended</span>")
         } else {
             ("sound", "")

@@ -21,6 +21,7 @@
 //! are never shown as current.
 
 use crate::chart::{FrequencyChart, Header, Line};
+use crate::icons::paint_status_dot;
 use crate::plot::{NEARFIELD_F1_HZ, PlotPoint};
 use crate::spots::SpotMeasurement;
 use crate::theme::{
@@ -152,16 +153,15 @@ pub fn default_curve(scenario: ScenarioKind) -> HouseCurve {
     curves_for(scenario)[0]
 }
 
-/// Every curve's solve for one set of measurements and knobs, filled in the background
-/// one curve at a time (the scenario default first). Review switches between them
-/// without solving again; Export writes all of them.
+/// The single measured target curve's solve for one set of measurements and knobs,
+/// filled in the background. Review locks to this curve and Export writes only this curve.
 #[derive(Debug, Default)]
 pub struct CurveSet {
     /// Monotonic id assigned when the set is created (never reused across clears).
     id: u64,
-    /// The curves being solved, the one shown first.
+    /// The single active target curve being solved.
     pub order: Vec<HouseCurve>,
-    /// The scenario's recommended curve.
+    /// The active target curve.
     pub recommended: Option<HouseCurve>,
     done: Mutex<BTreeMap<HouseCurve, SolvedReview>>,
     cancel: AtomicBool,
@@ -724,9 +724,9 @@ pub struct ReviewState {
     landed: Option<(u64, HouseCurve)>,
     /// Increases every time a different solve lands on screen (a new set or a switch).
     generation: u64,
-    /// The scenario whose curves Review offers.
+    /// The scenario whose curves are offered on What you're tuning.
     scenario: ScenarioKind,
-    /// Background solves started (one per curve set; picking a curve never adds one).
+    /// Background solves started (one per change of measurements, target, or knobs).
     solves_started: usize,
     /// Fingerprint of the measured spots + calibration + decisions last queued or solved.
     last_key: Option<SolveKey>,
@@ -741,14 +741,12 @@ pub struct ReviewState {
 }
 
 /// Fingerprint of everything the solve reads, so Review re-solves only when the
-/// correction would change: the user's decisions, every channel's curves (all
-/// grid points, exact `f64` bits — no sampling), which spots are present, and
-/// the whole calibration table (all rows, not one sampled frequency).
+/// correction would change: the user's decisions (including target curve), every
+/// channel's curves (all grid points, exact `f64` bits — no sampling), which spots
+/// are present, and the whole calibration table (all rows, not one sampled frequency).
 #[derive(Clone, Debug, PartialEq)]
 struct SolveKey {
-    /// The decisions with the curve left out: picking a curve never re-solves.
     decisions: Decisions,
-    /// The scenario sets which curves are solved.
     scenario: ScenarioKind,
     spot_count: usize,
     cal_present: bool,
@@ -845,18 +843,21 @@ impl ReviewState {
         }
     }
 
-    /// Show another curve's precomputed solve. Never starts a solve: returns false (and
-    /// changes nothing) while that curve is still being worked out.
-    pub fn select_curve(&mut self, curve: HouseCurve) -> bool {
-        let Some(set) = &self.set else {
-            return false;
-        };
-        if !set.is_ready(curve) {
-            return false;
+    /// Update the scenario without altering the already-locked measured target curve.
+    pub fn set_scenario_keep_target(&mut self, scenario: ScenarioKind) {
+        if scenario != self.scenario {
+            self.scenario = scenario;
+            self.debounce_until = None;
         }
-        self.decisions.target = TargetPreset::from_curve(curve);
-        self.land_selected();
-        true
+    }
+
+    /// Select the target curve up front on What you're tuning (before measuring).
+    pub fn set_target_curve(&mut self, curve: HouseCurve) {
+        let preset = TargetPreset::from_curve(curve);
+        if self.decisions.target != preset {
+            self.decisions.target = preset;
+            self.debounce_until = None;
+        }
     }
 
     /// Put the selected curve's solve on screen once the set has it.
@@ -899,14 +900,8 @@ impl ReviewState {
         self.measurements_dirty = true;
     }
 
-    fn decisions_without_target(&self) -> Decisions {
-        let mut d = self.decisions.clone();
-        d.target = TargetPreset::default();
-        d
-    }
-
-    /// Poll the background solves and start one when measurements, calibration or
-    /// settled knobs changed (picking a curve is not a change: every curve is solved).
+    /// Poll the background solve and start one when measurements, calibration, target
+    /// curve, or settled knobs changed. Only the single active target curve is solved.
     pub fn poll(
         &mut self,
         ctx: &egui::Context,
@@ -927,9 +922,10 @@ impl ReviewState {
         let state_changed = self.measurements_dirty
             || curve_missing
             || spots.iter().all(Option::is_none)
-            || self.last_key.as_ref().is_none_or(|k| {
-                k.scenario != self.scenario || k.decisions != self.decisions_without_target()
-            });
+            || self
+                .last_key
+                .as_ref()
+                .is_none_or(|k| k.scenario != self.scenario || k.decisions != self.decisions);
         if filling && !selected_ready && self.debounce_until.is_none() && !state_changed {
             // The shown curve is on its way and nothing in Review's inputs changed:
             // rebuilding the inputs every frame would cost allocations for nothing;
@@ -965,13 +961,12 @@ impl ReviewState {
     }
 
     fn solve_key(&self, channels: &[ChannelMeasurements], cal: Option<&Calibration>) -> SolveKey {
-        let d = self.decisions_without_target();
-        let mut key = make_solve_key(&d, channels, cal);
+        let mut key = make_solve_key(&self.decisions, channels, cal);
         key.scenario = self.scenario;
         key
     }
 
-    /// Stop the set being filled: its remaining curves are not solved.
+    /// Stop the set being filled.
     fn cancel_set(&self) {
         if let Some(set) = &self.set {
             set.cancel.store(true, Ordering::Relaxed);
@@ -986,15 +981,11 @@ impl ReviewState {
     ) {
         self.solves_started += 1;
         self.last_key = Some(key);
-        // The selected curve first, so it is on screen as soon as possible; a curve
-        // from a saved session that this scenario does not offer is still solved.
+        // Solve ONLY the single active target curve: never background-solve unmeasured curves.
         let want = self.decisions.target.curve();
-        let mut order = curves_for(self.scenario);
-        order.retain(|&c| c != want);
-        order.insert(0, want);
         let set_id = self.next_set_id;
         self.next_set_id += 1;
-        let set = Arc::new(CurveSet::new(set_id, order, default_curve(self.scenario)));
+        let set = Arc::new(CurveSet::new(set_id, vec![want], want));
         self.set = Some(Arc::clone(&set));
         let decisions = self.decisions.clone();
         let delay_ms = self.solve_delay_ms;
@@ -1005,31 +996,28 @@ impl ReviewState {
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
-            for &curve in &set.order {
-                if set.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut d = decisions.clone();
-                d.target = TargetPreset::from_curve(curve);
-                let Some(s) =
-                    compute_solve_until(&d, &channels, &|| set.cancel.load(Ordering::Relaxed))
-                else {
-                    break;
-                };
-                // The new numbers' glyphs are drawn here, off the UI thread, so the
-                // frame the solve lands on only lays them out.
-                for sp in &s.speaker_plots {
-                    if let Some(h) = speaker_chart(sp, s.curve().name()).header {
-                        h.prewarm(&ctx_clone);
-                    }
-                }
-                set.put(s);
-                ctx_clone.request_repaint();
+            if set.cancel.load(Ordering::Relaxed) {
+                return;
             }
+            let Some(s) = compute_solve_until(&decisions, &channels, &|| {
+                set.cancel.load(Ordering::Relaxed)
+            }) else {
+                return;
+            };
+            // The new numbers' glyphs are drawn here, off the UI thread, so the
+            // frame the solve lands on only lays them out.
+            for sp in &s.speaker_plots {
+                if let Some(h) = speaker_chart(sp, s.curve().name()).header {
+                    h.prewarm(&ctx_clone);
+                }
+            }
+            set.put(s);
+            ctx_clone.request_repaint();
         });
     }
 
-    /// Draw the Review screen content. (`_cal` is not read while drawing; the
+    /// Draw the Review screen content. Returns `true` when the user clicked
+    /// "Change target & re-measure". (`_cal` is not read while drawing; the
     /// parameter keeps the call site in `app.rs` stable.)
     pub fn draw(
         &mut self,
@@ -1039,7 +1027,7 @@ impl ReviewState {
         spots: &[Option<SpotMeasurement>],
         _cal: Option<&Calibration>,
         compact: bool,
-    ) {
+    ) -> bool {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
         let measured_count = spots.iter().flatten().count();
         if measured_count == 0 {
@@ -1053,7 +1041,7 @@ impl ReviewState {
                     );
                 });
             });
-            return;
+            return false;
         }
 
         // The background solve is polled once per frame in
@@ -1061,9 +1049,8 @@ impl ReviewState {
         let solving = self.is_solving();
         let gutter = if compact { 12.0 } else { CARD_GUTTER };
 
-        // One button per house curve; the scenario default says so. Each shows its
-        // precomputed solve at once; one still being worked out is greyed until ready.
-        self.draw_curve_row(ui, ctx, tokens);
+        // Locked target curve banner with a button to change target & re-measure.
+        let change_target = self.draw_locked_target_row(ui, tokens, pad, compact);
 
         // The before/after graphs, one card per speaker, full width.
         if let Some(solved) = &self.solved {
@@ -1143,7 +1130,9 @@ impl ReviewState {
             self.draw_advanced_card(ui, ctx, tokens, pad);
             ui.add_space(SPACE_SM);
             let mut defaults = Decisions::for_scenario(self.scenario);
-            // Where the sweep started is the measurements', not a setting.
+            // The measured target curve and where the sweep started belong to the
+            // measurement, not to Review's Advanced knob overrides.
+            defaults.target = self.decisions.target;
             defaults.swept_from_hz = self.decisions.swept_from_hz;
             defaults.room_free_from_hz = self.decisions.room_free_from_hz;
             let at_defaults = self.decisions == defaults;
@@ -1154,59 +1143,85 @@ impl ReviewState {
                 ctx.request_repaint();
             }
         }
+        change_target
     }
 
-    /// The row of curve buttons and a fixed-height one-line description of the selected
-    /// curve: the same height whichever curve is picked.
-    fn draw_curve_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tokens: &Tokens) {
-        let curves = self.curves();
-        let default = curves[0];
-        let shown = self.solved.as_ref().map(SolvedReview::curve);
-        // The description sits right under the buttons (no extra gap), so the page grows
-        // by only its own line.
-        let wrap_gap = ui.spacing().item_spacing.y;
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.y = wrap_gap;
-            ui.label(RichText::new("Sound").color(tokens.text_muted));
-            for curve in curves {
-                let text = if curve == default {
-                    format!("{} (recommended)", curve.name())
-                } else {
-                    curve.name().to_string()
-                };
-                let ready = self.is_curve_ready(curve);
-                let btn = egui::Button::selectable(shown == Some(curve), text)
-                    .min_size(vec2(0.0, MIN_HIT_TARGET));
-                let resp = ui
-                    .add_enabled(ready, btn)
-                    .on_hover_text(curve.sounds_like())
-                    .on_disabled_hover_text("Still working this one out.");
-                if resp.clicked() && self.select_curve(curve) {
-                    ctx.request_repaint();
-                }
-            }
-        });
-        let active = shown.unwrap_or_else(|| self.decisions.target.curve());
+    /// Shows the locked, empirically measured target curve and a button to return to
+    /// "What you're tuning" to pick a different target curve and re-measure.
+    fn draw_locked_target_row(
+        &self,
+        ui: &mut egui::Ui,
+        tokens: &Tokens,
+        pad: i8,
+        compact: bool,
+    ) -> bool {
+        let active = self
+            .solved
+            .as_ref()
+            .map(SolvedReview::curve)
+            .unwrap_or_else(|| self.decisions.target.curve());
+        let title = format!("Target: {} — measured & verified", active.name());
         let desc = format!("{}: {}.", active.name(), active.sounds_like());
-        let row_h = ui.text_style_height(&TextStyle::Small);
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), row_h),
-            Layout::left_to_right(Align::Center),
-            |ui| {
+        let mut change_clicked = false;
+        let narrow = compact || ui.available_width() < 640.0;
+
+        card_frame(tokens, pad.min(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let btn = || {
+                egui::Button::new("Change target & re-measure").min_size(vec2(0.0, MIN_HIT_TARGET))
+            };
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    paint_status_dot(ui, 7.0, tokens.ok);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&title)
+                                .text_style(heading_style())
+                                .color(tokens.text),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(desc)
+                        RichText::new(&desc)
                             .text_style(TextStyle::Small)
                             .color(tokens.text_muted),
                     )
-                    .truncate(),
-                )
-                .on_hover_text(active.sounds_like());
-            },
-        );
-        ui.spacing_mut().item_spacing.y = wrap_gap;
+                    .wrap(),
+                );
+                ui.add_space(SPACE_XS);
+                if ui.add(btn()).clicked() {
+                    change_clicked = true;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    paint_status_dot(ui, 7.0, tokens.ok);
+                    ui.label(
+                        RichText::new(&title)
+                            .text_style(heading_style())
+                            .color(tokens.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(btn()).clicked() {
+                            change_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&desc)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+        });
         ui.add_space(SPACE_SM);
+        change_clicked
     }
 
     fn draw_controls_card(

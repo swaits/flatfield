@@ -60,18 +60,6 @@ fn review_session(h: &mut Harness<'_, FlatfieldApp>, dir: &Path) {
     step_until(h, "every curve", |a| {
         !a.is_solving() && a.review_state().all_curves_ready()
     });
-    if h.state().solved_review().unwrap().curve() != HouseCurve::Laptop {
-        let label = h
-            .get_all_by_role(egui::Role::Button)
-            .find(|n| {
-                n.accesskit_node()
-                    .label()
-                    .is_some_and(|l| l.starts_with("Laptop"))
-            })
-            .expect("Laptop curve button");
-        label.click();
-        h.run_steps(3);
-    }
     assert_eq!(
         h.state().solved_review().unwrap().curve(),
         HouseCurve::Laptop
