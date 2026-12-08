@@ -265,6 +265,12 @@ impl SpotStatus {
             )
         };
         match &e.phase {
+            // Sweep 0 is the short check that sets the level (the close-mic step).
+            Phase::TimingChirp if e.repeat == 0 => {
+                self.countdown_s = None;
+                self.headline = format!("{} · checking the level…", speaker_name(&e.target));
+                self.freq_hz = None;
+            }
             Phase::Plan { total_s, .. } => self.spot_left_s = *total_s,
             Phase::StartDelay { remaining_s } => {
                 self.countdown_s = Some(*remaining_s);

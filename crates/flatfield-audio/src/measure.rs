@@ -23,6 +23,20 @@ use flatfield_dsp::onset::{DEFAULT_THRESHOLD_DB, arrival_s};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig, TimingError};
 
+/// Top of the close-mic bass sweep, Hz. The close-mic reading is joined onto the ear
+/// reading at 1 kHz at most, over the octave above the join (`join_close_mic` in the
+/// app), so 2 kHz is the highest it is ever used; 1/3 octave more keeps the sweep's
+/// upper edge out of the smoothing there.
+pub const CLOSE_MIC_F2_HZ: f64 = 2_500.0;
+
+/// Length of the close-mic bass sweep, samples (3.97 s at 48 kHz). A log sweep's signal
+/// over the room's noise at a frequency is set by the time it spends per octave, so it
+/// keeps the full sweep's (2^18 samples over 10.97 octaves, 23 906 per octave) over its
+/// own 7.97 octaves: nothing of the bass is given up for speed (owner 2026-12-07: "We can
+/// NEVER leave any performance on the table"). Its second harmonic lands 0.50 s ahead of
+/// the sound, clear of the 0.1 s the bass window opens early.
+pub const CLOSE_MIC_SWEEP_LEN: usize = 190_464;
+
 /// Sweep preset for a measurement run (SPEC §5.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SweepPreset {
@@ -31,6 +45,9 @@ pub enum SweepPreset {
     Laptop,
     /// Room sweep: 15 Hz–20 kHz, 2^18 samples.
     Room,
+    /// Close-mic bass sweep, the mic ~2 cm from a speaker: the full sweep's low start
+    /// to [`CLOSE_MIC_F2_HZ`], [`CLOSE_MIC_SWEEP_LEN`] samples.
+    CloseMic,
 }
 
 impl SweepPreset {
@@ -40,6 +57,11 @@ impl SweepPreset {
         let mut p = match self {
             Self::Laptop => SweepParams::laptop(fs),
             Self::Room => SweepParams::room(fs),
+            Self::CloseMic => SweepParams {
+                f2: CLOSE_MIC_F2_HZ,
+                len: CLOSE_MIC_SWEEP_LEN,
+                ..SweepParams::laptop(fs)
+            },
         };
         p.amplitude = amplitude;
         p

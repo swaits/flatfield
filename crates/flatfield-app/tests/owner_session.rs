@@ -2,11 +2,13 @@
 //! (`FlatfieldApp::open_session` → Review's solve), checked against what the raw
 //! recordings hold.
 //!
-//! The session (`2026-12-03 16-10 Laptop`) was recorded with 0.62–0.66 s of sound-server
-//! latency. The timing search stopped at 0.5 s then, locked onto noise, and the solve
-//! came out with a −3.75 dB Right trim from mid-band readings near −60 dB. Read at the
-//! real arrival the mid band is about −28 dB (Left) / −27 dB (Right) and the trim
-//! −1.2 dB.
+//! The first such session (`2026-12-03 16-10 Laptop`) was recorded with 0.62–0.66 s of
+//! sound-server latency. The timing search stopped at 0.5 s then, locked onto noise, and
+//! the solve came out with a −3.75 dB Right trim from mid-band readings near −60 dB, 30 dB
+//! under what the recordings held. So each reading is checked against its own recording
+//! ([`recorded_mid_db`], which uses no timing), and the trim against the readings: how
+//! loud a session reads is set by the person's volume knob, so no figure from one
+//! recording holds for another.
 //!
 //! The recording is the owner's and is never committed:
 //! `FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> cargo test -p flatfield-app
@@ -21,6 +23,8 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use flatfield_app::review::{curves_for, one_eq};
 use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
+use flatfield_dsp::fft;
+use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::target::{
     BOOST_RAMP_OCT, ChannelRegion, DIP_AGREE_DB, MID_BAND_HZ, WEIGHT_FLOOR,
 };
@@ -202,6 +206,35 @@ fn gate(freqs: &[f64], r: &ChannelRegion, corr: &[f64], ideal: &[f64]) -> Gate {
     out
 }
 
+/// How far a mid-band reading may be from what its recording holds, dB. The reading
+/// leaves out the room (a laptop) and the recording's whole energy does not.
+const RECORDED_TOL_DB: f64 = 3.0;
+
+/// The mid-band level a recording holds, with no timing analysis: the energy of the whole
+/// recording over the energy of the sweep that was played, the mean over 1/6-octave bands.
+fn recorded_mid_db(c: &flatfield_session::SessionCapture) -> f64 {
+    let stim = c.entry.stimulus.expect("a sweep");
+    let sweep = Sweep::new(SweepParams::from(stim.sweep));
+    let x: Vec<f64> = c.samples[c.entry.playback_start_sample..]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let n = x.len().max(sweep.signal.len()).next_power_of_two();
+    let (y, p) = (fft::rfft(&x, n), fft::rfft(&sweep.signal, n));
+    let bin = |f: f64| (f * n as f64 / stim.sweep.sample_rate_hz) as usize;
+    let step = 2f64.powf(1.0 / 6.0);
+    let (mut f, mut sum, mut bands) = (MID_BAND_HZ.0, 0.0, 0.0);
+    while f < MID_BAND_HZ.1 {
+        let band = bin(f)..bin(f * step);
+        let heard: f64 = y[band.clone()].iter().map(|v| v.norm_sqr()).sum();
+        let played: f64 = p[band].iter().map(|v| v.norm_sqr()).sum();
+        sum += 10.0 * (heard / played).log10();
+        bands += 1.0;
+        f *= step;
+    }
+    sum / bands
+}
+
 #[test]
 #[ignore = "needs a copy of the owner's session (FLATFIELD_OWNER_SESSION)"]
 fn owner_session_reads_the_real_arrival() {
@@ -242,16 +275,17 @@ fn owner_session_reads_the_real_arrival() {
     );
     println!("{}", solved.summary_sentence);
 
-    // Mid-band level each spot's recordings hold, per speaker (before calibration,
-    // which moves this band by under 0.1 dB).
-    let expect_mid = [("Left", -28.0), ("Right", -27.0)];
+    // Mid-band level each spot reads, per speaker, against what its recordings hold
+    // (before calibration, which moves this band by under 0.1 dB).
+    let session = flatfield_session::Session::open(&path).unwrap().session;
     let mut used = 0;
+    let mut misread = Vec::new();
     for i in 0..app.spot_count() {
         let Some(m) = app.spot_measurement(i) else {
             println!("spot {}: no usable sweeps", i + 1);
             continue;
         };
-        for (label, want) in expect_mid {
+        for label in ["Left", "Right"] {
             let Some(c) = m.curves.iter().find(|c| c.label == label) else {
                 println!("spot {} {label}: no usable sweeps", i + 1);
                 continue;
@@ -310,14 +344,31 @@ fn owner_session_reads_the_real_arrival() {
                     .map(|k| c.freqs_hz[k])
                     .fold(0.0f64, f64::max)
             );
-            assert!(
-                (mid - want).abs() <= 1.5,
-                "spot {} {label}: mid-band {mid:.2} dB, expected about {want}",
-                i + 1
-            );
+            // The plain sweeps (not those played through a correction), the middle one.
+            let mut held: Vec<f64> = session
+                .captures
+                .iter()
+                .filter(|c| {
+                    c.entry.spot_index == Some(i + 1)
+                        && c.entry.target_label == label
+                        && c.entry.played_through.is_none()
+                        && !c.entry.spoiled
+                })
+                .map(recorded_mid_db)
+                .collect();
+            held.sort_by(f64::total_cmp);
+            let want = held[held.len() / 2];
+            println!("spot {} {label}: its recording holds {want:.2} dB", i + 1);
+            if (mid - want).abs() > RECORDED_TOL_DB {
+                misread.push(format!(
+                    "spot {} {label}: mid-band {mid:.2} dB, the recording holds {want:.2}",
+                    i + 1
+                ));
+            }
         }
     }
     assert!(used >= 4, "both speakers at both ear spots: {used} curves");
+    assert!(misread.is_empty(), "{}", misread.join("; "));
 
     let corr = &solved.primary.correction;
     println!(
@@ -458,16 +509,23 @@ fn owner_session_reads_the_real_arrival() {
         gate_failures.len()
     );
 
-    let right = solved
+    // The trim levels the louder speaker down to the quieter by what they read.
+    let quietest = solved
         .regions
         .iter()
-        .position(|r| r.name == "Right")
-        .expect("Right channel");
-    let trim = corr.channels[right].gain_db;
-    assert!(
-        (trim - -1.21).abs() <= 0.3,
-        "Right trim {trim:.2} dB, expected about -1.21"
-    );
+        .fold(f64::MAX, |m, r| m.min(r.anchor_db));
+    for (ci, reg) in solved.regions.iter().enumerate() {
+        let (trim, want) = (corr.channels[ci].gain_db, quietest - reg.anchor_db);
+        println!(
+            "{}: trim {trim:.2} dB, the readings call for {want:.2}",
+            reg.name
+        );
+        assert!(
+            (trim - want).abs() <= 0.3,
+            "{} trim {trim:.2} dB, the readings call for {want:.2}",
+            reg.name
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         gate_failures.is_empty(),

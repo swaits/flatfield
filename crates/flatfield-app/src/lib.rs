@@ -13,7 +13,9 @@ mod spots;
 pub mod sub;
 pub mod theme;
 
-pub use app::{DEFAULT_COUNTDOWN_S, FlatfieldApp, Scenario, Screen, level_request};
+pub use app::{
+    DEFAULT_COUNTDOWN_S, FlatfieldApp, LOUDER_NOTE, NOT_HEARD, Scenario, Screen, level_request,
+};
 pub use export_step::{ExportState, SavedProfileResult, SavedProfileSuccess};
 pub use flatfield_cal::CalStore;
 pub use flatfield_session::RecentSessions;
