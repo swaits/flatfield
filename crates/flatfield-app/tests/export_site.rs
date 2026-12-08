@@ -369,7 +369,7 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         "the volume note, once: {index_text}"
     );
     let raise = readme
-        .split("(or your speakers' volume dial) by about **")
+        .split("(or your speakers' volume dial) up by about **")
         .nth(1)
         .and_then(|s| s.split(" dB**").next())
         .expect("README states the raise");
@@ -465,41 +465,34 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
             continue;
         }
         if res.plain_name == "EasyEffects" {
-            // No one-EQ preset: its preset is a full EQ per speaker. Instead, per sound,
-            // the preset to use and the "exact, quieter" one, each labelled.
+            // No one-EQ preset: its preset is a full EQ per speaker. One preset per
+            // sound, with nothing to choose between, so no label.
             let names: Vec<String> = ok
                 .written_files
                 .iter()
                 .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
                 .collect();
             assert!(!names.iter().any(|n| n.contains(SAME_EQ)), "{names:?}");
-            let exact: Vec<&String> = names
-                .iter()
-                .filter(|n| n.ends_with(" – exact, quieter.json"))
-                .collect();
-            assert_eq!(exact.len(), SOUNDS.len(), "{names:?}");
-            for file in exact {
+            assert_eq!(names.len(), SOUNDS.len(), "one preset per sound: {names:?}");
+            for file in &names {
+                assert!(file.ends_with(" sound.json"), "{file}");
+                assert!(
+                    flatfield_export::read_limiting(
+                        ok.written_files
+                            .iter()
+                            .find(|f| f.ends_with(file))
+                            .expect("the preset")
+                    )
+                    .expect("read the preset")
+                    .is_some(),
+                    "{file}: the one preset carries the limiter"
+                );
                 let item =
                     visible_text(&format!("<body>{}", item_of(&page, &percent_encode(file))));
                 assert!(
-                    item.contains("without turning the volume back up"),
+                    !item.contains("volume back") && !item.contains("quieter"),
                     "{item}"
                 );
-                let louder = file.replace(" – exact, quieter", "");
-                assert!(names.contains(&louder), "{louder} beside {file}");
-                let item = visible_text(&format!(
-                    "<body>{}",
-                    item_of(&page, &percent_encode(&louder))
-                ));
-                assert!(
-                    item.contains(
-                        "Use this one. Same correction, turned back up to normal loudness"
-                    ),
-                    "{item}"
-                );
-                // The one to use is listed first.
-                let at = |f: &str| page.find(&format!("href=\"{}\"", percent_encode(f)));
-                assert!(at(&louder) < at(file), "{louder} before {file}");
             }
             assert_eq!(
                 visible_text(&page).matches(WHICH_KIND).count(),
@@ -630,7 +623,6 @@ const GOLDEN_TREE: &[&str] = &[
     "Convolver/Framework 13 – B&K sound – 48 kHz, for EasyEffects.irs",
     "Convolver/Framework 13 – B&K sound – 48 kHz, low CPU.wav",
     "Convolver/Framework 13 – B&K sound – 48 kHz.wav",
-    "Convolver/Framework 13 – B&K sound – convolver, exact, quieter.json",
     "Convolver/Framework 13 – B&K sound – convolver, for CamillaDSP.yml",
     "Convolver/Framework 13 – B&K sound – convolver, for Equalizer APO.txt",
     "Convolver/Framework 13 – B&K sound – convolver, for PipeWire.conf",
@@ -640,7 +632,6 @@ const GOLDEN_TREE: &[&str] = &[
     "Convolver/Framework 13 – Flat sound – 48 kHz, for EasyEffects.irs",
     "Convolver/Framework 13 – Flat sound – 48 kHz, low CPU.wav",
     "Convolver/Framework 13 – Flat sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Flat sound – convolver, exact, quieter.json",
     "Convolver/Framework 13 – Flat sound – convolver, for CamillaDSP.yml",
     "Convolver/Framework 13 – Flat sound – convolver, for Equalizer APO.txt",
     "Convolver/Framework 13 – Flat sound – convolver, for PipeWire.conf",
@@ -650,7 +641,6 @@ const GOLDEN_TREE: &[&str] = &[
     "Convolver/Framework 13 – Gentle tilt sound – 48 kHz, for EasyEffects.irs",
     "Convolver/Framework 13 – Gentle tilt sound – 48 kHz, low CPU.wav",
     "Convolver/Framework 13 – Gentle tilt sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Gentle tilt sound – convolver, exact, quieter.json",
     "Convolver/Framework 13 – Gentle tilt sound – convolver, for CamillaDSP.yml",
     "Convolver/Framework 13 – Gentle tilt sound – convolver, for Equalizer APO.txt",
     "Convolver/Framework 13 – Gentle tilt sound – convolver, for PipeWire.conf",
@@ -660,7 +650,6 @@ const GOLDEN_TREE: &[&str] = &[
     "Convolver/Framework 13 – Harman room sound – 48 kHz, for EasyEffects.irs",
     "Convolver/Framework 13 – Harman room sound – 48 kHz, low CPU.wav",
     "Convolver/Framework 13 – Harman room sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Harman room sound – convolver, exact, quieter.json",
     "Convolver/Framework 13 – Harman room sound – convolver, for CamillaDSP.yml",
     "Convolver/Framework 13 – Harman room sound – convolver, for Equalizer APO.txt",
     "Convolver/Framework 13 – Harman room sound – convolver, for PipeWire.conf",
@@ -670,21 +659,15 @@ const GOLDEN_TREE: &[&str] = &[
     "Convolver/Framework 13 – Laptop sound – 48 kHz, for EasyEffects.irs",
     "Convolver/Framework 13 – Laptop sound – 48 kHz, low CPU.wav",
     "Convolver/Framework 13 – Laptop sound – 48 kHz.wav",
-    "Convolver/Framework 13 – Laptop sound – convolver, exact, quieter.json",
     "Convolver/Framework 13 – Laptop sound – convolver, for CamillaDSP.yml",
     "Convolver/Framework 13 – Laptop sound – convolver, for Equalizer APO.txt",
     "Convolver/Framework 13 – Laptop sound – convolver, for PipeWire.conf",
     "Convolver/Framework 13 – Laptop sound – convolver.json",
     "Convolver/index.html",
-    "EasyEffects/Framework 13 – B&K sound – exact, quieter.json",
     "EasyEffects/Framework 13 – B&K sound.json",
-    "EasyEffects/Framework 13 – Flat sound – exact, quieter.json",
     "EasyEffects/Framework 13 – Flat sound.json",
-    "EasyEffects/Framework 13 – Gentle tilt sound – exact, quieter.json",
     "EasyEffects/Framework 13 – Gentle tilt sound.json",
-    "EasyEffects/Framework 13 – Harman room sound – exact, quieter.json",
     "EasyEffects/Framework 13 – Harman room sound.json",
-    "EasyEffects/Framework 13 – Laptop sound – exact, quieter.json",
     "EasyEffects/Framework 13 – Laptop sound.json",
     "EasyEffects/index.html",
     "Equalizer APO/Framework 13 – B&K sound – for Equalizer APO.txt",

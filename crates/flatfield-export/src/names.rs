@@ -1,16 +1,12 @@
 //! How every exported file is named, in one place:
 //! `<Device> – <Sound> sound[ – <variant>].<ext>`, the variant being plain words joined by
-//! ", " (for example `Framework 13 – Laptop sound – convolver, exact, quieter.json`), so
+//! ", " (for example `Framework 13 – Laptop sound – convolver, for PipeWire.conf`), so
 //! a file says what it is for wherever it ends up.
 
 use std::path::{Path, PathBuf};
 
 /// The variant of a file holding one EQ for every speaker.
 pub const SAME_EQ: &str = "same EQ both speakers";
-
-/// The variant of a preset holding the correction alone, without turning the volume back
-/// up. The preset without it is the one to use.
-pub const EXACT: &str = "exact, quieter";
 
 /// The variant of the files that load the correction filter into an app's convolver, so
 /// they never take the place of the same app's equalizer file.
@@ -111,22 +107,6 @@ impl<'a> Label<'a> {
     }
 }
 
-/// The preset to use, beside the exact one named `exact`:
-/// `… – exact, quieter.json` → `….json`; `… – convolver, exact, quieter.json` →
-/// `… – convolver.json`.
-#[must_use]
-pub fn louder_file_name(exact: &str) -> String {
-    let (stem, ext) = match exact.rfind('.') {
-        Some(i) => exact.split_at(i),
-        None => (exact, ""),
-    };
-    let stem = stem
-        .strip_suffix(&format!(" – {EXACT}"))
-        .or_else(|| stem.strip_suffix(&format!(", {EXACT}")))
-        .unwrap_or(stem);
-    format!("{stem}{ext}")
-}
-
 /// The variant part of a file's name (after its last " – "), without the extension.
 fn variant(file: &str) -> &str {
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
@@ -223,18 +203,9 @@ mod tests {
         let name = export_name("Framework 13", "B&K");
         let label = Label::new(Some(&name));
         assert_eq!(label.file(&[], "json"), "Framework 13 – B&K sound.json");
-        let exact = label.file(&[CONVOLVER, EXACT], "json");
         assert_eq!(
-            exact,
-            "Framework 13 – B&K sound – convolver, exact, quieter.json"
-        );
-        assert_eq!(
-            louder_file_name(&exact),
+            label.file(&[CONVOLVER], "json"),
             "Framework 13 – B&K sound – convolver.json"
-        );
-        assert_eq!(
-            louder_file_name(&label.file(&[EXACT], "json")),
-            "Framework 13 – B&K sound.json"
         );
         let same = Label {
             same_eq: true,

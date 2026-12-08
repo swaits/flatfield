@@ -617,11 +617,25 @@ fn owner_session_export() {
         );
         let mut read = 0;
         for &curve in &curves {
-            let want = solved
+            let mut want = solved
                 .for_curve(curve)
                 .expect("curve solved")
                 .primary
                 .correction;
+            // Saved at the sound's output gain for this app, in place of the preamp.
+            if let Some((_, gain)) = saved
+                .output_gains_db
+                .iter()
+                .find(|(c, _)| c == curve.name())
+            {
+                println!(
+                    "OUTPUT GAIN {} / {}: {gain:+.2} dB (the solver's preamp was {:+.2} dB)",
+                    profile.id,
+                    curve.name(),
+                    want.preamp_db
+                );
+                want.preamp_db = *gain;
+            }
             // The file names this app gives this curve.
             let name = flatfield_export::export_name(&device, curve.name());
             let probe = dir.join("names").join(&profile.id).join(curve.file_stem());
@@ -709,125 +723,29 @@ fn owner_session_export() {
                     ));
                 }
             }
-            // Beside the exact preset, its "louder" one (EasyEffects, and the
-            // convolver's EasyEffects preset): the same correction, a limiter after it.
-            let probe = dir
-                .join("vb-names")
-                .join(&profile.id)
-                .join(curve.file_stem());
-            std::fs::create_dir_all(&probe).unwrap();
-            let vb: Vec<PathBuf> =
-                flatfield_export::export_volume_back(&want, profile, &probe, Some(&name), &[])
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
-                    .collect();
-            if matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver) {
-                assert!(
-                    !vb.is_empty(),
-                    "{} / {}: no louder preset",
-                    profile.id,
-                    curve.name()
-                );
-            }
-            for f in &vb {
-                assert!(saved.written_files.contains(f), "missing {}", f.display());
-                read += 1;
-                let v = flatfield_export::read_volume_back(f)
-                    .expect("read louder preset")
+            // The one EasyEffects preset per sound (the equalizer's, and the convolver
+            // files'): a limiter after the correction, nothing added to the level.
+            for f in mine.iter().filter(|f| {
+                matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
+                    && f.extension().is_some_and(|e| e == "json")
+            }) {
+                let v = flatfield_export::read_limiting(f)
+                    .expect("read the preset")
                     .expect("a limiter after the correction");
-                let text = std::fs::read_to_string(f).unwrap();
-                let exact_of = |p: &Path| {
-                    p.file_name().is_some_and(|n| {
-                        flatfield_export::louder_file_name(&n.to_string_lossy())
-                            == f.file_name().unwrap().to_string_lossy()
-                    })
-                };
-                let exact = mine.iter().find(|p| exact_of(p)).expect("its exact preset");
-                // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
-                // nothing shows the speaker needs protecting: no high-pass, and the bass is
-                // the exact preset's (less the makeup) within 1 dB below 450 Hz.
-                if profile.format == FormatId::Easyeffects {
-                    let a =
-                        read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
-                            .expect("read back exact");
-                    let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                        .expect("read back louder preset");
-                    let bass = a
-                        .iter()
-                        .zip(&b)
-                        .flat_map(|(a, b)| {
-                            a.iter()
-                                .zip(b)
-                                .zip(&freqs)
-                                .filter(|(_, fr)| **fr < 450.0)
-                                .map(|((x, y), _)| (y - v.makeup_db - x).abs())
-                        })
-                        .fold(0.0f64, f64::max);
-                    println!(
-                        "{} / {}: louder preset high-pass {:?}, makeup {:.1} dB, bass vs exact under 450 Hz within {bass:.2} dB",
-                        profile.id,
-                        curve.name(),
-                        v.high_pass_hz,
-                        v.makeup_db
-                    );
-                    assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
-                    assert!(bass <= 1.0, "bass {bass:.2} dB off the exact preset");
-                }
-                let same = if profile.format == FormatId::Easyeffects {
-                    // The equalizer as read back, less the makeup and high-pass the
-                    // louder preset adds, is the exact preset's.
-                    let a =
-                        read_back_response_db(profile, std::slice::from_ref(exact), &names, &freqs)
-                            .expect("read back exact");
-                    let b = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                        .expect("read back louder preset");
-                    let hp = flatfield_dsp::biquad::Cascade::from_specs(
-                        &v.high_pass_hz
-                            .map(flatfield_export::high_pass_spec)
-                            .into_iter()
-                            .collect::<Vec<_>>(),
-                        fs,
-                    );
-                    a.iter()
-                        .zip(&b)
-                        .flat_map(|(a, b)| {
-                            a.iter().zip(b).zip(&freqs).map(|((x, y), &fr)| {
-                                (y - v.makeup_db
-                                    - 20.0 * hp.response(fr).norm().max(1e-12).log10()
-                                    - x)
-                                    .abs()
-                            })
-                        })
-                        .fold(0.0f64, f64::max)
-                } else {
-                    // The convolver plays the same filter file.
-                    let kernel = |t: &str| {
-                        t.lines()
-                            .find(|l| l.contains("kernel-name"))
-                            .map(str::to_string)
-                    };
-                    let exact_text = std::fs::read_to_string(exact).unwrap();
-                    if kernel(&text).is_some() && kernel(&text) == kernel(&exact_text) {
-                        0.0
-                    } else {
-                        f64::INFINITY
-                    }
-                };
                 println!(
-                    "READ BACK {} / {} with the louder preset: makeup {:.1} dB, high-pass {:?}, \
-                     equalizer {same:.4} dB from the exact preset's",
+                    "{} / {}: high-pass {:?}, limiter input gain {:+.2} dB",
                     profile.id,
                     curve.name(),
-                    v.makeup_db,
-                    v.high_pass_hz
+                    v.high_pass_hz,
+                    v.input_gain_db
                 );
-                if same > 1e-6 {
-                    failures.push(format!(
-                        "{} / {} with the louder preset: {same:.4} dB from the exact preset",
-                        profile.id,
-                        curve.name()
-                    ));
+                // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
+                // nothing shows the speaker needs protecting: no high-pass.
+                assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
+                if profile.format == FormatId::Easyeffects {
+                    assert_eq!(v.input_gain_db, 0.0, "the preamp is the one knob: {v:?}");
+                } else {
+                    assert!(v.input_gain_db >= 0.0, "{v:?}");
                 }
             }
             let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
@@ -876,4 +794,76 @@ fn owner_session_export() {
     println!("saved to {}", target.display());
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+/// The owner's session's output gain per sound, as a report (a smoke run: the session is
+/// not a reference, nothing is asserted on its numbers): the gain with and without the
+/// limiter, what stops it, ΔV through the measured speakers, and the limiter's work and
+/// true peak per test program.
+#[test]
+#[ignore = "needs a copy of the owner's session (FLATFIELD_OWNER_SESSION)"]
+fn owner_session_volume() {
+    let path = std::env::var("FLATFIELD_OWNER_SESSION").expect("set FLATFIELD_OWNER_SESSION");
+    let dir = std::env::temp_dir().join(format!("flatfield-owner-volume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sessions, recents) = (
+        dir.join("sessions"),
+        RecentSessions::at(dir.join("recent.json")),
+    );
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_session_store(Some(sessions), Some(recents));
+            a
+        });
+    while h.state().devices_loading() {
+        h.step();
+    }
+    h.state_mut().open_session(&path);
+    assert_eq!(h.state().error_message(), None);
+    wait(&mut h, "solve", |a| {
+        !a.is_solving() && a.solved_review().is_some()
+    });
+    let solved = h.state().solved_review().expect("solved");
+    for curve in curves_for(ScenarioKind::Laptop) {
+        let Some(s) = solved.for_curve(curve) else {
+            continue;
+        };
+        let correction = &s.primary.correction;
+        let speaker = flatfield_app::export_step::measured_speaker(&s.freqs, &s.regions)
+            .expect("measured spots");
+        let t0 = std::time::Instant::now();
+        let g = flatfield_export::output_gain(correction, &[], Some(&speaker));
+        let took = t0.elapsed().as_secs_f64();
+        println!(
+            "VOLUME {}: {} spots; solver's preamp {:.2} dB; output gain {:+.2} dB with the \
+             limiter (stopped by {}), {:+.2} dB without; ΔV {:+.2} LU (per speaker {:.2?}) / \
+             {:+.2} LU; computed in {took:.2} s",
+            curve.name(),
+            s.spot_count,
+            correction.preamp_db,
+            g.limited_db,
+            g.limited_by,
+            g.unlimited_db,
+            g.delta_v.sound_lu,
+            g.delta_v.per_speaker_lu,
+            g.unlimited_delta_v.sound_lu
+        );
+        for p in &g.programs {
+            println!(
+                "    {}: limited {:.3}% of samples, at most {:.2} dB, out {:+.2} dBTP, ΔV \
+                 {:+.2} LU | no limiter: {:+.2} dBTP, ΔV {:+.2} LU",
+                p.work.signal,
+                100.0 * p.work.active_share,
+                p.work.max_reduction_db,
+                p.true_peak_db,
+                p.delta_v.sound_lu,
+                p.unlimited_true_peak_db,
+                p.unlimited_delta_v.sound_lu
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

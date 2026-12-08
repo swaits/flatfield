@@ -14,30 +14,21 @@ use std::path::{Path, PathBuf};
 
 use flatfield_dsp::correction::Correction;
 
-use crate::instructions::{NOTES_HEADING, STEPS_HEADING, has_high_pass, raise_volume_note};
+use crate::instructions::{NOTES_HEADING, STEPS_HEADING, raise_volume_note};
 pub use crate::instructions::{Sheet, Step};
-use crate::names::{EXACT, is_same_eq};
+use crate::names::is_same_eq;
 use crate::{FormatId, Profile, WHICH_KIND};
 
 /// File name of the front page and of every app's page.
 const PAGE: &str = "index.html";
 
-/// Whether the file named `name` is an exact preset (the correction alone).
-fn is_exact(name: &str) -> bool {
-    name.ends_with(&format!("{EXACT}.json"))
-}
-const EXACT_LABEL: &str = "Exact, quieter: the same correction without turning the volume back up (for measuring, or for chaining your own limiter)";
-const VOLUME_BACK_LABEL: &str = "Use this one. Same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.";
-/// [`VOLUME_BACK_LABEL`] for a preset that holds a high-pass too.
-const VOLUME_BACK_HIGH_PASS_LABEL: &str = "Use this one. Same correction, turned back up to normal loudness, with a high-pass and a limiter that keeps it from clipping.";
 const SEPARATE_LABEL: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED_LABEL: &str =
     "Same EQ both speakers (for apps that only have one EQ; loses the left/right level match)";
 
 /// The instruction sheet for installing `written_files`, written by
-/// [`crate::export_named`] with the same `name`. Write the "louder" preset
-/// ([`crate::export_volume_back`]) into the same folder first: the steps read it to say
-/// whether it has a high-pass.
+/// [`crate::export_named`] with the same `name`. The steps read the EasyEffects preset
+/// in that folder to say whether it has a high-pass.
 #[must_use]
 pub fn sheet(
     correction: &Correction,
@@ -108,7 +99,7 @@ pub fn write(root: &Path, site: &Site<'_>) -> io::Result<()> {
         if let Ok(saved) = &app.saved {
             let dir = root.join(&app.folder);
             let files = files_in(&dir)?;
-            let html = app_page(title, site, app, saved, &dir, &files);
+            let html = app_page(title, site, app, saved, &files);
             fs::write(dir.join(PAGE), html)?;
         }
     }
@@ -252,14 +243,7 @@ fn volume_note(site: &Site<'_>) -> Option<String> {
     })
 }
 
-fn app_page(
-    title: &str,
-    site: &Site<'_>,
-    app: &App,
-    saved: &Saved,
-    dir: &Path,
-    files: &[OsString],
-) -> String {
+fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsString]) -> String {
     let back = "<nav><a href=\"../index.html\">← All apps</a></nav>\n";
     let mut body = String::from(back);
     let _ = writeln!(body, "<h1>{}</h1>", escape(&app.folder));
@@ -276,7 +260,7 @@ fn app_page(
     if files.iter().any(|f| is_same_eq(&f.to_string_lossy())) {
         let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
     }
-    let groups = group_files(&site.sounds, &saved.files, dir, files);
+    let groups = group_files(&site.sounds, &saved.files, files);
     for (i, sound) in site.sounds.iter().enumerate() {
         let recommended = i == 0;
         if i == 1 {
@@ -300,12 +284,12 @@ fn app_page(
         if let Some((_, reason)) = reason {
             let _ = writeln!(body, "<p class=\"warn\">Not saved: {}</p>", escape(reason));
         }
-        file_list(&mut body, dir, &groups.by_sound[i]);
+        file_list(&mut body, &groups.by_sound[i]);
         body.push_str("</section>\n");
     }
     if !groups.rest.is_empty() {
         body.push_str("<h2>Other files in this folder</h2>\n<section class=\"sound\">\n");
-        file_list(&mut body, dir, &groups.rest);
+        file_list(&mut body, &groups.rest);
         body.push_str("</section>\n");
     }
 
@@ -343,10 +327,6 @@ struct Listed<'a> {
     file: &'a OsString,
     /// One EQ for every speaker.
     combined: bool,
-    /// A preset that turns the volume back up: the one to use.
-    volume_back: bool,
-    /// The correction alone, beside it.
-    exact: bool,
 }
 
 struct Groups<'a> {
@@ -358,7 +338,6 @@ struct Groups<'a> {
 fn group_files<'a>(
     sounds: &[Sound],
     written: &[(String, Vec<String>)],
-    dir: &Path,
     files: &'a [OsString],
 ) -> Groups<'a> {
     let mut groups = Groups {
@@ -379,9 +358,6 @@ fn group_files<'a>(
         let listed = Listed {
             file,
             combined: is_same_eq(&name),
-            volume_back: name.ends_with(".json")
-                && matches!(crate::read_volume_back(&dir.join(file)), Ok(Some(_))),
-            exact: is_exact(&name),
         };
         match sound {
             Some(i) => groups.by_sound[i].push(listed),
@@ -389,7 +365,7 @@ fn group_files<'a>(
         }
     }
     for list in &mut groups.by_sound {
-        list.sort_by_key(|l| (l.combined, l.exact));
+        list.sort_by_key(|l| l.combined);
     }
     groups
 }
@@ -408,7 +384,7 @@ fn sound_named_in(sounds: &[Sound], file: &str) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-fn file_list(body: &mut String, dir: &Path, files: &[Listed<'_>]) {
+fn file_list(body: &mut String, files: &[Listed<'_>]) {
     if files.is_empty() {
         return;
     }
@@ -422,13 +398,7 @@ fn file_list(body: &mut String, dir: &Path, files: &[Listed<'_>]) {
             href(&[f.file.as_os_str()]),
             escape(&f.file.to_string_lossy())
         );
-        let label = if f.volume_back && has_high_pass(&dir.join(f.file)) {
-            Some(VOLUME_BACK_HIGH_PASS_LABEL)
-        } else if f.volume_back {
-            Some(VOLUME_BACK_LABEL)
-        } else if f.exact {
-            Some(EXACT_LABEL)
-        } else if both_kinds {
+        let label = if both_kinds {
             Some(if f.combined {
                 COMBINED_LABEL
             } else {
@@ -619,7 +589,7 @@ mod tests {
                 "Flat – Harman room sound – left speaker, EQ filter list.txt",
                 Some(2),
             ),
-            ("Desk – B&K sound – exact, quieter.json", Some(3)),
+            ("Desk – B&K sound – convolver.json", Some(3)),
             ("my flat notes.txt", None),
         ] {
             assert_eq!(sound_named_in(&s, name), want, "{name}");

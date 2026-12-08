@@ -66,6 +66,9 @@ pub struct SavedProfileSuccess {
     pub refused_curves: Vec<(String, String)>,
     /// Name of the curve whose file(s) `instructions_markdown` uses.
     pub steps_curve: String,
+    /// The output gain each saved sound was written at for this app, dB:
+    /// `(curve name, gain)` ([`flatfield_export::with_output_gain`]).
+    pub output_gains_db: Vec<(String, f64)>,
 }
 
 /// Everything the background save needs, copied off the UI thread.
@@ -90,10 +93,13 @@ struct AppJob {
     /// correction differs between speakers (written beside it, see
     /// [`flatfield_export::export_one_eq`]).
     one_eq: BTreeMap<HouseCurve, Correction>,
-    /// Each speaker's measured low end per house curve (the solver's), for the
-    /// EasyEffects "louder" preset's high-pass
-    /// ([`flatfield_export::export_volume_back`]).
-    low_ends: BTreeMap<HouseCurve, Vec<f64>>,
+    /// Each speaker's high-pass evidence per house curve, for the EasyEffects
+    /// presets' high-pass; the low ends are decided in the save from the gain
+    /// actually written ([`written_low_ends`]).
+    high_pass: BTreeMap<HouseCurve, Vec<HighPassGate>>,
+    /// The measured speakers per house curve ([`measured_speaker`]): each sound's
+    /// loudness is judged through them.
+    speakers: BTreeMap<HouseCurve, flatfield_dsp::volume::Speaker>,
     closeness: String,
 }
 
@@ -637,28 +643,38 @@ impl ExportState {
                         Some((*curve, c.clone()))
                     })
                     .collect();
-                // No low ends, no high-pass: with a subwoofer the low end belongs to
+                // No evidence, no high-pass: with a subwoofer the low end belongs to
                 // the speaker system and is never cut; and only a speaker whose roll-off
                 // was measured clean and that needs protecting there gets one
-                // ([`high_pass_low_end`]), every speaker or none.
-                let low_ends = corrections
+                // ([`high_pass_low_end`]), every speaker or none. The decision waits
+                // for the gain actually written ([`written_low_ends`]).
+                let high_pass = corrections
                     .iter()
                     .filter(|_| {
                         matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
                             && !self.has_subwoofer
                     })
-                    .filter_map(|(curve, correction)| {
+                    .filter_map(|(curve, _)| {
                         let s = solved.for_curve(*curve)?;
-                        let extra = (-correction.preamp_db).max(0.0);
-                        let ends: Option<Vec<f64>> = s
+                        let gates: Vec<HighPassGate> = s
                             .regions
                             .iter()
                             .map(|r| {
                                 let limits = s.decisions.limits_for(&r.name);
-                                high_pass_low_end(&s.freqs, r, &limits, extra)
+                                high_pass_gate(&s.freqs, r, &limits)
                             })
                             .collect();
-                        Some((*curve, ends.unwrap_or_default()))
+                        Some((*curve, gates))
+                    })
+                    .collect();
+                let speakers = corrections
+                    .iter()
+                    .filter(|_| {
+                        matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
+                    })
+                    .filter_map(|(curve, _)| {
+                        let s = solved.for_curve(*curve)?;
+                        Some((*curve, measured_speaker(&s.freqs, &s.regions)?))
                     })
                     .collect();
                 AppJob {
@@ -666,7 +682,8 @@ impl ExportState {
                     folder_name,
                     corrections,
                     one_eq,
-                    low_ends,
+                    high_pass,
+                    speakers,
                     closeness: self.closeness_text(solved, profile),
                 }
             })
@@ -697,7 +714,7 @@ impl ExportState {
         }
         let sub_md = if self.has_subwoofer {
             "You have a subwoofer: keep it on, at the volume it was measured at. The \
-             presets that turn the volume back up have **no high-pass filter** here, so the \
+             EasyEffects presets have **no high-pass filter** here, so the \
              subwoofer's bass is never cut.\n\n"
         } else {
             ""
@@ -1201,6 +1218,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         let mut page_files: Vec<(String, Vec<String>)> = Vec::new();
         let mut steps_curve: Option<(String, bool)> = None;
         let mut refused_curves: Vec<(String, String)> = Vec::new();
+        let mut output_gains_db: Vec<(String, f64)> = Vec::new();
         let mut curve_lines = String::new();
         let mut both_kinds = false;
         for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
@@ -1212,8 +1230,23 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     sounds_like: curve.sounds_like().to_string(),
                 });
             }
-            match flatfield_export::export_named(correction, &app.profile, &dir, Some(&file_name)) {
+            // The sound's one volume setting: every format is written at its output gain
+            // (computed once per sound and kept). The high-pass low ends are decided
+            // here, from that written gain.
+            let speaker = app.speakers.get(curve);
+            let low_ends = written_low_ends(app.high_pass.get(curve), correction, speaker);
+            let correction =
+                &flatfield_export::with_output_gain(correction, &app.profile, &low_ends, speaker);
+            match flatfield_export::export_preset(
+                correction,
+                &app.profile,
+                &dir,
+                Some(&file_name),
+                &low_ends,
+                speaker,
+            ) {
                 Ok(written) => {
+                    output_gains_db.push((name.to_string(), correction.preamp_db));
                     // Named at the top only once a file of it is really there.
                     if idx == 0 {
                         recommended.get_or_insert(name);
@@ -1224,6 +1257,12 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     // the per-speaker file's: `written` stays the per-speaker files).
                     let mut one_eq_files = Vec::new();
                     if let Some(one) = app.one_eq.get(curve) {
+                        let one = &flatfield_export::with_output_gain(
+                            one,
+                            &app.profile,
+                            &low_ends,
+                            speaker,
+                        );
                         let check = flatfield_export::export_one_eq(
                             one,
                             &app.profile,
@@ -1242,32 +1281,6 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                             }
                         }
                     }
-                    // EasyEffects' "louder" preset beside it: its equalizer is
-                    // checked the same way.
-                    let low_ends = app.low_ends.get(curve).map_or(&[][..], Vec::as_slice);
-                    let mut volume_files = Vec::new();
-                    let check = flatfield_export::export_volume_back(
-                        correction,
-                        &app.profile,
-                        &dir,
-                        Some(&file_name),
-                        low_ends,
-                    )
-                    .and_then(|files| {
-                        let report = (!files.is_empty())
-                            .then(|| flatfield_export::verify(correction, &app.profile, &files))
-                            .transpose()?;
-                        volume_files = files;
-                        Ok(report)
-                    })
-                    .map_err(|e| e.to_string());
-                    match check {
-                        Ok(r) => reports.extend(r),
-                        Err(e) => {
-                            check_problem.get_or_insert(e);
-                        }
-                    }
-                    // After the "louder" preset: the steps read it.
                     if steps.is_none() {
                         steps = Some(site::sheet(
                             correction,
@@ -1279,17 +1292,12 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     }
                     both_kinds |= !one_eq_files.is_empty();
                     if idx == 0 && app.profile.format == FormatId::Easyeffects {
-                        recommended_preset = volume_files
+                        recommended_preset = written
                             .first()
                             .and_then(|f| f.file_name())
                             .map(|f| format!("{}/{}", app.folder_name, f.to_string_lossy()));
                     }
-                    // The preset to use is listed before the exact one.
-                    let listing: Vec<&PathBuf> = volume_files
-                        .iter()
-                        .chain(&written)
-                        .chain(&one_eq_files)
-                        .collect();
+                    let listing: Vec<&PathBuf> = written.iter().chain(&one_eq_files).collect();
                     page_files.push((
                         name.to_string(),
                         listing
@@ -1324,7 +1332,6 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     }
                     files.extend(written);
                     files.extend(one_eq_files);
-                    files.extend(volume_files);
                 }
                 Err(e) => {
                     let reason = match e {
@@ -1358,6 +1365,7 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     .as_ref()
                     .map(|(c, _)| c.clone())
                     .unwrap_or_default(),
+                output_gains_db,
             })
         };
         let saved_page = match &outcome {
@@ -1925,7 +1933,49 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
-/// The low end a "louder" preset may put its high-pass under, for one speaker
+/// The measured speakers as the volume search hears them: each spot's response per
+/// speaker (its deviation from the target plus the target, so level-normalized) with the
+/// spot weights. `None` when the speakers were not measured at the same spots.
+#[must_use]
+pub fn measured_speaker(
+    freqs: &[f64],
+    regions: &[flatfield_dsp::target::ChannelRegion],
+) -> Option<flatfield_dsp::volume::Speaker> {
+    let first = regions.first()?;
+    let spots = first.position_weights.len();
+    if spots == 0 || regions.iter().any(|r| r.deviation_db.len() != spots) {
+        return None;
+    }
+    Some(flatfield_dsp::volume::Speaker {
+        freqs_hz: freqs.to_vec(),
+        spots: (0..spots)
+            .map(|p| flatfield_dsp::volume::Spot {
+                weight: first.position_weights[p],
+                response_db: regions
+                    .iter()
+                    .map(|r| {
+                        r.deviation_db[p]
+                            .iter()
+                            .zip(&r.target_db)
+                            .map(|(d, t)| d + t)
+                            .collect()
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+/// The gate's extra drive, dB: how far the output gain actually written
+/// (`written_gain_db`, the total into the limiter) sits under full scale, the cut the
+/// written preset takes (not the solver's preamp, which it replaces). A band measured to
+/// fail within this much over the plain sweep is protected.
+#[must_use]
+pub fn extra_drive_db(written_gain_db: f64) -> f64 {
+    (-written_gain_db).max(0.0)
+}
+
+/// The low end an EasyEffects preset may put its high-pass under, for one speaker
 /// (`None`: no high-pass). The high-pass takes away bass, so it needs evidence (owner
 /// 2026-12-05; the v3 export's corner at 170.8 Hz cut 9.8 dB at 100 Hz from a low end
 /// "measured" in room noise and bought nothing back,
@@ -1936,8 +1986,8 @@ fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
 ///    (close-mic or ear position): nothing there is too quiet to measure; and
 /// 2. the speaker needs protecting there: a band at or below the low end was measured (a
 ///    stored session: predicted from its distortion) to distort or stop getting louder at
-///    no more than `extra_db` over the plain sweep, the drive the preset's limiter gives
-///    back.
+///    no more than `extra_db` over the plain sweep, the written output gain's cut
+///    under full scale ([`extra_drive_db`]).
 #[must_use]
 pub fn high_pass_low_end(
     freqs: &[f64],
@@ -1945,21 +1995,81 @@ pub fn high_pass_low_end(
     limits: &flatfield_dsp::push::Limits,
     extra_db: f64,
 ) -> Option<f64> {
+    let gate = high_pass_gate(freqs, region, limits);
+    (gate.measured && gate.worst_bad_db.is_some_and(|d| d <= extra_db)).then_some(gate.low_hz)
+}
+
+/// One speaker's high-pass evidence, gathered where the measurement is at hand; the
+/// decision itself waits for the gain actually written ([`written_low_ends`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HighPassGate {
+    low_hz: f64,
+    /// Nothing from the corner to the low end was too quiet to measure.
+    measured: bool,
+    /// Smallest failed boost at or below the low end, dB over the plain sweep.
+    worst_bad_db: Option<f64>,
+}
+
+fn high_pass_gate(
+    freqs: &[f64],
+    region: &flatfield_dsp::target::ChannelRegion,
+    limits: &flatfield_dsp::push::Limits,
+) -> HighPassGate {
     let low = region.lf_cutoff_hz;
     let corner = low / flatfield_export::HIGH_PASS_BELOW_LOW_END;
-    let measured = freqs
+    HighPassGate {
+        low_hz: low,
+        measured: freqs
+            .iter()
+            .zip(&region.quiet)
+            .all(|(&f, &q)| !(q && f >= corner && f <= low)),
+        worst_bad_db: limits
+            .bands
+            .iter()
+            .filter(|b| {
+                b.hz <= low
+                    && matches!(
+                        b.why,
+                        flatfield_dsp::push::Why::Distorts | flatfield_dsp::push::Why::NoRise
+                    )
+            })
+            .filter_map(|b| b.bad_db)
+            .reduce(f64::min),
+    }
+}
+
+/// Every speaker's low end for the preset's high-pass, or none (every speaker or
+/// none): decided in the background save from the output gain actually written.
+/// A high-pass changes that gain (either way: its phase turn can raise a loud
+/// master's peaks), so the evidence must hold both at the gain without one and at the
+/// gain written with it; both reads are kept, so the save does not compute them again.
+fn written_low_ends(
+    gates: Option<&Vec<HighPassGate>>,
+    correction: &Correction,
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Vec<f64> {
+    let Some(gates) = gates.filter(|g| !g.is_empty()) else {
+        return Vec::new();
+    };
+    if gates
         .iter()
-        .zip(&region.quiet)
-        .all(|(&f, &q)| !(q && f >= corner && f <= low));
-    let needs = limits.bands.iter().any(|b| {
-        b.hz <= low
-            && matches!(
-                b.why,
-                flatfield_dsp::push::Why::Distorts | flatfield_dsp::push::Why::NoRise
-            )
-            && b.bad_db.is_some_and(|d| d <= extra_db)
-    });
-    (measured && needs).then_some(low)
+        .any(|g| !g.measured || g.worst_bad_db.is_none())
+    {
+        return Vec::new();
+    }
+    let low_ends: Vec<f64> = gates.iter().map(|g| g.low_hz).collect();
+    let needed_at = |high_pass: &[f64]| {
+        let written = flatfield_export::output_gain(correction, high_pass, speaker).limited_db;
+        let extra = extra_drive_db(written);
+        gates
+            .iter()
+            .all(|g| g.worst_bad_db.is_some_and(|d| d <= extra))
+    };
+    if needed_at(&[]) && needed_at(&low_ends) {
+        low_ends
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -2028,7 +2138,8 @@ mod tests {
                     (HouseCurve::Flat, make_correction(0.0)),
                 ],
                 one_eq: BTreeMap::new(),
-                low_ends: BTreeMap::new(),
+                high_pass: BTreeMap::new(),
+                speakers: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,
@@ -2106,7 +2217,8 @@ mod tests {
                     (HouseCurve::Flat, make_correction(0.0)),
                 ],
                 one_eq: BTreeMap::new(),
-                low_ends: BTreeMap::new(),
+                high_pass: BTreeMap::new(),
+                speakers: BTreeMap::new(),
                 closeness: "Within ±0.1 dB of the best possible correction".to_string(),
             }],
             delay: Duration::ZERO,
@@ -2241,12 +2353,12 @@ mod tests {
         assert!(after <= 6, "{after} checks after the stop");
     }
 
-    /// Owner 2026-12-05: the louder preset's high-pass only from clean data, and only when the
+    /// Owner 2026-12-05: the preset's high-pass only from clean data, and only when the
     /// speaker needs protecting. A laptop rolling off at 450 Hz: with its bass too quiet to
     /// measure, no high-pass even though it distorts; measured clean and distorting at the
     /// drive the limiter gives back, one; clean but not distorting, none.
     #[test]
-    fn volume_back_high_pass_needs_clean_bass_and_a_reason() {
+    fn high_pass_needs_clean_bass_and_a_reason() {
         let freqs = flatfield_dsp::target::grid();
         let roll = |quiet_below: f64| {
             let positions = vec![
@@ -2294,6 +2406,65 @@ mod tests {
             Some(measured.lf_cutoff_hz)
         );
         assert_eq!(high_pass_low_end(&freqs, &measured, &clean, 6.0), None);
+    }
+
+    /// The gate's extra drive comes from the output gain actually written, not the
+    /// solver's preamp: the correction arrives with a −12 dB preamp and is written
+    /// higher, so a band failing between the written gain's cut and 12 dB gets no
+    /// high-pass (the preamp's reading would add one), one failing within the written
+    /// cut does.
+    #[test]
+    fn high_pass_uses_the_written_gain() {
+        assert_eq!(extra_drive_db(-2.0), 2.0);
+        assert_eq!(extra_drive_db(1.0), 0.0);
+        let mut correction = make_correction(0.0);
+        correction.preamp_db = -12.0;
+        for c in &mut correction.channels {
+            c.filters = vec![FilterSpec::Peaking {
+                f0: 1_000.0,
+                q: 0.5,
+                gain_db: 12.0,
+            }];
+        }
+        // A corner (55 / 2.6 Hz) low enough that the high-pass hardly moves the gain.
+        let written = flatfield_export::output_gain(&correction, &[], None).limited_db;
+        let cut = extra_drive_db(written);
+        assert!(cut > 1.0 && cut + 0.75 < 12.0, "{written}");
+        let gates = |bad: f64| {
+            vec![HighPassGate {
+                low_hz: 55.0,
+                measured: true,
+                worst_bad_db: Some(bad),
+            }]
+        };
+        assert!(written_low_ends(Some(&gates(cut + 0.75)), &correction, None).is_empty());
+        assert_eq!(
+            written_low_ends(Some(&gates(cut - 0.75)), &correction, None),
+            vec![55.0]
+        );
+    }
+
+    /// The save's decision ([`written_low_ends`]): every speaker measured clean and
+    /// failing at the written gain's extra drive gives every low end; one speaker
+    /// short of either gives none.
+    #[test]
+    fn written_low_ends_needs_every_speaker() {
+        let correction = make_correction(0.0);
+        let gate = |low_hz: f64, measured: bool, worst_bad_db: Option<f64>| HighPassGate {
+            low_hz,
+            measured,
+            worst_bad_db,
+        };
+        let both = vec![gate(300.0, true, Some(0.0)), gate(320.0, true, Some(0.0))];
+        assert_eq!(
+            written_low_ends(Some(&both), &correction, None),
+            vec![300.0, 320.0]
+        );
+        let far = vec![gate(300.0, true, Some(0.0)), gate(320.0, true, Some(12.0))];
+        assert!(written_low_ends(Some(&far), &correction, None).is_empty());
+        let quiet = vec![gate(300.0, true, Some(0.0)), gate(320.0, false, Some(0.0))];
+        assert!(written_low_ends(Some(&quiet), &correction, None).is_empty());
+        assert!(written_low_ends(None, &correction, None).is_empty());
     }
 
     fn two_speakers() -> Vec<ChannelMeasurements> {

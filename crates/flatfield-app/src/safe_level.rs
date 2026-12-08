@@ -2,7 +2,7 @@
 //! play each band (owner 2026-12-05: "Allow louder but we need to have a safety mechanism
 //! in there so we don't blow up somebody's speaker system or hurt their ears").
 //!
-//! The loop tests each boost at the volume the "louder" preset plays it: the
+//! The loop tests each boost at the louder test level: the
 //! sweep louder by the correction's preamp cut, so a boosted band plays as much louder
 //! than the plain sweep as its boost, and every other band no louder than the plain
 //! sweep. No band may ever be driven past its safe ceiling, the lowest of:
@@ -188,8 +188,8 @@ pub fn drive_db(base: &MeasureRequest, f: Option<&SweepFilter>, lift: f64) -> Ve
         .collect()
 }
 
-/// How much louder to play a sweep through `f`: the volume the "louder" preset
-/// plays it at (its preamp cut taken back), but no band past `ceiling` and no further
+/// How much louder to play a sweep through `f`: the louder test level
+/// (its preamp cut taken back), but no band past `ceiling` and no further
 /// than the digital room, dB (≥ 0).
 #[must_use]
 pub fn lift_db(base: &MeasureRequest, f: &SweepFilter, ceiling: &[f64]) -> f64 {

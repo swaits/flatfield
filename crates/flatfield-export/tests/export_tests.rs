@@ -882,7 +882,7 @@ fn fix8_easyeffects_delay_keys_and_separate_levels() {
     let corr = no_trim_per_channel();
     let out = temp_dir("fix8-ee");
     let paths = export(&corr, &profile, &out).expect("export");
-    let json = fs::read_to_string(out.join("Flatfield – exact, quieter.json")).unwrap();
+    let json = fs::read_to_string(out.join("Flatfield.json")).unwrap();
     assert!(!json.contains("wet-"), "{json}");
     assert!(!json.contains("dry-"), "{json}");
     assert!(!json.contains("invert-phase"), "{json}");
@@ -1068,8 +1068,8 @@ fn named_exports_sit_side_by_side_and_each_round_trips() {
                         assert!(!text.contains("\"flatfield_eq_input\""), "{name}");
                     }
                     FormatId::Easyeffects => {
-                        assert_eq!(first, format!("{full} – exact, quieter.json"));
-                        assert!(steps.contains(&format!("`{full} – exact, quieter`")));
+                        assert_eq!(first, format!("{full}.json"));
+                        assert!(steps.contains(&format!("`{full}`")));
                     }
                     FormatId::EqualizerApo => {
                         assert!(steps.contains(&format!("`Include: {first}`")), "{steps}");

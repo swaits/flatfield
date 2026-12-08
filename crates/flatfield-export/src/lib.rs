@@ -183,9 +183,35 @@ pub fn export_named(
     out_dir: &Path,
     name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    export_preset(correction, profile, out_dir, name, &[], None)
+}
+
+/// [`export_named`] with what was measured: each speaker's low end (`low_end_hz`; empty
+/// for none) and the speakers' responses per spot (`speaker`). There is one preset per
+/// sound and format. It is written at the preamp `correction` carries: give it the sound's
+/// output gain first ([`with_output_gain`]). Where the format has a limiter (EasyEffects,
+/// and the convolver files' EasyEffects preset) the preset carries the limiter in
+/// true-peak mode and a high-pass below a measured low end ([`high_pass_for`]), and the
+/// limiter's input gain brings whatever preamp was given to the output gain
+/// ([`limiting`]), with loudness judged through `speaker`.
+pub fn export_preset(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+    low_end_hz: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Result<Vec<PathBuf>, ExportError> {
     format::validate_correction(correction, profile)?;
 
-    write(correction, profile, out_dir, names::Label::new(name))
+    write(
+        correction,
+        profile,
+        out_dir,
+        names::Label::new(name),
+        low_end_hz,
+        speaker,
+    )
 }
 
 fn write(
@@ -193,57 +219,79 @@ fn write(
     profile: &Profile,
     out_dir: &Path,
     label: names::Label<'_>,
+    low_end_hz: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     match profile.format {
         FormatId::Pipewire => pipewire::write(correction, profile, out_dir, label),
-        FormatId::Easyeffects => easyeffects::write(correction, profile, out_dir, label),
+        FormatId::Easyeffects => {
+            easyeffects::write(correction, profile, out_dir, label, low_end_hz, speaker)
+        }
         FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir, label),
         FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, label),
         FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, label),
         FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, label),
-        FormatId::Convolver => convolver::write(correction, profile, out_dir, label),
+        FormatId::Convolver => {
+            convolver::write(correction, profile, out_dir, label, low_end_hz, speaker)
+        }
     }
 }
+
+pub use names::{SAME_EQ, device_name, export_name};
 
 pub use easyeffects::{
-    HIGH_PASS_BELOW_LOW_END, LIMITER_THRESHOLD_DB, NO_HIGH_PASS_AT_OR_BELOW_HZ, VolumeBack,
-    high_pass_for, high_pass_spec, reference_signals, volume_back,
+    HIGH_PASS_BELOW_LOW_END, LIMITER_OVERSAMPLING, LIMITER_THRESHOLD_DB, Limiting,
+    NO_HIGH_PASS_AT_OR_BELOW_HZ, high_pass_for, high_pass_spec, limiting, output_gain,
+    reference_signals,
 };
 
-pub use names::{EXACT, SAME_EQ, device_name, export_name, louder_file_name};
+use easyeffects::largest_boost_db;
 
-/// Write the EasyEffects "louder" preset beside the exact one [`export_named`]
-/// writes for the same `name`: the same equalizer, a high-pass below the speakers'
-/// measured low ends (`low_end_hz`, one per channel; none for a full-range speaker, see
-/// [`high_pass_for`]) and a limiter last that turns the level back up (see
-/// [`volume_back`]). Other formats write nothing (an empty list).
-pub fn export_volume_back(
+/// Whether `format`'s preset ends in a limiter (EasyEffects). The convolver files are
+/// played by apps without one too, so they count as having none; their EasyEffects
+/// preset's limiter takes up the difference.
+pub fn has_limiter(format: FormatId) -> bool {
+    format == FormatId::Easyeffects
+}
+
+/// `correction` at the sound's one volume setting: its preamp replaced by the output
+/// gain ([`output_gain`]) for `profile`'s format, the largest that keeps the limiter all
+/// but idle on every test program and, in a format without a limiter, every program's
+/// true peak under 0 dBTP as well, rounded down to the format's own precision. This is
+/// what Save writes for every format.
+pub fn with_output_gain(
     correction: &Correction,
     profile: &Profile,
-    out_dir: &Path,
-    name: Option<&str>,
     low_end_hz: &[f64],
-) -> Result<Vec<PathBuf>, ExportError> {
-    format::validate_correction(correction, profile)?;
-    let label = names::Label::new(name);
-    match profile.format {
-        FormatId::Easyeffects => {
-            easyeffects::write_volume_back(correction, profile, out_dir, label, low_end_hz)
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Correction {
+    let gain = output_gain(correction, low_end_hz, speaker);
+    let gain_db = if has_limiter(profile.format) {
+        gain.limited_db
+    } else {
+        // The whole band the file plays, under 10 Hz included ([`largest_boost_db`]).
+        gain.unlimited_db
+            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(correction))
+    };
+    // Rounded down to what the format can write, so that the file plays at exactly
+    // this gain and never above it.
+    let preamp_db = match profile.constraints.gain_decimals {
+        Some(d) => {
+            let unit = 10f64.powi(d as i32);
+            (gain_db * unit + 1e-6).floor() / unit
         }
-        FormatId::Convolver => convolver::write_volume_back(
-            out_dir,
-            label,
-            format::effective_channels(correction).len(),
-            volume_back(correction, profile, low_end_hz),
-        ),
-        _ => Ok(Vec::new()),
+        None => gain_db,
+    };
+    Correction {
+        preamp_db,
+        ..correction.clone()
     }
 }
 
-/// What an EasyEffects "louder" preset adds after the correction, read from its
-/// file; `None` for any other file.
-pub fn read_volume_back(path: &Path) -> Result<Option<VolumeBack>, ExportError> {
-    easyeffects::parse_volume_back(path)
+/// What an EasyEffects preset plays after its correction (the high-pass and the
+/// limiter), read from its file; `None` for any other file.
+pub fn read_limiting(path: &Path) -> Result<Option<Limiting>, ExportError> {
+    easyeffects::parse_limiting(path)
 }
 
 /// Whether `format` gets a one-EQ file beside its per-speaker one: not EasyEffects, whose
@@ -291,7 +339,7 @@ pub fn export_one_eq(
         name,
         same_eq: true,
     };
-    write(correction, profile, out_dir, label)
+    write(correction, profile, out_dir, label, &[], None)
 }
 
 /// Check that the written file matches the predicted correction: parse the exported
@@ -466,11 +514,11 @@ pub fn read_back_response_db(
         }
         FormatId::Pipewire => pipewire::parse(first, channel_names)?,
         FormatId::Easyeffects => {
-            // A "louder" preset plays its high-pass and makeup too (below the
-            // limiter's threshold).
+            // The preset plays its high-pass and the limiter's input gain too (below
+            // the limiter's threshold).
             let mut c = easyeffects::parse(first, channel_names)?;
-            if let Some(v) = easyeffects::parse_volume_back(first)? {
-                c.preamp_db += v.makeup_db;
+            if let Some(v) = easyeffects::parse_limiting(first)? {
+                c.preamp_db += v.input_gain_db;
                 for ch in &mut c.channels {
                     ch.filters.extend(v.high_pass_hz.map(high_pass_spec));
                 }

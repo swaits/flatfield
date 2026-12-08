@@ -82,8 +82,26 @@
       },
       "split-channels": false
     },
+    "limiter#0": {
+      "alr": false,
+      "attack": 5.0,
+      "bypass": false,
+      "dithering": "None",
+      "gain-boost": false,
+      "input-gain": -0.6,
+      "lookahead": 5.0,
+      "mode": "Herm Thin",
+      "output-gain": 0.0,
+      "oversampling": "True Peak/24 bit",
+      "release": 20.0,
+      "sidechain-preamp": 0.0,
+      "sidechain-type": "Internal",
+      "stereo-link": 100.0,
+      "threshold": -1.0
+    },
     "plugins_order": [
-      "equalizer#0"
+      "equalizer#0",
+      "limiter#0"
     ]
   }
 }

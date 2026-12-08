@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::correction::Correction;
 
 use crate::format::{effective_channels, fmt_delay_ms, fmt_num, quantize_correction};
-use crate::names::{EXACT, louder_file_name, shell_quote};
+use crate::names::shell_quote;
 use crate::{FormatId, Profile};
 
 /// One app's install instructions. Text may hold `**bold**` and `` `code` `` marks.
@@ -58,36 +58,31 @@ pub(crate) const STEPS_HEADING: &str = "Step-by-step instructions";
 
 const VERIFY_STEP: &str = "Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.";
 
-/// The note on turning the volume up by `amount` dB.
+/// The note on getting the usual loudness back, the level being `amount` dB down.
 pub(crate) fn raise_volume_note(amount: &str) -> String {
     format!(
-        "**Turn the volume up:** once the correction is on, raise your system volume (or your speakers' volume dial) by about **{amount} dB** to make up for that cut, then fine-tune by ear, since the filters change the tone too. Never go above 100% system volume, or loud sounds can clip."
+        "**Getting your usual loudness:** with the correction on, turn your system volume (or your speakers' volume dial) up by about **{amount} dB**, then fine-tune by ear, since the filters change the tone too. Never go above 100% system volume, or loud sounds can clip; if you are already at 100%, this is as loud as these speakers play cleanly."
     )
 }
 
-/// Whether the "louder" preset at `path` holds a high-pass. It holds none with a
+/// Whether the EasyEffects preset at `path` holds a high-pass. It holds none with a
 /// subwoofer or on speakers that play near full range, and the text must not claim one;
 /// nor where there is no preset to read.
 pub(crate) fn has_high_pass(path: &Path) -> bool {
-    matches!(crate::read_volume_back(path), Ok(Some(v)) if v.high_pass_hz.is_some())
+    matches!(crate::read_limiting(path), Ok(Some(v)) if v.high_pass_hz.is_some())
 }
 
-/// The last part of the EasyEffects steps: what the preset beside the one to use is.
-/// `exact` is the correction alone; `preset` (the one the steps load, both given by their
-/// names in EasyEffects) wins back the `cut` dB the preamp takes away, with a limiter
-/// behind it (and a high-pass before the limiter when it has one). It is a [`Step`] so
-/// that the README and the web page both show it.
-fn exact_preset_step(cut: Option<&str>, exact: &str, preset: &str, high_pass: bool) -> Step {
+/// The last part of the EasyEffects steps: what the one preset does about the volume
+/// (its level, the limiter it carries, and a high-pass before the limiter when it has
+/// one). It is a [`Step`] so that the README and the web page both show it.
+fn volume_step(high_pass: bool) -> Step {
     let high_pass = if high_pass {
-        " It also adds a gentle high-pass filter well below the lowest bass your speakers play."
+        "a gentle high-pass filter well below the lowest bass your speakers play, then "
     } else {
         ""
     };
-    let cut = cut.map_or(String::new(), |c| {
-        format!(" It turns everything down by about **{c} dB** so boosted frequencies never clip.")
-    });
     let mut step = Step::new(format!(
-        "**The \"{EXACT}\" preset:** `{exact}` is the same correction without turning the volume back up: for measuring, or for chaining your own limiter (copy it into the same folder if you want it).{cut} The one to use, `{preset}`, is the same correction, turned back up to normal loudness, with a limiter that keeps it from clipping.{high_pass}"
+        "**About the volume.** This preset plays as loud as is safe for every kind of music, and no louder: the correction's level is set so that even the loudest recordings do not clip. After the correction comes {high_pass}a **Limiter**: a safety net that stays idle on almost everything and only catches a rare peak just under 0 dB. Leave it on."
     ));
     step.points = [
         "If you want more bass and loudness at low volume, you can add EasyEffects' **Loudness** effect, but it moves the sound away from the curve you chose; that is a matter of taste.".to_string(),
@@ -241,48 +236,22 @@ pub(crate) fn sheet(
     let primary = files.first().map(String::as_str).unwrap_or("exported file");
     let preamp_str = fmt_num(q.preamp_db, profile.constraints.gain_decimals);
     let preamp_abs = fmt_num(q.preamp_db.abs(), profile.constraints.gain_decimals);
-    let cut = (q.preamp_db.abs() > 1e-9).then(|| preamp_abs.clone());
-    // The exact EasyEffects preset, and the one to use beside it, when it was written.
-    let exact = match profile.format {
-        FormatId::Convolver => files.iter().find(|f| f.ends_with(".json")).cloned(),
-        FormatId::Easyeffects => Some(primary.to_string()),
-        _ => None,
+    let volume_raise_db = (q.preamp_db.abs() > 1e-9).then(|| preamp_abs.clone());
+    // The one EasyEffects preset, where the format writes one.
+    let preset_file = match profile.format {
+        FormatId::Convolver => files
+            .iter()
+            .find(|f| f.ends_with(".json"))
+            .map_or("", String::as_str),
+        FormatId::Easyeffects => primary,
+        _ => "",
     };
     let dir = written_files.first().and_then(|p| p.parent());
-    let louder = exact.as_deref().and_then(|exact| {
-        let file = louder_file_name(exact);
-        let path = dir?.join(&file);
-        (file != exact && path.is_file()).then_some((file, path))
-    });
-    let preset_file = louder
-        .as_ref()
-        .map(|(f, _)| f.as_str())
-        .or(exact.as_deref())
-        .unwrap_or_default();
-    // The EasyEffects preset to use turns the level back up itself.
-    let turned_up = profile.format == FormatId::Easyeffects && louder.is_some();
-    let volume_raise_db = cut.clone().filter(|_| !turned_up);
-    let headroom = if turned_up {
-        format!(
-            "The preset to load turns the level back up for you, with a limiter, so leave your volume as it is. Only the \"{EXACT}\" preset leaves you about {preamp_abs} dB quieter."
-        )
-    } else {
-        let already = if louder.is_some() {
-            format!(
-                " (The EasyEffects convolver preset without \"{EXACT}\" in its name turns the level back up for you.)"
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "Your maximum volume will be about {preamp_abs} dB quieter than before — that is normal and safe.{already}"
-        )
-    };
 
     let mut notes = vec![
         "**Do not stack this on top of another EQ.** Turn off any other equalizer or sound enhancement first (for example EasyEffects, another PipeWire filter chain, or Windows audio enhancements), or your speakers will be corrected twice and sound wrong.".to_string(),
         format!(
-            "**Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp so boosted frequencies never distort or clip. {headroom}"
+            "**Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp so boosted frequencies never distort or clip. Your maximum volume will be about {preamp_abs} dB quieter than before — that is normal and safe."
         ),
     ];
     notes.extend(volume_raise_db.as_deref().map(raise_volume_note));
@@ -434,14 +403,10 @@ pub(crate) fn sheet(
         }
     };
     steps.push(Step::new(VERIFY_STEP));
-    if let (Some(exact), Some((file, path))) = (exact.as_deref(), &louder) {
-        let stem = |f: &str| f.strip_suffix(".json").unwrap_or(f).to_string();
-        steps.push(exact_preset_step(
-            cut.as_deref(),
-            &stem(exact),
-            &stem(file),
-            has_high_pass(path),
-        ));
+    // The EasyEffects preset: its steps end with what it does about the volume.
+    if !preset_file.is_empty() {
+        let high_pass = dir.is_some_and(|dir| has_high_pass(&dir.join(preset_file)));
+        steps.push(volume_step(high_pass));
     }
 
     Sheet {

@@ -12,6 +12,7 @@ pub mod fft;
 pub mod gate;
 pub mod level;
 pub mod loop_model;
+pub mod lufs;
 pub mod noise;
 pub mod onset;
 pub mod optimize;
@@ -26,5 +27,6 @@ pub mod stopping;
 pub mod sweep;
 pub mod target;
 pub mod timing;
+pub mod volume;
 
 pub use num_complex::Complex64;

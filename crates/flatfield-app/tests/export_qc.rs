@@ -38,8 +38,8 @@ use flatfield_dsp::response::log_grid;
 use flatfield_dsp::sim::{Reflection, SimSystem};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, MID_BAND_HZ, grid};
 use flatfield_export::{
-    FormatId, Profile, SAME_EQ, VolumeBack, builtin_profiles, export_named, export_one_eq,
-    export_volume_back, has_one_eq_file, read_back_response_db, read_volume_back,
+    FormatId, Limiting, Profile, SAME_EQ, builtin_profiles, export_named, export_one_eq,
+    export_preset, has_one_eq_file, read_back_response_db, read_limiting, with_output_gain,
 };
 use flatfield_session::model::ScenarioKind;
 use std::path::{Path, PathBuf};
@@ -293,8 +293,11 @@ struct Saved {
     one_eq: Option<OneEqSaved>,
     /// The solve's regions (each speaker's per-spot deviation from the target).
     regions: Vec<ChannelRegion>,
-    /// EasyEffects' "louder" preset, written beside the exact one.
-    volume_back: Option<Result<Vec<PathBuf>, String>>,
+    /// EasyEffects' preset written with the speakers' measured low ends (so with its
+    /// high-pass where they allow one), in a folder of its own.
+    limited: Option<Result<Vec<PathBuf>, String>>,
+    /// That preset's output gain less this set's (a high-pass changes the gain), dB.
+    limited_shift_db: f64,
     /// Each speaker's realized error vs the target, its ideal's error, and its error
     /// uncorrected (weighted, as the solver reports them), dB.
     errors: Vec<(f64, f64, f64)>,
@@ -384,7 +387,11 @@ fn save_all(
     profiles
         .into_iter()
         .map(|profile| {
-            let correction = realized[&profile.id].correction.clone();
+            // As Save writes it: at the sound's output gain in place of the solver's
+            // preamp. Review's correction is compared at the same level.
+            let raw = &realized[&profile.id].correction;
+            let correction = with_output_gain(raw, &profile, &[], None);
+            let gain_shift_db = correction.preamp_db - raw.preamp_db;
             let pdir = dir.join(&profile.id);
             let files = export_named(&correction, &profile, &pdir, Some(curve.name()))
                 .map_err(|e| e.to_string());
@@ -409,17 +416,33 @@ fn save_all(
                 Err(_) => (None, None),
             };
             let low_ends: Vec<f64> = solved.regions.iter().map(|r| r.lf_cutoff_hz).collect();
-            let volume_back =
-                (profile.format == FormatId::Easyeffects && files.is_ok()).then(|| {
-                    export_volume_back(&correction, &profile, &pdir, Some(curve.name()), &low_ends)
-                        .map_err(|e| e.to_string())
-                });
+            // The same preset with the speakers' measured low ends given (its high-pass),
+            // in a folder of its own, at the gain Save writes with that high-pass.
+            let with_low_ends = if profile.format == FormatId::Easyeffects {
+                with_output_gain(raw, &profile, &low_ends, None)
+            } else {
+                correction.clone()
+            };
+            let limited_shift_db = with_low_ends.preamp_db - correction.preamp_db;
+            let limited = (profile.format == FormatId::Easyeffects && files.is_ok()).then(|| {
+                export_preset(
+                    &with_low_ends,
+                    &profile,
+                    &pdir.join("with low ends"),
+                    Some(curve.name()),
+                    &low_ends,
+                    None,
+                )
+                .map_err(|e| e.to_string())
+            });
             let one_eq = one_eqs
                 .as_ref()
                 .and_then(|m| m.get(&profile.id))
                 .filter(|_| has_one_eq_file(profile.format))
                 .filter(|_| files.is_ok() && !flatfield_export::is_one_eq(&correction))
                 .map(|one| {
+                    // As Save writes it: at its own output gain.
+                    let one = &with_output_gain(one, &profile, &[], None);
                     let files = export_one_eq(one, &profile, &pdir, Some(curve.name()))
                         .map_err(|e| e.to_string());
                     let (verify, read_back) = match &files {
@@ -478,7 +501,11 @@ fn save_all(
                 ),
                 profile,
                 correction,
-                primary: solved.primary.correction.clone(),
+                primary: {
+                    let mut primary = solved.primary.correction.clone();
+                    primary.preamp_db += gain_shift_db;
+                    primary
+                },
                 names: names.clone(),
                 files,
                 verify,
@@ -489,7 +516,8 @@ fn save_all(
                 case: case.label.clone(),
                 one_eq,
                 regions: solved.regions.clone(),
-                volume_back,
+                limited,
+                limited_shift_db,
                 errors,
             }
         })
@@ -657,6 +685,15 @@ fn b_nothing_above_0_db() {
     let dense = dense_grid();
     for s in matrix() {
         let Some(Ok(rb)) = &s.read_back else { continue };
+        if flatfield_export::has_limiter(s.profile.format) {
+            // Its output gain may lift a boosted band over 0 dB: the preset's limiter
+            // holds the ceiling (`j_easyeffects_presets`, `easyeffects_limiter`).
+            let first = &s.files.as_ref().expect("read back, so saved")[0];
+            if !matches!(read_limiting(first), Ok(Some(_))) {
+                fails.push(format!("{}: no limiter", s.what));
+            }
+            continue;
+        }
         for (ci, r) in rb.iter().enumerate() {
             let (i, peak) = r
                 .iter()
@@ -729,6 +766,24 @@ fn band(lo: f64, hi: f64) -> Vec<usize> {
         .collect()
 }
 
+/// How much louder `s`'s file is meant to be than `t`'s, dB: the difference of their
+/// output gains when only one of the two formats has a limiter (which may then not be
+/// the quieter one), else nothing, so the two files must match outright.
+fn gain_apart_db(s: &Saved, t: &Saved, fails: &mut Vec<String>) -> f64 {
+    let limiter = |x: &Saved| flatfield_export::has_limiter(x.profile.format);
+    if limiter(s) == limiter(t) {
+        return 0.0;
+    }
+    let apart = s.correction.preamp_db - t.correction.preamp_db;
+    if (limiter(s) && apart < -1e-9) || (limiter(t) && apart > 1e-9) {
+        fails.push(format!(
+            "{} and {}: the format with the limiter is {apart:+.2} dB off, quieter",
+            s.what, t.profile.id
+        ));
+    }
+    apart
+}
+
 #[test]
 fn d_every_format_reads_back_the_correction() {
     let mut fails = Vec::new();
@@ -789,10 +844,11 @@ fn d_every_format_reads_back_the_correction() {
                 continue;
             }
             let Some(Ok(rt)) = &t.read_back else { continue };
+            let apart = gain_apart_db(s, t, &mut fails);
             for ci in 0..rb.len() {
                 let err = audible
                     .iter()
-                    .map(|&i| (rb[ci][i] - rt[ci][i]).abs())
+                    .map(|&i| (rb[ci][i] - rt[ci][i] - apart).abs())
                     .fold(0.0, f64::max);
                 if err > READ_BACK_TOL_DB {
                     fails.push(format!(
@@ -1276,8 +1332,10 @@ fn g_full_formats_hold_reviews_correction() {
                 continue;
             }
             let Some(Ok(rt)) = &t.read_back else { continue };
+            let apart = gain_apart_db(s, t, &mut fails);
             for ci in 0..rb.len() {
-                let (i, err) = dist(&rb[ci], &rt[ci]);
+                let level: Vec<f64> = rt[ci].iter().map(|v| v + apart).collect();
+                let (i, err) = dist(&rb[ci], &level);
                 worst = worst.max(err);
                 if err > ONE_CORRECTION_TOL_DB {
                     fails.push(format!(
@@ -2319,8 +2377,10 @@ fn easyeffects_level_trim() {
         };
         for (corr, file) in &sets {
             let measured = ee.play(file);
+            // The preset's limiter brings the level to the sound's output gain.
+            let up = read_limiting(file).unwrap().expect("limiter").input_gain_db;
             for (ci, tones) in measured.iter().enumerate() {
-                let want = corr.preamp_db + corr.channels[ci].gain_db;
+                let want = corr.preamp_db + up + corr.channels[ci].gain_db;
                 for got in tones {
                     worst = worst.max((got - want).abs());
                 }
@@ -2564,13 +2624,14 @@ fn save_time() {
     );
 }
 
-// ---------------------------------------------------- EasyEffects "louder"
+// ------------------------------------- EasyEffects: the preset's high-pass and limiter
 
-/// The louder preset of an EasyEffects file set, with what it adds.
-fn volume_back_of(s: &Saved) -> Option<(&Path, VolumeBack)> {
-    let files = s.volume_back.as_ref()?.as_ref().ok()?;
+/// The preset of an EasyEffects file set written with its measured low ends, with what
+/// it plays after the correction.
+fn limited_preset_of(s: &Saved) -> Option<(&Path, Limiting)> {
+    let files = s.limited.as_ref()?.as_ref().ok()?;
     let file = files.first()?;
-    Some((file.as_path(), read_volume_back(file).ok()??))
+    Some((file.as_path(), read_limiting(file).ok()??))
 }
 
 /// Each speaker's measured low end (the solver's), Hz.
@@ -2579,7 +2640,7 @@ fn low_ends(s: &Saved) -> Vec<f64> {
 }
 
 /// The high-pass's response at `f`, dB (0 without one).
-fn high_pass_db(v: &VolumeBack, f: f64) -> f64 {
+fn high_pass_db(v: &Limiting, f: f64) -> f64 {
     v.high_pass_hz.map_or(0.0, |hp| {
         flatfield_dsp::biquad::Biquad::new(flatfield_export::high_pass_spec(hp), FS)
             .response(f)
@@ -2589,32 +2650,42 @@ fn high_pass_db(v: &VolumeBack, f: f64) -> f64 {
     })
 }
 
-/// EasyEffects gets two presets per curve: "<name> – exact, quieter.json" and the one to
-/// use, "<name>.json", beside it, whose equalizer reads back within
-/// [`ONE_CORRECTION_TOL_DB`] of Review's correction (20 Hz–20 kHz), whose high-pass sits
+/// EasyEffects gets one preset per curve, "<name>.json", ending in the limiter. Written
+/// with the speakers' measured low ends, its equalizer reads back within
+/// [`ONE_CORRECTION_TOL_DB`] of Review's correction (20 Hz–20 kHz), its high-pass sits
 /// below every speaker's measured low end and changes nothing from the low end up by more
-/// than 0.1 dB (none at all for a speaker reaching 50 Hz), and whose makeup is at most the
-/// preamp's cut.
+/// than 0.1 dB (none at all for a speaker reaching 50 Hz), and its limiter adds no gain:
+/// the equalizer's preamp is the output gain.
 #[test]
-fn j_easyeffects_volume_back_presets() {
+fn j_easyeffects_presets() {
     let freqs = flatfield_export::log_grid_48ppo(20.0, 20_000.0);
     let mut fails = Vec::new();
     let (mut checked, mut worst) = (0, 0.0f64);
     for s in matrix() {
         if s.profile.format != FormatId::Easyeffects {
-            if s.volume_back.is_some() {
-                fails.push(format!("{}: a louder preset", s.what));
+            if s.limited.is_some() {
+                fails.push(format!("{}: an EasyEffects preset", s.what));
             }
             continue;
         }
         let Ok(files) = &s.files else { continue };
-        let exact = files[0].file_name().unwrap().to_string_lossy().into_owned();
         let want_name = format!("{}.json", s.curve.name());
-        assert_eq!(exact, format!("{} – exact, quieter.json", s.curve.name()));
-        let vb_files = match &s.volume_back {
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            std::slice::from_ref(&want_name),
+            "one preset per sound"
+        );
+        if !matches!(read_limiting(&files[0]), Ok(Some(v)) if v.input_gain_db == 0.0) {
+            fails.push(format!("{}: no limiter at 0 dB input gain", s.what));
+        }
+        let vb_files = match &s.limited {
             Some(Ok(f)) => f,
             other => {
-                fails.push(format!("{}: louder preset not saved: {other:?}", s.what));
+                fails.push(format!("{}: preset not saved: {other:?}", s.what));
                 continue;
             }
         };
@@ -2622,16 +2693,15 @@ fn j_easyeffects_volume_back_presets() {
             .iter()
             .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        if got != [want_name.clone()] || vb_files[0].parent() != files[0].parent() {
-            fails.push(format!(
-                "{}: louder files {got:?}, want [{want_name:?}]",
-                s.what
-            ));
+        if got != [want_name.clone()] {
+            fails.push(format!("{}: files {got:?}, want [{want_name:?}]", s.what));
             continue;
         }
-        let (file, v) = volume_back_of(s).expect("louder settings");
+        let (file, v) = limited_preset_of(s).expect("the preset's limiter");
         checked += 1;
-        match flatfield_export::verify(&s.correction, &s.profile, vb_files) {
+        let mut written = s.correction.clone();
+        written.preamp_db += s.limited_shift_db;
+        match flatfield_export::verify(&written, &s.profile, vb_files) {
             Ok(r) if r.passed => {}
             other => fails.push(format!("{}: equalizer round trip {other:?}", s.what)),
         }
@@ -2641,8 +2711,8 @@ fn j_easyeffects_volume_back_presets() {
         for (ci, resp) in back.iter().enumerate() {
             let review = s.primary.response_db(ci, FS, &freqs);
             for (k, &f) in freqs.iter().enumerate() {
-                let eq = resp[k] - v.makeup_db - high_pass_db(&v, f);
-                let off = (eq - review[k]).abs();
+                let eq = resp[k] - v.input_gain_db - high_pass_db(&v, f);
+                let off = (eq - review[k] - s.limited_shift_db).abs();
                 worst = worst.max(off);
                 if off > ONE_CORRECTION_TOL_DB {
                     fails.push(format!(
@@ -2677,28 +2747,28 @@ fn j_easyeffects_volume_back_presets() {
                 }
             }
         }
-        if !(0.0..=s.correction.preamp_db.abs() + 0.01).contains(&v.makeup_db) {
+        if v.input_gain_db != 0.0 {
             fails.push(format!(
-                "{}: makeup {} dB, preamp {} dB",
-                s.what, v.makeup_db, s.correction.preamp_db
+                "{}: limiter input gain {} dB: the preamp ({} dB) is the one knob",
+                s.what, v.input_gain_db, s.correction.preamp_db
             ));
         }
         if s.mode == ChannelModeChoice::PerSpeaker {
             println!(
-                "louder {} / {}: low ends {:?} Hz, high-pass {:?} Hz, makeup {:.1} of {:.2} dB",
+                "preset {} / {}: low ends {:?} Hz, high-pass {:?} Hz, limiter input gain {:.1} dB, output gain {:.2} dB",
                 s.case,
                 s.curve.name(),
                 lows.iter()
                     .map(|l| (l * 10.0).round() / 10.0)
                     .collect::<Vec<_>>(),
                 v.high_pass_hz,
-                v.makeup_db,
-                s.correction.preamp_db.abs()
+                v.input_gain_db,
+                s.correction.preamp_db
             );
         }
     }
-    println!("j: {checked} louder presets; equalizer within {worst:.4} dB of Review");
-    assert!(checked > 0, "no louder preset checked");
+    println!("j: {checked} presets; equalizer within {worst:.4} dB of Review");
+    assert!(checked > 0, "no preset checked");
     report(&fails);
 }
 
@@ -2744,7 +2814,7 @@ fn lag_of(a: &[[f32; 2]], b: &[[f32; 2]]) -> i64 {
     best.1
 }
 
-/// What the louder preset does to one reference signal in the engine: the level it
+/// What the preset does to one reference signal in the engine: the level it
 /// plays above the exact preset over the whole signal, dB; the share of 10 ms blocks the
 /// limiter turned down by more than 0.05 dB (against the same preset with its limiter
 /// bypassed), and its largest reduction, dB. Only the stretch all three recordings hold.
@@ -2797,7 +2867,7 @@ fn limiter_run(exact: &[[f32; 2]], reference: &[[f32; 2]], volume: &[[f32; 2]]) 
     }
 }
 
-/// The louder preset with its limiter bypassed and the makeup moved before it (into
+/// The preset with its limiter bypassed and the makeup moved before it (into
 /// the equalizer's output gain): what it would play with no limiter at all.
 fn without_limiter(file: &Path, out: &Path) {
     let mut v: serde_json::Value =
@@ -2809,14 +2879,14 @@ fn without_limiter(file: &Path, out: &Path) {
     std::fs::write(out, serde_json::to_string_pretty(&v).unwrap()).unwrap();
 }
 
-/// The real EasyEffects loads each "louder" preset and plays it: below the
+/// The real EasyEffects loads each one preset and plays it: below the
 /// limiter's threshold within [`ENGINE_TOL_DB`] of the file (equalizer, high-pass and
 /// makeup); on full-scale pink noise and on a music-like beat it reports the level won
 /// back against the exact preset and how often the limiter acts. The limiter may act on at
 /// most 2% of either signal's blocks. By default the laptop's recommended curve and Flat;
 /// `FLATFIELD_QC_FULL=1` every curve of every case in the matrix.
 #[test]
-fn easyeffects_volume_back() {
+fn easyeffects_limiter() {
     let t0 = Instant::now();
     let sets: Vec<&Saved> = if std::env::var_os("FLATFIELD_QC_FULL").is_some() {
         matrix()
@@ -2824,7 +2894,7 @@ fn easyeffects_volume_back() {
             .filter(|s| {
                 s.profile.format == FormatId::Easyeffects
                     && s.mode == ChannelModeChoice::PerSpeaker
-                    && volume_back_of(s).is_some()
+                    && limited_preset_of(s).is_some()
             })
             .collect()
     } else {
@@ -2851,13 +2921,13 @@ fn easyeffects_volume_back() {
             let (sets, signals, next, fails, done) = (&sets, &signals, &next, &fails, &done);
             scope.spawn(move || {
                 let dir = engine_dir(&format!("eevol{n}"));
-                let Some(ee) = PrivateEe::start("easyeffects_volume_back", &dir) else {
+                let Some(ee) = PrivateEe::start("easyeffects_limiter", &dir) else {
                     return;
                 };
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let Some(s) = sets.get(i) else { break };
-                    let f = volume_back_in_engine(&ee, i, s, signals);
+                    let f = limiter_in_engine(&ee, i, s, signals);
                     fails.lock().unwrap().extend(f);
                     done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -2866,7 +2936,7 @@ fn easyeffects_volume_back() {
     });
     let done = done.into_inner();
     println!(
-        "easyeffects_volume_back: {done} of {} presets, {engines} engine(s), {:.1} s",
+        "easyeffects_limiter: {done} of {} presets, {engines} engine(s), {:.1} s",
         sets.len(),
         t0.elapsed().as_secs_f64()
     );
@@ -2876,18 +2946,18 @@ fn easyeffects_volume_back() {
     report(&fails.into_inner().unwrap());
 }
 
-/// One louder preset through a running private engine; returns what failed.
-fn volume_back_in_engine(
+/// One preset through a running private engine; returns what failed.
+fn limiter_in_engine(
     ee: &PrivateEe,
     i: usize,
     s: &Saved,
     signals: &[Vec<[f32; 2]>],
 ) -> Vec<String> {
     let mut fails = Vec::new();
-    let (file, v) = volume_back_of(s).unwrap();
+    let (file, v) = limited_preset_of(s).unwrap();
     let measured = ee.play(file);
     let worst = compare_engine_files(
-        &format!("EasyEffects louder {} / {}", s.case, s.curve.name()),
+        &format!("EasyEffects preset {} / {}", s.case, s.curve.name()),
         s,
         &[file.to_path_buf()],
         &measured,
@@ -2918,14 +2988,12 @@ fn volume_back_in_engine(
         }
         let run = limiter_run(&e, &r, &o);
         println!(
-            "REACH {} / {} {what}: makeup {:.1} of {:.2} dB, high-pass {:?} Hz; plays {:+.2} dB vs exact ({:.0}% of the cut); limiter on {:.2}% of blocks, at most {:.2} dB",
+            "REACH {} / {} {what}: output gain {:.2} dB, high-pass {:?} Hz; plays {:+.2} dB vs the preset without low ends; limiter on {:.2}% of blocks, at most {:.2} dB",
             s.case,
             s.curve.name(),
-            v.makeup_db,
-            s.correction.preamp_db.abs(),
+            s.correction.preamp_db,
             v.high_pass_hz,
             run.gained_db,
-            100.0 * run.gained_db / s.correction.preamp_db.abs(),
             100.0 * run.share,
             run.max_reduction_db
         );
@@ -2942,7 +3010,7 @@ fn volume_back_in_engine(
     fails
 }
 
-// ------------------------------------------- the louder preset's limiter and keys
+// ------------------------------------------- the preset's limiter and keys
 
 /// An engine's saved settings: (group, key) → value.
 type Settings = std::collections::BTreeMap<(String, String), String>;
@@ -3095,13 +3163,13 @@ const CEILING_TOL_DB: f64 = 0.02;
 /// scale.
 const TRUE_PEAK_MARGIN_DB: f64 = 0.8;
 
-/// Full-scale (and louder) signals through the real louder preset: no sample of
+/// Full-scale (and louder) signals through the real preset: no sample of
 /// the output goes above the threshold (and the true peak stays within
 /// [`TRUE_PEAK_MARGIN_DB`]), while the same preset with its limiter bypassed shows the
 /// signals do reach above it; below the threshold the limiter changes nothing.
 fn limiter_ceiling(ee: &PrivateEe, s: &Saved) -> Vec<String> {
     let mut fails = Vec::new();
-    let (file, v) = volume_back_of(s).unwrap();
+    let (file, v) = limited_preset_of(s).unwrap();
     let name = format!("{} / {}", s.case, s.curve.name());
     let reference = out_root().join(format!("eelim-ref-{}.json", s.curve.file_stem()));
     without_limiter(file, &reference);
@@ -3117,7 +3185,7 @@ fn limiter_ceiling(ee: &PrivateEe, s: &Saved) -> Vec<String> {
         .unwrap();
     println!(
         "LIMITER {name}: makeup {} dB; loudest at {top_f:.0} Hz, {top_db:+.2} dB",
-        v.makeup_db
+        v.input_gain_db
     );
     let pink: Vec<[f32; 2]> = flatfield_export::reference_signals(FS)[0][..144_000]
         .iter()
@@ -3356,7 +3424,7 @@ fn variant(preset: &Path, plugin: &str, key: &str, value: serde_json::Value, tag
 /// change as that key says it should: so each is really in the sound path.
 fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
     use serde_json::json;
-    let (file, v) = volume_back_of(s).unwrap();
+    let (file, v) = limited_preset_of(s).unwrap();
     let reference = out_root().join("eeab-ref.json");
     without_limiter(file, &reference);
     let back = read_back_response_db(&s.profile, &[file.to_path_buf()], &s.names, &[1000.0])
@@ -3421,8 +3489,10 @@ fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
         "stereo link 100%: channels differ",
     );
     check(
-        (2..=6).contains(&base.pre_ms),
-        "5 ms attack: gain not down just ahead of the onset",
+        // The attack is the search's for this preset (1 to 5 ms).
+        ((v.attack_ms * 0.4).floor() as usize..=v.attack_ms.ceil() as usize + 1)
+            .contains(&base.pre_ms),
+        "attack: gain not down just ahead of the onset",
     );
     let ab = |key: &str, value: serde_json::Value, tag: &str| {
         let b = run(&variant(
@@ -3437,12 +3507,12 @@ fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
     };
     let b = ab("bypass", json!(true), "bypass");
     check(
-        b.ceiling > thr + 2.0 && (b.quiet + v.makeup_db).abs() < 0.02,
+        b.ceiling > thr + 2.0 && (b.quiet + v.input_gain_db).abs() < 0.02,
         "bypass",
     );
     let b = ab("threshold", json!(-7.0), "threshold -7");
     check((b.ceiling + 7.0).abs() < 0.05, "threshold -7");
-    let b = ab("input-gain", json!(v.makeup_db - 3.0), "input-gain -3");
+    let b = ab("input-gain", json!(v.input_gain_db - 3.0), "input-gain -3");
     check((b.quiet + 3.0).abs() < 0.02, "input-gain");
     let b = ab("output-gain", json!(-3.0), "output-gain -3");
     check(
@@ -3459,9 +3529,11 @@ fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
     let b = ab("stereo-link", json!(0.0), "stereo-link 0");
     check(b.hold[1].abs() < 0.05 && base.hold[1] < -5.0, "stereo-link");
     let b = ab("attack", json!(0.25), "attack 0.25");
-    check(b.pre_ms + 2 <= base.pre_ms, "attack");
+    // Shorter than the written attack by enough to read only when that is 2.5 ms or more.
+    let readable = v.attack_ms >= 2.5;
+    check(!readable || b.pre_ms < base.pre_ms, "attack");
     let b = ab("lookahead", json!(1.0), "lookahead 1");
-    check(b.pre_ms + 2 <= base.pre_ms, "lookahead");
+    check(!readable || b.pre_ms < base.pre_ms, "lookahead");
     // From 5 ms up the release makes no difference to this probe: the engine holds the
     // written value (read back above), and these only show what it plays.
     for (ms, tag) in [(5.0, "release 5"), (10.0, "release 10")] {
@@ -3610,13 +3682,13 @@ fn perturbed(preset: &serde_json::Value) -> serde_json::Value {
 
 const DECRAMPED: &str = "x2";
 
-/// Reads every key the louder preset writes back from the running engine's own
+/// Reads every key the preset writes back from the running engine's own
 /// saved settings, in three runs: the preset alone, another value for every key alone
 /// (the engine must hold something else for each: it knows the key), and the other
 /// values followed by the preset (it must hold what the preset alone gave: the preset
 /// sets the key). Numbers the engine saves must be the ones written (not clamped).
 fn settings_read_back(s: &Saved) -> Option<Vec<String>> {
-    let (file, _) = volume_back_of(s).unwrap();
+    let (file, _) = limited_preset_of(s).unwrap();
     let preset = read_json(file);
     let other = out_root().join("eekeys-other.json");
     std::fs::write(
@@ -3626,7 +3698,7 @@ fn settings_read_back(s: &Saved) -> Option<Vec<String>> {
     .unwrap();
     let run = |loads: &[&Path]| {
         let dir = engine_dir("eekeys");
-        let ee = PrivateEe::start("easyeffects_volume_back_limiter", &dir)?;
+        let ee = PrivateEe::start("easyeffects_limiter_settings", &dir)?;
         for p in loads {
             ee.load(p);
         }
@@ -3693,10 +3765,10 @@ fn settings_read_back(s: &Saved) -> Option<Vec<String>> {
     Some(fails)
 }
 
-/// The "louder" preset's limiter in the real EasyEffects: every key read back
+/// The one preset's limiter in the real EasyEffects: every key read back
 /// from the engine, and the ceiling held on full-scale signals.
 #[test]
-fn easyeffects_volume_back_limiter() {
+fn easyeffects_limiter_settings() {
     let t0 = Instant::now();
     let sets: Vec<&Saved> = engine_sets()
         .iter()
@@ -3706,7 +3778,7 @@ fn easyeffects_volume_back_limiter() {
         return;
     };
     let dir = engine_dir("eelim");
-    let Some(ee) = PrivateEe::start("easyeffects_volume_back_limiter", &dir) else {
+    let Some(ee) = PrivateEe::start("easyeffects_limiter_settings", &dir) else {
         return;
     };
     for s in &sets {
@@ -3714,7 +3786,7 @@ fn easyeffects_volume_back_limiter() {
     }
     drop(ee);
     println!(
-        "easyeffects_volume_back_limiter: {:.1} s",
+        "easyeffects_limiter_settings: {:.1} s",
         t0.elapsed().as_secs_f64()
     );
     report(&fails);

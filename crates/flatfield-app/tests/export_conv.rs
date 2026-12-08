@@ -8,12 +8,12 @@
 //!   and rate, reads back speaker by speaker within [`FILE_TOL_DB`] of Review's correction
 //!   from that speaker's measured low end to 20 kHz (and prints the error from 20 Hz);
 //! - `c_app_files_name_files_beside_them`: `verify` passes on every app file (each names
-//!   a filter file that is beside it) and on the "louder" preset;
+//!   a filter file that is beside it);
 //! - `pipewire_convolver_engine`, `easyeffects_convolver_engine`,
 //!   `camilladsp_conv_engine`: the real programs, isolated from the person's own audio,
-//!   play the exported files within [`ENGINE_TOL_DB`] of Review's correction (and the
-//!   EasyEffects "louder" preset within it of the correction with its high-pass
-//!   and makeup). Each skips with a printed reason when its program is not installed.
+//!   play the exported files within [`ENGINE_TOL_DB`] of Review's correction (the
+//!   EasyEffects preset: of the correction with the preset's high-pass and limiter
+//!   input gain). Each skips with a printed reason when its program is not installed.
 
 use flatfield_app::ChannelModeChoice;
 use flatfield_app::Decisions;
@@ -26,8 +26,7 @@ use flatfield_dsp::sim::SimSystem;
 use flatfield_dsp::target::{ChannelMeasurements, grid};
 use flatfield_export::convolver::{RATES, SIZES, wav_name};
 use flatfield_export::{
-    FormatId, Profile, VolumeBack, builtin_profiles, export_named, export_volume_back,
-    read_volume_back,
+    FormatId, Limiting, Profile, builtin_profiles, export_preset, read_limiting, with_output_gain,
 };
 use flatfield_session::model::ScenarioKind;
 use std::path::{Path, PathBuf};
@@ -216,7 +215,8 @@ struct Set {
     /// Each speaker's measured low end, Hz.
     low_ends: Vec<f64>,
     files: Vec<PathBuf>,
-    volume_back: Vec<PathBuf>,
+    /// The EasyEffects convolver preset among `files` (two speakers only).
+    ee_presets: Vec<PathBuf>,
     curve: HouseCurve,
     case: String,
     mode: ChannelModeChoice,
@@ -287,29 +287,38 @@ fn sets() -> &'static [Set] {
                         let solved = compute_solve(&d, &channels);
                         let realized = realize_profiles(&solved, &[pw.clone(), conv.clone()]);
                         let dir = root.join(format!("{i:03}"));
-                        let correction = realized[&conv.id].correction.clone();
-                        let files = export_named(&correction, &conv, &dir, Some(curve.name()))
-                            .unwrap_or_else(|e| panic!("{label} {}: {e}", curve.name()));
                         let low_ends: Vec<f64> =
                             solved.regions.iter().map(|r| r.lf_cutoff_hz).collect();
-                        let volume_back = export_volume_back(
+                        // As Save writes it: at the sound's output gain. Review's
+                        // correction is compared at the same level.
+                        let raw = &realized[&conv.id].correction;
+                        let correction = with_output_gain(raw, &conv, &low_ends, None);
+                        let mut review = realized[&pw.id].correction.clone();
+                        review.preamp_db += correction.preamp_db - raw.preamp_db;
+                        let files = export_preset(
                             &correction,
                             &conv,
                             &dir,
                             Some(curve.name()),
                             &low_ends,
+                            None,
                         )
                         .unwrap_or_else(|e| panic!("{label} {}: {e}", curve.name()));
+                        let ee_presets: Vec<PathBuf> = files
+                            .iter()
+                            .filter(|f| matches!(read_limiting(f), Ok(Some(_))))
+                            .cloned()
+                            .collect();
                         out.lock().unwrap().push((
                             i,
                             Set {
                                 what: format!("{label}, {}, {mode:?}", curve.name()),
                                 profile: conv.clone(),
-                                review: realized[&pw.id].correction.clone(),
+                                review,
                                 realized: correction,
                                 low_ends,
                                 files,
-                                volume_back,
+                                ee_presets,
                                 curve,
                                 case: label,
                                 mode,
@@ -347,13 +356,13 @@ fn proven_to_ceiling(
         .collect()
 }
 
-/// No sample of any filter file (exact and louder sets, every size and rate) is over
+/// No sample of any filter file (every size and rate) is over
 /// full scale, with every band boosted as far as the measure loop allows.
 #[test]
 fn d_no_filter_file_sample_over_full_scale() {
     let (mut files, mut worst) = (0, 0.0f32);
-    // The preamp takes the largest boost off the top: with the correction no frequency
-    // is played louder than without it (at the same volume setting).
+    // The output gain takes at least the largest boost off the top: with the correction
+    // no frequency is played louder than without it (at the same volume setting).
     let freqs = log_grid(20.0, 20_000.0, 48);
     let mut top = f64::NEG_INFINITY;
     for s in sets() {
@@ -374,7 +383,7 @@ fn d_no_filter_file_sample_over_full_scale() {
     }
     println!("largest gain of any correction with its preamp: {top:+.2} dB");
     for s in sets() {
-        for path in s.files.iter().chain(&s.volume_back) {
+        for path in &s.files {
             if path.extension().and_then(|e| e.to_str()) != Some("wav") {
                 continue;
             }
@@ -483,7 +492,7 @@ fn b_every_filter_file_holds_reviews_correction() {
 fn c_app_files_name_files_beside_them() {
     let mut failures = Vec::new();
     for s in sets() {
-        for f in s.files.iter().chain(&s.volume_back) {
+        for f in &s.files {
             match flatfield_export::verify(&s.realized, &s.profile, std::slice::from_ref(f)) {
                 Ok(r) if r.passed => {}
                 Ok(r) => failures.push(format!(
@@ -500,12 +509,12 @@ fn c_app_files_name_files_beside_them() {
             .files
             .iter()
             .any(|f| f.extension().is_some_and(|e| e == "json"));
-        if two != has_ee || two != (s.volume_back.len() == 1) {
+        if two != has_ee || two != (s.ee_presets.len() == 1) {
             failures.push(format!(
-                "{}: EasyEffects presets only for two speakers (have {}, louder {})",
+                "{}: one EasyEffects preset, only for two speakers (have {}, with a limiter {})",
                 s.what,
                 has_ee,
-                s.volume_back.len()
+                s.ee_presets.len()
             ));
         }
     }
@@ -692,14 +701,14 @@ fn worst_of(name: &str, measured: &[Vec<f64>], want: &[Vec<f64>]) -> f64 {
     worst
 }
 
-/// Review's correction at every tone, per speaker; with `volume_back`, plus its high-pass
-/// and makeup.
-fn want(s: &Set, volume_back: Option<VolumeBack>) -> Vec<Vec<f64>> {
+/// Review's correction at every tone, per speaker; with `limiting`, plus the preset's
+/// high-pass and limiter input gain.
+fn want(s: &Set, limiting: Option<Limiting>) -> Vec<Vec<f64>> {
     (0..s.review.channels.len())
         .map(|ch| {
             let mut c = s.review.clone();
-            if let Some(v) = volume_back {
-                c.preamp_db += v.makeup_db;
+            if let Some(v) = limiting {
+                c.preamp_db += v.input_gain_db;
                 c.channels[ch]
                     .filters
                     .extend(v.high_pass_hz.map(flatfield_export::high_pass_spec));
@@ -1141,13 +1150,12 @@ fn easyeffects_convolver_engine() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::sleep(Duration::from_millis(500));
-    let exact = file_ending(s, " – convolver, exact, quieter.json");
-    let vb_file = s.volume_back[0].clone();
-    let vb = read_volume_back(&vb_file)
+    let preset = &s.ee_presets[0];
+    let vb = read_limiting(preset)
         .unwrap()
         .expect("a limiter in the preset");
     let mut results = Vec::new();
-    for (i, preset) in [&exact, &vb_file].into_iter().enumerate() {
+    {
         let name = preset.file_stem().unwrap().to_string_lossy().into_owned();
         std::fs::copy(preset, presets.join(preset.file_name().unwrap())).unwrap();
         let loaded = format!(
@@ -1164,9 +1172,7 @@ fn easyeffects_convolver_engine() {
         let load = pw.cmd("easyeffects").args(["-l", &name]).output().unwrap();
         assert!(load.status.success(), "easyeffects -l: {load:?}");
         let _ = pw.cmd("easyeffects").args(["-b", "2"]).output();
-        if i == 0 {
-            pw.wait_for_link("ee_soe_convolver", 20.0);
-        }
+        pw.wait_for_link("ee_soe_convolver", 20.0);
         let t = Instant::now();
         while times() <= before {
             assert!(
@@ -1191,19 +1197,10 @@ fn easyeffects_convolver_engine() {
         "EasyEffects log on the impulse:\n{}",
         kernel_lines.join("\n")
     );
-    let worst = worst_of("EasyEffects convolver", &results[0], &want(s, None));
-    let vb_worst = worst_of(
-        "EasyEffects convolver (louder)",
-        &results[1],
-        &want(s, Some(vb)),
-    );
+    let worst = worst_of("EasyEffects convolver", &results[0], &want(s, Some(vb)));
     assert!(
         worst <= ENGINE_TOL_DB,
         "EasyEffects convolver off by {worst:.3} dB"
-    );
-    assert!(
-        vb_worst <= ENGINE_TOL_DB,
-        "EasyEffects convolver louder off by {vb_worst:.3} dB"
     );
 }
 
