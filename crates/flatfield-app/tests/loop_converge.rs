@@ -327,27 +327,31 @@ fn table(ran: &Ran) -> Vec<(usize, String, f64)> {
 fn trace(ran: &Ran) {
     let centres = push::centres();
     for (r, v) in ran.ended.iter().enumerate() {
-        let Some((_, m)) = v.models.iter().find(|(l, _)| l == "Left") else {
-            continue;
-        };
-        println!(
-            "round {}: Left, band: asked / delivered / share / gap / state",
-            r + 1
-        );
-        for (b, hz) in centres.iter().enumerate().filter(|(_, hz)| **hz >= 2_400.0) {
+        for spk in ["Left", "Right"] {
+            let Some((_, m)) = v.models.iter().find(|(l, _)| l == spk) else {
+                continue;
+            };
             println!(
-                "  {hz:>7.0} Hz: {:+6.2} / {:+6.2} / {:.2} / {:+5.2} / {:?}{}",
-                m.c[b],
-                m.m[b] - m.raw[b],
-                m.e[b],
-                m.gap[b],
-                m.state[b],
-                if m.fallback[b] {
-                    " (measured-only)"
-                } else {
-                    ""
-                }
+                "round {}: {spk}, band: asked / delivered / share / gap / err / hold / state",
+                r + 1
             );
+            for (b, hz) in centres.iter().enumerate().filter(|(_, hz)| **hz >= 2_400.0) {
+                println!(
+                    "  {hz:>7.0} Hz: {:+6.2} / {:+6.2} / {:.2} / {:+5.2} / {:+5.2} / {:+5.2} / {:?}{}",
+                    m.c[b],
+                    m.m[b] - m.raw[b],
+                    m.e[b],
+                    m.gap[b],
+                    m.err[b],
+                    m.hold[b],
+                    m.state[b],
+                    if m.fallback[b] {
+                        " (measured-only)"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
     }
 }

@@ -432,9 +432,10 @@ impl Model {
     /// ([`State::Out`]). It is blocked when it does not follow the gain played
     /// ([`State::Unfollowable`]: [`Self::observe`] set its [`Self::hold`], so call
     /// this after it); when it was on the curve the round before and drifted off at
-    /// the same gain by no more than twice the tolerance; or when it is no closer than
-    /// two rounds ago by more than the repeatability ([`State::Stalled`], and it stays so while it is
-    /// off the target).
+    /// the same gain by no more than that band's measured `repeat` (how far its rounds
+    /// differ, dB; `NaN` while not known: no such stall); or when it is no closer than
+    /// two rounds ago by more than the repeatability ([`State::Stalled`], and it stays
+    /// so while it is off the target).
     pub fn judge(
         &mut self,
         err: &[f64],
@@ -442,6 +443,7 @@ impl Model {
         c: &[f64],
         hi: &[f64],
         chased: &[bool],
+        repeat: &[f64],
     ) -> bool {
         let tol = self.tolerance_db();
         let better = if self.repeat_db.is_finite() {
@@ -454,13 +456,19 @@ impl Model {
             let x = err[i];
             self.err[i] = x;
             let was = self.state[i];
-            // On the curve a round ago, and off now by no more than twice the
-            // tolerance with its gain all but unchanged: how sweeps differ, which no
-            // further round takes out.
+            // On the curve a round ago, and off now by no more than the band's own
+            // rounds differ, with its gain all but unchanged: how sweeps differ, which
+            // no further round takes out. The drift is the error's change less what
+            // the (small) change of gain delivered: the measurement's own.
+            let dc = if self.held >= 2 {
+                self.c[i] - self.hist_c[(self.held - 2) * err.len() + i]
+            } else {
+                f64::NAN
+            };
+            let drift = x - self.prev_err[i] - self.e[i] * dc;
             let drifted = was == State::Within
-                && x.abs() <= 2.0 * tol
-                && self.held >= 2
-                && (self.c[i] - self.hist_c[(self.held - 2) * err.len() + i]).abs() <= tol;
+                && dc.abs() <= tol
+                && repeat.get(i).is_some_and(|r| drift.abs() <= *r);
             self.state[i] = if !chased[i] || !x.is_finite() {
                 State::Out
             } else if x.abs() <= tol {
@@ -680,7 +688,14 @@ mod tests {
         // Round A: band 0 within, 1 short at its limit, 2 and 3 off, 4 not chased,
         // 5 off just as even the ideal would leave it: not judged, at once.
         let c = [0.0, 12.0, 3.0, 3.0, 0.0, 3.0];
-        assert!(!m.judge(&[0.3, -3.0, 2.0, 2.0, 9.0, 2.2], &pred, &c, &hi, &chased));
+        assert!(!m.judge(
+            &[0.3, -3.0, 2.0, 2.0, 9.0, 2.2],
+            &pred,
+            &c,
+            &hi,
+            &chased,
+            &[f64::NAN; 6]
+        ));
         assert_eq!(
             m.state,
             [
@@ -697,7 +712,7 @@ mod tests {
         // The ideal lands within tolerance (0.4) but the realized fit left 0.9: the
         // ideal can reach the band, so it stays open.
         let mut one = Model::new(&[0.0; 1]);
-        assert!(!one.judge(&[0.9], &[0.4], &[0.0], &[12.0], &[true]));
+        assert!(!one.judge(&[0.9], &[0.4], &[0.0], &[12.0], &[true], &[f64::NAN]));
         assert_eq!(one.state, [State::Open]);
         // A blocked band keeps its gain; an open one is stepped.
         let mut plan = [0.0; 6];
@@ -705,14 +720,35 @@ mod tests {
         assert_eq!(plan[1], m.c[1]);
         assert!(plan[2] < m.c[2]);
         // Round B: one round back is not two: nothing stalls yet.
-        assert!(!m.judge(&[0.3, -3.0, 1.0, 1.95, 9.0, 2.2], &pred, &c, &hi, &chased));
+        assert!(!m.judge(
+            &[0.3, -3.0, 1.0, 1.95, 9.0, 2.2],
+            &pred,
+            &c,
+            &hi,
+            &chased,
+            &[f64::NAN; 6]
+        ));
         assert_eq!(m.state[2..4], [State::Open, State::Open]);
         // Round C: band 2 within; band 3 is no closer than two rounds ago: stalled.
-        assert!(m.judge(&[0.3, -3.0, 0.4, 1.95, 9.0, 2.2], &pred, &c, &hi, &chased));
+        assert!(m.judge(
+            &[0.3, -3.0, 0.4, 1.95, 9.0, 2.2],
+            &pred,
+            &c,
+            &hi,
+            &chased,
+            &[f64::NAN; 6]
+        ));
         assert_eq!(m.state[2..4], [State::Within, State::Stalled]);
         // With only bands that are done or blocked, a speaker is finished at once.
         let mut m = Model::new(&[0.0; 6]);
-        assert!(m.judge(&[0.3, -3.0, 0.2, 0.1, 9.0, 2.2], &pred, &c, &hi, &chased));
+        assert!(m.judge(
+            &[0.3, -3.0, 0.2, 0.1, 9.0, 2.2],
+            &pred,
+            &c,
+            &hi,
+            &chased,
+            &[f64::NAN; 6]
+        ));
         // Tolerance follows the measured repeatability once it is over the floor.
         m.repeat_db = 0.8;
         assert_eq!(m.tolerance_db(), 0.8);
@@ -732,7 +768,7 @@ mod tests {
         let y = [0.0, 0.0, -6.0, -1.5, 0.0];
         m.observe(&c, &y, &level);
         let chased = [true; 5];
-        assert!(!m.judge(&y, &[0.0; 5], &c, &[12.0; 5], &chased));
+        assert!(!m.judge(&y, &[0.0; 5], &c, &[12.0; 5], &chased, &[f64::NAN; 5]));
         assert_eq!(
             m.state,
             [
@@ -767,20 +803,28 @@ mod tests {
         assert!(m.hold[2].is_nan());
     }
 
-    /// A band on the curve that drifts just off it at the same gain is how sweeps
-    /// differ: no more rounds. One that drifts far off, or whose gain moved, stays
-    /// open.
+    /// A band on the curve that drifts off it at the same gain by no more than its own
+    /// rounds differ is how sweeps differ: no more rounds. One that drifts further than
+    /// its measured repeatability (however little), or whose gain moved, stays open.
     #[test]
-    fn a_small_drift_off_the_curve_at_the_same_gain_is_stalled() {
-        let mut m = Model::new(&[0.0; 4]);
-        let (level, on) = ([true, false, false, false], [true; 4]);
-        let (hi, pred) = ([12.0; 4], [0.0; 4]);
-        m.observe(&[0.0, 2.0, 2.0, 2.0], &[0.0, 2.0, 2.0, 2.0], &level);
-        assert!(m.judge(&[0.0; 4], &pred, &[0.0, 2.0, 2.0, 2.0], &hi, &on));
-        let c = [0.0, 2.0, 2.0, 1.0];
-        m.observe(&c, &[0.0, 1.4, 0.5, 0.4], &level);
-        assert!(!m.judge(&[0.0, -0.6, -1.5, -0.6], &pred, &c, &hi, &on));
-        assert_eq!(m.state[1..], [State::Stalled, State::Open, State::Open]);
+    fn a_drift_within_the_bands_repeatability_at_the_same_gain_is_stalled() {
+        let mut m = Model::new(&[0.0; 5]);
+        let (level, on) = ([true, false, false, false, false], [true; 5]);
+        let (hi, pred) = ([12.0; 5], [0.0; 5]);
+        let unknown = [f64::NAN; 5];
+        let c0 = [0.0, 2.0, 2.0, 2.0, 2.0];
+        m.observe(&c0, &c0, &level);
+        assert!(m.judge(&[0.0; 5], &pred, &c0, &hi, &on, &unknown));
+        let c = [0.0, 2.0, 2.0, 1.0, 2.0];
+        m.observe(&c, &[0.0, 1.4, 0.5, 0.4, 1.4], &level);
+        // Band 1 drifted 0.6 dB where its rounds differ by 0.7; band 4 the same 0.6
+        // where they differ by 0.3; band 2 1.5 dB; band 3's gain moved.
+        let repeat = [0.7, 0.7, 0.7, 0.7, 0.3];
+        assert!(!m.judge(&[0.0, -0.6, -1.5, -0.6, -0.6], &pred, &c, &hi, &on, &repeat));
+        assert_eq!(
+            m.state[1..],
+            [State::Stalled, State::Open, State::Open, State::Open]
+        );
     }
 
     #[test]
