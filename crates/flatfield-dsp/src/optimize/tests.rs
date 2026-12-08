@@ -2281,6 +2281,7 @@ fn fake_speakers() -> Vec<(&'static str, Vec<ChannelMeasurements>, Rules)> {
             })
             .collect(),
         reach_db: vec![0.0; freqs.len()],
+        clean_db: vec![0.0; freqs.len()],
     };
     // Measurement noise: each spot's own, about ±0.5 dB, a twelfth of an octave smooth.
     let mut rng = Rng::new(42);

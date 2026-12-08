@@ -146,6 +146,10 @@ pub struct BoostLimits {
     /// Boost counted toward the low end at each grid point, dB: only what is measured
     /// (or being measured), never an unmeasured default.
     pub reach_db: Vec<f64>,
+    /// Boost measured clean at each grid point, dB (0: nothing measured). Evidence the
+    /// speaker handled it there, so the excursion guard never holds a lift under it
+    /// (still at most `cap_db`). A try not yet measured is not in it.
+    pub clean_db: Vec<f64>,
 }
 
 /// Relative filter density of an output's fixed bank by band, `(from_hz, to_hz, density)`:
@@ -313,10 +317,10 @@ pub struct ChannelRegion {
     pub name: String,
     /// Measured mid-band level, dB (position-weighted mean over [`MID_BAND_HZ`]).
     pub anchor_db: f64,
-    /// Natural LF −6 dB point (Hz, with the boost measured clean counted toward it): the
-    /// excursion guard's anchor. Below it a lift is allowed only up to the boost measured
-    /// clean there ([`BoostLimits::reach_db`]); above it the guard rises from 0 at
-    /// [`EXCURSION_DB_PER_OCT`].
+    /// Natural LF −6 dB point (Hz, with [`BoostLimits::reach_db`] counted toward it): the
+    /// excursion guard's anchor. The guard allows no lift below it and rises from 0 above
+    /// it at [`EXCURSION_DB_PER_OCT`]; at any frequency a boost measured clean there
+    /// ([`BoostLimits::clean_db`]) is allowed whatever the guard says.
     pub lf_cutoff_hz: f64,
     /// The playable low edge (Hz, at most `lf_cutoff_hz`): the 20 dB evidence point, where
     /// the measured response falls [`OUT_OF_BOUNDS_DB`] under the mid-band level. Below it
@@ -551,8 +555,9 @@ pub fn prepare(
     );
     if let Some(caps) = &rules.boost_db {
         assert!(
-            caps.iter()
-                .all(|c| c.cap_db.len() == freqs.len() && c.reach_db.len() == freqs.len()),
+            caps.iter().all(|c| [&c.cap_db, &c.reach_db, &c.clean_db]
+                .iter()
+                .all(|v| v.len() == freqs.len())),
             "boost limits must match the grid"
         );
     }
@@ -568,6 +573,7 @@ pub fn prepare(
                 .map(|c| BoostLimits {
                     cap_db: c.cap_db.iter().map(|v| v.clamp(0.0, top)).collect(),
                     reach_db: c.reach_db.iter().map(|v| v.clamp(0.0, top)).collect(),
+                    clean_db: c.clean_db.iter().map(|v| v.clamp(0.0, top)).collect(),
                 });
             prepare_channel(freqs, ch, target, rules, lim.as_ref())
         })
@@ -704,9 +710,8 @@ fn prepare_channel(
     let lf_cutoff = low_end_hz(freqs, &reach_db, anchor, target.low_end_drop_db(rules));
     // The playable low edge: where the measured response itself is OUT_OF_BOUNDS_DB down.
     let playable_low = low_end_hz(freqs, &third_db, anchor, OUT_OF_BOUNDS_DB).min(lf_cutoff);
-    // Lift between the playable edge and the LF cutoff: only the boost measured clean
-    // there; none where none was measured. Never extrapolated from elsewhere.
-    let clean_at = |i: usize| proven.map_or(0.0, |c| c.reach_db[i].min(c.cap_db[i]));
+    // The lift measured clean at a point itself; never extrapolated from elsewhere.
+    let clean_at = |i: usize| proven.map_or(0.0, |c| c.clean_db[i].min(c.cap_db[i]));
     // The top of what the speaker plays: nothing above it is aimed at, lifted or cut.
     let hf_cutoff = high_end_hz(freqs, &third_db, anchor);
 
@@ -816,8 +821,6 @@ fn prepare_channel(
         let masked = rules.no_boost.as_ref().is_some_and(|m| m[i]);
         if f < playable_low || masked {
             max_db[i] = 0.0;
-        } else if f < lf_cutoff {
-            max_db[i] = max_db[i].min(clean_at(i));
         }
         // Below the sweep's low edge nothing was measured, and a point too quiet to
         // measure is not known: no boost and no cut.
@@ -835,13 +838,13 @@ fn prepare_channel(
             max_db[i] = max_db[i].min(cap_at(i) * weight[i].max(WEIGHT_FLOOR));
         }
     }
-    // Excursion guard: the lift limit rises from the LF cutoff (never the playable edge
-    // below it) at EXCURSION_DB_PER_OCT.
+    // Excursion guard: no lift below the LF cutoff (never the playable edge below it),
+    // rising from it at EXCURSION_DB_PER_OCT. It stands in for evidence, so it never
+    // holds a lift under the boost measured clean at that point: no gap at the cutoff.
     if lf_cutoff > freqs[0] {
         for i in 0..n {
-            if freqs[i] >= lf_cutoff {
-                max_db[i] = max_db[i].min(EXCURSION_DB_PER_OCT * (freqs[i] / lf_cutoff).log2());
-            }
+            let guard = EXCURSION_DB_PER_OCT * (freqs[i] / lf_cutoff).log2().max(0.0);
+            max_db[i] = max_db[i].min(guard.max(clean_at(i)));
         }
     }
     // A limit a filter can follow: the boost limit may rise no faster than the whole cap

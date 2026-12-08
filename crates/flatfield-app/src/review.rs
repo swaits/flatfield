@@ -2109,8 +2109,10 @@ fn build_speaker_plot(
 
     // Nothing below the measurements' sweep was measured, so nothing there is drawn; a
     // point too quiet to measure at any spot is drawn as such (hatched, no line).
+    // (`held`, not `in_range`: what is under the playable low edge was measured and is
+    // drawn, shaded as what the speaker cannot play.)
     let from = (0..n)
-        .find(|&i| reg.in_range[i] || quiet_at(i))
+        .find(|&i| reg.held[i] || quiet_at(i))
         .map_or(NEARFIELD_F1_HZ, |i| freqs[i]);
     let to_pts = |curve: &[f64]| -> Vec<PlotPoint> {
         freqs

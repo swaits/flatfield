@@ -248,10 +248,11 @@ impl Limits {
     /// counted toward the low end too, since the next round measures it. Otherwise only
     /// a measured failure holds a band down: a band with a boost measured to fail keeps
     /// its largest clean boost; any other may be lifted to the most a try may be
-    /// ([`CEILING_DB`]). Only a boost measured clean counts toward the low end.
+    /// ([`CEILING_DB`]). Only a boost measured clean counts toward the low end. Either
+    /// way `clean_db` reports only what was measured clean, never a try.
     #[must_use]
     pub fn grid(&self, freqs: &[f64], trying: bool) -> BoostLimits {
-        let (mut cap_db, mut reach_db) = (Vec::new(), Vec::new());
+        let (mut cap_db, mut reach_db, mut clean_db) = (Vec::new(), Vec::new(), Vec::new());
         for &f in freqs {
             let b = self.band_of(f);
             let x = &self.bands[b];
@@ -264,8 +265,13 @@ impl Limits {
             };
             cap_db.push(cap);
             reach_db.push(reach);
+            clean_db.push(x.clean_db.min(cap));
         }
-        BoostLimits { cap_db, reach_db }
+        BoostLimits {
+            cap_db,
+            reach_db,
+            clean_db,
+        }
     }
 
     /// Index of the band `f` falls in (nearest centre, in octaves).
@@ -549,6 +555,7 @@ mod tests {
         let g = l.grid(&[100.0, 1_000.0, 8_000.0], false);
         assert_eq!(g.cap_db, vec![3.0, CEILING_DB, CEILING_DB]);
         assert_eq!(g.reach_db, vec![3.0, 6.0, 0.0]);
+        assert_eq!(g.clean_db, vec![3.0, 6.0, 0.0]);
     }
 
     #[test]

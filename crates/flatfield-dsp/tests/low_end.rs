@@ -1,11 +1,13 @@
 //! The playable low edge on a fake speaker with a known roll-off (a 12 dB/octave
 //! high-pass at 150 Hz, level -30 dB): its 20 dB evidence point is the playable edge;
 //! between that edge and the LF cutoff a lift is allowed only as far as it was measured
-//! clean; the excursion guard stays anchored at the LF cutoff.
+//! clean; the excursion guard stays anchored at the LF cutoff, and never takes back a lift
+//! measured clean.
 
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::correction::{ChannelMode, Constraints};
 use flatfield_dsp::optimize::{Engine, Realized, ideal, never, realize_for};
+use flatfield_dsp::push::Limits;
 use flatfield_dsp::response::db;
 use flatfield_dsp::target::{
     BoostLimits, ChannelMeasurements, ChannelRegion, EXCURSION_DB_PER_OCT, Rules, Target, grid,
@@ -74,23 +76,29 @@ fn true_minus(freqs: &[f64], drop: f64) -> f64 {
 
 fn rules(reach_db: f64) -> Rules {
     let freqs = grid();
+    // A boost measured clean over 50-250 Hz only (push rounds that played it).
+    let clean: Vec<f64> = freqs
+        .iter()
+        .map(|&f| {
+            if (50.0..=250.0).contains(&f) {
+                reach_db
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    with_limits(BoostLimits {
+        cap_db: vec![12.0; freqs.len()],
+        reach_db: clean.clone(),
+        clean_db: clean,
+    })
+}
+
+fn with_limits(limits: BoostLimits) -> Rules {
     Rules {
         boost_cap_db: 12.0,
         upper_limit_hz: Some(10_000.0),
-        boost_db: Some(vec![BoostLimits {
-            cap_db: vec![12.0; freqs.len()],
-            // A boost measured clean over 50-250 Hz only (push rounds that played it).
-            reach_db: freqs
-                .iter()
-                .map(|&f| {
-                    if (50.0..=250.0).contains(&f) {
-                        reach_db
-                    } else {
-                        0.0
-                    }
-                })
-                .collect(),
-        }]),
+        boost_db: Some(vec![limits]),
         ..Rules::nearfield()
     }
 }
@@ -285,6 +293,7 @@ fn d_limit_between_grid_points_never_exceeds_either() {
 /// (e) The excursion guard stays anchored at the LF cutoff (the -6 dB point of the
 /// response with the measured-clean boost counted: its -6 dB point with nothing measured
 /// clean, its -10 dB point with +4 dB), within two grid steps, never at the playable edge.
+/// Only a boost measured clean at a point goes over it there.
 #[test]
 fn e_excursion_guard_stays_at_the_cutoff() {
     let freqs = grid();
@@ -303,8 +312,87 @@ fn e_excursion_guard_stays_at_the_cutoff() {
         for i in 0..freqs.len() {
             if freqs[i] >= reg.lf_cutoff_hz {
                 let guard = EXCURSION_DB_PER_OCT * (freqs[i] / reg.lf_cutoff_hz).log2();
-                assert!(reg.max_db[i] <= guard + 1e-9, "{:.0} Hz", freqs[i]);
+                let clean = if (50.0..=250.0).contains(&freqs[i]) {
+                    reach
+                } else {
+                    0.0
+                };
+                assert!(
+                    reg.max_db[i] <= guard.max(clean) + 1e-9,
+                    "{:.0} Hz",
+                    freqs[i]
+                );
             }
         }
+    }
+}
+
+/// Measured limits with `clean_db` measured clean in the bands from 50 to 250 Hz.
+fn measured(clean_db: f64) -> Limits {
+    let mut l = Limits::new();
+    for b in &mut l.bands {
+        if (50.0..=250.0).contains(&b.hz) {
+            b.clean_db = clean_db;
+        }
+    }
+    l
+}
+
+/// (f) No lift gap at the LF cutoff: with +4 dB measured clean either side of it, every
+/// point there allows that lift (the guard, which starts at 0 dB at the cutoff, does not
+/// take it back) and the limit has no step across the cutoff.
+#[test]
+fn f_no_lift_gap_at_the_cutoff() {
+    let freqs = grid();
+    let rules = with_limits(measured(4.0).grid(&freqs, false));
+    let reg = prepare(&freqs, &chans(&freqs), &Target::flat(), &rules).remove(0);
+    let cut = reg.lf_cutoff_hz;
+    // From a quarter octave over the playable edge (the limit ramps up from it) to the
+    // top of what was measured clean.
+    let from = reg.playable_low_hz * 2f64.powf(0.25);
+    assert!(
+        from < cut / 1.2 && cut * 1.2 < 250.0,
+        "edges {from:.0}, {cut:.0}"
+    );
+    let idx: Vec<usize> = (0..freqs.len())
+        .filter(|&i| freqs[i] >= from && freqs[i] <= 250.0)
+        .collect();
+    let least = idx.iter().map(|&i| reg.max_db[i]).fold(f64::MAX, f64::min);
+    eprintln!("LF cutoff {cut:.1} Hz: least limit {least:.2} dB from {from:.0} to 250 Hz");
+    for &i in &idx {
+        assert!(
+            reg.max_db[i] >= 3.9,
+            "{:.1} Hz (cutoff {cut:.1}): limit {:.2} dB under the +4 dB measured clean",
+            freqs[i],
+            reg.max_db[i]
+        );
+    }
+    for w in idx.windows(2) {
+        let step = reg.max_db[w[1]] - reg.max_db[w[0]];
+        // No steeper anywhere than the guard itself.
+        let slope = EXCURSION_DB_PER_OCT * (freqs[w[1]] / freqs[w[0]]).log2();
+        assert!(
+            step.abs() <= slope + 1e-9,
+            "{:.1} Hz: limit steps {step:+.2} dB",
+            freqs[w[1]]
+        );
+    }
+}
+
+/// (g) A try not yet measured is not evidence: while the loop pushes, nothing measured
+/// clean allows no lift under the cutoff and no more than the guard above it.
+#[test]
+fn g_a_try_does_not_pass_the_guard() {
+    let freqs = grid();
+    let rules = with_limits(Limits::new().grid(&freqs, true));
+    let reg = prepare(&freqs, &chans(&freqs), &Target::flat(), &rules).remove(0);
+    for (i, &f) in freqs.iter().enumerate() {
+        let guard = EXCURSION_DB_PER_OCT * (f / reg.lf_cutoff_hz).log2().max(0.0);
+        assert!(
+            reg.max_db[i] <= guard + 1e-9,
+            "{f:.1} Hz (cutoff {:.1}): limit {:.2} dB, guard {guard:.2}",
+            reg.lf_cutoff_hz,
+            reg.max_db[i]
+        );
     }
 }
