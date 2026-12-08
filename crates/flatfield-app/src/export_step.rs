@@ -1888,6 +1888,20 @@ fn today_ymd() -> String {
 #[doc(hidden)]
 #[must_use]
 pub fn local_date_ymd(unix_secs: i64) -> String {
+    let (year, month, day, _, _) = local_datetime(unix_secs);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The file-name-safe timestamp, `YYYY-MM-DD HH-MM`, that the person's clock shows at
+/// `unix_secs`.
+#[doc(hidden)]
+#[must_use]
+pub fn local_timestamp_hm(unix_secs: i64) -> String {
+    let (year, month, day, hour, minute) = local_datetime(unix_secs);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}-{minute:02}")
+}
+
+fn local_datetime(unix_secs: i64) -> (i32, u32, u32, u32, u32) {
     #[cfg(unix)]
     {
         let time = unix_secs as libc::time_t;
@@ -1898,20 +1912,24 @@ pub fn local_date_ymd(unix_secs: i64) -> String {
             (!libc::localtime_r(&raw const time, &raw mut tm).is_null()).then_some(tm)
         };
         if let Some(tm) = tm {
-            return format!(
-                "{:04}-{:02}-{:02}",
+            return (
                 tm.tm_year + 1900,
-                tm.tm_mon + 1,
-                tm.tm_mday
+                (tm.tm_mon + 1) as u32,
+                tm.tm_mday as u32,
+                tm.tm_hour as u32,
+                tm.tm_min as u32,
             );
         }
     }
-    utc_date_ymd(unix_secs)
+    utc_datetime(unix_secs)
 }
 
 /// Fallback where the local time zone is not available.
-fn utc_date_ymd(unix_secs: i64) -> String {
+fn utc_datetime(unix_secs: i64) -> (i32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400) as u64;
+    let hour = (rem / 3_600) as u32;
+    let minute = ((rem % 3_600) / 60) as u32;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -1919,10 +1937,10 @@ fn utc_date_ymd(unix_secs: i64) -> String {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = (if m <= 2 { y + 1 } else { y }) as i32;
+    (year, m, d, hour, minute)
 }
 
 fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
@@ -1992,10 +2010,12 @@ fn channel_eq_gain_db(correction: &Correction, ch: usize, freq_hz: f64) -> f64 {
 /// speaker (`None`: no high-pass). The high-pass takes away deep bass, so it requires
 /// clean evidence (owner 2026-12-05, 2026-12-07):
 ///
-/// 1. the response from the corner ([`flatfield_export::HIGH_PASS_BELOW_LOW_END`] under the
-///    playable low edge) up to the playable low edge was measured at ≥ 10 dB over the
-///    noise at every spot (close-mic or ear position): nothing there is too quiet to
-///    measure; and
+/// 1. the mid-band is measured and the roll-off at and above `playable_low_hz` was
+///    measured at ≥ 10 dB over the noise (`playable_low_hz` itself is not too quiet to
+///    measure, and at least two-thirds of the 1/3-octave window `[playable_low_hz,
+///    playable_low_hz * 2^(1/3)]` is clean, without requiring signal below
+///    `playable_low_hz` where a band-limited speaker naturally falls into room noise);
+///    and
 /// 2. either the speaker has an evidenced out-of-bounds low-frequency range it cannot play
 ///    (`playable_low_hz` above [`flatfield_export::NO_HIGH_PASS_AT_OR_BELOW_HZ`] and above
 ///    the sweep floor, so the measured response genuinely fell ≥ 20 dB under mid-band), or
@@ -2019,8 +2039,9 @@ pub fn high_pass_low_end(
 struct HighPassGate {
     /// Evidenced playable low edge (`region.playable_low_hz`), Hz.
     low_hz: f64,
-    /// Mid-band is measured and the 1/3-octave window establishing `low_hz` has no
-    /// too-quiet points (the roll-off itself is cleanly measured, not noise-induced).
+    /// Mid-band is measured, `low_hz` itself is cleanly measured, and the 1/3-octave band
+    /// `[low_hz, low_hz * 2^(1/3)]` establishing the roll-off is predominantly clean
+    /// (not noise-induced).
     measured: bool,
     /// Cleanly measured out-of-bounds low-frequency range above the full-range threshold.
     out_of_band: bool,
@@ -2034,19 +2055,29 @@ fn high_pass_gate(
     limits: &flatfield_dsp::push::Limits,
 ) -> HighPassGate {
     let low = region.playable_low_hz;
-    // The 1/3-octave smoothing window around `playable_low_hz` spans 1/6 octave each
-    // side; requiring clean measurements across that window (plus a measured mid-band)
-    // confirms the 20 dB roll-off is genuine without demanding signal below it where a
-    // band-limited speaker naturally falls into room noise.
-    let half_third = 2f64.powf(1.0 / 6.0);
+    // Check at and above `playable_low_hz` (a 1/3-octave window `[low, low * 2^(1/3)]`
+    // plus a measured mid-band and a clean point at `low` itself): confirms the 20 dB
+    // roll-off is genuine without failing when sub-bass below `playable_low_hz` is
+    // buried in room noise or a narrow notch just above `low` dips into noise.
+    let third = 2f64.powf(1.0 / 3.0);
     let has_mid = freqs.iter().zip(&region.quiet).any(|(&f, &q)| {
         !q && f >= flatfield_dsp::target::MID_BAND_HZ.0 && f <= flatfield_dsp::target::MID_BAND_HZ.1
     });
-    let measured = has_mid
-        && freqs
-            .iter()
-            .zip(&region.quiet)
-            .all(|(&f, &q)| !(q && f >= low / half_third && f <= low * half_third));
+    let edge_clean = freqs
+        .iter()
+        .zip(&region.quiet)
+        .find(|(f, _)| **f >= low)
+        .is_some_and(|(_, &q)| !q);
+    let (mut total, mut clean) = (0usize, 0usize);
+    for (&f, &q) in freqs.iter().zip(&region.quiet) {
+        if f >= low && f <= low * third {
+            total += 1;
+            if !q {
+                clean += 1;
+            }
+        }
+    }
+    let measured = has_mid && edge_clean && total > 0 && clean * 3 >= total * 2;
     let out_of_band = measured
         && low > flatfield_export::NO_HIGH_PASS_AT_OR_BELOW_HZ
         && low > freqs.first().copied().unwrap_or(0.0);
@@ -2512,6 +2543,64 @@ mod tests {
         assert!(
             hp > 50.0 && hp < 70.0,
             "expected HP corner near 61 Hz, got {hp}"
+        );
+    }
+
+    /// A band-limited speaker whose roll-off is cleanly established at and above
+    /// `playable_low_hz` (~135 Hz) still gets its high-pass even when points immediately
+    /// below `playable_low_hz` are `quiet` (buried in room noise) or a narrow notch
+    /// inside `[playable_low_hz, playable_low_hz * 2^(1/3)]` dips into noise.
+    #[test]
+    fn high_pass_enables_when_points_immediately_below_playable_low_are_quiet() {
+        let freqs = flatfield_dsp::target::grid();
+        let clean = flatfield_dsp::push::Limits::new();
+
+        // Speaker plays down to ~135 Hz (where it is 20 dB below mid-band), and everything
+        // immediately below 135 Hz falls into room noise (`quiet`).
+        let positions = vec![
+            freqs
+                .iter()
+                .map(|&f| {
+                    if f < 134.0 {
+                        f64::NAN
+                    } else {
+                        80.0 - 24.0 * (240.0 / f).log2().max(0.0)
+                    }
+                })
+                .collect(),
+        ];
+        let ch = ChannelMeasurements {
+            name: "Left".into(),
+            positions,
+            weights: vec![1.0],
+        };
+        let mut region = flatfield_dsp::target::prepare(
+            &freqs,
+            &[ch],
+            &flatfield_dsp::target::Target::nearfield(),
+            &flatfield_dsp::target::Rules::nearfield(),
+        )
+        .remove(0);
+        // Force the exact boundary case: playable_low_hz = 135 Hz, points immediately below
+        // 135 Hz are quiet, points at and above 135 Hz are clean.
+        region.playable_low_hz = 135.0;
+        region.quiet = freqs.iter().map(|&f| f < 135.0).collect();
+        assert_eq!(
+            high_pass_low_end(&freqs, &region, &clean, 0.0),
+            Some(135.0),
+            "quiet points immediately below playable_low_hz must not suppress HPF"
+        );
+
+        // Also mirror 21-41 Left: quiet below 120 Hz plus a narrow 3-point quiet notch
+        // right above playable_low_hz (135 Hz), with the rest of [135, 170] clean.
+        region.quiet = freqs
+            .iter()
+            .map(|&f| f < 120.0 || (138.0..=143.0).contains(&f))
+            .collect();
+        assert_eq!(
+            high_pass_low_end(&freqs, &region, &clean, 0.0),
+            Some(135.0),
+            "a narrow quiet notch above playable_low_hz must not suppress HPF"
         );
     }
 

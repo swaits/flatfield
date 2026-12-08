@@ -43,7 +43,7 @@ use flatfield_session::{
     AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
     DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
     SessionCapture, SessionDevices, SpotSpec, StimulusParams, SubwooferQuestion, TimingObservation,
-    now_utc_iso8601, work_dir_for,
+    work_dir_for,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -339,15 +339,18 @@ fn default_sessions_dir() -> Option<PathBuf> {
     Some(base.join("flatfield").join("sessions"))
 }
 
-/// `2026-12-02T14:30:45Z` as a plain, file-name-safe `2026-12-02 14-30`.
-fn readable_timestamp(iso: &str) -> String {
-    let date = iso.get(..10).unwrap_or(iso);
-    let time = iso.get(11..16).unwrap_or("").replace(':', "-");
-    if time.is_empty() {
-        date.to_string()
-    } else {
-        format!("{date} {time}")
-    }
+/// Plain, file-name-safe session file stem (`YYYY-MM-DD HH-MM <Scenario>`) in local time.
+fn session_stem_at(unix_secs: i64, kind: ScenarioKind) -> String {
+    let ts = crate::export_step::local_timestamp_hm(unix_secs);
+    let sc = kind.title();
+    format!("{ts} {sc}")
+}
+
+/// Plain, file-name-safe session filename (`YYYY-MM-DD HH-MM <Scenario>.flatfield`) in local time.
+#[doc(hidden)]
+#[must_use]
+pub fn session_filename_at(unix_secs: i64, kind: ScenarioKind) -> String {
+    format!("{}.flatfield", session_stem_at(unix_secs, kind))
 }
 
 /// The date part of an ISO-8601 timestamp, for the Home list.
@@ -1569,12 +1572,14 @@ impl FlatfieldApp {
         }
         let dir = self.sessions_dir.as_ref()?.clone();
         let _ = std::fs::create_dir_all(&dir);
-        let ts = readable_timestamp(&now_utc_iso8601());
-        let sc = self.kind.title();
-        let mut target_path = dir.join(format!("{ts} {sc}.flatfield"));
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()) as i64;
+        let stem = session_stem_at(secs, self.kind);
+        let mut target_path = dir.join(format!("{stem}.flatfield"));
         let mut suffix = 2u32;
         while target_path.exists() || work_dir_for(&target_path).exists() {
-            target_path = dir.join(format!("{ts} {sc} ({suffix}).flatfield"));
+            target_path = dir.join(format!("{stem} ({suffix}).flatfield"));
             suffix += 1;
         }
         let manifest = self.build_session_manifest();
@@ -5599,5 +5604,23 @@ mod louder_tests {
         });
         assert!(r.is_err());
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn session_filename_uses_local_timestamp_while_manifest_stays_utc() {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()) as i64;
+        let expected_hm = crate::export_step::local_timestamp_hm(secs);
+        assert_eq!(
+            session_filename_at(secs, ScenarioKind::Laptop),
+            format!("{expected_hm} Laptop.flatfield")
+        );
+        let manifest = Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo());
+        assert!(
+            manifest.created_at.ends_with('Z'),
+            "manifest created_at must remain ISO-8601 UTC: {}",
+            manifest.created_at
+        );
     }
 }
