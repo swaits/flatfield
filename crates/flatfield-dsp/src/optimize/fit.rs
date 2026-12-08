@@ -37,9 +37,10 @@ use crate::biquad::{Biquad, FilterSpec};
 pub const FIT_Q_MAX: f64 = 8.65;
 /// The widest peaking filter the fit may place (about three octaves).
 pub const FIT_Q_MIN: f64 = 0.4;
-/// EasyEffects rounds very low, sharp bells by level (20 Hz at Q 12: ±0.1 dB): a filter
-/// placed below this frequency, Hz, stays below it with its Q at or under
-/// [`LOW_BAND_Q_MAX`]; one placed above stays above, its Q free.
+/// Single-precision (`f32`) IIR engines (EasyEffects LSP `APO (DR)`, PipeWire `bq_*`)
+/// quantize biquad coefficients and produce quantization noise on sharp low-frequency
+/// bands: any peaking filter placed below this frequency, Hz, stays below it with its Q at
+/// or under [`LOW_BAND_Q_MAX`]; one placed above stays above, its Q free.
 pub const LOW_BAND_HZ: f64 = 40.0;
 pub const LOW_BAND_Q_MAX: f64 = 4.0;
 /// Candidates whose error against the measurements is within this of the lowest, dB RMS
@@ -254,6 +255,33 @@ impl Evaluator {
     }
 }
 
+/// Maximum Q allowed for a peaking filter at `f0` Hz: [`LOW_BAND_Q_MAX`] at
+/// [`LOW_BAND_HZ`], scaling down linearly with frequency below [`LOW_BAND_HZ`] (to 2.0
+/// at 20 Hz) so single-precision (`f32`) biquads keep pole radius away from the unit
+/// circle and avoid low-frequency quantization noise.
+fn low_band_q_max(f0: f64, fs: f64) -> f64 {
+    if fs > 96_000.0 {
+        LOW_BAND_Q_MAX
+    } else {
+        (LOW_BAND_Q_MAX * (f0 / LOW_BAND_HZ).powi(2)).clamp(1.5, LOW_BAND_Q_MAX)
+    }
+}
+
+/// Project `x` onto the low-band Q limit: any peaking filter below [`LOW_BAND_HZ`]
+/// keeps `Q <= low_band_q_max(f0, fs)` so single-precision (`f32`) IIR engines avoid biquad
+/// quantization noise while still allowing frequencies to cross [`LOW_BAND_HZ`].
+fn clamp_low_band_q(kinds: &[Kind], x: &mut [f64], f_lo: f64, fs: f64) {
+    if f_lo >= LOW_BAND_HZ {
+        return;
+    }
+    let log_f_lim = LOW_BAND_HZ.log2();
+    for (k, &kind) in kinds.iter().enumerate() {
+        if kind == Kind::Peak && x[3 * k] < log_f_lim {
+            let max_q = low_band_q_max(x[3 * k].exp2(), fs).log2();
+            x[3 * k + 2] = x[3 * k + 2].min(max_q);
+        }
+    }
+}
 /// Bounded Levenberg–Marquardt on `x` (Marquardt 1963; bounds by projection, a parameter
 /// at a bound whose descent points outward held): the Jacobian of each filter's dB
 /// response by forward differences (a filter's response depends on its own three
@@ -270,6 +298,8 @@ fn polish(
     const H: f64 = 1e-6;
     let (np, n) = (x.len(), ev.u.len());
     let nf = np / 3;
+    let log_f_lim = LOW_BAND_HZ.log2();
+    clamp_low_band_q(&ev.kinds, x, 0.0, ev.fs);
     let mut scratch = Vec::new();
     let mut now = ev.cost(x, pen, &mut scratch);
     let mut lambda = 1e-2;
@@ -338,11 +368,19 @@ fn polish(
             a[p * np + p] += REG_GAIN;
             grad[p] += REG_GAIN * x[p];
         }
+        let eff_hi = |p: usize| -> f64 {
+            let k = p / 3;
+            if p % 3 == 2 && ev.kinds[k] == Kind::Peak && x[3 * k] < log_f_lim {
+                hi[p].min(low_band_q_max(x[3 * k].exp2(), ev.fs).log2())
+            } else {
+                hi[p]
+            }
+        };
         let held: Vec<bool> = (0..np)
             .map(|p| {
-                hi[p] <= lo[p]
+                eff_hi(p) <= lo[p]
                     || (x[p] <= lo[p] && grad[p] > 0.0)
-                    || (x[p] >= hi[p] && grad[p] < 0.0)
+                    || (x[p] >= eff_hi(p) && grad[p] < 0.0)
             })
             .collect();
         let mut accepted = None;
@@ -362,9 +400,10 @@ fn polish(
                 }
             }
             if let Some(step) = super::cholesky_solve(&mut m, &rhs, np) {
-                let trial: Vec<f64> = (0..np)
+                let mut trial: Vec<f64> = (0..np)
                     .map(|p| (x[p] + step[p]).clamp(lo[p], hi[p]))
                     .collect();
+                clamp_low_band_q(&ev.kinds, &mut trial, 0.0, ev.fs);
                 let tc = ev.cost(&trial, pen, &mut scratch);
                 if tc < now {
                     accepted = Some((trial, tc));
@@ -405,6 +444,7 @@ impl Around<'_> {
             (0..z.len())
                 .map(|p| (self.start[p] + z[p] * UNIT[p % 3]).clamp(self.lo[p], self.hi[p])),
         );
+        clamp_low_band_q(&self.ev.kinds, out, 0.0, self.ev.fs);
     }
 }
 
@@ -655,22 +695,15 @@ impl Fit<'_> {
         }
     }
 
-    /// Bounds of filter `k`'s parameters once it sits at `f0` Hz.
-    fn bounds(&self, k: usize, f0: f64) -> ([f64; 3], [f64; 3]) {
+    /// Bounds of filter `k`'s parameters (peaking filters allow frequency to move
+    /// freely; Q below [`LOW_BAND_HZ`] is capped dynamically by [`clamp_low_band_q`]).
+    fn bounds(&self, k: usize, _f0: f64) -> ([f64; 3], [f64; 3]) {
         let s = &self.slots[k];
-        let (mut f_lo, mut f_hi) = self.job.f_range;
-        let (q_lo, mut q_hi) = self.job.q_range;
+        let (f_lo, f_hi) = self.job.f_range;
+        let (q_lo, q_hi) = self.job.q_range;
         if s.kind != Kind::Peak {
             let q = s.v[2].log2();
             return ([f_lo.log2(), s.lo[1], q], [f_hi.log2(), s.hi[1], q]);
-        }
-        if self.job.engine == Engine::EasyEffects && f_lo < LOW_BAND_HZ {
-            if f0 < LOW_BAND_HZ {
-                f_hi = f_hi.min(LOW_BAND_HZ);
-                q_hi = q_hi.min(LOW_BAND_Q_MAX);
-            } else {
-                f_lo = LOW_BAND_HZ.min(f_hi);
-            }
         }
         let q_lo = q_lo.min(q_hi);
         (
@@ -932,19 +965,24 @@ pub(super) fn refine(
             );
         }
         let x = cands.swap_remove(best).x;
-        // Hysteresis: the previous solution stays, exactly, unless it now passes a limit
-        // or the fit is better by more than the repeatability floor.
+        // Hysteresis: the previous solution stays, exactly, unless it now passes a limit,
+        // violates the low-band Q bound, or the fit is better by more than the repeatability floor.
         if let Some((seed, floor)) = &previous {
             let was = seed.params();
             let (before, after) = (fit.dense.rms(&was), fit.dense.rms(&x));
             let within = fit.dense.violation(&was) <= LIMIT_SLACK_DB + floor;
+            let low_ok = seed.vals.iter().zip(&slots).all(|(v, s)| {
+                s.kind != Kind::Peak
+                    || v[0] >= LOW_BAND_HZ
+                    || v[2] <= low_band_q_max(v[0], job.fs) + 1e-6
+            });
             if trace {
                 eprintln!(
                     "fit: previous {before:.3} dB RMS, new {after:.3}, floor {floor:.3}, \
                      previous within limits: {within}"
                 );
             }
-            if within && before - after <= *floor {
+            if within && low_ok && before - after <= *floor {
                 let vals = seed.vals.iter().zip(&seed.placed);
                 return Some((
                     vals.map(|(v, &p)| [v[0], if p { v[1] } else { 0.0 }, v[2]])

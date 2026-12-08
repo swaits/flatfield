@@ -251,8 +251,75 @@ fn bass_program(n: usize, fs: f64) -> Vec<f64> {
     y
 }
 
+/// Pink noise (exact `1/f` power over 20 Hz..20 kHz, random phases) shaped toward
+/// `target_db` crest factor by alternating soft/hard amplitude shaping and spectral
+/// projection. Peak 1.0.
+fn shaped_pink_with_crest(n: usize, target_db: f64, fs: f64, seed: u64) -> Vec<f64> {
+    let mag: Vec<f64> = (0..=n / 2)
+        .map(|k| {
+            let f = k as f64 * fs / n as f64;
+            if (20.0..=20_000.0).contains(&f) {
+                1.0 / f.sqrt()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut state = seed;
+    let spec: Vec<Complex64> = mag
+        .iter()
+        .map(|m| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let phase = ((state >> 11) as f64 / (1u64 << 53) as f64) * std::f64::consts::TAU;
+            Complex64::from_polar(*m, phase)
+        })
+        .collect();
+    let mut x = irfft(&spec, n);
+    let mut best = x.clone();
+    let mut best_err = (crest_db(&best) - target_db).abs();
+    for _ in 0..80 {
+        let c = crest_db(&x);
+        let err = (c - target_db).abs();
+        if err < best_err {
+            best_err = err;
+            best.clone_from(&x);
+        }
+        if err < 0.1 {
+            break;
+        }
+        let rms = (x.iter().map(|v| v * v).sum::<f64>() / n as f64).sqrt();
+        if c > target_db {
+            let a = rms * lin(target_db);
+            x.iter_mut().for_each(|v| *v = v.clamp(-a, a));
+        } else {
+            x.iter_mut()
+                .for_each(|v| *v = v.signum() * (v.abs() / rms).powf(1.3) * rms);
+        }
+        let s = rfft(&x, n);
+        let proj: Vec<Complex64> = s
+            .iter()
+            .zip(&mag)
+            .map(|(c, m)| {
+                let norm = c.norm();
+                if norm > 0.0 {
+                    c / norm * m
+                } else {
+                    Complex64::new(0.0, 0.0)
+                }
+            })
+            .collect();
+        x = irfft(&proj, n);
+    }
+    normalize(&mut best);
+    best
+}
+
 /// The test programs at `fs` (built once per rate): pink noise at crest factors of 6, 12
-/// and 18 dB, and a bass-heavy programme. Deterministic.
+/// and 18 dB, a bass-heavy programme, and two additional independent spectrally-shaped
+/// 6 dB-crest pink-noise realizations so gain calibration does not overfit a single seed.
+/// Deterministic.
 pub fn programs(fs: f64) -> Arc<Programs> {
     static CACHE: Mutex<Vec<Arc<Programs>>> = Mutex::new(Vec::new());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,6 +332,14 @@ pub fn programs(fs: f64) -> Arc<Programs> {
         ("pink noise, crest 12 dB", with_crest(&noise, 12.0, fs)),
         ("pink noise, crest 18 dB", with_crest(&noise, 18.0, fs)),
         ("bass-heavy programme", bass_program(N, fs)),
+        (
+            "pink noise, crest 6 dB (shaped A)",
+            shaped_pink_with_crest(N, 6.0, fs, 0x243F_6A88_85A3_08D3),
+        ),
+        (
+            "pink noise, crest 6 dB (shaped B)",
+            shaped_pink_with_crest(N, 6.0, fs, 0x1319_8A2E_0370_7344),
+        ),
     ]
     .into_iter()
     .map(|(name, samples)| Program {
@@ -580,8 +655,10 @@ pub const RELEASE_MS: f64 = 20.0;
 /// The output gain is found to this step, dB.
 pub const STEP_DB: f64 = 0.05;
 /// The rule: on every test program at full scale the limiter turns down fewer than this
-/// share of samples (by more than [`ACTIVE_OVER_DB`])…
-pub const MAX_ACTIVE_SHARE: f64 = 0.01;
+/// share of samples (by more than [`ACTIVE_OVER_DB`]) — held to 0.4% internally across
+/// multiple independent 6 dB-crest pink-noise realizations so independent stereo signals
+/// through the real LSP limiter stay comfortably under 1%…
+pub const MAX_ACTIVE_SHARE: f64 = 0.004;
 /// …and never by more than this, dB.
 pub const MAX_REDUCTION_DB: f64 = 3.0;
 /// Without a limiter the true peak stays this far under 0 dBTP, dB: room for a format's
@@ -876,9 +953,14 @@ mod tests {
     #[test]
     fn programs_have_their_crest_factors() {
         let p = programs(48_000.0);
+        assert_eq!(p.programs.len(), 6);
         for (program, want) in p.programs.iter().zip([6.0, 12.0, 18.0]) {
             let got = crest_db(&program.samples);
             assert!((got - want).abs() < 0.05, "{}: {got:.2} dB", program.name);
+        }
+        for program in &p.programs[4..] {
+            let got = crest_db(&program.samples);
+            assert!((got - 6.0).abs() < 0.15, "{}: {got:.2} dB", program.name);
         }
         assert!(p.programs.iter().all(|p| {
             (p.samples.iter().fold(0.0f64, |a, v| a.max(v.abs())) - 1.0).abs() < 1e-12

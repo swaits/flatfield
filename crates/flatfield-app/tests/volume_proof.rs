@@ -26,7 +26,7 @@
 //! 6. golden limiter settings: deterministic golden check on exported
 //!    EasyEffects limiter, high-pass, and output gain parameters.
 
-use flatfield_app::export_step::{extra_drive_db, high_pass_low_end, measured_speaker};
+use flatfield_app::export_step::{high_pass_low_end, low_end_drive_db, measured_speaker};
 use flatfield_app::review::{compute_solve, realize_profiles};
 use flatfield_app::{ChannelModeChoice, Decisions, SolvedReview};
 use flatfield_dsp::Complex64;
@@ -38,7 +38,7 @@ use flatfield_dsp::sim::{Nonlinearity, Reflection, SimSystem};
 use flatfield_dsp::target::{ChannelMeasurements, grid};
 use flatfield_export::{
     HIGH_PASS_BELOW_LOW_END, LIMITER_OVERSAMPLING, LIMITER_THRESHOLD_DB, Profile, builtin_profiles,
-    export_preset, fir, high_pass_for, read_back_response_db, read_limiting, verify,
+    export_preset, fir, high_pass_for, read_back_response_db, read_limiting, verify_with_high_pass,
     with_output_gain,
 };
 use flatfield_session::model::ScenarioKind;
@@ -1483,18 +1483,113 @@ fn synthetic_cleaner_case() -> SyntheticCase {
     }
 }
 
+/// Band-limited small laptop speaker: 4th-order 150 Hz HP (drops 20 dB below mid-band
+/// around 85 Hz > 50 Hz, so `hp-everywhere` places a 24 dB/oct high-pass at ~38–40 Hz),
+/// mild contour and reflections, low-end excursion limit.
+fn synthetic_bandlimited_case() -> SyntheticCase {
+    let mut left = SimSystem::flat(RATE);
+    left.speaker = Cascade::from_specs(
+        &[
+            FilterSpec::Highpass {
+                f0: 150.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Highpass {
+                f0: 150.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Peaking {
+                f0: 900.0,
+                q: 2.0,
+                gain_db: 5.0,
+            },
+            FilterSpec::Peaking {
+                f0: 4_000.0,
+                q: 2.5,
+                gain_db: -4.0,
+            },
+            FilterSpec::HighShelf {
+                f0: 10_000.0,
+                q: 0.7,
+                gain_db: -2.0,
+            },
+        ],
+        RATE,
+    );
+    left.reflections = vec![
+        Reflection {
+            delay_s: 1.3e-3,
+            gain: 0.3,
+        },
+        Reflection {
+            delay_s: 4.1e-3,
+            gain: 0.2,
+        },
+    ];
+    left.nonlinearity = Some(Nonlinearity {
+        c2: 0.008,
+        c3: 0.008,
+    });
+    let mut right = left.clone();
+    right.room_modes = Cascade::from_specs(
+        &[FilterSpec::Peaking {
+            f0: 210.0,
+            q: 3.5,
+            gain_db: 4.5,
+        }],
+        RATE,
+    );
+    for r in &mut right.reflections {
+        r.delay_s *= 1.31;
+    }
+    let channels = vec![
+        sim_channel(&left, "Left", 0.0, 3),
+        sim_channel(&right, "Right", -1.0, 3),
+    ];
+    let mut decisions = Decisions::for_scenario(ScenarioKind::Laptop);
+    decisions.channel_mode = ChannelModeChoice::PerSpeaker;
+    let lim = limits_with_bass_limit(150.0);
+    decisions.set_proven(
+        &[("Left".into(), lim.clone()), ("Right".into(), lim)],
+        false,
+    );
+    SyntheticCase {
+        name: "synthetic_bandlimited",
+        sims: [left, right],
+        channels,
+        decisions,
+    }
+}
+
 fn solve_low_ends(
     solved: &SolvedReview,
     correction: &Correction,
     speaker: Option<&flatfield_dsp::volume::Speaker>,
 ) -> Vec<f64> {
-    let low_ends: Vec<f64> = solved.regions.iter().map(|r| r.lf_cutoff_hz).collect();
+    let low_ends: Vec<f64> = solved.regions.iter().map(|r| r.playable_low_hz).collect();
+    let eq_gain = |ch: usize, freq_hz: f64| {
+        let idx = ch.min(correction.channels.len().saturating_sub(1));
+        let filters = if correction.channels.is_empty() {
+            correction.shared.clone()
+        } else {
+            correction.filters_for(idx)
+        };
+        let trim = correction.channels.get(idx).map_or(0.0, |c| c.gain_db);
+        let cascade = Cascade::from_specs(&filters, RATE);
+        flatfield_dsp::response::db(cascade.response(freq_hz)) + trim
+    };
     let needed_at = |hp: &[f64]| {
         let written = flatfield_export::output_gain(correction, hp, speaker).limited_db;
-        let extra = extra_drive_db(written);
-        solved.regions.iter().all(|r| {
+        solved.regions.iter().enumerate().all(|(ch, r)| {
             let limits = solved.decisions.limits_for(&r.name);
-            high_pass_low_end(&solved.freqs, r, &limits, extra).is_some()
+            let boost = limits
+                .bands
+                .iter()
+                .filter(|b| b.hz <= r.lf_cutoff_hz && b.bad_db.is_some())
+                .map(|b| eq_gain(ch, b.hz))
+                .fold(eq_gain(ch, r.lf_cutoff_hz), f64::max);
+            let drive = low_end_drive_db(boost, written);
+            high_pass_low_end(&solved.freqs, r, &limits, drive).is_some()
         })
     };
     if !low_ends.is_empty() && needed_at(&[]) && needed_at(&low_ends) {
@@ -1536,7 +1631,7 @@ fn export_one(
     let correction = with_output_gain(raw, profile, low_ends, speaker);
     let files = export_preset(&correction, profile, dir, Some(label), low_ends, speaker)
         .unwrap_or_else(|e| panic!("{label} {}: {e}", profile.id));
-    let report = verify(&correction, profile, &files)
+    let report = verify_with_high_pass(&correction, profile, &files, low_ends)
         .unwrap_or_else(|e| panic!("{label} {} verify: {e}", profile.id));
     assert!(
         report.passed,
@@ -1595,24 +1690,24 @@ fn solve_and_export(case: SyntheticCase, tag: &str) -> ExportedCase {
     let pipewire = export_one(
         &p_pw,
         &realized["pipewire"].correction,
-        &[],
-        None,
+        &low_ends,
+        Some(&speaker),
         &dir.join("pw"),
         &label,
     );
     let camilladsp = export_one(
         &p_cdsp,
         &realized["camilladsp"].correction,
-        &[],
-        None,
+        &low_ends,
+        Some(&speaker),
         &dir.join("cdsp"),
         &label,
     );
     let equalizer_apo = export_one(
         &p_apo,
         &realized["equalizer-apo"].correction,
-        &[],
-        None,
+        &low_ends,
+        Some(&speaker),
         &dir.join("apo"),
         &label,
     );
@@ -1645,6 +1740,16 @@ fn solve_and_export(case: SyntheticCase, tag: &str) -> ExportedCase {
         irs_path,
         dir,
     }
+}
+
+fn no_limiter_preset(exported: &Value) -> Value {
+    let mut v = exported.clone();
+    let out = v["output"].as_object_mut().expect("output object");
+    out.remove("limiter#0");
+    if let Some(order) = out.get_mut("plugins_order").and_then(Value::as_array_mut) {
+        order.retain(|item| !item.as_str().unwrap_or("").starts_with("limiter#"));
+    }
+    v
 }
 
 fn eq_only_preset(exported: &Value) -> Value {
@@ -1857,6 +1962,10 @@ fn parse_pipewire_conf(path: &Path) -> ParsedChain {
                 q: n.kv["Q"],
                 gain_db: n.kv["Gain"],
             }),
+            "bq_highpass" => chs[idx].filters.push(FilterSpec::Highpass {
+                f0: n.kv["Freq"],
+                q: n.kv["Q"],
+            }),
             "delay" => chs[idx].delay_ms = n.kv["Delay (s)"] * 1000.0,
             "copy" => {}
             other => panic!("unexpected pipewire label {other}"),
@@ -1985,11 +2094,23 @@ fn parse_camilladsp_yml(path: &Path) -> ParsedChain {
                 "Biquad" => {
                     let f0: f64 = d.params["freq"].parse().unwrap();
                     let q: f64 = d.params["q"].parse().unwrap();
-                    let gain_db: f64 = d.params["gain"].parse().unwrap();
                     let spec = match d.params["type"].as_str() {
-                        "Peaking" => FilterSpec::Peaking { f0, q, gain_db },
-                        "Lowshelf" => FilterSpec::LowShelf { f0, q, gain_db },
-                        "Highshelf" => FilterSpec::HighShelf { f0, q, gain_db },
+                        "Peaking" => FilterSpec::Peaking {
+                            f0,
+                            q,
+                            gain_db: d.params["gain"].parse().unwrap(),
+                        },
+                        "Lowshelf" => FilterSpec::LowShelf {
+                            f0,
+                            q,
+                            gain_db: d.params["gain"].parse().unwrap(),
+                        },
+                        "Highshelf" => FilterSpec::HighShelf {
+                            f0,
+                            q,
+                            gain_db: d.params["gain"].parse().unwrap(),
+                        },
+                        "Highpass" => FilterSpec::Highpass { f0, q },
                         other => panic!("unexpected camilladsp biquad {other}"),
                     };
                     for &c in &channels {
@@ -2059,16 +2180,32 @@ fn parse_equalizer_apo_txt(path: &Path) -> ParsedChain {
             let f0: f64 = toks[toks.iter().position(|t| *t == "Fc").unwrap() + 1]
                 .parse()
                 .unwrap();
-            let gain_db: f64 = toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
-                .parse()
-                .unwrap();
             let q: f64 = toks[toks.iter().position(|t| *t == "Q").unwrap() + 1]
                 .parse()
                 .unwrap();
             let spec = match kind {
-                "PK" => FilterSpec::Peaking { f0, q, gain_db },
-                "LSC" => FilterSpec::LowShelf { f0, q, gain_db },
-                "HSC" => FilterSpec::HighShelf { f0, q, gain_db },
+                "HPQ" => FilterSpec::Highpass { f0, q },
+                "PK" => FilterSpec::Peaking {
+                    f0,
+                    q,
+                    gain_db: toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
+                        .parse()
+                        .unwrap(),
+                },
+                "LSC" => FilterSpec::LowShelf {
+                    f0,
+                    q,
+                    gain_db: toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
+                        .parse()
+                        .unwrap(),
+                },
+                "HSC" => FilterSpec::HighShelf {
+                    f0,
+                    q,
+                    gain_db: toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
+                        .parse()
+                        .unwrap(),
+                },
                 other => panic!("unexpected APO filter {other}"),
             };
             match active {
@@ -2155,7 +2292,11 @@ fn proofs_1_to_4_synthetic_speakers() {
     let (mt, bins) = multitone();
 
     let mut failures: Vec<String> = Vec::new();
-    for case in [synthetic_laptop_case(), synthetic_cleaner_case()] {
+    for case in [
+        synthetic_laptop_case(),
+        synthetic_cleaner_case(),
+        synthetic_bandlimited_case(),
+    ] {
         let exp = solve_and_export(case, "p14");
         let gain_info =
             flatfield_export::output_gain(&exp.ee.correction, &exp.low_ends, Some(&exp.speaker));
@@ -2271,9 +2412,13 @@ fn proof_5_all_formats_and_irs_direct_convolution() {
     let Some(host) = host() else { return };
     let sigs = signals(true);
 
-    for case in [synthetic_laptop_case(), synthetic_cleaner_case()] {
+    for case in [
+        synthetic_laptop_case(),
+        synthetic_cleaner_case(),
+        synthetic_bandlimited_case(),
+    ] {
         let exp = solve_and_export(case, "p5");
-        let eq_chain = chain_from_preset(&exp.eq_only_json);
+        let linear_chain = chain_from_preset(&no_limiter_preset(&exp.ee_json));
 
         println!(
             "\n==================== PROOF 5: {} ====================",
@@ -2357,7 +2502,7 @@ fn proof_5_all_formats_and_irs_direct_convolution() {
             let span = (n + 2 * TAIL).min(conv_out.len());
             let conv_ltas = ltas(&conv_out[..span]);
 
-            let eq_out = run_chain(host, &eq_chain, &input);
+            let eq_out = run_chain(host, &linear_chain, &input);
             let eq_all = &eq_out.out[2 * eq_out.latency..2 * eq_out.latency + n + 2 * TAIL];
             let eq_ltas = ltas(eq_all);
 
@@ -2401,8 +2546,9 @@ fn proof_5_all_formats_and_irs_direct_convolution() {
 fn proof_6_golden_limiter_settings() {
     let laptop = solve_and_export(synthetic_laptop_case(), "p6");
     let cleaner = solve_and_export(synthetic_cleaner_case(), "p6");
+    let bandlimited = solve_and_export(synthetic_bandlimited_case(), "p6");
 
-    for (exp, expect_hp) in [(&laptop, true), (&cleaner, false)] {
+    for (exp, expect_hp) in [(&laptop, false), (&cleaner, false), (&bandlimited, true)] {
         let out = &exp.ee_json["output"];
         let lim = &out["limiter#0"];
         let eq = &out["equalizer#0"];
@@ -2441,7 +2587,7 @@ fn proof_6_golden_limiter_settings() {
             let hp = &out["filter#0"];
             assert_eq!(hp["type"].as_str(), Some("High-pass"));
             assert_eq!(hp["mode"].as_str(), Some("BWC (BT)"));
-            assert_eq!(hp["slope"].as_str(), Some("x1"));
+            assert_eq!(hp["slope"].as_str(), Some("x2"));
             assert!(hp["frequency"].as_f64().is_some());
         } else {
             assert!(out.get("filter#0").is_none());
@@ -2462,22 +2608,28 @@ fn proof_6_golden_limiter_settings() {
         );
     }
 
-    // Golden numeric pin for deterministic synthetic laptop and cleaner fixtures.
-    assert_eq!(laptop.ee.correction.preamp_db, -5.0);
+    // Golden numeric pin for deterministic synthetic laptop, cleaner, and bandlimited fixtures.
+    assert_eq!(laptop.ee.correction.preamp_db, -4.15);
     assert_eq!(
         laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-5.6211)
+        Some(-4.7711)
     );
-    assert_eq!(
-        laptop.ee_json["output"]["filter#0"]["frequency"].as_f64(),
-        Some(37.6)
-    );
-    assert_eq!(cleaner.ee.correction.preamp_db, -8.5);
+    assert_eq!(cleaner.ee.correction.preamp_db, -9.65);
     assert_eq!(
         cleaner.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-8.8765)
+        Some(-10.0265)
+    );
+    assert_eq!(bandlimited.ee.correction.preamp_db, -7.15);
+    assert_eq!(
+        bandlimited.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
+        Some(-7.7246)
+    );
+    assert_eq!(
+        bandlimited.ee_json["output"]["filter#0"]["frequency"].as_f64(),
+        Some(40.7)
     );
 
     let _ = std::fs::remove_dir_all(&laptop.dir);
     let _ = std::fs::remove_dir_all(&cleaner.dir);
+    let _ = std::fs::remove_dir_all(&bandlimited.dir);
 }
