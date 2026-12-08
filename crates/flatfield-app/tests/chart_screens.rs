@@ -78,18 +78,10 @@ fn review_session(h: &mut Harness<'_, FlatfieldApp>, dir: &Path) {
     );
 }
 
-/// Whether the speaker stops playing above where its drawn lines start: only then is there
-/// something to shade (CantLift) and to say it can't help. This recorded laptop was swept
-/// from 50 Hz and is 17 dB down there, inside the 20 dB it counts as playing, so it has
-/// none (chart.rs's layer-order test still covers the layer).
-fn has_low_end(sp: &flatfield_app::review::SpeakerReviewPlot) -> bool {
-    sp.target_curve
-        .first()
-        .is_some_and(|p| sp.lf_cutoff_hz.log10() > p.x + 1e-9)
-}
-
-/// Review draws each speaker through chart.rs: CantLift, BroadOnly, Grid + lane, Spread,
-/// Before, Target, After (the hero, last), labels; the header numbers are the solve's.
+/// Review draws each speaker through chart.rs: BroadOnly, Grid + lane (with the proven-lift
+/// line), Spread, Before, Target, After, then the played range dimmed around and pinned,
+/// labels; the header numbers are the solve's. (The played range replaced the can't-lift
+/// hatch on Review; chart.rs's layer-order test still covers that layer.)
 #[test]
 fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
     let dir = temp("review");
@@ -100,20 +92,23 @@ fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
         let order = painted(&h.ctx, &sp.chart_id);
         let want: Vec<&str> = [
             "BroadOnly",
-            "CantLift",
             "Grid",
             "Lane",
+            "ProvenLift",
             "Spread",
             "Before",
             "Target",
             "After",
+            "Range",
+            "Pins",
             "Labels",
         ]
         .into_iter()
         .filter(|l| *l != "Spread" || !sp.spread_min.is_empty())
         // Broad-only is shaded only when the person turned the range down.
-        .filter(|l| *l != "BroadOnly" || sp.upper_limit_hz < 20_000.0)
-        .filter(|l| *l != "CantLift" || has_low_end(sp))
+        .filter(|l| *l != "BroadOnly" || sp.upper_limit_hz < sp.high_edge_hz * 0.99)
+        .filter(|l| *l != "ProvenLift" || !sp.proven.is_empty())
+        .filter(|l| *l != "Pins" || !sp.gaps.is_empty())
         .collect();
         assert_eq!(order, want, "{}", sp.name);
         println!(
@@ -203,20 +198,12 @@ fn review_chips_and_cards_fit_a_narrow_window() {
                 failures.push(format!("{w}: a card ends at {:.0}", c.right()));
             }
         }
-        let low_end = h
-            .state()
-            .solved_review()
-            .unwrap()
-            .speaker_plots
-            .iter()
-            .any(has_low_end);
-        for name in ["Cuts ", "Lifts ", "Can't help "] {
+        for name in ["Cuts ", "Lifts ", "Plays "] {
             let chips: Vec<egui::Rect> = h
                 .query_all_by_label_contains(name)
                 .map(|n| n.rect())
                 .collect();
-            let expected = name != "Can't help " || low_end;
-            assert_eq!(!chips.is_empty(), expected, "{w}: {name:?} chip");
+            assert!(!chips.is_empty(), "{w}: {name:?} chip");
             for chip in chips {
                 // Inside its card, with the chip's own padding to spare.
                 let right = cards[0].right().min(w) - 10.0;

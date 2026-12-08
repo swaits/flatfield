@@ -81,7 +81,8 @@ pub struct Header<'a> {
     pub cut: (f64, f64),
     /// Largest boost (dB, Hz), when there is one.
     pub lift: Option<(f64, f64)>,
-    pub cant_help_below: Option<f64>,
+    /// Where the speaker plays, Hz: its lowest and highest edge.
+    pub plays: (f64, f64),
 }
 
 /// One frequency chart. Everything but the id and `f_lo` is optional.
@@ -95,6 +96,14 @@ pub struct FrequencyChart<'a> {
     pub f_lo: f64,
     /// Below this the correction may not boost (the speaker's low end), Hz.
     pub low_end: Option<f64>,
+    /// Where the speaker plays (lowest, highest), Hz: lit, the rest dimmed as filtered
+    /// out and not counted, both edges marked and named. After starts at its low edge.
+    pub plays: Option<(f64, f64)>,
+    /// Numbered pins (Hz), 1 up: one per note under the chart, in the notes' order.
+    pub pins: &'a [f64],
+    /// The most lift each band proved it takes (log10 Hz, dB): a dotted line in the
+    /// Correction lane, with a dot where the correction presses against it.
+    pub proven: &'a [PlotPoint],
     /// Above this ("Correct up to") only broad changes, Hz.
     pub broad_above: Option<f64>,
     /// Ranges (Hz) too quiet to measure: hatched, and no line is drawn there (their
@@ -155,6 +164,8 @@ const LANE_GAP: f32 = 8.0;
 const TICKS_H: f32 = 18.0;
 const BANDS_H: f32 = 26.0;
 const KEY_H: f32 = 22.0;
+/// The row over the plot that names the played range's edges.
+const EDGE_H: f32 = 18.0;
 
 struct Dims {
     wide: bool,
@@ -200,6 +211,23 @@ fn signed(v: f64, decimals: usize) -> String {
     } else {
         s.replace('-', "−")
     }
+}
+
+/// A played range's edge: `249 Hz`, `13.7 kHz`, `2 kHz`.
+#[must_use]
+pub fn hz_edge(f: f64) -> String {
+    if f < 1_000.0 {
+        return format!("{f:.0} Hz");
+    }
+    let k = format!("{:.1}", f / 1_000.0);
+    format!("{} kHz", k.strip_suffix(".0").unwrap_or(&k))
+}
+
+/// Words the chart with `id` drew last time it was built (tests).
+#[must_use]
+pub fn drawn_words(ctx: &egui::Context, id: &str) -> Vec<String> {
+    ctx.data(|d| d.get_temp(Id::unique(("chart_words", id))))
+        .unwrap_or_default()
 }
 
 /// Frequency to two significant figures: `450 Hz`, `4.1 kHz`, `10 kHz`.
@@ -312,6 +340,7 @@ struct Rec<'a> {
     clip: Option<Rect>,
     out: Vec<(Option<Rect>, Shape)>,
     texts: &'a mut Texts,
+    words: Vec<String>,
 }
 
 impl Rec<'_> {
@@ -332,6 +361,7 @@ impl Rec<'_> {
             .or_insert_with(|| p.layout_no_wrap(text.to_string(), font, c));
         let r = anchor.anchor_size(at, g.size());
         let g = Arc::clone(g);
+        self.words.push(text.to_string());
         self.add(Shape::galley(r.min, g, c));
         r
     }
@@ -348,6 +378,7 @@ struct Built {
     key: u64,
     shapes: Vec<(Option<Rect>, Shape)>,
     names: Vec<&'static str>,
+    words: Vec<String>,
     geom: Geom,
 }
 
@@ -355,11 +386,25 @@ impl FrequencyChart<'_> {
     /// The part of a line that is drawn: from `f_lo` up, and After from the low end.
     fn drawn<'p>(&self, line: Line, pts: &'p [PlotPoint]) -> &'p [PlotPoint] {
         let lo = if line == Line::After {
-            self.low_end.unwrap_or(0.0).max(self.f_lo)
+            self.low().max(self.f_lo)
         } else {
             self.f_lo
         };
         &pts[pts.partition_point(|p| p.x < lo.log10() - 1e-9)..]
+    }
+
+    /// Where the correction starts: the low end, else the played range's low edge.
+    fn low(&self) -> f64 {
+        self.low_end.or(self.plays.map(|p| p.0)).unwrap_or(0.0)
+    }
+
+    /// The edge row's height: only a full chart with a played range has one.
+    fn edge_h(&self) -> f32 {
+        if self.plays.is_some() && !self.mini {
+            EDGE_H
+        } else {
+            0.0
+        }
     }
 
     fn line(&self, line: Line) -> Option<&[PlotPoint]> {
@@ -372,7 +417,7 @@ impl FrequencyChart<'_> {
         let d = dims(width);
         let key = if d.direct { 0.0 } else { KEY_H };
         let lane = self.correction.map_or(0.0, |_| LANE_GAP + d.lane);
-        key + d.response + lane + TICKS_H + BANDS_H
+        key + self.edge_h() + d.response + lane + TICKS_H + BANDS_H
     }
 
     /// Review: the header, the key row (narrow), then the chart.
@@ -451,11 +496,18 @@ impl FrequencyChart<'_> {
             .chain(spread)
             .chain(self.correction.map(|c| (7, c)))
             .flat_map(|(tag, p)| words(tag, p));
+        let plays = self
+            .plays
+            .map_or([0, 0, 0], |(a, b)| [1, a.to_bits(), b.to_bits()]);
         let scalars = [
             [u64::from(self.mini), self.f_lo.to_bits()],
             opt(self.low_end),
             opt(self.broad_above),
         ];
+        let marks = (plays.into_iter())
+            .chain([self.pins.len() as u64])
+            .chain(self.pins.iter().map(|f| f.to_bits()))
+            .chain(words(8, self.proven));
         let quiet = [self.quiet.len() as u64].into_iter().chain(
             self.quiet
                 .iter()
@@ -478,10 +530,11 @@ impl FrequencyChart<'_> {
                 .chain(text(h.curve))
                 .chain(nums)
                 .chain(lift)
-                .chain(opt(h.cant_help_below))
+                .chain([h.plays.0.to_bits(), h.plays.1.to_bits()])
         });
         curves
             .chain(scalars.into_iter().flatten())
+            .chain(marks)
             .chain(quiet)
             .chain([u64::from(self.header.is_some())])
             .chain(header)
@@ -501,7 +554,9 @@ impl FrequencyChart<'_> {
         let curves = (self.lines.iter().map(|&(l, p)| (l as u64, p)))
             .chain(spread)
             .chain(self.correction.map(|c| (7, c)))
+            .chain([(8, self.proven)])
             .flat_map(|(tag, p)| words(tag, p));
+        let (pa, pb) = self.plays.unwrap_or((0.0, 0.0));
         let scalars = [
             f64::from(size.x),
             f64::from(size.y),
@@ -509,7 +564,10 @@ impl FrequencyChart<'_> {
             self.f_lo,
             self.low_end.unwrap_or(0.0),
             self.broad_above.unwrap_or(0.0),
+            pa,
+            pb,
         ];
+        let pins = self.pins.iter().map(|f| f.to_bits());
         let quiet = self
             .quiet
             .iter()
@@ -518,6 +576,7 @@ impl FrequencyChart<'_> {
         let curve = self.header.map_or("", |h| h.curve);
         curves
             .chain(scalars.map(f64::to_bits))
+            .chain(pins)
             .chain(quiet)
             .chain(curve.bytes().map(u64::from))
             .chain([flags])
@@ -573,9 +632,16 @@ impl FrequencyChart<'_> {
         }
         let g = built.geom.translate(delta);
         let mut names = built.names.clone();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique(("chart_words", self.id)), built.words.clone());
+        });
         resp.widget_info(|| {
             let curves: Vec<&str> = self.lines.iter().map(|l| l.0.names().1).collect();
-            let label = format!("Frequency chart: {}", curves.join(", "));
+            let mut label = format!("Frequency chart: {}", curves.join(", "));
+            if let Some((lo, hi)) = self.plays {
+                let (lo, hi) = (hz_edge(lo), hz_edge(hi));
+                label += &format!("; lowest it plays · {lo}; highest it plays · {hi}");
+            }
             egui::WidgetInfo::labeled(egui::Role::Image, true, label)
         });
         if let Some(x) = self.crosshair(ui, &resp, &g) {
@@ -603,7 +669,8 @@ impl FrequencyChart<'_> {
                 TICKS_H + BANDS_H + lane_h,
             ),
         };
-        let plot = Rect::from_min_max(pos2(left, 0.0), (size - vec2(right, bottom)).to_pos2());
+        let top = self.edge_h();
+        let plot = Rect::from_min_max(pos2(left, top), (size - vec2(right, bottom)).to_pos2());
         let lane = (lane_h > 0.0).then(|| {
             let at = pos2(left, plot.bottom() + LANE_GAP);
             Rect::from_min_size(at, vec2(plot.width(), d.lane))
@@ -646,6 +713,7 @@ impl FrequencyChart<'_> {
             clip: None,
             out: Vec::new(),
             texts,
+            words: Vec::new(),
         };
         let mut names = Vec::with_capacity(10);
         if g.plot.width() >= 10.0 && g.plot.height() >= 10.0 {
@@ -656,8 +724,12 @@ impl FrequencyChart<'_> {
             if let Some(lane) = g.lane {
                 names.push("Lane");
                 self.lane(&mut r, tokens, &g, lane);
+                if !self.proven.is_empty() {
+                    names.push("ProvenLift");
+                }
             }
-            self.curves(&mut r, tokens, &g, &mut names);
+            let target = self.curves(&mut r, tokens, &g, &mut names);
+            self.range(&mut r, tokens, &g, &target, &mut names);
             if !self.mini {
                 names.push("Labels");
                 r.clip = None;
@@ -668,6 +740,7 @@ impl FrequencyChart<'_> {
             key,
             shapes: r.out,
             names,
+            words: r.words,
             geom: g,
         }
     }
@@ -745,8 +818,16 @@ impl FrequencyChart<'_> {
         r.clip = None;
     }
 
-    /// The spread band, then every line in [`Line`] order, After over a casing.
-    fn curves(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom, names: &mut Vec<&'static str>) {
+    /// The spread band, then every line in [`Line`] order, After over a casing. Returns
+    /// the house curve's dashes, so the played range's dimming can leave it whole.
+    fn curves(
+        &self,
+        r: &mut Rec<'_>,
+        tokens: &Tokens,
+        g: &Geom,
+        names: &mut Vec<&'static str>,
+    ) -> Vec<Shape> {
+        let mut target = Vec::new();
         let to = |line, s: &[PlotPoint]| -> Vec<Pos2> {
             let drawn = self.drawn(line, s).iter();
             drawn.map(|q| pos2(g.x_log(q.x), g.y_of(q.y))).collect()
@@ -773,6 +854,9 @@ impl FrequencyChart<'_> {
                     pts.dedup_by(|b, a| b.x - a.x < 4.0);
                     pts.extend(last.filter(|l| pts.last() != Some(l)));
                     for s in Shape::dashed_line(&pts, stroke, 7.0, 4.0) {
+                        if line == Line::Target {
+                            target.push(s.clone());
+                        }
                         r.add(s);
                     }
                 } else {
@@ -784,6 +868,88 @@ impl FrequencyChart<'_> {
                     r.add(Shape::line(pts, stroke));
                 }
             }
+        }
+        target
+    }
+
+    /// The played range over the curves: outside it dimmed (filtered out, not counted)
+    /// with the house curve left whole, both edges marked through both panels, and the
+    /// numbered pins on the bands held short.
+    fn range(
+        &self,
+        r: &mut Rec<'_>,
+        tokens: &Tokens,
+        g: &Geom,
+        target: &[Shape],
+        names: &mut Vec<&'static str>,
+    ) {
+        let Some((lo, hi)) = self.plays.filter(|_| !self.mini) else {
+            return;
+        };
+        names.push("Range");
+        let plot = g.plot;
+        let (xa, xb) = (g.x_of(lo), g.x_of(hi));
+        let dim = tokens.surface_card.gamma_multiply(0.72);
+        let mut outside = Vec::new();
+        for p in std::iter::once(plot).chain(g.lane) {
+            if xa > p.left() + 0.5 {
+                outside.push(Rect::from_min_max(p.min, pos2(xa, p.bottom())));
+            }
+            if xb < p.right() - 0.5 {
+                outside.push(Rect::from_min_max(pos2(xb, p.top()), p.max));
+            }
+        }
+        r.clip = None;
+        for o in &outside {
+            r.add(Shape::rect_filled(*o, 0.0, dim));
+        }
+        for o in outside.iter().filter(|o| o.bottom() <= plot.bottom() + 0.5) {
+            r.clip = Some(*o);
+            for s in target {
+                r.add(s.clone());
+            }
+        }
+        r.clip = None;
+        let bottom = g.lane.map_or(plot.bottom(), |l| l.bottom());
+        let edge = Stroke::new(1.2, tokens.accent_text.gamma_multiply(0.75));
+        for x in [xa, xb] {
+            r.seg(pos2(x, plot.top() - EDGE_H + 4.0), pos2(x, bottom), edge);
+        }
+        if self.pins.is_empty() {
+            return;
+        }
+        names.push("Pins");
+        let ink = Stroke::new(1.2, tokens.text);
+        let after = self.line(Line::After).map(|a| self.drawn(Line::After, a));
+        // A pin's head never overlaps the one before it: it steps right, on a leader.
+        let mut last_head = f32::NEG_INFINITY;
+        for (i, &hz) in self.pins.iter().enumerate() {
+            let x = g.x_of(hz);
+            let lx = hz.log10();
+            let a = after
+                .filter(|a| a.first().is_some_and(|q| q.x <= lx + 1e-9))
+                .and_then(|a| at(a, lx));
+            let t = self.line(Line::Target).and_then(|t| at(t, lx)).or(a);
+            let y = |db: f64| g.y_of(db).clamp(plot.top() + 18.0, plot.bottom() - 2.0);
+            let yt = t.map_or(plot.top() + 18.0, y);
+            if let Some(ya) = a.map(y) {
+                r.seg(pos2(x, yt), pos2(x, ya), ink);
+            }
+            r.seg(pos2(x - 3.0, yt), pos2(x + 3.0, yt), ink);
+            let c = pos2(x.max(last_head + 16.0), yt - 11.0);
+            last_head = c.x;
+            if c.x > x + 0.5 {
+                r.seg(pos2(x, yt), c, ink);
+            }
+            r.add(Shape::circle_filled(c, 7.0, tokens.text));
+            let n = (i + 1).to_string();
+            r.text(
+                c,
+                Align2::CENTER_CENTER,
+                &n,
+                semibold(9.5),
+                tokens.surface_card,
+            );
         }
     }
 
@@ -797,6 +963,30 @@ impl FrequencyChart<'_> {
         r.clip = Some(lane);
         r.add(band(&pts, &zero, tokens.data_lane));
         r.add(Shape::line(pts, Stroke::new(1.6, tokens.accent_text)));
+        if !self.proven.is_empty() {
+            // Over the lane's top it runs along the top: more than the lane shows.
+            let y = |db: f64| g.lane_y(lane, db).max(lane.top() + 1.0);
+            let line: Vec<Pos2> = self
+                .proven
+                .iter()
+                .map(|q| pos2(g.x_log(q.x), y(q.y)))
+                .collect();
+            let stroke = Stroke::new(1.2, tokens.text.gamma_multiply(0.7));
+            r.add(Shape::dashed_line(&line, stroke, 2.0, 2.0));
+            let ring = Stroke::new(1.5, tokens.surface_card);
+            let corr = self.correction.unwrap_or(&[]);
+            for q in self.proven.iter().filter(|q| q.y > 0.0) {
+                if let Some(c) = at(corr, q.x).filter(|c| *c >= q.y - 0.25) {
+                    let at = pos2(g.x_log(q.x), y(c));
+                    r.add(egui::epaint::CircleShape {
+                        center: at,
+                        radius: 3.0,
+                        fill: tokens.accent_text,
+                        stroke: ring,
+                    });
+                }
+            }
+        }
         r.clip = None;
     }
 
@@ -935,9 +1125,10 @@ impl FrequencyChart<'_> {
         }
         if let (Some(c), Some(lane)) = (self.correction, g.lane) {
             // The largest boost and cut inside the corrected range, labelled in place.
+            let top = self.plays.map_or(X_HI, |p| p.1);
             let (lo, hi) = (
-                self.low_end.unwrap_or(0.0).max(self.f_lo).log10(),
-                self.broad_above.unwrap_or(X_HI).log10(),
+                self.low().max(self.f_lo).log10(),
+                self.broad_above.unwrap_or(top).log10(),
             );
             let inside = || c.iter().filter(|q| q.x >= lo - 1e-9 && q.x <= hi + 1e-9);
             let boost = inside()
@@ -986,8 +1177,69 @@ impl FrequencyChart<'_> {
                 );
             }
         }
+        self.edge_labels(r, tokens, g);
         if direct {
             self.end_labels(r, tokens, g);
+        }
+    }
+
+    /// The played range's edges named over the plot ("lowest it plays · 249 Hz"; just
+    /// the numbers when the words would meet), and the dimmed sides named at the bottom.
+    fn edge_labels(&self, r: &mut Rec<'_>, tokens: &Tokens, g: &Geom) {
+        let Some((lo, hi)) = self.plays else {
+            return;
+        };
+        let plot = g.plot;
+        let (xa, xb) = (g.x_of(lo), g.x_of(hi));
+        let font = FontId::proportional(11.0);
+        let (a, b) = (hz_edge(lo), hz_edge(hi));
+        let long = (
+            format!("lowest it plays · {a}"),
+            format!("highest it plays · {b}"),
+        );
+        let fits = |(l, h): &(String, String)| {
+            let (wl, wh) = (r.size(l, font.clone()).x, r.size(h, font.clone()).x);
+            xa + 5.0 + wl + 12.0 <= xb - 5.0 - wh
+        };
+        let (l, h) = if fits(&long) { long } else { (a, b) };
+        let y = plot.top() - 3.0;
+        r.text(
+            pos2(xa + 5.0, y),
+            Align2::LEFT_BOTTOM,
+            &l,
+            font.clone(),
+            tokens.text,
+        );
+        r.text(
+            pos2(xb - 5.0, y),
+            Align2::RIGHT_BOTTOM,
+            &h,
+            font,
+            tokens.text,
+        );
+        let small = FontId::proportional(11.0);
+        let y = plot.bottom() - 5.0;
+        let sides = [
+            (
+                (plot.left(), xa),
+                ["can't play · filtered out", "filtered out"],
+            ),
+            ((xb, plot.right()), ["filtered out", "filtered"]),
+        ];
+        for ((a, b), words) in sides {
+            if let Some(w) = words
+                .into_iter()
+                .find(|w| r.size(w, small.clone()).x + 12.0 <= b - a)
+            {
+                let at = pos2((a + b) / 2.0, y);
+                r.text(
+                    at,
+                    Align2::CENTER_BOTTOM,
+                    w,
+                    small.clone(),
+                    tokens.text_muted,
+                );
+            }
         }
     }
 
@@ -1167,22 +1419,24 @@ impl Header<'_> {
     }
 
     fn covers(&self) -> String {
-        let (a, b) = (hz_short(self.range.0), hz_short(self.range.1));
-        format!(
-            "Target: {} curve · average miss from {a} to {b}",
-            self.curve
-        )
+        format!("Target: {} curve", self.curve)
+    }
+
+    /// Where the score is counted: "counted where it plays: 249 Hz – 13.7 kHz".
+    fn counted(&self) -> String {
+        let (a, b) = (hz_edge(self.range.0), hz_edge(self.range.1));
+        format!("counted where it plays: {a} – {b}")
     }
 
     /// Each chip's text and whether it is tinted (else outlined).
     fn chips(&self, tokens: &Tokens) -> impl Iterator<Item = (LayoutJob, bool)> {
         let at = |(db, f): (f64, f64)| format!(" {} dB at {}", signed(db, 1), hz_short(f));
         let lift = self.lift.filter(|l| l.0 >= 0.05);
-        let low = self.cant_help_below;
+        let (a, b) = (hz_edge(self.plays.0), hz_edge(self.plays.1));
         let words = [
             (self.cut.0 <= -0.05).then(|| ("Cuts", at(self.cut), true)),
             lift.map(|l| ("Lifts", at(l), true)),
-            low.map(|f| ("Can't help", format!(" bass below {}", hz_short(f)), false)),
+            Some(("Plays", format!(" {a} – {b}"), false)),
         ];
         let (bold, mono) = (semibold(12.0), FontId::monospace(12.0));
         let color = tokens.text;
@@ -1208,12 +1462,13 @@ impl Header<'_> {
             return;
         }
         let tokens = Tokens::dark(); // colour does not change a glyph
-        let covers =
-            LayoutJob::simple_singleline(self.covers(), FontId::proportional(12.0), tokens.text);
+        let line =
+            |s: String| LayoutJob::simple_singleline(s, FontId::proportional(12.0), tokens.text);
         let jobs = [
             self.numbers(&tokens, true),
             self.numbers(&tokens, false),
-            covers,
+            line(self.covers()),
+            line(self.counted()),
         ];
         for job in jobs.into_iter().chain(self.chips(&tokens).map(|c| c.0)) {
             ctx.fonts_mut(|f| f.layout_job(job));
@@ -1225,6 +1480,11 @@ impl Header<'_> {
 fn header(ui: &mut Ui, tokens: &Tokens, h: &Header<'_>, wide: bool) {
     let numbers = |ui: &mut Ui| {
         ui.label(h.numbers(tokens, wide));
+        ui.label(
+            RichText::new(h.counted())
+                .size(12.0)
+                .color(tokens.text_muted),
+        );
     };
     let titles = |ui: &mut Ui| {
         let title = RichText::new(h.title).text_style(heading_style());
@@ -1238,7 +1498,7 @@ fn header(ui: &mut Ui, tokens: &Tokens, h: &Header<'_>, wide: bool) {
     if wide {
         ui.horizontal(|ui| {
             ui.vertical(titles);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), numbers);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), numbers);
         });
     } else {
         ui.vertical(titles);
@@ -1299,12 +1559,26 @@ pub(crate) fn speaker_card(
     // A card's fixed height is sized for at most four notes (`card_height`); Review
     // lists at most four (`MAX_GAPS` in review.rs) and no card shows more.
     debug_assert!(sp.gaps.len() <= 4, "speaker card notes: {}", sp.gaps.len());
-    for g in sp.gaps.iter().take(4) {
-        ui.label(
-            RichText::new(g)
+    // Numbered as the chart's pins.
+    for (i, g) in sp.gaps.iter().take(4).enumerate() {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            let p = ui.painter();
+            p.circle_filled(r.center(), 7.0, tokens.text);
+            let n = (i + 1).to_string();
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                n,
+                semibold(9.5),
+                tokens.surface_card,
+            );
+            let words = RichText::new(g)
                 .text_style(egui::TextStyle::Small)
-                .color(tokens.text_muted),
-        );
+                .color(tokens.text_muted);
+            ui.add(egui::Label::new(words).wrap());
+        });
     }
 }
 
@@ -1401,6 +1675,7 @@ fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> f32 {
         ],
         lf_cutoff_hz: 4_440.0,
         upper_limit_hz: 18_800.0,
+        high_edge_hz: 18_800.0,
         error_before_db: 88.8,
         error_after_db: 88.8,
         miss_before_db: 88.8,
@@ -1408,6 +1683,8 @@ fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> f32 {
         loudness: "Closer to the curve: 88.8 → 88.8 dB · 88.8 dB quieter".into(),
         // Review lists at most four notes per speaker (`MAX_GAPS` in review.rs).
         gaps: vec![gap; 4],
+        pins: vec![5_000.0, 8_000.0, 10_000.0, 16_000.0],
+        proven: vec![PlotPoint::new(3.7, 6.0), PlotPoint::new(4.2, 6.0)],
     };
     let mut sizing = ui.new_child(
         egui::UiBuilder::new()
@@ -1523,6 +1800,42 @@ mod tests {
                 (g.plot.left(), g.plot.right())
             );
         }
+    }
+
+    /// The played range: dimmed outside, edges named with the given numbers, pins, and
+    /// the proven-lift line with a dot where the correction reaches it.
+    #[test]
+    fn played_range_edges_pins_and_proven_lift() {
+        let (b, t, corr) = (line(|_| -3.0), line(|_| 0.0), line(|_| 3.0));
+        let proven = [PlotPoint::new(2.5, 6.0), PlotPoint::new(3.0, 3.0)];
+        let pins = [1_000.0, 4_000.0];
+        let c = FrequencyChart {
+            plays: Some((249.0, 13_665.0)),
+            pins: &pins,
+            proven: &proven,
+            correction: Some(&corr),
+            ..chart(vec![(Line::Before, &b), (Line::Target, &t)])
+        };
+        let (ctx, g) = paint(&c, 1200.0);
+        let layers = painted(&ctx, "t");
+        for want in ["ProvenLift", "Range", "Pins"] {
+            assert!(layers.contains(&want), "{layers:?}");
+        }
+        let words = drawn_words(&ctx, "t");
+        for want in [
+            "lowest it plays · 249 Hz",
+            "highest it plays · 13.7 kHz",
+            "1",
+            "2",
+        ] {
+            assert!(words.iter().any(|w| w == want), "{want}: {words:?}");
+        }
+        assert!(g.plot.top() >= EDGE_H);
+        assert_eq!(hz_edge(2_000.0), "2 kHz");
+        // Narrow: the numbers alone, same height for the width.
+        let (ctx, _) = paint(&c, 300.0);
+        let words = drawn_words(&ctx, "t");
+        assert!(words.iter().any(|w| w == "249 Hz"), "{words:?}");
     }
 
     #[test]

@@ -628,6 +628,8 @@ pub struct SpeakerReviewPlot {
     pub lf_cutoff_hz: f64,
     /// Upper frequency limit of full correction, Hz.
     pub upper_limit_hz: f64,
+    /// The top of the range the speaker plays ([`ChannelRegion::hf_cutoff_hz`]), Hz.
+    pub high_edge_hz: f64,
     /// RMS error vs target before correction, dB.
     pub error_before_db: f64,
     /// RMS error vs target after correction, dB.
@@ -641,6 +643,11 @@ pub struct SpeakerReviewPlot {
     /// Each remaining gap from the curve and why it is there, low to high
     /// ("Below 90 Hz: speaker can't play this low").
     pub gaps: Vec<String>,
+    /// Where each of `gaps` is, Hz: the chart's numbered pins, one per note, in order.
+    pub pins: Vec<f64>,
+    /// The most lift each band of the played range was measured clean at
+    /// (`push::Band::clean_db`; log10 Hz, dB): the correction strip's limit line.
+    pub proven: Vec<PlotPoint>,
 }
 
 /// Complete solved correction bundle produced on the background worker thread.
@@ -1523,7 +1530,6 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
         .first()
         .map_or(NEARFIELD_F1_HZ, |p| 10f64.powf(p.x));
     let low = sp.lf_cutoff_hz.max(from);
-    let low_end = (sp.lf_cutoff_hz > from).then_some(sp.lf_cutoff_hz);
     let (lo, hi) = (low.log10(), sp.upper_limit_hz.log10());
     let inside = || {
         sp.correction
@@ -1539,8 +1545,11 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
     FrequencyChart {
         id: sp.chart_id.as_str(),
         f_lo: from,
-        low_end,
-        broad_above: (sp.upper_limit_hz < 20_000.0).then_some(sp.upper_limit_hz),
+        plays: Some((low, sp.high_edge_hz)),
+        pins: &sp.pins,
+        proven: &sp.proven,
+        // Shaded only when the person turned the range down under where it plays.
+        broad_above: (sp.upper_limit_hz < sp.high_edge_hz * 0.99).then_some(sp.upper_limit_hz),
         spread: (!sp.spread_min.is_empty()).then_some((&sp.spread_min, &sp.spread_max)),
         quiet: &sp.quiet,
         lines: vec![
@@ -1557,7 +1566,7 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
             range: (low, sp.upper_limit_hz),
             cut,
             lift,
-            cant_help_below: low_end,
+            plays: (low, sp.high_edge_hz),
         }),
         ..FrequencyChart::default()
     }
@@ -2165,12 +2174,15 @@ fn build_speaker_plot(
         correction: to_pts(&corr_db),
         lf_cutoff_hz: reg.playable_low_hz,
         upper_limit_hz,
+        high_edge_hz: reg.hf_cutoff_hz,
         error_before_db,
         error_after_db,
         miss_before_db: rms(&avg_db),
         miss_after_db: rms(&pred_db),
         loudness: String::new(),
         gaps: Vec::new(),
+        pins: Vec::new(),
+        proven: Vec::new(),
     }
 }
 
@@ -2272,15 +2284,17 @@ fn with_gaps(
             _ => rows.push((b.hz, b.hz, off, why)),
         }
     }
+    // Each note with where its pin goes.
     let low_end = below.then(|| {
-        format!(
+        let words = format!(
             "Below {} — speaker can't play this low",
             crate::measure_loop::hz_words(reg.playable_low_hz)
-        )
+        );
+        (reg.playable_low_hz, words)
     });
     let quiet = sp.quiet.first().map(|&(lo, hi)| {
         let first = sp.overall_measured.first().map_or(0.0, |p| 10f64.powf(p.x));
-        if lo <= first * 1.01 {
+        let words = if lo <= first * 1.01 {
             format!(
                 "Below {} — too quiet to measure, left as it is",
                 crate::measure_loop::hz_words(hi)
@@ -2290,9 +2304,20 @@ fn with_gaps(
                 "Around {} — too quiet to measure, left as it is",
                 crate::measure_loop::hz_words((lo * hi).sqrt())
             )
-        }
+        };
+        ((lo * hi).sqrt(), words)
     });
-    sp.gaps = quiet
+    let (lo, hi) = (reg.playable_low_hz, reg.hf_cutoff_hz);
+    sp.proven = limits
+        .bands
+        .iter()
+        .filter(|b| b.hz >= lo && b.hz <= hi)
+        .map(|b| PlotPoint::new(b.hz.log10(), b.clean_db.max(0.0)))
+        .collect();
+    if sp.proven.iter().all(|p| p.y <= 0.0) {
+        sp.proven.clear();
+    }
+    (sp.pins, sp.gaps) = quiet
         .into_iter()
         .chain(low_end)
         .chain(
@@ -2308,14 +2333,15 @@ fn with_gaps(
                             crate::measure_loop::hz_words(hi)
                         )
                     };
-                    format!(
+                    let words = format!(
                         "{at}: {:.1} dB {} — {why}",
                         off.abs(),
                         if off < 0.0 { "short" } else { "over" }
-                    )
+                    );
+                    ((lo * hi).sqrt(), words)
                 }),
         )
-        .collect();
+        .unzip();
     sp
 }
 
