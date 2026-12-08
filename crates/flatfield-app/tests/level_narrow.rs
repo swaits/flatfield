@@ -167,7 +167,13 @@ fn to_level(h: &mut Harness<'_, FlatfieldApp>, card: Option<(&str, &str)>) {
             h.get_all_by_label(label)
                 .next()
                 .unwrap_or_else(|| panic!("no {label}"))
-                .click();
+                .scroll_to_me();
+            h.step();
+            h.step();
+            h.get_all_by_label(label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label}"))
+                .click_accesskit();
             h.step();
             h.step();
         }
