@@ -2620,4 +2620,424 @@ fn easyeffects_matches_textbook_above_10khz() {
     );
 }
 
+fn after_curve(freqs: &[f64], ch: &ChannelRegion, r: &Realized, ci: usize, fs: f64) -> Vec<f64> {
+    let off = r.correction.preamp_db + r.correction.channels[ci].gain_db;
+    let corr: Vec<f64> = r
+        .correction
+        .response_db(ci, fs, freqs)
+        .iter()
+        .map(|x| x - off)
+        .collect();
+    (0..freqs.len())
+        .map(|i| {
+            let mean_dev: f64 = ch
+                .deviation_db
+                .iter()
+                .zip(&ch.position_weights)
+                .map(|(d, &w)| w * d[i])
+                .sum();
+            mean_dev + corr[i]
+        })
+        .collect()
+}
+
+fn lr_rms(freqs: &[f64], a: &[f64], b: &[f64], lo: f64, hi: f64) -> f64 {
+    let (mut sq, mut n) = (0.0, 0usize);
+    for (i, &f) in freqs.iter().enumerate() {
+        if f >= lo && f <= hi {
+            let d = a[i] - b[i];
+            sq += d * d;
+            n += 1;
+        }
+    }
+    (sq / n.max(1) as f64).sqrt()
+}
+
+#[test]
+fn pair_balance_asymmetric_lr_aligns_curves_and_edges() {
+    let freqs = grid();
+    let c = easyeffects();
+    let rules = Rules {
+        upper_limit_hz: None,
+        ..Rules::nearfield()
+    };
+    let left_spec = [
+        FilterSpec::Highpass {
+            f0: 120.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        FilterSpec::Highpass {
+            f0: 120.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        FilterSpec::Lowpass {
+            f0: 11_000.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        FilterSpec::Lowpass {
+            f0: 11_000.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+    ];
+    let right_spec = [
+        FilterSpec::Highpass {
+            f0: 285.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        FilterSpec::Highpass {
+            f0: 285.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        FilterSpec::Lowpass {
+            f0: 5_200.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        FilterSpec::Lowpass {
+            f0: 5_200.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        },
+    ];
+    let l_base: Vec<f64> = curve(&left_spec, &freqs).iter().map(|x| x - 30.0).collect();
+    let r_base: Vec<f64> = curve(&right_spec, &freqs)
+        .iter()
+        .map(|x| x - 30.0)
+        .collect();
+    let chans = vec![
+        ChannelMeasurements {
+            name: "Left".into(),
+            positions: vec![l_base.clone(), l_base],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "Right".into(),
+            positions: vec![r_base.clone(), r_base],
+            weights: vec![1.0, 1.0],
+        },
+    ];
+
+    let regs_unpaired = prepare(&freqs, &chans, &Target::flat(), &rules);
+    let id_unpaired = ideal(&freqs, &regs_unpaired);
+    let r_unpaired = realize(
+        &freqs,
+        &regs_unpaired,
+        &id_unpaired,
+        &c,
+        ChannelMode::PerChannel,
+    );
+
+    assert!(
+        regs_unpaired[0].playable_low_hz < 90.0 && regs_unpaired[1].playable_low_hz > 140.0,
+        "low edges {:?} / {:?}",
+        regs_unpaired[0].playable_low_hz,
+        regs_unpaired[1].playable_low_hz
+    );
+    assert!(
+        regs_unpaired[0].hf_cutoff_hz > 14_000.0 && regs_unpaired[1].hf_cutoff_hz < 10_000.0,
+        "high edges {:?} / {:?}",
+        regs_unpaired[0].hf_cutoff_hz,
+        regs_unpaired[1].hf_cutoff_hz
+    );
+
+    let mut regs = regs_unpaired.clone();
+    let mut id = id_unpaired.clone();
+    balance_pairs(&freqs, &mut regs, &mut id, ChannelMode::PerChannel);
+    let r_paired = realize(&freqs, &regs, &id, &c, ChannelMode::PerChannel);
+
+    let common_low = regs[0].playable_low_hz;
+    let common_high = regs[0].hf_cutoff_hz;
+    assert_eq!(common_low, regs[1].playable_low_hz);
+    assert_eq!(common_high, regs[1].hf_cutoff_hz);
+    assert!(
+        (common_low - regs_unpaired[1].playable_low_hz).abs() < 1e-9,
+        "common_low {common_low}"
+    );
+    assert!(
+        (common_high - regs_unpaired[1].hf_cutoff_hz).abs() < 1e-9,
+        "common_high {common_high}"
+    );
+
+    // Left must not boost below common_low or above common_high.
+    let l_corr = session_analysis::corr_curve(&r_paired, 0, c.sample_rate, &freqs);
+    let max_boost_below = freqs
+        .iter()
+        .zip(&l_corr)
+        .filter(|(f, _)| **f < common_low)
+        .map(|(_, g)| *g)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_boost_above = freqs
+        .iter()
+        .zip(&l_corr)
+        .filter(|(f, _)| **f > common_high)
+        .map(|(_, g)| *g)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        max_boost_below <= 0.05,
+        "Left boosted {max_boost_below:.2} dB below {common_low:.0} Hz"
+    );
+    assert!(
+        max_boost_above <= 0.05,
+        "Left boosted {max_boost_above:.2} dB above {common_high:.0} Hz"
+    );
+
+    let before_rms = lr_rms(
+        &freqs,
+        &after_curve(&freqs, &regs_unpaired[0], &r_unpaired, 0, c.sample_rate),
+        &after_curve(&freqs, &regs_unpaired[1], &r_unpaired, 1, c.sample_rate),
+        common_low,
+        common_high,
+    );
+    let l_after = after_curve(&freqs, &regs[0], &r_paired, 0, c.sample_rate);
+    let r_after = after_curve(&freqs, &regs[1], &r_paired, 1, c.sample_rate);
+    let after_rms = lr_rms(&freqs, &l_after, &r_after, common_low, common_high);
+    eprintln!(
+        "asymmetric L/R [{common_low:.0}-{common_high:.0} Hz]: L-R RMS {before_rms:.2} -> {after_rms:.2} dB"
+    );
+    assert!(
+        after_rms < 0.3 * before_rms && after_rms < 1.0,
+        "L-R RMS {before_rms:.2} -> {after_rms:.2} dB"
+    );
+
+    // Global mode leaves regions and ideal untouched.
+    let mut regs_glob = regs_unpaired.clone();
+    let mut id_glob = id_unpaired.clone();
+    balance_pairs(&freqs, &mut regs_glob, &mut id_glob, ChannelMode::Global);
+    assert_eq!(regs_glob, regs_unpaired);
+    assert_eq!(id_glob, id_unpaired);
+}
+
+#[test]
+fn pair_balance_ignores_narrow_single_ear_dip_on_left() {
+    let freqs = grid();
+    let c = easyeffects();
+    let rules = Rules::nearfield();
+    let flat = vec![-30.0; freqs.len()];
+    let dip = curve(&[pk(3_200.0, -8.0, 8.65)], &freqs);
+    let spot_dip: Vec<f64> = flat.iter().zip(&dip).map(|(a, b)| a + b).collect();
+    let chans = vec![
+        ChannelMeasurements {
+            name: "Left".into(),
+            positions: vec![spot_dip, flat.clone()],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "Right".into(),
+            positions: vec![flat.clone(), flat],
+            weights: vec![1.0, 1.0],
+        },
+    ];
+    let mut regs = prepare(&freqs, &chans, &Target::flat(), &rules);
+    let mut id = ideal(&freqs, &regs);
+    balance_pairs(&freqs, &mut regs, &mut id, ChannelMode::PerChannel);
+    let r = realize(&freqs, &regs, &id, &c, ChannelMode::PerChannel);
+    let r_after = after_curve(&freqs, &regs[1], &r, 1, c.sample_rate);
+    let at_3200 = at(&freqs, &r_after, 3_200.0);
+    eprintln!("narrow single-ear dip on Left: Right at 3.2 kHz = {at_3200:+.2} dB");
+    assert!(
+        at_3200.abs() <= 2.0,
+        "Right carved a deep narrow notch at 3.2 kHz: {at_3200:+.2} dB"
+    );
+}
+
+#[test]
+fn pair_balance_multichannel_5_1_keeps_center_and_sub_bit_identical() {
+    let freqs = grid();
+    let c = easyeffects();
+    let rules = Rules {
+        upper_limit_hz: None,
+        ..Rules::nearfield()
+    };
+    let flat = vec![-30.0; freqs.len()];
+    let fl_base: Vec<f64> = curve(
+        &[FilterSpec::Highpass {
+            f0: 55.0,
+            q: std::f64::consts::FRAC_1_SQRT_2,
+        }],
+        &freqs,
+    )
+    .iter()
+    .map(|x| x - 30.0)
+    .collect();
+    let fr_base: Vec<f64> = curve(
+        &[
+            FilterSpec::Highpass {
+                f0: 240.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Highpass {
+                f0: 240.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Lowpass {
+                f0: 7_000.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Lowpass {
+                f0: 7_000.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+        ],
+        &freqs,
+    )
+    .iter()
+    .map(|x| x - 30.0)
+    .collect();
+    let center_base: Vec<f64> = curve(
+        &[
+            FilterSpec::Highpass {
+                f0: 80.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            pk(1_500.0, 3.0, 1.4),
+            pk(5_000.0, -4.0, 2.0),
+        ],
+        &freqs,
+    )
+    .iter()
+    .map(|x| x - 30.0)
+    .collect();
+    let sub_base: Vec<f64> = curve(
+        &[
+            FilterSpec::Lowpass {
+                f0: 100.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Lowpass {
+                f0: 100.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+        ],
+        &freqs,
+    )
+    .iter()
+    .map(|x| x - 30.0)
+    .collect();
+    let sl_base: Vec<f64> = curve(
+        &[FilterSpec::HighShelf {
+            f0: 2_500.0,
+            q: 0.7,
+            gain_db: -10.0,
+        }],
+        &freqs,
+    )
+    .iter()
+    .map(|x| x - 30.0)
+    .collect();
+    let sr_base = flat;
+
+    let chans = vec![
+        ChannelMeasurements {
+            name: "Front Left".into(),
+            positions: vec![fl_base.clone(), fl_base],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "Front Right".into(),
+            positions: vec![fr_base.clone(), fr_base],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "Center".into(),
+            positions: vec![center_base.clone(), center_base],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "LFE".into(),
+            positions: vec![sub_base.clone(), sub_base],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "Surround Left".into(),
+            positions: vec![sl_base.clone(), sl_base],
+            weights: vec![1.0, 1.0],
+        },
+        ChannelMeasurements {
+            name: "Surround Right".into(),
+            positions: vec![sr_base.clone(), sr_base],
+            weights: vec![1.0, 1.0],
+        },
+    ];
+
+    let regs_unpaired = prepare(&freqs, &chans, &Target::flat(), &rules);
+    let id_unpaired = ideal(&freqs, &regs_unpaired);
+    let r_unpaired = realize(
+        &freqs,
+        &regs_unpaired,
+        &id_unpaired,
+        &c,
+        ChannelMode::PerChannel,
+    );
+
+    let mut regs = regs_unpaired.clone();
+    let mut id = id_unpaired.clone();
+    balance_pairs(&freqs, &mut regs, &mut id, ChannelMode::PerChannel);
+    let r_paired = realize(&freqs, &regs, &id, &c, ChannelMode::PerChannel);
+
+    // Front L/R and Surround L/R must pair-balance.
+    assert_eq!(regs[0].playable_low_hz, regs[1].playable_low_hz);
+    assert_eq!(regs[0].hf_cutoff_hz, regs[1].hf_cutoff_hz);
+    let fl_fr_before = lr_rms(
+        &freqs,
+        &after_curve(&freqs, &regs_unpaired[0], &r_unpaired, 0, c.sample_rate),
+        &after_curve(&freqs, &regs_unpaired[1], &r_unpaired, 1, c.sample_rate),
+        regs[0].playable_low_hz,
+        regs[0].hf_cutoff_hz,
+    );
+    let fl_fr_after = lr_rms(
+        &freqs,
+        &after_curve(&freqs, &regs[0], &r_paired, 0, c.sample_rate),
+        &after_curve(&freqs, &regs[1], &r_paired, 1, c.sample_rate),
+        regs[0].playable_low_hz,
+        regs[0].hf_cutoff_hz,
+    );
+    eprintln!(
+        "5.1 Front L/R [{:.0}-{:.0} Hz]: L-R RMS {fl_fr_before:.2} -> {fl_fr_after:.2} dB",
+        regs[0].playable_low_hz, regs[0].hf_cutoff_hz
+    );
+    assert!(
+        fl_fr_after < 0.3 * fl_fr_before && fl_fr_after < 1.2,
+        "Front L-R RMS {fl_fr_before:.2} -> {fl_fr_after:.2} dB"
+    );
+
+    let sl_sr_before = lr_rms(
+        &freqs,
+        &after_curve(&freqs, &regs_unpaired[4], &r_unpaired, 4, c.sample_rate),
+        &after_curve(&freqs, &regs_unpaired[5], &r_unpaired, 5, c.sample_rate),
+        regs[4].playable_low_hz,
+        regs[4].hf_cutoff_hz,
+    );
+    let sl_sr_after = lr_rms(
+        &freqs,
+        &after_curve(&freqs, &regs[4], &r_paired, 4, c.sample_rate),
+        &after_curve(&freqs, &regs[5], &r_paired, 5, c.sample_rate),
+        regs[4].playable_low_hz,
+        regs[4].hf_cutoff_hz,
+    );
+    assert!(sl_sr_after < 0.3 * sl_sr_before && sl_sr_after < 1.0);
+
+    // Solo channels (Center=2, LFE=3) must be bit-identical to unpaired solve.
+    for solo in [2usize, 3] {
+        assert_eq!(
+            regs[solo], regs_unpaired[solo],
+            "solo channel {solo} region changed"
+        );
+        assert_eq!(
+            id.filters[solo], id_unpaired.filters[solo],
+            "solo channel {solo} ideal filters changed"
+        );
+        assert_eq!(
+            id.curves_db[solo], id_unpaired.curves_db[solo],
+            "solo channel {solo} ideal curve changed"
+        );
+        assert_eq!(
+            r_paired.correction.channels[solo].filters,
+            r_unpaired.correction.channels[solo].filters,
+            "solo channel {solo} realized filters changed"
+        );
+        assert_eq!(
+            r_paired.channels[solo], r_unpaired.channels[solo],
+            "solo channel {solo} report changed"
+        );
+    }
+}
+
 mod low_end_report;

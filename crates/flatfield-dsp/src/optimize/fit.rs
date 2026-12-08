@@ -623,6 +623,7 @@ fn guarded(r: &Region, extra: usize) -> Region {
 pub(super) struct Part {
     pub regions: Vec<usize>,
     pub filters: Vec<usize>,
+    pub f_range: (f64, f64),
 }
 
 /// What [`refine`] works on.
@@ -638,9 +639,8 @@ pub(super) struct Job<'a> {
     /// Each channel's ideal curve as an aim, on the solve's grid: the squared distance
     /// from it, under the channel's limits.
     pub aims: &'a [Region],
-    /// Frequencies stay within this, Hz, and peaking filters' Qs within `q_range` (a
-    /// shelf's Q is held); gains within each filter's own bounds.
-    pub f_range: (f64, f64),
+    /// Peaking filters' Qs stay within `q_range` (a shelf's Q is held); gains within each
+    /// filter's own bounds; frequencies within each [`Part::f_range`].
     pub q_range: (f64, f64),
     pub engine: Engine,
     /// The previous solution's filters and the repeatability floor, dB RMS: the fit
@@ -708,6 +708,7 @@ struct Cand {
 /// One part's fit: its filters as the bank holds them, and the three costs.
 struct Fit<'a> {
     job: &'a Job<'a>,
+    f_range: (f64, f64),
     slots: &'a [Filt],
     /// Distance from the ideal curves, on the solve's grid; and with the limits held on
     /// the dense one.
@@ -760,7 +761,7 @@ impl Fit<'_> {
     /// freely; Q below [`LOW_BAND_HZ`] is capped dynamically by [`clamp_low_band_q`]).
     fn bounds(&self, k: usize, _f0: f64) -> ([f64; 3], [f64; 3]) {
         let s = &self.slots[k];
-        let (f_lo, f_hi) = self.job.f_range;
+        let (f_lo, f_hi) = self.f_range;
         let (q_lo, q_hi) = self.job.q_range;
         if s.kind != Kind::Peak {
             let q = s.v[2].log2();
@@ -809,7 +810,7 @@ impl Fit<'_> {
     ) -> Option<()> {
         let grid = self.job.grid;
         let n = grid.len();
-        let (f_lo, f_hi) = self.job.f_range;
+        let (f_lo, f_hi) = self.f_range;
         let oct: Vec<f64> = grid.iter().map(|f| f.log2()).collect();
         let width = |i: usize| 0.5 * (oct[(i + 1).min(n - 1)] - oct[i.saturating_sub(1)]);
         for k in 0..self.slots.len() {
@@ -973,6 +974,7 @@ pub(super) fn refine(
         let smooth = job.engine != Engine::Textbook;
         let fit = Fit {
             job,
+            f_range: part.f_range,
             slots: &slots,
             aim: on(job.grid, each(&|r| guarded(&job.aims[r], guard.len()))),
             aim_dense: on(job.dense, each(&aim_dense)),

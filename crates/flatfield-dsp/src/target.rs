@@ -356,6 +356,82 @@ pub struct ChannelRegion {
     /// room-free ([`Rules::room_free_from_hz`]). An output's bank follows such a dip as
     /// closely as a protected one ([`crate::optimize`]).
     pub filled_dip: Vec<f64>,
+    /// Offset (≤ 0 dB) added to `target_db` when optimizing a symmetric speaker pair to its
+    /// common weakest-link achievable envelope (`0.0` before pair balancing or for solo
+    /// channels). Keeps `target_db` and `deviation_db` anchored to the unaltered house curve.
+    pub pair_offset_db: Vec<f64>,
+}
+
+/// Find opposing symmetric speaker pairs `(left_idx, right_idx)` by matching word-bounded
+/// `"Left"` ↔ `"Right"` (case-insensitive) with identical prefix and suffix. Solo channels
+/// (`Center`, `Subwoofer`, `LFE`, mono) and ambiguous duplicates are left unpaired.
+#[must_use]
+pub fn symmetric_pairs(names: &[&str]) -> Vec<(usize, usize)> {
+    use std::collections::BTreeMap;
+
+    fn pair_key(name: &str) -> Option<(bool, String)> {
+        let lower = name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let find_word = |word: &[u8]| -> Vec<usize> {
+            let mut hits = Vec::new();
+            let wlen = word.len();
+            if bytes.len() < wlen {
+                return hits;
+            }
+            for i in 0..=bytes.len() - wlen {
+                if &bytes[i..i + wlen] == word {
+                    let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                    let right_ok =
+                        i + wlen == bytes.len() || !bytes[i + wlen].is_ascii_alphanumeric();
+                    if left_ok && right_ok {
+                        hits.push(i);
+                    }
+                }
+            }
+            hits
+        };
+        let lefts = find_word(b"left");
+        let rights = find_word(b"right");
+        match (lefts.as_slice(), rights.as_slice()) {
+            (&[pos], &[]) => {
+                let mut key = String::with_capacity(lower.len() + 1);
+                key.push_str(&lower[..pos]);
+                key.push_str("right");
+                key.push_str(&lower[pos + 4..]);
+                Some((true, key))
+            }
+            (&[], &[_]) => Some((false, lower)),
+            _ => None,
+        }
+    }
+
+    let mut groups: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for (i, &name) in names.iter().enumerate() {
+        if let Some((is_left, key)) = pair_key(name) {
+            let entry = groups.entry(key).or_default();
+            if is_left {
+                entry.0.push(i);
+            } else {
+                entry.1.push(i);
+            }
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = groups
+        .into_values()
+        .filter_map(|(ls, rs)| {
+            if ls.len() == 1 && rs.len() == 1 {
+                Some((ls[0], rs[0]))
+            } else {
+                None
+            }
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 impl ChannelRegion {
@@ -506,10 +582,11 @@ pub fn toward_limits(freqs: &[f64], ch: &ChannelRegion) -> (Vec<f64>, Vec<f64>) 
     let n = freqs.len();
     let off: Vec<f64> = (0..n)
         .map(|i| {
+            let shift = ch.pair_offset_db.get(i).copied().unwrap_or(0.0);
             ch.deviation_db
                 .iter()
                 .zip(&ch.position_weights)
-                .map(|(d, w)| w * d[i])
+                .map(|(d, w)| w * (d[i] - shift))
                 .sum()
         })
         .collect();
@@ -897,6 +974,7 @@ fn prepare_channel(
         quiet,
         bank_density: rules.bank_density,
         filled_dip,
+        pair_offset_db: vec![0.0; n],
     }
 }
 
@@ -1308,5 +1386,35 @@ mod tests {
                 assert!(max_step <= 0.25, "{curve:?}: weight step {max_step:.3}");
             }
         }
+    }
+
+    #[test]
+    fn symmetric_pairs_matches_opposing_channels_and_skips_solo() {
+        assert_eq!(symmetric_pairs(&["Left", "Right"]), vec![(0, 1)]);
+        assert_eq!(
+            symmetric_pairs(&[
+                "Front Left",
+                "Front Right",
+                "Center",
+                "LFE",
+                "Surround left",
+                "Surround right",
+                "Rear Left",
+                "Rear Right",
+                "Side-Left",
+                "Side-Right",
+                "Subwoofer",
+            ]),
+            vec![(0, 1), (4, 5), (6, 7), (8, 9)]
+        );
+        assert_eq!(symmetric_pairs(&["Speaker"]), Vec::<(usize, usize)>::new());
+        assert_eq!(
+            symmetric_pairs(&["Left", "Center", "Subwoofer"]),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            symmetric_pairs(&["Left", "Left", "Right"]),
+            Vec::<(usize, usize)>::new()
+        );
     }
 }

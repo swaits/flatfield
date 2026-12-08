@@ -1645,11 +1645,12 @@ fn measured_gain(input: &[[f32; 2]], output: &[[f32; 2]]) -> Option<Vec<Vec<f64>
     };
     while start + 2 * WIN + 4_800 <= end {
         let (a, b) = (g(start), g(start + WIN));
-        // Deeply attenuated tones (e.g. 30 Hz under a 24 dB/oct f32 high-pass) carry tiny
-        // quantization variance across windows; real dropouts jump across the passband.
+        // Attenuated low-frequency tones (e.g. 30-42 Hz under an f32 high-pass or deep cut)
+        // carry tiny quantization/settling variance across windows; real dropouts jump
+        // across the passband.
         let agree = a.iter().zip(&b).all(|(x, y)| {
             x.iter().zip(y).all(|(p, q)| {
-                let lim = if *p < -15.0 { 0.03 } else { 0.01 };
+                let lim = if *p < -9.0 { 0.03 } else { 0.015 };
                 (p - q).abs() < lim
             })
         });

@@ -36,8 +36,8 @@ use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::optimize::{
-    Engine, Ideal, LINK_HZ, REPEAT_FLOOR_DB, Realized, Stop, ideal_until, never, realize_for,
-    realize_until, solve_from,
+    Engine, Ideal, LINK_HZ, REPEAT_FLOOR_DB, Realized, Stop, balance_pairs_until, ideal_until,
+    never, realize_for, realize_until, solve_from,
 };
 use flatfield_dsp::push::{self, Limits};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
@@ -658,6 +658,9 @@ pub struct SolvedReview {
     pub freqs: Vec<f64>,
     pub regions: Vec<ChannelRegion>,
     pub ideal: Ideal,
+    /// Pre-pair-balancing `(regions, ideal)` kept so [`realize_one_eq`] and `Global`
+    /// export profiles match `ChannelModeChoice::SameForBoth` identically.
+    pub unpaired: Option<Arc<(Vec<ChannelRegion>, Ideal)>>,
     /// The channel mode this solve used.
     pub mode: ChannelMode,
     /// Which solve this is (increases with every solve); Export uses it to know
@@ -1762,11 +1765,11 @@ pub fn compute_solve_from_until(
     let freqs = grid();
     let target = decisions.to_target();
     let rules = decisions.rules_for(channels);
-    let regions = prepare(&freqs, channels, &target, &rules);
+    let mut regions = prepare(&freqs, channels, &target, &rules);
     if stop() {
         return None;
     }
-    let id = ideal_until(&freqs, &regions, stop)?;
+    let mut id = ideal_until(&freqs, &regions, stop)?;
 
     let mode = decisions.channel_mode.to_dsp(regions.len());
     let profiles =
@@ -1779,6 +1782,11 @@ pub fn compute_solve_from_until(
         .unwrap_or_else(|| flatfield_export::builtin_profiles().remove(0));
     let bank = &primary_profile.constraints;
     let eff_mode = effective_mode(bank, mode);
+    let balance = !decisions.pushing && eff_mode != ChannelMode::Global && regions.len() >= 2;
+    let unpaired = balance.then(|| Arc::new((regions.clone(), id.clone())));
+    if balance {
+        balance_pairs_until(&freqs, &mut regions, &mut id, eff_mode, stop)?;
+    }
     let engine = engine_of(&primary_profile);
     let primary = match previous {
         Some(p)
@@ -1852,6 +1860,7 @@ pub fn compute_solve_from_until(
         freqs,
         regions,
         ideal: id,
+        unpaired,
         mode,
         generation: 0,
         primary_profile_id: primary_profile.id.clone(),
@@ -1936,10 +1945,17 @@ pub fn realize_profiles_until(
         let realized = match found {
             Some(r) => r,
             None => {
+                let (regs, ideal) = if mode == ChannelMode::Global
+                    && let Some(u) = &solved.unpaired
+                {
+                    (&u.0[..], &u.1)
+                } else {
+                    (&solved.regions[..], &solved.ideal)
+                };
                 let r = realize_for(
                     &solved.freqs,
-                    &solved.regions,
-                    &solved.ideal,
+                    regs,
+                    ideal,
                     &prof.constraints,
                     mode,
                     engine,
@@ -1998,16 +2014,22 @@ pub fn realize_one_eq_until(
         let Some(bank) = bank else {
             return Some(None);
         };
+        let (u_regs, u_ideal) = match &solved.unpaired {
+            Some(u) => (u.0.clone(), u.1.clone()),
+            None => (solved.regions.clone(), solved.ideal.clone()),
+        };
         SolvedReview {
             mode: ChannelMode::Global,
             primary: realize_until(
                 &solved.freqs,
-                &solved.regions,
-                &solved.ideal,
+                &u_regs,
+                &u_ideal,
                 &bank,
                 ChannelMode::Global,
                 stop,
             )?,
+            regions: u_regs,
+            ideal: u_ideal,
             ..solved.clone()
         }
     };
@@ -2249,6 +2271,11 @@ fn with_gaps(
             .iter()
             .map(|&i| sp.correction[i - skip].y)
             .fold(f64::NEG_INFINITY, f64::max);
+        let pair_shift = idx
+            .iter()
+            .map(|&i| reg.pair_offset_db.get(i).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            / idx.len() as f64;
         let why = if off > 0.0 {
             "louder than the curve; the filters can't follow it closer".to_string()
         } else if b.hz < reg.lf_cutoff_hz {
@@ -2271,6 +2298,7 @@ fn with_gaps(
                         push::CEILING_DB
                     )
                 }
+                _ if pair_shift < -1.0 => "matched to the other speaker's limit".to_string(),
                 _ => "the filters can't follow it closer".to_string(),
             }
         };
