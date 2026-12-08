@@ -545,7 +545,7 @@ impl SpotMeasurement {
                 let Some((f1, res)) = a else {
                     continue;
                 };
-                f_lo = f1;
+                f_lo = f1.max(crate::plot::NEARFIELD_F1_HZ);
                 if let Ok(analysis) = res {
                     // A sweep played through a correction: divide out exactly what
                     // was played, leaving the speaker's own response.
@@ -693,7 +693,11 @@ pub fn close_mic_curves(
         ) else {
             continue;
         };
-        let curve = MeasuredCurve::from_ir_band(&a.ir, cal, sweep_params.f1);
+        let curve = MeasuredCurve::from_ir_band(
+            &a.ir,
+            cal,
+            sweep_params.f1.max(crate::plot::NEARFIELD_F1_HZ),
+        );
         out.retain(|c| c.label != cap.entry.target_label);
         out.push(SpeakerCurve {
             label: cap.entry.target_label.clone(),

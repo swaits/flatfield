@@ -57,14 +57,21 @@ fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
 
 impl Laptop {
     fn new(bark_on: Option<usize>) -> Arc<Self> {
-        Self::with(bark_on, None)
+        Self::with(bark_on, None, false)
+    }
+
+    /// As [`Laptop::new`], with a −2 dB mismatch around 3 kHz on sweeps after round 1
+    /// so the Measure loop's model learns a real adjustment (> 0.01 dB) on both
+    /// speakers.
+    fn with_mismatch() -> Arc<Self> {
+        Self::with(None, None, true)
     }
 
     /// As [`Laptop::new`]; while `shaky` is set, every stream's response is off by its
     /// own random up to ±3 dB at each of [`SHAKY_HZ`] (a room that does not hold still:
     /// a level change alone the loop takes out), so no band settles and the spot takes
     /// every round.
-    fn with(bark_on: Option<usize>, shaky: Option<Arc<AtomicBool>>) -> Arc<Self> {
+    fn with(bark_on: Option<usize>, shaky: Option<Arc<AtomicBool>>, mismatch: bool) -> Arc<Self> {
         let mut level = FakeBackend::delay_gain(240, 0.092);
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
@@ -95,6 +102,17 @@ impl Laptop {
                         })
                         .collect();
                     Cascade::from_specs(&specs, 48_000.0).process(&mut y);
+                }
+                if mismatch && k > 3 {
+                    Cascade::from_specs(
+                        &[FilterSpec::Peaking {
+                            f0: 3_000.0,
+                            q: 1.4,
+                            gain_db: -2.0,
+                        }],
+                        48_000.0,
+                    )
+                    .process(&mut y);
                 }
                 if bark_on == Some(k) {
                     let mut rng = Rng::new(99);
@@ -564,7 +582,7 @@ fn stop_in_round_two(h: &mut Harness<'_, FlatfieldApp>, spot: usize) {
 fn shorter_remeasure_replaces_every_earlier_take() {
     let dir = test_dir("remeasure");
     let shaky = Arc::new(AtomicBool::new(true));
-    let mut h = app(Laptop::with(None, Some(Arc::clone(&shaky))), &dir);
+    let mut h = app(Laptop::with(None, Some(Arc::clone(&shaky)), false), &dir);
     to_measure(&mut h);
     measure_current_spot(&mut h);
     let first = h.state().loop_view_of(0).expect("view").rounds;
@@ -616,7 +634,7 @@ fn shorter_remeasure_replaces_every_earlier_take() {
 #[test]
 fn reopened_session_solves_from_the_loops_model() {
     let dir = test_dir("reopen-model");
-    let mut h = app(Laptop::new(None), &dir);
+    let mut h = app(Laptop::with_mismatch(), &dir);
     to_measure(&mut h);
     measure_current_spot(&mut h);
     let adjusted = h
@@ -643,6 +661,7 @@ fn reopened_session_solves_from_the_loops_model() {
         "saved with each speaker's last sweep: {saved:?}"
     );
     let before = curves_of(&h);
+    let before_spot = h.state().spot_measurement(0).cloned().expect("spot 1");
     // Each speaker's correction, dB on the solve's grid.
     let solve = |h: &mut Harness<'_, FlatfieldApp>| -> Vec<(String, Vec<f64>)> {
         step_until(h, |s| s.solved_review().is_some() && !s.is_solving());
@@ -663,7 +682,23 @@ fn reopened_session_solves_from_the_loops_model() {
     let was = solve(&mut h);
     reopen(&mut h);
     assert_eq!(h.state().screen(), Screen::Review);
-    assert_same_curves(&before, &curves_of(&h));
+    let after = curves_of(&h);
+    assert_same_curves(&before, &after);
+    let after_spot = h.state().spot_measurement(0).cloned().expect("spot 1");
+    for (bc, ac) in before_spot.curves.iter().zip(&after_spot.curves) {
+        assert_eq!(bc.label, ac.label);
+        assert_eq!(bc.curve.f_lo, ac.curve.f_lo, "{} f_lo", bc.label);
+        assert_eq!(
+            bc.curve.uncalibrated_db, ac.curve.uncalibrated_db,
+            "{} uncalibrated_db bit-identical",
+            bc.label
+        );
+        assert_eq!(
+            bc.curve.adjust_db, ac.curve.adjust_db,
+            "{} adjust_db bit-identical",
+            bc.label
+        );
+    }
     let now = solve(&mut h);
     assert_eq!(was.len(), now.len());
     for ((name, a), (_, b)) in was.iter().zip(&now) {
@@ -672,7 +707,7 @@ fn reopened_session_solves_from_the_loops_model() {
             .zip(b)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f64, f64::max);
-        println!("{name}: correction after reopening differs by {worst:.4} dB at most");
+        println!("{name}: correction after reopening differs by {worst:.6} dB at most");
         assert!(worst <= 0.01, "{name}: {worst:.4} dB");
     }
     let _ = std::fs::remove_dir_all(&dir);

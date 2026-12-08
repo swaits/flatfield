@@ -14,6 +14,6 @@ flatfield-cal.workspace = true
 flatfield-dsp.workspace = true
 flac-codec.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 zip.workspace = true
