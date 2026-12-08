@@ -72,7 +72,7 @@ use flatfield_audio::spot::{
 };
 use flatfield_audio::{
     AudioError, Backend, CaptureProgress, MeasureError, MeasureRequest, MeasureResult,
-    PlayRecordRequest, SweepFilter,
+    PlayRecordRequest, SweepFilter, dbfs_to_linear,
 };
 use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::Cascade;
@@ -89,7 +89,9 @@ use flatfield_dsp::repeats::{
 use flatfield_dsp::stopping::{self, Next, STEADY_DB};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{RefParams, StimulusPlan, TimingError};
-use flatfield_session::{PlayedCorrection, PlayedFilter};
+use flatfield_session::{
+    CaptureEntry, PlayedCorrection, PlayedFilter, SessionCapture, StimulusParams,
+};
 use std::cell::OnceCell;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -319,6 +321,70 @@ fn unit_peak(p: SweepParams, tail_s: f64, f: &SweepFilter) -> f64 {
     }
     kept.push((p, tail_s, f.clone(), peak));
     peak
+}
+
+/// Build the 24-bit quantized capture entry for one take, matching `app.rs`'s autosave
+/// so live and reopened analyses read the exact same samples.
+fn session_capture_of(
+    spot_idx: usize,
+    label: &str,
+    played_ch: &[usize],
+    take: usize,
+    base: &MeasureRequest,
+    res: &MeasureResult,
+    through: Option<PlayedCorrection>,
+) -> SessionCapture {
+    let fs = f64::from(res.output_sample_rate);
+    let eff = res.effective_level_dbfs;
+    let amp = dbfs_to_linear(eff);
+    let sweep = base.preset.params(fs, amp);
+    let mut ref_p = RefParams::default_at(fs);
+    ref_p.amplitude = amp;
+    let stim = StimulusParams::standard(sweep, ref_p, base.tail_s, eff, base.ceiling_dbfs);
+    let mut entry = CaptureEntry::sweep(
+        spot_idx,
+        label,
+        played_ch.to_vec(),
+        take,
+        res.input_sample_rate,
+        stim,
+    );
+    entry.played_through = through;
+    entry.output_sample_rate_hz = res.output_sample_rate;
+    entry.playback_start_sample = res.capture.playback_start;
+    SessionCapture::from_f64_samples(entry, &res.capture.samples)
+}
+
+/// Rebuild `measurement` from the 24-bit quantized `captures` via
+/// [`SpotMeasurement::from_captures`] and [`SpotMeasurement::for_setup`], preserving
+/// each speaker's loop `adjust_db` and optionally updating `plain_curves` and `charts`.
+fn rebuild_like_reopen(
+    req: &LoopRequest,
+    captures: &[SessionCapture],
+    measurement: &mut SpotMeasurement,
+    mut plain_and_charts: Option<(&mut Vec<SpeakerCurve>, &mut Vec<Chart>)>,
+) {
+    let cal = req.cal.as_ref();
+    let Some(mut rebuilt) = SpotMeasurement::from_captures(req.spot + 1, captures, cal) else {
+        return;
+    };
+    rebuilt = rebuilt.for_setup(req.room_free, &req.close_mic, cal);
+    if let Some((plain, _)) = &mut plain_and_charts {
+        plain.clone_from(&rebuilt.curves);
+    }
+    for sc in &mut rebuilt.curves {
+        if let Some(prev) = measurement.curves.iter().find(|c| c.label == sc.label)
+            && !prev.curve.adjust_db.is_empty()
+        {
+            sc.curve.adjust(&prev.curve.adjust_db);
+        }
+        if let Some((_, charts)) = &mut plain_and_charts
+            && let Some(chart) = charts.iter_mut().find(|c| c.label == sc.label)
+        {
+            chart.steady = Some(sc.curve.clone());
+        }
+    }
+    *measurement = rebuilt;
 }
 
 /// What a capture played through, as stored in the session (gain includes the
@@ -804,6 +870,7 @@ pub fn run_spot(
     let mut targets: Vec<(Vec<PlotPoint>, Option<Limits>)> =
         labels.iter().map(|_| (Vec::new(), None)).collect();
     let mut last: Option<SpotMeasurement> = None;
+    let mut session_captures: Vec<SessionCapture> = Vec::new();
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
     let centres = push::centres();
@@ -991,7 +1058,10 @@ pub fn run_spot(
             Ok(()) => {}
             // A noise kept hiding a timing chirp: the rounds already complete stand.
             Err(e) if is_timing(&e) => {
-                let Some(m) = last.take() else { return Err(e) };
+                let Some(mut m) = last.take() else {
+                    return Err(e);
+                };
+                rebuild_like_reopen(req, &session_captures, &mut m, None);
                 let done = round - 1;
                 let s = solve_spot(req, &sh, &proven, &m, false, None, REPEAT_FLOOR_DB)?;
                 for (li, ch) in req.channels.iter().enumerate() {
@@ -1025,10 +1095,19 @@ pub fn run_spot(
         for (slot, t) in new.into_iter().enumerate() {
             takes[slot].push(t);
         }
-        if let Some((rec, _)) = &req.record {
-            for (label, out, m, p) in &pending_takes {
+        for (label, out, m, p) in &pending_takes {
+            if let Some((rec, _)) = &req.record {
                 rec(label, out, round, m, p.clone());
             }
+            session_captures.push(session_capture_of(
+                req.spot + 1,
+                label,
+                out,
+                round,
+                &req.base,
+                m,
+                p.clone(),
+            ));
         }
         if stopped() {
             return Err(MeasureError::Stopped);
@@ -1308,7 +1387,7 @@ pub fn run_spot(
         }
         // The solve is given each speaker's estimate reshaped so that its correction
         // is the gain the model wants next.
-        let plain_curves = measurement.curves.clone();
+        let mut plain_curves = measurement.curves.clone();
         if let Some(sv) = &solved {
             reshape(
                 sv,
@@ -1521,6 +1600,14 @@ pub fn run_spot(
             }
         };
         if !more {
+            // Re-analyse through the exact 24-bit capture path that reopen uses so live
+            // and reopened curves (and the solves from them) are bit-identical.
+            rebuild_like_reopen(
+                req,
+                &session_captures,
+                &mut measurement,
+                Some((&mut plain_curves, &mut charts)),
+            );
             // The spot as Review will show it: its error with the correction it solves
             // from these measurements.
             // Solved exactly as Review solves it, from nothing: a start from the last
