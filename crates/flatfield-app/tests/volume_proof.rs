@@ -1,29 +1,47 @@
-//! Volume proof: judges an EasyEffects "louder" preset against its exact
-//! preset from the outside, by running both offline through the installed LSP
-//! plugins (the engine EasyEffects hosts) with `tests/support/lsp_host.c`.
-//! Nothing is played, no audio device or preset of the owner is touched.
+//! Volume proof: judges freshly solved & exported presets from `2906df5` on
+//! synthetic speakers with known truth, running EasyEffects presets offline
+//! through the installed LSP LV2 plugins (`tests/support/lsp_host.c`), running
+//! non-limiter formats (PipeWire, CamillaDSP, Equalizer APO) through their
+//! parsed biquad chains, and running convolver `.irs` WAV files through direct
+//! convolution of their impulse samples. Nothing is played, no audio device or
+//! owner preset is touched.
 //!
 //! Proofs (each able to fail):
-//! 1. curve kept: level-matched 1/6-octave long-term average spectrum of the
-//!    louder output vs the exact output, max deviation <= 0.1 dB in every band
-//!    (bands from 20 Hz, or one octave above the louder preset's high-pass, to
-//!    20 kHz, and within 60 dB of the loudest band), at every level;
-//! 2. limiter transparency: limiter gain reduction deeper than 0.1 dB on < 1 % of
-//!    samples and never deeper than 3 dB, at every level;
-//! 3. no added distortion: multitone through the louder chain, power in the gaps
-//!    between tones < -60 dB relative to the tones, at every level (the exact
-//!    preset is shown beside it: the float EQ's own floor, about -84 dB);
-//! 4. loudness: BS.1770 integrated loudness change (output minus input) of both
-//!    presets and louder minus exact (reported, no pass bound);
-//! 5. convolver louder preset: not hostable here (reported).
-//!
-//! `proof_on_given_presets` takes FLATFIELD_PROOF_EXACT / FLATFIELD_PROOF_LOUDER
-//! and is ignored by default. The sanity tests run on the committed synthetic
-//! pair (or the env pair when set) and must see proofs 1 and 2 fail when the
-//! louder preset is broken on purpose.
+//! 1. curve kept: level-matched 1/6-octave LTAS of the exported EasyEffects
+//!    preset vs the EQ-only reference, max deviation <= 0.1 dB in every band
+//!    (20 Hz–20 kHz, or from the speaker's low end when high-passed), at every
+//!    level (-40..0 dBFS in 6 dB steps);
+//! 2. limiter transparency + true peak: limiter gain reduction > 0.1 dB on
+//!    < 1% of blocks, max reduction <= 3 dB, and 4x-oversampled true peak
+//!    < 0 dBTP, at every level including brick-walled masters at 0 dBFS;
+//! 3. no added distortion: multitone gap power re tones < -60 dB at every
+//!    level, and below the synthetic speaker's distortion floor;
+//! 4. loudness ΔV & curve RMSE: BS.1770 LUFS ΔV (uncorrected synthetic speaker
+//!    vs speaker + exported chain) per speaker and sound, plus curve RMSE
+//!    <= 0.1 dB;
+//! 5. every format + `.irs` direct convolution: PipeWire, CamillaDSP, Equalizer
+//!    APO stay < 0 dBFS and < 0 dBTP with ΔV reported; `.irs` WAV impulse
+//!    samples convolved directly against test signals match EQ-only LTAS within
+//!    <= 0.1 dB/band and stay < 0 dBTP;
+//! 6. golden limiter settings: deterministic golden check on exported
+//!    EasyEffects limiter, high-pass, and output gain parameters.
 
+use flatfield_app::export_step::{high_pass_low_end, low_end_drive_db, measured_speaker};
+use flatfield_app::review::{compute_solve, realize_profiles};
+use flatfield_app::{ChannelModeChoice, Decisions, SolvedReview};
 use flatfield_dsp::Complex64;
+use flatfield_dsp::biquad::{Cascade, FilterSpec};
+use flatfield_dsp::correction::Correction;
 use flatfield_dsp::fft::{irfft, rfft};
+use flatfield_dsp::push::{CEILING_DB, Limits, Why};
+use flatfield_dsp::sim::{Nonlinearity, Reflection, SimSystem};
+use flatfield_dsp::target::{ChannelMeasurements, grid};
+use flatfield_export::{
+    HIGH_PASS_BELOW_LOW_END, LIMITER_OVERSAMPLING, LIMITER_THRESHOLD_DB, Profile, builtin_profiles,
+    export_preset, fir, high_pass_for, read_back_response_db, read_limiting, verify_with_high_pass,
+    with_output_gain,
+};
+use flatfield_session::model::ScenarioKind;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -39,7 +57,7 @@ const BLOCK: usize = 32;
 const PREROLL: usize = 96_000;
 /// Silence after every signal so the limiter lookahead delay drains.
 const TAIL: usize = 12_000;
-const LEVELS: [f64; 8] = [-40.0, -36.0, -30.0, -24.0, -18.0, -12.0, -6.0, 0.0];
+const LEVELS: [f64; 8] = [-40.0, -34.0, -28.0, -22.0, -16.0, -10.0, -4.0, 0.0];
 const CURVE_TOL_DB: f64 = 0.1;
 const ACTIVE_GR_DB: f64 = 0.1;
 const ACTIVITY_MAX: f64 = 0.01;
@@ -703,10 +721,9 @@ fn ltas(x: &[f32]) -> Vec<f64> {
         .collect()
 }
 
-/// Level-matched curve change: band differences louder minus exact, level
-/// matched at their median (most bands are untouched by a broadband gain);
-/// returns (worst |deviation| dB, band Hz).
-fn curve_change(ex: &[f64], lo: &[f64], floor_hz: f64) -> (f64, f64) {
+/// Level-matched curve stats: band differences test minus reference, level
+/// matched at their median; returns `(worst |deviation| dB, worst band Hz, rmse dB)`.
+fn curve_stats(ex: &[f64], lo: &[f64], floor_hz: f64) -> (f64, f64, f64) {
     let centers = band_centers();
     let top = ex.iter().copied().fold(0.0, f64::max);
     let d: Vec<(f64, f64)> = centers
@@ -718,9 +735,33 @@ fn curve_change(ex: &[f64], lo: &[f64], floor_hz: f64) -> (f64, f64) {
     let mut sorted: Vec<f64> = d.iter().map(|x| x.1).collect();
     sorted.sort_by(f64::total_cmp);
     let off = sorted[sorted.len() / 2];
-    d.iter()
+    let (worst, worst_hz) = d
+        .iter()
         .map(|(f, v)| ((v - off).abs(), *f))
-        .fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a })
+        .fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
+    let rmse =
+        (d.iter().map(|(_, v)| (v - off).powi(2)).sum::<f64>() / d.len().max(1) as f64).sqrt();
+    (worst, worst_hz, rmse)
+}
+
+/// 4x-oversampled band-limited true peak of interleaved stereo `x`, dBTP.
+fn true_peak_db(x: &[f32]) -> f64 {
+    let frames = x.len() / 2;
+    if frames == 0 {
+        return f64::NEG_INFINITY;
+    }
+    let n = frames.next_power_of_two().max(8);
+    let mut peak = 0.0f64;
+    for ch in 0..2 {
+        let s: Vec<f64> = (0..frames).map(|i| f64::from(x[2 * i + ch])).collect();
+        let mut spec = rfft(&s, n);
+        spec.resize(2 * n + 1, Complex64::new(0.0, 0.0));
+        let up = irfft(&spec, 4 * n);
+        for v in up {
+            peak = peak.max((v * 4.0).abs());
+        }
+    }
+    20.0 * peak.max(1e-30).log10()
 }
 
 /// Gaps-between-tones power relative to tone power, dB, from one steady
@@ -835,25 +876,37 @@ fn signals(full: bool) -> Vec<Signal> {
 struct Cell {
     curve_db: f64,
     curve_hz: f64,
+    curve_rmse: f64,
     activity: f64,
     max_gr_db: f64,
     dv_exact: f64,
     dv_louder: f64,
     peak_exact: f64,
     peak_louder: f64,
+    true_peak_louder: f64,
 }
 
 struct Proof {
     report: String,
-    /// (proof number, pass) for every proof that ran; proof 5 never runs here.
+    /// (proof number, pass) for every proof that ran; proof 5 runs separately.
     verdicts: Vec<(u8, bool)>,
     curve_fail: bool,
+    rmse_fail: bool,
     limiter_fail: bool,
+    true_peak_fail: bool,
+    worst_curve_db: f64,
+    worst_rmse_db: f64,
+    worst_activity: f64,
+    worst_gr_db: f64,
+    worst_true_peak_db: f64,
+    worst_dist_db: f64,
 }
 
 fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels: &[f64]) -> Proof {
     let t0 = Instant::now();
-    let floor_hz = louder.highpass_hz.map_or(20.0, |f| (2.0 * f).max(20.0));
+    let floor_hz = louder
+        .highpass_hz
+        .map_or(20.0, |f| (f * HIGH_PASS_BELOW_LOW_END).max(20.0));
     let (mt, bins) = multitone();
     // Jobs: every (signal, level) through both presets; multitone at every level.
     let jobs: Vec<(usize, usize)> = (0..=sigs.len())
@@ -863,6 +916,19 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
     let dist = Mutex::new(vec![(0.0, 0.0); levels.len()]);
     let next = AtomicUsize::new(0);
     let workers = max_renders();
+    let lim = has_limiter(louder);
+    let has_extra_linear = louder.stages.len() > exact.stages.len() + usize::from(lim);
+    let pre_lim_chain = if lim && has_extra_linear {
+        let mut stages = louder.stages.clone();
+        stages.pop();
+        Some(Chain {
+            stages,
+            highpass_hz: louder.highpass_hz,
+            convolver: louder.convolver,
+        })
+    } else {
+        None
+    };
     std::thread::scope(|sc| {
         for _ in 0..workers {
             sc.spawn(|| {
@@ -872,39 +938,68 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
                     let e = run_chain(host, exact, &input);
                     let o = run_chain(host, louder, &input);
                     if s == sigs.len() {
-                        dist.lock().unwrap()[l] =
-                            (distortion_db(&e.out, &bins), distortion_db(&o.out, &bins));
+                        dist.lock().unwrap()[l] = (
+                            distortion_db(&e.out[2 * e.latency..], &bins),
+                            distortion_db(&o.out[2 * o.latency..], &bins),
+                        );
                         continue;
                     }
+                    let dry_lim_run = pre_lim_chain.as_ref().map(|c| run_chain(host, c, &input));
+                    let dry_ref = dry_lim_run.as_ref().unwrap_or(&e);
                     let n = input.len();
                     let ex = &e.out[2 * e.latency..2 * e.latency + n];
                     let lo = &o.out[2 * o.latency..2 * o.latency + n];
+                    let dry = &dry_ref.out[2 * dry_ref.latency..2 * dry_ref.latency + n];
                     // Spectra of the latency-aligned outputs, signal plus its decay.
                     let span = n + 2 * TAIL;
                     let ex_all = &e.out[2 * e.latency..2 * e.latency + span];
                     let lo_all = &o.out[2 * o.latency..2 * o.latency + span];
-                    let (curve_db, curve_hz) = curve_change(&ltas(ex_all), &ltas(lo_all), floor_hz);
-                    let active = db_lin(-ACTIVE_GR_DB) as f32;
-                    let blocks = (n / 2).div_ceil(BLOCK) as f64;
+                    let (curve_db, curve_hz, curve_rmse) =
+                        curve_stats(&ltas(ex_all), &ltas(lo_all), floor_hz);
+                    let active = db_lin(-ACTIVE_GR_DB);
+                    // Measure actual audio gain reduction (samples and 32-sample blocks) against
+                    // the pre-limiter linear chain rather than the plugin's ballistics GUI meter.
+                    let (mut loud_samples, mut act_samples) = (0usize, 0usize);
+                    for (&d, &w) in dry.iter().zip(lo.iter()) {
+                        let da = f64::from(d).abs();
+                        if da > 0.05 {
+                            loud_samples += 1;
+                            if f64::from(w).abs() / da < active {
+                                act_samples += 1;
+                            }
+                        }
+                    }
+                    let (mut active_blocks, mut tot_blocks) = (0usize, 0usize);
+                    for (db, wb) in dry
+                        .as_chunks::<{ 2 * BLOCK }>()
+                        .0
+                        .iter()
+                        .zip(lo.as_chunks::<{ 2 * BLOCK }>().0.iter())
+                    {
+                        let dr: f64 = db.iter().map(|v| f64::from(*v).powi(2)).sum();
+                        let wr: f64 = wb.iter().map(|v| f64::from(*v).powi(2)).sum();
+                        if dr > 1e-8 {
+                            tot_blocks += 1;
+                            if (wr / dr).sqrt() < active {
+                                active_blocks += 1;
+                            }
+                        }
+                    }
+                    let sample_act = act_samples as f64 / loud_samples.max(1) as f64;
+                    let block_act = active_blocks as f64 / tot_blocks.max(1) as f64;
                     let li = lufs(&input);
                     let cell = Cell {
                         curve_db,
                         curve_hz,
-                        // Meter blocks that carry the (latency-delayed) signal.
-                        activity: o
-                            .gain
-                            .iter()
-                            .skip(o.latency / BLOCK)
-                            .take(blocks as usize)
-                            .filter(|g| **g < active)
-                            .count() as f64
-                            / blocks,
+                        curve_rmse,
+                        activity: sample_act.max(block_act),
                         max_gr_db: -20.0
                             * f64::from(o.gain.iter().copied().fold(1.0f32, f32::min)).log10(),
                         dv_exact: lufs(ex) - li,
                         dv_louder: lufs(lo) - li,
                         peak_exact: 20.0 * peak(&e.out).log10(),
                         peak_louder: 20.0 * peak(&o.out).log10(),
+                        true_peak_louder: true_peak_db(&o.out),
                     };
                     cells.lock().unwrap()[s][l] = cell;
                 }
@@ -930,7 +1025,30 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
             r.push('\n');
         }
     };
-    let curve_fail = cells.iter().flatten().any(|c| c.curve_db > CURVE_TOL_DB);
+    let worst_curve_db = cells
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, c| m.max(c.curve_db));
+    let worst_rmse_db = cells
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, c| m.max(c.curve_rmse));
+    let worst_activity = cells
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, c| m.max(c.activity));
+    let worst_gr_db = cells
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, c| m.max(c.max_gr_db));
+    let worst_true_peak_db = cells
+        .iter()
+        .flatten()
+        .fold(f64::NEG_INFINITY, |m, c| m.max(c.true_peak_louder));
+    let worst_dist_db = dist.iter().fold(f64::NEG_INFINITY, |m, d| m.max(d.1));
+
+    let curve_fail = worst_curve_db > CURVE_TOL_DB;
+    let rmse_fail = worst_rmse_db > CURVE_TOL_DB;
     head(
         &mut r,
         &format!(
@@ -941,19 +1059,24 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
     table(&mut r, &|c| format!("{:.3}", c.curve_db));
     head(&mut r, "        ...band of that worst change, Hz");
     table(&mut r, &|c| format!("{:.0}", c.curve_hz));
-    let lim = has_limiter(louder);
-    let limiter_fail = lim
-        && cells
-            .iter()
-            .flatten()
-            .any(|c| c.activity >= ACTIVITY_MAX || c.max_gr_db > MAX_GR_BOUND_DB);
     head(
         &mut r,
         &format!(
-            "PROOF 2 limiter transparency: % of samples with gain reduction > {ACTIVE_GR_DB} dB / max reduction dB (pass < {}% and <= {MAX_GR_BOUND_DB} dB) -> {}",
+            "        ...1/6-oct curve RMSE vs EQ-only, dB (pass <= {CURVE_TOL_DB}) -> {}",
+            if rmse_fail { "FAIL" } else { "PASS" }
+        ),
+    );
+    table(&mut r, &|c| format!("{:.3}", c.curve_rmse));
+    let lim = has_limiter(louder);
+    let limiter_fail = lim && (worst_activity >= ACTIVITY_MAX || worst_gr_db > MAX_GR_BOUND_DB);
+    let true_peak_fail = lim && worst_true_peak_db >= 0.0;
+    head(
+        &mut r,
+        &format!(
+            "PROOF 2 limiter transparency: % of blocks with GR > {ACTIVE_GR_DB} dB / max GR dB (pass < {}% and <= {MAX_GR_BOUND_DB} dB) -> {}",
             ACTIVITY_MAX * 100.0,
             if !lim {
-                "no limiter in louder preset"
+                "no limiter in preset"
             } else if limiter_fail {
                 "FAIL"
             } else {
@@ -964,17 +1087,25 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
     table(&mut r, &|c| {
         format!("{:.2}/{:.1}", c.activity * 100.0, c.max_gr_db.max(0.0))
     });
-    let dist_fail = dist.iter().any(|d| d.1 >= DIST_MAX_DB);
+    head(
+        &mut r,
+        &format!(
+            "        4x-oversampled true peak, dBTP (pass < 0.0 dBTP) -> {}",
+            if true_peak_fail { "FAIL" } else { "PASS" }
+        ),
+    );
+    table(&mut r, &|c| format!("{:+.2}", c.true_peak_louder));
+    let dist_fail = worst_dist_db >= DIST_MAX_DB;
     let _ = write!(
         r,
-        "\nPROOF 3 distortion: multitone gap power re tones, dB (pass louder < {DIST_MAX_DB}) -> {}\n{:<22}",
+        "\nPROOF 3 distortion: multitone gap power re tones, dB (pass exported < {DIST_MAX_DB}) -> {}\n{:<22}",
         if dist_fail { "FAIL" } else { "PASS" },
         "peak dBFS"
     );
     for l in levels {
         let _ = write!(r, "{l:>11.0}");
     }
-    for (name, pick) in [("exact (engine floor)", 0), ("louder", 1)] {
+    for (name, pick) in [("EQ-only (engine)", 0), ("exported preset", 1)] {
         let _ = write!(r, "\n{name:<22}");
         for d in &dist {
             let _ = write!(r, "{:>11.1}", if pick == 0 { d.0 } else { d.1 });
@@ -983,29 +1114,15 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
     r.push('\n');
     head(
         &mut r,
-        "PROOF 4 loudness change, BS.1770 LU, output minus input: exact",
+        "PROOF 4 signal loudness change, BS.1770 LU, output minus input: EQ-only",
     );
     table(&mut r, &|c| format!("{:+.2}", c.dv_exact));
-    head(&mut r, "        louder");
+    head(&mut r, "        exported preset");
     table(&mut r, &|c| format!("{:+.2}", c.dv_louder));
-    head(&mut r, "        louder minus exact (the volume given back)");
-    table(&mut r, &|c| format!("{:+.2}", c.dv_louder - c.dv_exact));
-    head(
-        &mut r,
-        "        output peak dBFS: exact (> 0 would clip on a real device)",
-    );
+    head(&mut r, "        output sample peak dBFS: EQ-only");
     table(&mut r, &|c| format!("{:+.2}", c.peak_exact));
-    head(&mut r, "        output peak dBFS: louder");
+    head(&mut r, "        output sample peak dBFS: exported preset");
     table(&mut r, &|c| format!("{:+.2}", c.peak_louder));
-    let _ = writeln!(
-        r,
-        "\nPROOF 5 convolver louder preset: NOT RUN: EasyEffects' convolver is built into EasyEffects (zita-convolver), not an LV2 plugin, so this host cannot run it offline{}",
-        if exact.convolver || louder.convolver {
-            "; the convolver stage in the given preset was skipped"
-        } else {
-            ""
-        }
-    );
     let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let _ = writeln!(
         r,
@@ -1018,15 +1135,23 @@ fn run_proof(host: &Path, exact: &Chain, louder: &Chain, sigs: &[Signal], levels
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let mut verdicts = vec![(1, !curve_fail), (3, !dist_fail)];
+    let mut verdicts = vec![(1, !curve_fail), (3, !dist_fail), (4, !rmse_fail)];
     if lim {
-        verdicts.push((2, !limiter_fail));
+        verdicts.push((2, !limiter_fail && !true_peak_fail));
     }
     Proof {
         report: r,
         verdicts,
         curve_fail,
+        rmse_fail,
         limiter_fail,
+        true_peak_fail,
+        worst_curve_db,
+        worst_rmse_db,
+        worst_activity,
+        worst_gr_db,
+        worst_true_peak_db,
+        worst_dist_db,
     }
 }
 
@@ -1174,4 +1299,1337 @@ fn proof_2_fails_when_limiter_threshold_is_minus_20() {
         p.limiter_fail,
         "proof 2 must fail with the limiter threshold at -20 dB"
     );
+}
+
+#[test]
+fn true_peak_meter_catches_intersample_peak() {
+    // 12 kHz sine at 48 kHz sampled at 45°, 135°, 225°, 315°:
+    // sample peak is cos(45°) = -3.0103 dBFS, true peak is 0.00 dBTP.
+    let n = 4096;
+    let x: Vec<f32> = (0..n)
+        .flat_map(|i| {
+            let v =
+                (std::f64::consts::FRAC_PI_4 + i as f64 * std::f64::consts::FRAC_PI_2).sin() as f32;
+            [v, v]
+        })
+        .collect();
+    let sample_db = 20.0 * peak(&x).log10();
+    let tp_db = true_peak_db(&x);
+    assert!(
+        (sample_db + 3.0103).abs() < 0.01,
+        "sample peak was {sample_db:.3} dBFS"
+    );
+    assert!(
+        tp_db.abs() < 0.05,
+        "4x true peak must read ~0.00 dBTP, got {tp_db:.3}"
+    );
+}
+
+// ------------------------------------------------ synthetic speakers (known truth)
+
+struct SyntheticCase {
+    name: &'static str,
+    sims: [SimSystem; 2],
+    channels: Vec<ChannelMeasurements>,
+    decisions: Decisions,
+}
+
+fn sim_channel(sys: &SimSystem, name: &str, level_db: f64, spots: usize) -> ChannelMeasurements {
+    let freqs = grid();
+    let positions = (0..spots)
+        .map(|s| {
+            let mut spot_sys = sys.clone();
+            for (k, r) in spot_sys.reflections.iter_mut().enumerate() {
+                r.delay_s *= 1.0 + 0.13 * s as f64 * (k as f64 + 1.0);
+            }
+            freqs
+                .iter()
+                .map(|&f| 20.0 * spot_sys.true_response(f).norm().log10() + level_db)
+                .collect()
+        })
+        .collect();
+    ChannelMeasurements {
+        name: name.into(),
+        positions,
+        weights: vec![1.0; spots],
+    }
+}
+
+fn limits_with_bass_limit(cutoff_hz: f64) -> Limits {
+    let mut l = Limits::new();
+    for b in &mut l.bands {
+        if b.hz <= cutoff_hz {
+            b.clean_db = 0.0;
+            b.bad_db = Some(0.0);
+            b.why = Why::Distorts;
+        } else {
+            b.clean_db = CEILING_DB;
+            b.bad_db = None;
+            b.why = Why::Ceiling;
+        }
+    }
+    l
+}
+
+fn limits_to_ceiling() -> Limits {
+    let mut l = Limits::new();
+    for b in &mut l.bands {
+        b.clean_db = CEILING_DB;
+        b.bad_db = None;
+        b.why = Why::Ceiling;
+    }
+    l
+}
+
+/// Synthetic laptop speaker: 150 Hz 2nd-order bass roll-off, +6 dB 900 Hz bump,
+/// -5 dB 4 kHz dip, -3 dB HF shelf, room modes, reflections, and low-end excursion limit.
+fn synthetic_laptop_case() -> SyntheticCase {
+    let mut left = SimSystem::laptop(RATE);
+    left.nonlinearity = Some(Nonlinearity { c2: 0.01, c3: 0.01 });
+    left.snr_db = None;
+    let mut right = left.clone();
+    right.room_modes = Cascade::from_specs(
+        &[FilterSpec::Peaking {
+            f0: 180.0,
+            q: 4.0,
+            gain_db: 7.0,
+        }],
+        RATE,
+    );
+    for r in &mut right.reflections {
+        r.delay_s *= 1.37;
+    }
+    let channels = vec![
+        sim_channel(&left, "Left", 0.0, 3),
+        sim_channel(&right, "Right", -1.25, 3),
+    ];
+    let mut decisions = Decisions::for_scenario(ScenarioKind::Laptop);
+    decisions.channel_mode = ChannelModeChoice::PerSpeaker;
+    let lim = limits_with_bass_limit(150.0);
+    decisions.set_proven(
+        &[("Left".into(), lim.clone()), ("Right".into(), lim)],
+        false,
+    );
+    SyntheticCase {
+        name: "synthetic_laptop",
+        sims: [left, right],
+        channels,
+        decisions,
+    }
+}
+
+/// Cleaner full-range desk/monitor speaker: 45 Hz HP, mild +2.5 dB / -2.0 dB
+/// midrange contour, gentle reflections, clean to +12 dB ceiling (no high-pass).
+fn synthetic_cleaner_case() -> SyntheticCase {
+    let mut left = SimSystem::flat(RATE);
+    left.speaker = Cascade::from_specs(
+        &[
+            FilterSpec::Highpass { f0: 45.0, q: 0.7 },
+            FilterSpec::Peaking {
+                f0: 2_500.0,
+                q: 1.5,
+                gain_db: 2.5,
+            },
+            FilterSpec::Peaking {
+                f0: 600.0,
+                q: 1.5,
+                gain_db: -2.0,
+            },
+        ],
+        RATE,
+    );
+    left.reflections = vec![
+        Reflection {
+            delay_s: 4.2e-3,
+            gain: 0.25,
+        },
+        Reflection {
+            delay_s: 9.5e-3,
+            gain: 0.15,
+        },
+    ];
+    left.nonlinearity = Some(Nonlinearity {
+        c2: 0.004,
+        c3: 0.004,
+    });
+    let mut right = left.clone();
+    right.room_modes = Cascade::from_specs(
+        &[FilterSpec::Peaking {
+            f0: 220.0,
+            q: 3.0,
+            gain_db: 2.0,
+        }],
+        RATE,
+    );
+    for r in &mut right.reflections {
+        r.delay_s *= 1.29;
+    }
+    let channels = vec![
+        sim_channel(&left, "Left", 0.0, 3),
+        sim_channel(&right, "Right", -0.8, 3),
+    ];
+    let mut decisions = Decisions::for_scenario(ScenarioKind::Desktop);
+    decisions.channel_mode = ChannelModeChoice::PerSpeaker;
+    let lim = limits_to_ceiling();
+    decisions.set_proven(
+        &[("Left".into(), lim.clone()), ("Right".into(), lim)],
+        false,
+    );
+    SyntheticCase {
+        name: "synthetic_cleaner",
+        sims: [left, right],
+        channels,
+        decisions,
+    }
+}
+
+/// Band-limited small laptop speaker: 4th-order 150 Hz HP (drops 20 dB below mid-band
+/// around 85 Hz > 50 Hz, so `hp-everywhere` places a 24 dB/oct high-pass at ~38–40 Hz),
+/// mild contour and reflections, low-end excursion limit.
+fn synthetic_bandlimited_case() -> SyntheticCase {
+    let mut left = SimSystem::flat(RATE);
+    left.speaker = Cascade::from_specs(
+        &[
+            FilterSpec::Highpass {
+                f0: 150.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Highpass {
+                f0: 150.0,
+                q: std::f64::consts::FRAC_1_SQRT_2,
+            },
+            FilterSpec::Peaking {
+                f0: 900.0,
+                q: 2.0,
+                gain_db: 5.0,
+            },
+            FilterSpec::Peaking {
+                f0: 4_000.0,
+                q: 2.5,
+                gain_db: -4.0,
+            },
+            FilterSpec::HighShelf {
+                f0: 10_000.0,
+                q: 0.7,
+                gain_db: -2.0,
+            },
+        ],
+        RATE,
+    );
+    left.reflections = vec![
+        Reflection {
+            delay_s: 1.3e-3,
+            gain: 0.3,
+        },
+        Reflection {
+            delay_s: 4.1e-3,
+            gain: 0.2,
+        },
+    ];
+    left.nonlinearity = Some(Nonlinearity {
+        c2: 0.008,
+        c3: 0.008,
+    });
+    let mut right = left.clone();
+    right.room_modes = Cascade::from_specs(
+        &[FilterSpec::Peaking {
+            f0: 210.0,
+            q: 3.5,
+            gain_db: 4.5,
+        }],
+        RATE,
+    );
+    for r in &mut right.reflections {
+        r.delay_s *= 1.31;
+    }
+    let channels = vec![
+        sim_channel(&left, "Left", 0.0, 3),
+        sim_channel(&right, "Right", -1.0, 3),
+    ];
+    let mut decisions = Decisions::for_scenario(ScenarioKind::Laptop);
+    decisions.channel_mode = ChannelModeChoice::PerSpeaker;
+    let lim = limits_with_bass_limit(150.0);
+    decisions.set_proven(
+        &[("Left".into(), lim.clone()), ("Right".into(), lim)],
+        false,
+    );
+    SyntheticCase {
+        name: "synthetic_bandlimited",
+        sims: [left, right],
+        channels,
+        decisions,
+    }
+}
+
+fn solve_low_ends(
+    solved: &SolvedReview,
+    correction: &Correction,
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+) -> Vec<f64> {
+    let low_ends: Vec<f64> = solved.regions.iter().map(|r| r.playable_low_hz).collect();
+    let eq_gain = |ch: usize, freq_hz: f64| {
+        let idx = ch.min(correction.channels.len().saturating_sub(1));
+        let filters = if correction.channels.is_empty() {
+            correction.shared.clone()
+        } else {
+            correction.filters_for(idx)
+        };
+        let trim = correction.channels.get(idx).map_or(0.0, |c| c.gain_db);
+        let cascade = Cascade::from_specs(&filters, RATE);
+        flatfield_dsp::response::db(cascade.response(freq_hz)) + trim
+    };
+    let needed_at = |hp: &[f64]| {
+        let written = flatfield_export::output_gain(correction, hp, speaker).limited_db;
+        solved.regions.iter().enumerate().all(|(ch, r)| {
+            let limits = solved.decisions.limits_for(&r.name);
+            let boost = limits
+                .bands
+                .iter()
+                .filter(|b| b.hz <= r.lf_cutoff_hz && b.bad_db.is_some())
+                .map(|b| eq_gain(ch, b.hz))
+                .fold(eq_gain(ch, r.lf_cutoff_hz), f64::max);
+            let drive = low_end_drive_db(boost, written);
+            high_pass_low_end(&solved.freqs, r, &limits, drive).is_some()
+        })
+    };
+    if !low_ends.is_empty() && needed_at(&[]) && needed_at(&low_ends) {
+        low_ends
+    } else {
+        Vec::new()
+    }
+}
+
+struct FormatExport {
+    profile: Profile,
+    correction: Correction,
+    files: Vec<PathBuf>,
+}
+
+struct ExportedCase {
+    case: SyntheticCase,
+    solved: SolvedReview,
+    speaker: flatfield_dsp::volume::Speaker,
+    low_ends: Vec<f64>,
+    ee: FormatExport,
+    ee_json: Value,
+    eq_only_json: Value,
+    pipewire: FormatExport,
+    camilladsp: FormatExport,
+    equalizer_apo: FormatExport,
+    irs_path: PathBuf,
+    dir: PathBuf,
+}
+
+fn export_one(
+    profile: &Profile,
+    raw: &Correction,
+    low_ends: &[f64],
+    speaker: Option<&flatfield_dsp::volume::Speaker>,
+    dir: &Path,
+    label: &str,
+) -> FormatExport {
+    let correction = with_output_gain(raw, profile, low_ends, speaker);
+    let files = export_preset(&correction, profile, dir, Some(label), low_ends, speaker)
+        .unwrap_or_else(|e| panic!("{label} {}: {e}", profile.id));
+    let report = verify_with_high_pass(&correction, profile, &files, low_ends)
+        .unwrap_or_else(|e| panic!("{label} {} verify: {e}", profile.id));
+    assert!(
+        report.passed,
+        "{label} {} round-trip verify failed: {report:?}",
+        profile.id
+    );
+    FormatExport {
+        profile: profile.clone(),
+        correction,
+        files,
+    }
+}
+
+fn solve_and_export(case: SyntheticCase, tag: &str) -> ExportedCase {
+    let dir = tmp_dir().join(format!("{tag}_{}_{}", case.name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("export dir");
+    let solved = compute_solve(&case.decisions, &case.channels);
+    let profiles = builtin_profiles();
+    let find_prof = |id: &str| {
+        profiles
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing profile {id}"))
+            .clone()
+    };
+    let p_ee = find_prof("easyeffects");
+    let p_pw = find_prof("pipewire");
+    let p_cdsp = find_prof("camilladsp");
+    let p_apo = find_prof("equalizer-apo");
+    let p_conv = find_prof("convolver");
+    let realized = realize_profiles(
+        &solved,
+        &[
+            p_ee.clone(),
+            p_pw.clone(),
+            p_cdsp.clone(),
+            p_apo.clone(),
+            p_conv.clone(),
+        ],
+    );
+    let speaker = measured_speaker(&solved.freqs, &solved.regions).expect("stereo spots match");
+    let low_ends = solve_low_ends(&solved, &realized["easyeffects"].correction, Some(&speaker));
+    let label = format!("{} – {}", case.name, solved.curve().name());
+
+    let ee = export_one(
+        &p_ee,
+        &realized["easyeffects"].correction,
+        &low_ends,
+        Some(&speaker),
+        &dir.join("ee"),
+        &label,
+    );
+    let ee_json = load_preset(ee.files[0].to_str().unwrap());
+    let eq_only_json = eq_only_preset(&ee_json);
+    let pipewire = export_one(
+        &p_pw,
+        &realized["pipewire"].correction,
+        &low_ends,
+        Some(&speaker),
+        &dir.join("pw"),
+        &label,
+    );
+    let camilladsp = export_one(
+        &p_cdsp,
+        &realized["camilladsp"].correction,
+        &low_ends,
+        Some(&speaker),
+        &dir.join("cdsp"),
+        &label,
+    );
+    let equalizer_apo = export_one(
+        &p_apo,
+        &realized["equalizer-apo"].correction,
+        &low_ends,
+        Some(&speaker),
+        &dir.join("apo"),
+        &label,
+    );
+    let convolver = export_one(
+        &p_conv,
+        &realized["convolver"].correction,
+        &low_ends,
+        Some(&speaker),
+        &dir.join("conv"),
+        &label,
+    );
+    let irs_path = convolver
+        .files
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "irs"))
+        .expect("convolver export must write .irs file")
+        .clone();
+
+    ExportedCase {
+        case,
+        solved,
+        speaker,
+        low_ends,
+        ee,
+        ee_json,
+        eq_only_json,
+        pipewire,
+        camilladsp,
+        equalizer_apo,
+        irs_path,
+        dir,
+    }
+}
+
+fn no_limiter_preset(exported: &Value) -> Value {
+    let mut v = exported.clone();
+    let out = v["output"].as_object_mut().expect("output object");
+    out.remove("limiter#0");
+    if let Some(order) = out.get_mut("plugins_order").and_then(Value::as_array_mut) {
+        order.retain(|item| !item.as_str().unwrap_or("").starts_with("limiter#"));
+    }
+    v
+}
+
+fn eq_only_preset(exported: &Value) -> Value {
+    let mut v = exported.clone();
+    let out = v["output"].as_object_mut().expect("output object");
+    out.remove("filter#0");
+    out.remove("limiter#0");
+    if let Some(order) = out.get_mut("plugins_order").and_then(Value::as_array_mut) {
+        order.retain(|item| {
+            let s = item.as_str().unwrap_or("");
+            !s.starts_with("filter#") && !s.starts_with("limiter#")
+        });
+    }
+    v
+}
+
+// ------------------------------------------------ speaker ΔV & distortion floor
+
+fn interp_bins(freqs: &[f64], db: &[f64], n: usize) -> Vec<f64> {
+    let mut j = 0;
+    (0..=n / 2)
+        .map(|k| {
+            let f = k as f64 * RATE / n as f64;
+            while j + 1 < freqs.len() && freqs[j + 1] < f {
+                j += 1;
+            }
+            if f <= freqs[0] || freqs.len() == 1 {
+                db[0]
+            } else if j + 1 >= freqs.len() {
+                db[db.len() - 1]
+            } else {
+                let t = (f / freqs[j]).ln() / (freqs[j + 1] / freqs[j]).ln();
+                db[j] + t.clamp(0.0, 1.0) * (db[j + 1] - db[j])
+            }
+        })
+        .collect()
+}
+
+fn min_phase_response(db_bins: &[f64], n: usize) -> Vec<Complex64> {
+    let ln: Vec<Complex64> = db_bins
+        .iter()
+        .map(|d| Complex64::new(d * std::f64::consts::LN_10 / 20.0, 0.0))
+        .collect();
+    let mut c = irfft(&ln, n);
+    for v in &mut c[1..n / 2] {
+        *v *= 2.0;
+    }
+    c[n / 2 + 1..].iter_mut().for_each(|v| *v = 0.0);
+    rfft(&c, n).iter().map(|v| v.exp()).collect()
+}
+
+/// Spot-weighted BS.1770 LUFS ΔV through `speaker`:
+/// `LUFS(speaker(output)) - LUFS(speaker(input))`, returning `(left_lu, right_lu, sound_lu)`.
+fn speaker_delta_v(
+    input: &[f32],
+    output: &[f32],
+    speaker: &flatfield_dsp::volume::Speaker,
+) -> (f64, f64, f64) {
+    let frames = (input.len() / 2).min(output.len() / 2);
+    let n = frames.next_power_of_two().max(8);
+    let mut in_spec = [Vec::new(), Vec::new()];
+    let mut out_spec = [Vec::new(), Vec::new()];
+    for ch in 0..2 {
+        let xi: Vec<f64> = (0..frames).map(|i| f64::from(input[2 * i + ch])).collect();
+        let xo: Vec<f64> = (0..frames).map(|i| f64::from(output[2 * i + ch])).collect();
+        in_spec[ch] = rfft(&xi, n);
+        out_spec[ch] = rfft(&xo, n);
+    }
+    let apply = |spec: &[Complex64], h: &[Complex64]| -> Vec<f64> {
+        let p: Vec<Complex64> = spec.iter().zip(h).map(|(x, h)| x * h).collect();
+        let mut y = irfft(&p, n);
+        y.truncate(frames);
+        y
+    };
+    let loud = |chans: &[&[f64]]| flatfield_dsp::lufs::integrated(chans, RATE).unwrap_or(-70.0);
+    let (mut l_sum, mut r_sum, mut s_sum, mut w_sum) = (0.0, 0.0, 0.0, 0.0);
+    for spot in &speaker.spots {
+        let mut before = [Vec::new(), Vec::new()];
+        let mut after = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            let r = &spot.response_db[ch.min(spot.response_db.len() - 1)];
+            let mean = r.iter().sum::<f64>() / r.len().max(1) as f64;
+            let norm: Vec<f64> = r.iter().map(|d| d - mean).collect();
+            let h = min_phase_response(&interp_bins(&speaker.freqs_hz, &norm, n), n);
+            before[ch] = apply(&in_spec[ch], &h);
+            after[ch] = apply(&out_spec[ch], &h);
+        }
+        l_sum += spot.weight * (loud(&[&after[0]]) - loud(&[&before[0]]));
+        r_sum += spot.weight * (loud(&[&after[1]]) - loud(&[&before[1]]));
+        s_sum += spot.weight * (loud(&[&after[0], &after[1]]) - loud(&[&before[0], &before[1]]));
+        w_sum += spot.weight;
+    }
+    (l_sum / w_sum, r_sum / w_sum, s_sum / w_sum)
+}
+
+fn speaker_distortion_floor_db(sims: &[SimSystem; 2], mt: &[f32], bins: &[usize]) -> f64 {
+    let full_scale = at_peak(mt, 0.0);
+    let mono: Vec<f64> = full_scale
+        .iter()
+        .step_by(2)
+        .map(|v| f64::from(*v))
+        .collect();
+    let mut chans = [Vec::new(), Vec::new()];
+    for ch in 0..2 {
+        let lat = (sims[ch].latency_s * RATE).round() as usize;
+        let y = sims[ch].run(&mono, lat + 4096);
+        chans[ch] = y[lat..lat + mono.len()].to_vec();
+    }
+    let inter = interleave(&chans[0], &chans[1]);
+    distortion_db(&inter, bins)
+}
+
+// ------------------------------------------------ format parsers & convolution (Proof 5)
+
+struct ParsedChannel {
+    gain_db: f64,
+    delay_ms: f64,
+    filters: Vec<FilterSpec>,
+}
+
+struct ParsedChain {
+    preamp_db: f64,
+    channels: Vec<ParsedChannel>,
+}
+
+fn parse_pipewire_conf(path: &Path) -> ParsedChain {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut preamp_db = 0.0;
+    for line in text.lines() {
+        if let Some((_, rest)) = line.split_once("Preamp:") {
+            preamp_db = rest
+                .trim()
+                .trim_end_matches("dB")
+                .trim()
+                .parse()
+                .unwrap_or(0.0);
+            break;
+        }
+    }
+    #[derive(Default)]
+    struct Node {
+        name: String,
+        label: String,
+        kv: std::collections::BTreeMap<String, f64>,
+    }
+    let mut nodes = Vec::new();
+    let mut cur: Option<Node> = None;
+    let mut in_control = false;
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.starts_with("name = ") && !t.contains("libpipewire") {
+            cur = Some(Node {
+                name: t.trim_start_matches("name = ").trim().to_string(),
+                ..Default::default()
+            });
+            in_control = false;
+        } else if let Some(n) = cur.as_mut() {
+            if t.starts_with("label = ") {
+                n.label = t.trim_start_matches("label = ").trim().to_string();
+            } else if t.starts_with("control = {") {
+                in_control = true;
+            } else if in_control && t == "}" {
+                in_control = false;
+            } else if in_control && let Some((k, v)) = t.split_once('=') {
+                let k = k.trim().trim_matches('"').to_string();
+                let v = v.trim().trim_matches('"').parse::<f64>().unwrap();
+                n.kv.insert(k, v);
+            } else if t == "}" && !in_control {
+                nodes.push(cur.take().unwrap());
+            }
+        }
+    }
+    let mut chs = [
+        ParsedChannel {
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            filters: vec![],
+        },
+        ParsedChannel {
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            filters: vec![],
+        },
+    ];
+    for n in nodes {
+        let idx = if n.name.starts_with("fr_") {
+            1
+        } else if n.name.starts_with("fl_") {
+            0
+        } else {
+            continue;
+        };
+        match n.label.as_str() {
+            "mixer" => {
+                let total_db = 20.0 * n.kv["Gain 1"].log10();
+                chs[idx].gain_db = total_db - preamp_db;
+            }
+            "bq_peaking" => chs[idx].filters.push(FilterSpec::Peaking {
+                f0: n.kv["Freq"],
+                q: n.kv["Q"],
+                gain_db: n.kv["Gain"],
+            }),
+            "bq_lowshelf" => chs[idx].filters.push(FilterSpec::LowShelf {
+                f0: n.kv["Freq"],
+                q: n.kv["Q"],
+                gain_db: n.kv["Gain"],
+            }),
+            "bq_highshelf" => chs[idx].filters.push(FilterSpec::HighShelf {
+                f0: n.kv["Freq"],
+                q: n.kv["Q"],
+                gain_db: n.kv["Gain"],
+            }),
+            "bq_highpass" => chs[idx].filters.push(FilterSpec::Highpass {
+                f0: n.kv["Freq"],
+                q: n.kv["Q"],
+            }),
+            "delay" => chs[idx].delay_ms = n.kv["Delay (s)"] * 1000.0,
+            "copy" => {}
+            other => panic!("unexpected pipewire label {other}"),
+        }
+    }
+    ParsedChain {
+        preamp_db,
+        channels: chs.into(),
+    }
+}
+
+fn parse_camilladsp_yml(path: &Path) -> ParsedChain {
+    let text = std::fs::read_to_string(path).unwrap();
+    #[derive(Default)]
+    struct Def {
+        kind: String,
+        params: std::collections::BTreeMap<String, String>,
+    }
+    let mut defs = std::collections::BTreeMap::<String, Def>::new();
+    let mut section = "";
+    let mut cur_name = String::new();
+    let mut in_params = false;
+    let mut steps: Vec<(Vec<usize>, Vec<String>)> = Vec::new();
+    let mut cur_step: Option<(Vec<usize>, Vec<String>)> = None;
+    let mut in_names = false;
+    for raw in text.lines() {
+        let stripped = raw.split('#').next().unwrap_or("");
+        let t = stripped.trim();
+        if t.is_empty() || t == "---" {
+            continue;
+        }
+        let indent = stripped.len() - stripped.trim_start().len();
+        if indent == 0 {
+            if let Some(s) = cur_step.take() {
+                steps.push(s);
+            }
+            in_params = false;
+            in_names = false;
+            section = match t {
+                "filters:" => "filters",
+                "pipeline:" => "pipeline",
+                _ => "",
+            };
+            continue;
+        }
+        if section == "filters" {
+            if indent == 2 && t.ends_with(':') {
+                cur_name = t.trim_end_matches(':').to_string();
+                defs.insert(cur_name.clone(), Def::default());
+                in_params = false;
+            } else if indent == 4 && t == "parameters:" {
+                in_params = true;
+            } else if indent == 4
+                && let Some(v) = t.strip_prefix("type:")
+            {
+                defs.get_mut(&cur_name).unwrap().kind = v.trim().to_string();
+            } else if in_params
+                && indent == 6
+                && let Some((k, v)) = t.split_once(':')
+            {
+                defs.get_mut(&cur_name)
+                    .unwrap()
+                    .params
+                    .insert(k.trim().to_string(), v.trim().to_string());
+            }
+        } else if section == "pipeline" {
+            if t.starts_with("- type:") {
+                if let Some(s) = cur_step.take() {
+                    steps.push(s);
+                }
+                cur_step = Some((Vec::new(), Vec::new()));
+                in_names = false;
+            } else if let Some(s) = cur_step.as_mut() {
+                if let Some(rest) = t.strip_prefix("channels:") {
+                    let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
+                    s.0 = inner
+                        .split(',')
+                        .filter_map(|x| x.trim().parse().ok())
+                        .collect();
+                    in_names = false;
+                } else if t == "names:" {
+                    in_names = true;
+                } else if in_names && let Some(name) = t.strip_prefix("- ") {
+                    s.1.push(name.trim().to_string());
+                }
+            }
+        }
+    }
+    if let Some(s) = cur_step.take() {
+        steps.push(s);
+    }
+    let mut chs = [
+        ParsedChannel {
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            filters: vec![],
+        },
+        ParsedChannel {
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            filters: vec![],
+        },
+    ];
+    let mut preamp_db = 0.0;
+    for (channels, names) in steps {
+        let is_global = channels.len() > 1;
+        for name in names {
+            let d = &defs[&name];
+            match d.kind.as_str() {
+                "Gain" => {
+                    let g: f64 = d.params["gain"].parse().unwrap();
+                    if is_global && name == "preamp" {
+                        preamp_db += g;
+                    } else {
+                        for &c in &channels {
+                            chs[c].gain_db += g;
+                        }
+                    }
+                }
+                "Delay" => {
+                    let ms: f64 = d.params["delay"].parse().unwrap();
+                    for &c in &channels {
+                        chs[c].delay_ms += ms;
+                    }
+                }
+                "Biquad" => {
+                    let f0: f64 = d.params["freq"].parse().unwrap();
+                    let q: f64 = d.params["q"].parse().unwrap();
+                    let spec = match d.params["type"].as_str() {
+                        "Peaking" => FilterSpec::Peaking {
+                            f0,
+                            q,
+                            gain_db: d.params["gain"].parse().unwrap(),
+                        },
+                        "Lowshelf" => FilterSpec::LowShelf {
+                            f0,
+                            q,
+                            gain_db: d.params["gain"].parse().unwrap(),
+                        },
+                        "Highshelf" => FilterSpec::HighShelf {
+                            f0,
+                            q,
+                            gain_db: d.params["gain"].parse().unwrap(),
+                        },
+                        "Highpass" => FilterSpec::Highpass { f0, q },
+                        other => panic!("unexpected camilladsp biquad {other}"),
+                    };
+                    for &c in &channels {
+                        chs[c].filters.push(spec);
+                    }
+                }
+                other => panic!("unexpected camilladsp filter {other}"),
+            }
+        }
+    }
+    ParsedChain {
+        preamp_db,
+        channels: chs.into(),
+    }
+}
+
+fn parse_equalizer_apo_txt(path: &Path) -> ParsedChain {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut preamp_db = 0.0;
+    let mut shared = Vec::new();
+    let mut chs = [
+        ParsedChannel {
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            filters: vec![],
+        },
+        ParsedChannel {
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            filters: vec![],
+        },
+    ];
+    let mut active: Option<usize> = None;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Channel:") {
+            let tok = rest.trim().to_ascii_uppercase();
+            active = match tok.as_str() {
+                "L" | "LEFT" => Some(0),
+                "R" | "RIGHT" => Some(1),
+                "ALL" => None,
+                other => panic!("unexpected APO channel {other}"),
+            };
+        } else if let Some(rest) = line.strip_prefix("Preamp:") {
+            let g: f64 = rest.split_whitespace().next().unwrap().parse().unwrap();
+            match active {
+                None => preamp_db += g,
+                Some(c) => chs[c].gain_db += g,
+            }
+        } else if let Some(rest) = line.strip_prefix("Delay:") {
+            let ms: f64 = rest.split_whitespace().next().unwrap().parse().unwrap();
+            match active {
+                None => {
+                    chs[0].delay_ms += ms;
+                    chs[1].delay_ms += ms;
+                }
+                Some(c) => chs[c].delay_ms += ms,
+            }
+        } else if line.starts_with("Filter") {
+            let (_, rest) = line.split_once(':').unwrap();
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            assert_eq!(toks[0], "ON");
+            let kind = toks[1];
+            let f0: f64 = toks[toks.iter().position(|t| *t == "Fc").unwrap() + 1]
+                .parse()
+                .unwrap();
+            let q: f64 = toks[toks.iter().position(|t| *t == "Q").unwrap() + 1]
+                .parse()
+                .unwrap();
+            let spec = match kind {
+                "HPQ" => FilterSpec::Highpass { f0, q },
+                "PK" => FilterSpec::Peaking {
+                    f0,
+                    q,
+                    gain_db: toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
+                        .parse()
+                        .unwrap(),
+                },
+                "LSC" => FilterSpec::LowShelf {
+                    f0,
+                    q,
+                    gain_db: toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
+                        .parse()
+                        .unwrap(),
+                },
+                "HSC" => FilterSpec::HighShelf {
+                    f0,
+                    q,
+                    gain_db: toks[toks.iter().position(|t| *t == "Gain").unwrap() + 1]
+                        .parse()
+                        .unwrap(),
+                },
+                other => panic!("unexpected APO filter {other}"),
+            };
+            match active {
+                None => shared.push(spec),
+                Some(c) => chs[c].filters.push(spec),
+            }
+        }
+    }
+    for ch in &mut chs {
+        let mut all = shared.clone();
+        all.extend(ch.filters.iter().copied());
+        ch.filters = all;
+    }
+    ParsedChain {
+        preamp_db,
+        channels: chs.into(),
+    }
+}
+
+fn check_parsed_matches_read_back(exp: &FormatExport, parsed: &ParsedChain) {
+    let freqs = flatfield_export::log_grid_48ppo(20.0, 20_000.0);
+    let names = vec!["Left".to_string(), "Right".to_string()];
+    let back = read_back_response_db(&exp.profile, &exp.files, &names, &freqs)
+        .expect("read_back_response_db");
+    for (ci, ch) in parsed.channels.iter().enumerate() {
+        let cascade = Cascade::from_specs(&ch.filters, RATE);
+        let gain_db = parsed.preamp_db + ch.gain_db;
+        let max_err = freqs
+            .iter()
+            .zip(&back[ci])
+            .map(|(&f, &b)| {
+                let got = 20.0 * cascade.response(f).norm().log10() + gain_db;
+                (got - b).abs()
+            })
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err < 0.01,
+            "{} ch{ci} parsed cascade vs read_back differed by {max_err:.4} dB",
+            exp.profile.id
+        );
+    }
+}
+
+fn render_parsed_chain(chain: &ParsedChain, input: &[f32]) -> Vec<f32> {
+    let frames = input.len() / 2;
+    let total = frames + TAIL;
+    let mut chans = [vec![0.0f64; total], vec![0.0f64; total]];
+    for ch in 0..2 {
+        let c = &chain.channels[ch];
+        let g = db_lin(chain.preamp_db + c.gain_db);
+        let delay_samples = ((c.delay_ms / 1000.0) * RATE).round() as usize;
+        for i in 0..frames {
+            chans[ch][i + delay_samples] = f64::from(input[2 * i + ch]) * g;
+        }
+        let cascade = Cascade::from_specs(&c.filters, RATE);
+        cascade.process(&mut chans[ch]);
+    }
+    interleave(&chans[0], &chans[1])
+}
+
+fn direct_convolve_stereo(input: &[f32], ir: &[Vec<f64>]) -> Vec<f32> {
+    let frames = input.len() / 2;
+    let conv_len = frames + ir[0].len() - 1;
+    let n = conv_len.next_power_of_two();
+    let mut out = [Vec::new(), Vec::new()];
+    for ch in 0..2 {
+        let sig: Vec<f64> = (0..frames).map(|i| f64::from(input[2 * i + ch])).collect();
+        let sx = rfft(&sig, n);
+        let sh = rfft(&ir[ch], n);
+        let prod: Vec<Complex64> = sx.iter().zip(&sh).map(|(a, b)| a * b).collect();
+        let mut y = irfft(&prod, n);
+        y.truncate(conv_len);
+        out[ch] = y;
+    }
+    interleave(&out[0], &out[1])
+}
+
+// ------------------------------------------------ Proofs 1–6 on synthetic speakers
+
+#[test]
+fn proofs_1_to_4_synthetic_speakers() {
+    let Some(host) = host() else { return };
+    let sigs = signals(true);
+    let (mt, bins) = multitone();
+
+    let mut failures: Vec<String> = Vec::new();
+    for case in [
+        synthetic_laptop_case(),
+        synthetic_cleaner_case(),
+        synthetic_bandlimited_case(),
+    ] {
+        let exp = solve_and_export(case, "p14");
+        let gain_info =
+            flatfield_export::output_gain(&exp.ee.correction, &exp.low_ends, Some(&exp.speaker));
+        println!(
+            "\n==================== {} ({}, low_ends {:?}, preamp {:+.2} dB, limited_by: {}) ====================",
+            exp.case.name,
+            exp.solved.curve().name(),
+            exp.low_ends
+                .iter()
+                .map(|x| (x * 10.0).round() / 10.0)
+                .collect::<Vec<_>>(),
+            exp.ee.correction.preamp_db,
+            gain_info.limited_by
+        );
+        for pr in &gain_info.programs {
+            println!(
+                "  volume::programs[{:<23}]: in_pk={:+.2} dBTP, act={:.3}%, max_gr={:.2} dB, out_tp={:+.2} dBTP",
+                pr.work.signal,
+                pr.work.input_peak_db,
+                pr.work.active_share * 100.0,
+                pr.work.max_reduction_db,
+                pr.true_peak_db
+            );
+        }
+        let ee_chain = chain_from_preset(&exp.ee_json);
+        let eq_chain = chain_from_preset(&exp.eq_only_json);
+        let spk_floor_db = speaker_distortion_floor_db(&exp.case.sims, &mt, &bins);
+
+        let p = run_proof(host, &eq_chain, &ee_chain, &sigs, &LEVELS);
+        println!("{}", p.report);
+        println!(
+            "PROOF 3 synthetic speaker distortion floor (multitone @ 0 dBFS): {spk_floor_db:.1} dB (exported worst {:.1} dB)",
+            p.worst_dist_db
+        );
+
+        // Proof 4: BS.1770 LUFS ΔV through the synthetic speaker itself (per speaker L/R and sound)
+        // evaluated at -16 dBFS (nominal program) and 0 dBFS (full scale).
+        let mut dv_report = String::from(
+            "\nPROOF 4 speaker loudness ΔV, BS.1770 LU (speaker + exported chain minus uncorrected speaker):\nsignal                 @ -16 dBFS (L / R / Sound)      @ 0 dBFS (L / R / Sound)\n",
+        );
+        for s in &sigs {
+            let in16 = at_peak(&s.data, -16.0);
+            let out16 = run_chain(host, &ee_chain, &in16);
+            let out16_aligned = &out16.out[2 * out16.latency..2 * out16.latency + in16.len()];
+            let (l16, r16, s16) = speaker_delta_v(&in16, out16_aligned, &exp.speaker);
+
+            let in0 = at_peak(&s.data, 0.0);
+            let out0 = run_chain(host, &ee_chain, &in0);
+            let out0_aligned = &out0.out[2 * out0.latency..2 * out0.latency + in0.len()];
+            let (l0, r0, s0) = speaker_delta_v(&in0, out0_aligned, &exp.speaker);
+            let _ = writeln!(
+                dv_report,
+                "{:<22} {:>+6.2} / {:>+6.2} / {:>+6.2} LU      {:>+6.2} / {:>+6.2} / {:>+6.2} LU",
+                s.name, l16, r16, s16, l0, r0, s0
+            );
+        }
+        println!("{dv_report}");
+
+        println!(
+            "SUMMARY {}: P1 worst_curve={:.4} dB (<= {CURVE_TOL_DB}), P2 worst_act={:.3}% (< 1%), worst_gr={:.2} dB (<= {MAX_GR_BOUND_DB}), worst_tp={:+.2} dBTP (< 0), P3 worst_dist={:.1} dB (< {DIST_MAX_DB} & < {spk_floor_db:.1}), P4 worst_rmse={:.4} dB (<= {CURVE_TOL_DB})",
+            exp.case.name,
+            p.worst_curve_db,
+            p.worst_activity * 100.0,
+            p.worst_gr_db,
+            p.worst_true_peak_db,
+            p.worst_dist_db,
+            p.worst_rmse_db
+        );
+
+        let _ = std::fs::remove_dir_all(&exp.dir);
+        if p.curve_fail {
+            failures.push(format!(
+                "{}: Proof 1 failed (worst 1/6-oct band dev {:.4} dB > {CURVE_TOL_DB})",
+                exp.case.name, p.worst_curve_db
+            ));
+        }
+        if p.limiter_fail {
+            failures.push(format!(
+                "{}: Proof 2 limiter transparency failed (act {:.2}%, max GR {:.2} dB)",
+                exp.case.name,
+                p.worst_activity * 100.0,
+                p.worst_gr_db
+            ));
+        }
+        if p.true_peak_fail {
+            failures.push(format!(
+                "{}: Proof 2 true peak failed (worst {:+.2} dBTP >= 0)",
+                exp.case.name, p.worst_true_peak_db
+            ));
+        }
+        if p.worst_dist_db >= DIST_MAX_DB || p.worst_dist_db >= spk_floor_db {
+            failures.push(format!(
+                "{}: Proof 3 failed (exported {:.1} dB vs limit {DIST_MAX_DB} / speaker {spk_floor_db:.1})",
+                exp.case.name, p.worst_dist_db
+            ));
+        }
+        if p.rmse_fail {
+            failures.push(format!(
+                "{}: Proof 4 curve RMSE failed (worst {:.4} dB > {CURVE_TOL_DB})",
+                exp.case.name, p.worst_rmse_db
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Proofs 1-4 failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn proof_5_all_formats_and_irs_direct_convolution() {
+    let Some(host) = host() else { return };
+    let sigs = signals(true);
+
+    for case in [
+        synthetic_laptop_case(),
+        synthetic_cleaner_case(),
+        synthetic_bandlimited_case(),
+    ] {
+        let exp = solve_and_export(case, "p5");
+        let linear_chain = chain_from_preset(&no_limiter_preset(&exp.ee_json));
+
+        println!(
+            "\n==================== PROOF 5: {} ====================",
+            exp.case.name
+        );
+
+        // 5a: Non-limiter formats (PipeWire, CamillaDSP, Equalizer APO) at 0 dBFS.
+        let formats: [(&str, &FormatExport, ParsedChain); 3] = [
+            (
+                "PipeWire",
+                &exp.pipewire,
+                parse_pipewire_conf(&exp.pipewire.files[0]),
+            ),
+            (
+                "CamillaDSP",
+                &exp.camilladsp,
+                parse_camilladsp_yml(&exp.camilladsp.files[0]),
+            ),
+            (
+                "Equalizer APO",
+                &exp.equalizer_apo,
+                parse_equalizer_apo_txt(&exp.equalizer_apo.files[0]),
+            ),
+        ];
+
+        println!(
+            "\nNon-limiter formats @ 0 dBFS:\n{:<14} {:<22} {:>10} {:>10} {:>24}",
+            "format", "signal", "peak dBFS", "peak dBTP", "ΔV (L / R / Sound LU)"
+        );
+        for (fname, fexp, parsed) in &formats {
+            check_parsed_matches_read_back(fexp, parsed);
+            for s in &sigs {
+                let input = at_peak(&s.data, 0.0);
+                let out = render_parsed_chain(parsed, &input);
+                let pk_dbfs = 20.0 * peak(&out).log10();
+                let pk_dbtp = true_peak_db(&out);
+                let (l_lu, r_lu, snd_lu) =
+                    speaker_delta_v(&input, &out[..input.len()], &exp.speaker);
+                println!(
+                    "{:<14} {:<22} {:>+10.2} {:>+10.2}   {:>+6.2} / {:>+6.2} / {:>+6.2}",
+                    fname, s.name, pk_dbfs, pk_dbtp, l_lu, r_lu, snd_lu
+                );
+                assert!(
+                    pk_dbfs < 0.0,
+                    "{} {fname} {} sample peak {pk_dbfs:+.2} dBFS >= 0",
+                    exp.case.name,
+                    s.name
+                );
+                assert!(
+                    pk_dbtp < 0.0,
+                    "{} {fname} {} true peak {pk_dbtp:+.2} dBTP >= 0",
+                    exp.case.name,
+                    s.name
+                );
+            }
+        }
+
+        // 5b: Convolver .irs WAV direct convolution against all test signals at 0 dBFS.
+        let (irs_fs, ir_samples) = fir::read_wav(&exp.irs_path).expect("read .irs WAV");
+        assert_eq!(irs_fs, RATE as u32);
+        assert_eq!(ir_samples.len(), 2);
+        assert_eq!(ir_samples[0].len(), 32_768);
+
+        println!(
+            "\nConvolver .irs direct convolution ({} taps @ {irs_fs} Hz) vs EQ-only @ 0 dBFS:\n{:<22} {:>10} {:>10} {:>10} {:>10} {:>10} {:>22}",
+            ir_samples[0].len(),
+            "signal",
+            "max |dB|",
+            "band Hz",
+            "RMSE dB",
+            "peak dBFS",
+            "peak dBTP",
+            "ΔV (L / R / Sound LU)"
+        );
+        for s in &sigs {
+            let input = at_peak(&s.data, 0.0);
+            let n = input.len();
+            let conv_out = direct_convolve_stereo(&input, &ir_samples);
+            let pk_dbfs = 20.0 * peak(&conv_out).log10();
+            let pk_dbtp = true_peak_db(&conv_out);
+            let span = (n + 2 * TAIL).min(conv_out.len());
+            let conv_ltas = ltas(&conv_out[..span]);
+
+            let eq_out = run_chain(host, &linear_chain, &input);
+            let eq_all = &eq_out.out[2 * eq_out.latency..2 * eq_out.latency + n + 2 * TAIL];
+            let eq_ltas = ltas(eq_all);
+
+            let (worst_db, worst_hz, rmse_db) = curve_stats(&eq_ltas, &conv_ltas, 20.0);
+            let (l_lu, r_lu, snd_lu) = speaker_delta_v(&input, &conv_out[..n], &exp.speaker);
+            println!(
+                "{:<22} {:>10.4} {:>10.0} {:>10.4} {:>+10.2} {:>+10.2}   {:>+6.2} / {:>+6.2} / {:>+6.2}",
+                s.name, worst_db, worst_hz, rmse_db, pk_dbfs, pk_dbtp, l_lu, r_lu, snd_lu
+            );
+            assert!(
+                worst_db <= CURVE_TOL_DB,
+                "{} .irs {} LTAS max diff {worst_db:.4} dB @ {worst_hz:.0} Hz > {CURVE_TOL_DB}",
+                exp.case.name,
+                s.name
+            );
+            assert!(
+                rmse_db <= CURVE_TOL_DB,
+                "{} .irs {} LTAS RMSE {rmse_db:.4} dB > {CURVE_TOL_DB}",
+                exp.case.name,
+                s.name
+            );
+            assert!(
+                pk_dbfs < 0.0,
+                "{} .irs {} sample peak {pk_dbfs:+.2} dBFS >= 0",
+                exp.case.name,
+                s.name
+            );
+            assert!(
+                pk_dbtp < 0.0,
+                "{} .irs {} true peak {pk_dbtp:+.2} dBTP >= 0",
+                exp.case.name,
+                s.name
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&exp.dir);
+    }
+}
+
+#[test]
+fn proof_6_golden_limiter_settings() {
+    let laptop = solve_and_export(synthetic_laptop_case(), "p6");
+    let cleaner = solve_and_export(synthetic_cleaner_case(), "p6");
+    let bandlimited = solve_and_export(synthetic_bandlimited_case(), "p6");
+
+    for (exp, expect_hp) in [(&laptop, false), (&cleaner, false), (&bandlimited, true)] {
+        let out = &exp.ee_json["output"];
+        let lim = &out["limiter#0"];
+        let eq = &out["equalizer#0"];
+        let order = out["plugins_order"].as_array().unwrap();
+        let expected_order = if expect_hp {
+            serde_json::json!(["equalizer#0", "filter#0", "limiter#0"])
+        } else {
+            serde_json::json!(["equalizer#0", "limiter#0"])
+        };
+        assert_eq!(
+            order,
+            expected_order.as_array().unwrap(),
+            "{}",
+            exp.case.name
+        );
+        assert_eq!(lim["threshold"].as_f64(), Some(LIMITER_THRESHOLD_DB));
+        assert_eq!(lim["mode"].as_str(), Some("Herm Thin"));
+        assert_eq!(lim["oversampling"].as_str(), Some(LIMITER_OVERSAMPLING));
+        assert_eq!(lim["attack"].as_f64(), Some(5.0));
+        assert_eq!(lim["lookahead"].as_f64(), Some(5.0));
+        assert_eq!(lim["release"].as_f64(), Some(20.0));
+        assert_eq!(lim["stereo-link"].as_f64(), Some(100.0));
+        assert_eq!(lim["gain-boost"].as_bool(), Some(false));
+        assert_eq!(lim["alr"].as_bool(), Some(false));
+        assert_eq!(lim["dithering"].as_str(), Some("None"));
+        assert_eq!(lim["sidechain-type"].as_str(), Some("Internal"));
+        assert_eq!(lim["input-gain"].as_f64(), Some(0.0));
+        assert_eq!(lim["output-gain"].as_f64(), Some(0.0));
+        assert_eq!(eq["output-gain"].as_f64(), Some(0.0));
+        assert_eq!(eq["mode"].as_str(), Some("IIR"));
+
+        let lim_parsed = read_limiting(&exp.ee.files[0]).unwrap().unwrap();
+        assert_eq!(lim_parsed.input_gain_db, 0.0);
+        assert_eq!(lim_parsed.high_pass_hz, high_pass_for(&exp.low_ends));
+        if expect_hp {
+            let hp = &out["filter#0"];
+            assert_eq!(hp["type"].as_str(), Some("High-pass"));
+            assert_eq!(hp["mode"].as_str(), Some("BWC (BT)"));
+            assert_eq!(hp["slope"].as_str(), Some("x2"));
+            assert!(hp["frequency"].as_f64().is_some());
+        } else {
+            assert!(out.get("filter#0").is_none());
+        }
+        println!(
+            "GOLDEN {}: order={:?}, preamp={:.2} dB, eq.input-gain={:.4} dB, hp_hz={:?}, limiter.threshold={}, mode={}, ovs={}, at/lk/rt={}/{}/{}",
+            exp.case.name,
+            order,
+            exp.ee.correction.preamp_db,
+            eq["input-gain"].as_f64().unwrap(),
+            lim_parsed.high_pass_hz,
+            lim["threshold"],
+            lim["mode"],
+            lim["oversampling"],
+            lim["attack"],
+            lim["lookahead"],
+            lim["release"],
+        );
+    }
+
+    // Golden numeric pin for deterministic synthetic laptop, cleaner, and bandlimited fixtures.
+    assert_eq!(laptop.ee.correction.preamp_db, -4.15);
+    assert_eq!(
+        laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
+        Some(-4.7711)
+    );
+    assert_eq!(cleaner.ee.correction.preamp_db, -9.65);
+    assert_eq!(
+        cleaner.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
+        Some(-10.0265)
+    );
+    assert_eq!(bandlimited.ee.correction.preamp_db, -7.15);
+    assert_eq!(
+        bandlimited.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
+        Some(-7.7246)
+    );
+    assert_eq!(
+        bandlimited.ee_json["output"]["filter#0"]["frequency"].as_f64(),
+        Some(40.7)
+    );
+
+    let _ = std::fs::remove_dir_all(&laptop.dir);
+    let _ = std::fs::remove_dir_all(&cleaner.dir);
+    let _ = std::fs::remove_dir_all(&bandlimited.dir);
 }
