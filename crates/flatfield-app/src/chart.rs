@@ -230,6 +230,13 @@ pub fn drawn_words(ctx: &egui::Context, id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The Correction lane's label rects (chart-relative) last built (tests).
+#[must_use]
+pub fn lane_label_rects(ctx: &egui::Context, id: &str) -> Vec<(String, Rect)> {
+    ctx.data(|d| d.get_temp(Id::unique(("chart_lane", id))))
+        .unwrap_or_default()
+}
+
 /// Frequency to two significant figures: `450 Hz`, `4.1 kHz`, `10 kHz`.
 fn hz_short(f: f64) -> String {
     let mag = 10f64.powf(f.log10().floor() - 1.0);
@@ -341,6 +348,7 @@ struct Rec<'a> {
     out: Vec<(Option<Rect>, Shape)>,
     texts: &'a mut Texts,
     words: Vec<String>,
+    lane: Vec<(String, Rect)>,
 }
 
 impl Rec<'_> {
@@ -379,6 +387,7 @@ struct Built {
     shapes: Vec<(Option<Rect>, Shape)>,
     names: Vec<&'static str>,
     words: Vec<String>,
+    lane: Vec<(String, Rect)>,
     geom: Geom,
 }
 
@@ -634,6 +643,7 @@ impl FrequencyChart<'_> {
         let mut names = built.names.clone();
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique(("chart_words", self.id)), built.words.clone());
+            d.insert_temp(Id::unique(("chart_lane", self.id)), built.lane.clone());
         });
         resp.widget_info(|| {
             let curves: Vec<&str> = self.lines.iter().map(|l| l.0.names().1).collect();
@@ -714,6 +724,7 @@ impl FrequencyChart<'_> {
             out: Vec::new(),
             texts,
             words: Vec::new(),
+            lane: Vec::new(),
         };
         let mut names = Vec::with_capacity(10);
         if g.plot.width() >= 10.0 && g.plot.height() >= 10.0 {
@@ -741,6 +752,7 @@ impl FrequencyChart<'_> {
             shapes: r.out,
             names,
             words: r.words,
+            lane: r.lane,
             geom: g,
         }
     }
@@ -1138,43 +1150,98 @@ impl FrequencyChart<'_> {
                 .min_by(|a, b| a.y.total_cmp(&b.y))
                 .filter(|q| q.y <= -0.5);
             let mut at = lane.left_top() + vec2(6.0, 3.0);
-            let mut taken = Vec::new();
+            let mut taken: Vec<Rect> = Vec::new();
             let name = (Align2::LEFT_CENTER, "Correction", tokens.accent_text);
             if direct {
                 let right = pos2(lane.right() + 8.0, lane.center().y);
-                r.text(right, name.0, name.1, semibold(13.0), name.2);
+                let rr = r.text(right, name.0, name.1, semibold(13.0), name.2);
+                r.lane.push((name.1.to_string(), rr));
             } else {
                 let lr = r.text(at, Align2::LEFT_TOP, name.1, semibold(11.0), name.2);
+                r.lane.push((name.1.to_string(), lr));
                 taken.push(lr);
                 at.x = lr.right() + 6.0;
             }
-            taken.push(r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted));
+            let br = r.text(at, Align2::LEFT_TOP, "boost ↑", small.clone(), muted);
+            r.lane.push(("boost ↑".to_string(), br));
+            taken.push(br);
             let at = lane.left_bottom() + vec2(6.0, -3.0);
-            taken.push(r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted));
+            let cr = r.text(at, Align2::LEFT_BOTTOM, "cut ↓", small, muted);
+            r.lane.push(("cut ↓".to_string(), cr));
+            taken.push(cr);
+            // The top labels' block: a value label goes below it (or above the
+            // bottom label), never on it, however narrow the lane is.
+            let top_bottom = taken
+                .iter()
+                .filter(|t| t.center().y < lane.center().y)
+                .map(|t| t.bottom())
+                .fold(lane.top(), f32::max);
+            let top_right = taken
+                .iter()
+                .filter(|t| t.center().y < lane.center().y)
+                .map(|t| t.right())
+                .fold(lane.left(), f32::max);
+            let bot_top = taken
+                .iter()
+                .filter(|t| t.center().y >= lane.center().y)
+                .map(|t| t.top())
+                .fold(lane.bottom(), f32::min);
             for q in boost.into_iter().chain(cut) {
                 let yy = g
                     .lane_y(lane, q.y)
                     .clamp(lane.top() + 7.0, lane.bottom() - 7.0);
                 let words = format!("{} dB", signed(q.y, 1));
-                let mut at = pos2(g.x_log(q.x) + 6.0, yy);
-                // Never over the lane's own labels: below the top ones, above the
-                // bottom one.
-                let sz = r.size(&words, FontId::monospace(11.0));
-                let rect = Align2::LEFT_CENTER.anchor_size(at, sz);
-                if let Some(t) = taken.iter().find(|t| t.expand(1.0).intersects(rect)) {
-                    at.y = if t.center().y < lane.center().y {
-                        t.bottom() + 2.0 + sz.y / 2.0
-                    } else {
-                        t.top() - 2.0 - sz.y / 2.0
-                    };
+                let font = FontId::monospace(11.0);
+                let sz = r.size(&words, font.clone());
+                let px = g.x_log(q.x);
+                let ys = [
+                    yy,
+                    top_bottom + 2.0 + sz.y / 2.0,
+                    bot_top - 2.0 - sz.y / 2.0,
+                    lane.center().y,
+                ];
+                let xs = [
+                    px + 6.0,
+                    top_right + 6.0,
+                    lane.left() + 6.0,
+                    px - 6.0 - sz.x,
+                ];
+                let inside = |rc: Rect| {
+                    rc.left() >= lane.left() + 1.0
+                        && rc.right() <= lane.right() - 1.0
+                        && rc.top() >= lane.top() + 1.0
+                        && rc.bottom() <= lane.bottom() - 1.0
+                };
+                let free = |rc: Rect| !taken.iter().any(|t| t.expand(1.0).intersects(rc));
+                let mut chosen = None;
+                'pick: for &y in &ys {
+                    // Keep the whole label in the lane, even at its top/bottom.
+                    let y = y.clamp(
+                        lane.top() + 1.0 + sz.y / 2.0,
+                        lane.bottom() - 1.0 - sz.y / 2.0,
+                    );
+                    for &x in &xs {
+                        let rc = Align2::LEFT_CENTER.anchor_size(pos2(x, y), sz);
+                        if inside(rc) && free(rc) {
+                            chosen = Some(pos2(x, y));
+                            break 'pick;
+                        }
+                    }
                 }
-                r.text(
-                    at,
-                    Align2::LEFT_CENTER,
-                    &words,
-                    FontId::monospace(11.0),
-                    tokens.text,
-                );
+                let at = chosen.unwrap_or_else(|| {
+                    // No clear spot: below the top block at the peak, clamped in.
+                    let y = (top_bottom + 2.0 + sz.y / 2.0).clamp(
+                        lane.top() + 1.0 + sz.y / 2.0,
+                        lane.bottom() - 1.0 - sz.y / 2.0,
+                    );
+                    let x = (px + 6.0)
+                        .min(lane.right() - 1.0 - sz.x)
+                        .max(lane.left() + 1.0);
+                    pos2(x, y)
+                });
+                let rr = r.text(at, Align2::LEFT_CENTER, &words, font, tokens.text);
+                r.lane.push((words, rr));
+                taken.push(rr);
             }
         }
         self.edge_labels(r, tokens, g);

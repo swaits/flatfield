@@ -10,7 +10,7 @@
 use egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use flatfield_app::chart::{drawn_words, painted};
+use flatfield_app::chart::{drawn_words, lane_label_rects, painted};
 use flatfield_app::review::SpeakerReviewPlot;
 use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
 use flatfield_dsp::curves::HouseCurve;
@@ -172,6 +172,39 @@ fn played_range_edges_pins_score_and_limit_line_at_phone_and_desktop_width() {
             let counted = format!("counted where it plays: {lo} – {}", edge(sp.upper_limit_hz));
             if h.query_all_by_label(&counted).next().is_none() {
                 fail(format!("{}: {counted:?} not shown", sp.name));
+            }
+            // The Correction lane's five labels never overlap each other.
+            let lane = lane_label_rects(&h.ctx, id);
+            let names: Vec<&str> = lane.iter().map(|(t, _)| t.as_str()).collect();
+            for want in ["Correction", "boost ↑", "cut ↓"] {
+                if !names.contains(&want) {
+                    fail(format!(
+                        "{}: lane label {want:?} missing in {names:?}",
+                        sp.name
+                    ));
+                }
+            }
+            if !names
+                .iter()
+                .any(|t| t.ends_with(" dB") && t.starts_with('+'))
+            {
+                fail(format!("{}: no boost value in {names:?}", sp.name));
+            }
+            if !names
+                .iter()
+                .any(|t| t.ends_with(" dB") && t.starts_with('−'))
+            {
+                fail(format!("{}: no cut value in {names:?}", sp.name));
+            }
+            for (i, (ta, ra)) in lane.iter().enumerate() {
+                for (tb, rb) in &lane[i + 1..] {
+                    if ra.expand(1.0).intersects(*rb) {
+                        fail(format!(
+                            "{}: lane labels {ta:?} {ra:?} and {tb:?} {rb:?} overlap",
+                            sp.name
+                        ));
+                    }
+                }
             }
             // The proven-lift line where any band measured clean above 0 dB.
             let proven = sp.proven.iter().any(|p| p.y > 0.0);
