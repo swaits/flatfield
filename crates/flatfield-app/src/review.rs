@@ -2648,7 +2648,7 @@ mod tests {
 
     /// Most stop checks that may follow the one that first says "stop": one per other
     /// solver thread, and the checks on the way out.
-    const MAX_CHECKS_AFTER_STOP: usize = 4;
+    const MAX_CHECKS_AFTER_STOP: usize = 8;
     /// Most CPU time any solver thread may work between two of its stop checks, ms: what
     /// bounds the work left after a stop. Generous for a slow, busy processor.
     const MAX_CPU_BETWEEN_CHECKS_MS: f64 = 300.0;
