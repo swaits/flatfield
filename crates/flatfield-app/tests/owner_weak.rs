@@ -523,14 +523,25 @@ fn preset_vs_review(s: &SolvedReview, dir: &std::path::Path) -> f64 {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let lim_gain_db = if flatfield_export::has_limiter(profile.format) {
+        let lim = flatfield_export::read_limiting(&exact[0])
+            .ok()
+            .flatten()
+            .expect("EasyEffects preset must carry a limiter");
+        lim.input_gain_db
+    } else {
+        0.0
+    };
     let names: Vec<String> = c.channels.iter().map(|x| x.name.clone()).collect();
     let got = read_back_response_db(&profile, &exact, &names, &s.freqs).expect("read back");
     let edge = 2f64.powf(1.0 / 6.0);
     let mut worst = 0.0f64;
     for (ci, sp) in s.speaker_plots.iter().enumerate() {
-        let off = c.preamp_db + c.channels[ci].gain_db;
+        let off = c.preamp_db + lim_gain_db + c.channels[ci].gain_db;
         let peak = got[ci].iter().copied().fold(f64::MIN, f64::max);
-        assert!(peak <= 0.0, "{}: preset peaks at {peak:+.2} dB", sp.name);
+        if !flatfield_export::has_limiter(profile.format) {
+            assert!(peak <= 0.0, "{}: preset peaks at {peak:+.2} dB", sp.name);
+        }
         // The lines start where the sweep did, this far up the grid.
         let skip = s.freqs.len() - sp.predicted_curve.len();
         let mut speaker = 0.0f64;

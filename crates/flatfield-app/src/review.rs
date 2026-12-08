@@ -1906,13 +1906,14 @@ pub fn realize_profiles_until(
     profiles: &[Profile],
     stop: Stop<'_>,
 ) -> Option<BTreeMap<String, Realized>> {
-    let mut cache: Vec<(Constraints, ChannelMode, Realized)> = profiles
+    let mut cache: Vec<(Constraints, ChannelMode, Engine, Realized)> = profiles
         .iter()
         .filter(|p| p.id == solved.primary_profile_id)
         .map(|p| {
             (
                 p.constraints.clone(),
                 effective_mode(&p.constraints, solved.mode),
+                engine_of(p),
                 solved.primary.clone(),
             )
         })
@@ -1923,13 +1924,14 @@ pub fn realize_profiles_until(
             return None;
         }
         let mode = effective_mode(&prof.constraints, solved.mode);
+        let engine = engine_of(prof);
         let found = if prof.id == solved.primary_profile_id {
             Some(solved.primary.clone())
         } else {
             cache
                 .iter()
-                .find(|(c, m, _)| c == &prof.constraints && *m == mode)
-                .map(|(_, _, r)| r.clone())
+                .find(|(c, m, e, _)| c == &prof.constraints && *m == mode && *e == engine)
+                .map(|(_, _, _, r)| r.clone())
         };
         let realized = match found {
             Some(r) => r,
@@ -1940,10 +1942,10 @@ pub fn realize_profiles_until(
                     &solved.ideal,
                     &prof.constraints,
                     mode,
-                    engine_of(prof),
+                    engine,
                     stop,
                 )?;
-                cache.push((prof.constraints.clone(), mode, r.clone()));
+                cache.push((prof.constraints.clone(), mode, engine, r.clone()));
                 r
             }
         };
@@ -2433,6 +2435,9 @@ pub fn predict_proven(captures: &[flatfield_session::SessionCapture]) -> Vec<Pro
 }
 
 #[cfg(test)]
+pub(crate) use tests::pool_test_read;
+
+#[cfg(test)]
 mod tests {
     //! The solve key must fingerprint everything the solve reads. A real
     //! session re-measures one spot at a time, speakers differ per spot, and a
@@ -2691,6 +2696,7 @@ mod tests {
     /// background solve and land it, while unchanged inputs must not.
     #[test]
     fn remeasured_spot_2_triggers_a_new_background_solve() {
+        let _pool_guard = pool_test_read();
         let ctx = egui::Context::default();
         let cal = Some(flat_cal());
         let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
@@ -2719,6 +2725,12 @@ mod tests {
         assert!(rs.is_solving(), "the new solve is in flight");
         wait_until_solved(&mut rs, &ctx, &spots_b, cal.as_ref());
         assert_eq!(rs.solved().map(|s| s.generation), Some(2));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !rs.all_curves_ready() {
+            assert!(Instant::now() < deadline, "curves did not finish");
+            rs.poll(&ctx, &spots_b, &[], cal.as_ref());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// CPU time of the calling thread, ms (0 where it cannot be read). Unlike the clock
@@ -2745,7 +2757,15 @@ mod tests {
     /// bounds the work left after a stop. Generous for a slow, busy processor.
     const MAX_CPU_BETWEEN_CHECKS_MS: f64 = 300.0;
     /// Only a guard against a hang: wall-clock time depends on what else is running.
-    const HANG_GUARD: Duration = Duration::from_secs(1);
+    const HANG_GUARD: Duration = Duration::from_secs(5);
+
+    /// Exclusive lock for tests that time `fit::pool()` worker CPU (`assert_stops_at_once`),
+    /// so concurrent unit tests on the shared pool cannot inflate another thread's CPU gap.
+    static POOL_TEST_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    pub(crate) fn pool_test_read() -> std::sync::RwLockReadGuard<'static, ()> {
+        POOL_TEST_GUARD.read().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// `run` stops where it is told to: counted in its own stop checks (the same every
     /// run), so the machine's load cannot change the verdict. First a full run counts the
@@ -2753,6 +2773,7 @@ mod tests {
     /// checks, early to last, and the run must give up with only a few checks after.
     fn assert_stops_at_once(what: &str, run: &(dyn Fn(Stop<'_>) -> bool + Sync)) {
         use std::sync::atomic::AtomicUsize;
+        let _pool_guard = POOL_TEST_GUARD.write().unwrap_or_else(|e| e.into_inner());
         let last: Mutex<HashMap<std::thread::ThreadId, f64>> = Mutex::new(HashMap::new());
         let checks = AtomicUsize::new(0);
         let widest = Mutex::new(0.0f64);
@@ -2762,15 +2783,17 @@ mod tests {
             run(&|| {
                 checks.fetch_add(1, Ordering::SeqCst);
                 let now = thread_cpu_ms();
-                // A thread's first check ends the work it did since it started.
-                let gap = now
-                    - last
-                        .lock()
-                        .unwrap()
-                        .insert(std::thread::current().id(), now)
-                        .unwrap_or(0.0);
-                let mut w = widest.lock().unwrap();
-                *w = w.max(gap);
+                // Pooled worker threads carry CPU time from earlier tests, so measure
+                // inter-check gaps from each thread's first check in this run (`caller`
+                // is seeded above).
+                if let Some(prev) = last
+                    .lock()
+                    .unwrap()
+                    .insert(std::thread::current().id(), now)
+                {
+                    let mut w = widest.lock().unwrap();
+                    *w = w.max(now - prev);
+                }
                 false
             }),
             "{what}: a run that is never stopped gives a result"
@@ -2844,6 +2867,7 @@ mod tests {
     /// measurements fits something else.
     #[test]
     fn solve_from_the_last_correction_keeps_it_under_the_floor() {
+        let _pool_guard = pool_test_read();
         let (d, channels) = stop_test_channels();
         let first = compute_solve(&d, &channels);
         let changed = build_channel_measurements(
@@ -2938,6 +2962,7 @@ mod tests {
     /// never mistakes a new `CurveSet` for the old landed one.
     #[test]
     fn clearing_measurements_clears_landed_and_next_solve_lands() {
+        let _pool_guard = pool_test_read();
         let ctx = egui::Context::default();
         let cal = Some(flat_cal());
         let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
@@ -2963,12 +2988,19 @@ mod tests {
         assert!(rs.is_solving(), "new solve after clear must be solving");
         wait_until_solved(&mut rs, &ctx, &spots, cal.as_ref());
         assert_eq!(rs.solved().map(|s| s.generation), Some(2));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !rs.all_curves_ready() {
+            assert!(Instant::now() < deadline, "curves did not finish");
+            rs.poll(&ctx, &spots, &[], cal.as_ref());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// B3: Selecting a curve outside the current set's `order` via `set_decisions`
     /// must start a solve and finish instead of deadlocking `is_solving() == true`.
     #[test]
     fn selecting_curve_outside_scenario_order_starts_solve_and_finishes() {
+        let _pool_guard = pool_test_read();
         let ctx = egui::Context::default();
         let cal = Some(flat_cal());
         let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
@@ -2996,12 +3028,19 @@ mod tests {
         wait_until_solved(&mut rs, &ctx, &spots, cal.as_ref());
         assert!(!rs.is_solving());
         assert_eq!(rs.solved().map(SolvedReview::curve), Some(HouseCurve::Car));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !rs.all_curves_ready() {
+            assert!(Instant::now() < deadline, "curves did not finish");
+            rs.poll(&ctx, &spots, &[], cal.as_ref());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// B4: Knob, channel-mode, reset, and scenario changes mid-solve must cancel the
     /// stale solve and start the new one immediately instead of waiting for curve 1.
     #[test]
     fn mid_solve_changes_cancel_stale_solve_at_once() {
+        let _pool_guard = pool_test_read();
         let ctx = egui::Context::default();
         let cal = Some(flat_cal());
         let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);

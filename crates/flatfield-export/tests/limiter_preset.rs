@@ -347,4 +347,4 @@ fn band_limited_speaker_gets_24db_oct_high_pass_in_every_format() {
 }
 
 /// (with the limiter, without), dB.
-const GOLDEN: (f64, f64) = (-4.80, -6.0);
+const GOLDEN: (f64, f64) = (-6.50, -6.5);

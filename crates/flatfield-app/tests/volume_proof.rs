@@ -1742,16 +1742,6 @@ fn solve_and_export(case: SyntheticCase, tag: &str) -> ExportedCase {
     }
 }
 
-fn no_limiter_preset(exported: &Value) -> Value {
-    let mut v = exported.clone();
-    let out = v["output"].as_object_mut().expect("output object");
-    out.remove("limiter#0");
-    if let Some(order) = out.get_mut("plugins_order").and_then(Value::as_array_mut) {
-        order.retain(|item| !item.as_str().unwrap_or("").starts_with("limiter#"));
-    }
-    v
-}
-
 fn eq_only_preset(exported: &Value) -> Value {
     let mut v = exported.clone();
     let out = v["output"].as_object_mut().expect("output object");
@@ -2409,7 +2399,6 @@ fn proofs_1_to_4_synthetic_speakers() {
 
 #[test]
 fn proof_5_all_formats_and_irs_direct_convolution() {
-    let Some(host) = host() else { return };
     let sigs = signals(true);
 
     for case in [
@@ -2418,7 +2407,6 @@ fn proof_5_all_formats_and_irs_direct_convolution() {
         synthetic_bandlimited_case(),
     ] {
         let exp = solve_and_export(case, "p5");
-        let linear_chain = chain_from_preset(&no_limiter_preset(&exp.ee_json));
 
         println!(
             "\n==================== PROOF 5: {} ====================",
@@ -2502,9 +2490,8 @@ fn proof_5_all_formats_and_irs_direct_convolution() {
             let span = (n + 2 * TAIL).min(conv_out.len());
             let conv_ltas = ltas(&conv_out[..span]);
 
-            let eq_out = run_chain(host, &linear_chain, &input);
-            let eq_all = &eq_out.out[2 * eq_out.latency..2 * eq_out.latency + n + 2 * TAIL];
-            let eq_ltas = ltas(eq_all);
+            let eq_all = render_parsed_chain(&formats[0].2, &input);
+            let eq_ltas = ltas(&eq_all);
 
             let (worst_db, worst_hz, rmse_db) = curve_stats(&eq_ltas, &conv_ltas, 20.0);
             let (l_lu, r_lu, snd_lu) = speaker_delta_v(&input, &conv_out[..n], &exp.speaker);
@@ -2608,21 +2595,22 @@ fn proof_6_golden_limiter_settings() {
         );
     }
 
-    // Golden numeric pin for deterministic synthetic laptop, cleaner, and bandlimited fixtures.
+    // Golden numeric pin for deterministic synthetic laptop, cleaner, and bandlimited fixtures
+    // (realized with Engine::EasyEffects).
     assert_eq!(laptop.ee.correction.preamp_db, -4.15);
     assert_eq!(
         laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
         Some(-4.7711)
     );
-    assert_eq!(cleaner.ee.correction.preamp_db, -9.65);
+    assert_eq!(cleaner.ee.correction.preamp_db, -9.25);
     assert_eq!(
         cleaner.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-10.0265)
+        Some(-9.6265)
     );
-    assert_eq!(bandlimited.ee.correction.preamp_db, -7.15);
+    assert_eq!(bandlimited.ee.correction.preamp_db, -7.10);
     assert_eq!(
         bandlimited.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-7.7246)
+        Some(-7.6746)
     );
     assert_eq!(
         bandlimited.ee_json["output"]["filter#0"]["frequency"].as_f64(),

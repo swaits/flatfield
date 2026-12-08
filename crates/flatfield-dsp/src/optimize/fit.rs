@@ -412,9 +412,7 @@ fn polish(
         };
         for (p, h) in held.iter_mut().enumerate() {
             let ehi = eff_hi(p);
-            *h = ehi <= lo[p]
-                || (x[p] <= lo[p] && grad[p] > 0.0)
-                || (x[p] >= ehi && grad[p] < 0.0);
+            *h = ehi <= lo[p] || (x[p] <= lo[p] && grad[p] > 0.0) || (x[p] >= ehi && grad[p] < 0.0);
         }
         let mut accepted = None;
         for _ in 0..12 {
@@ -470,6 +468,7 @@ struct Around<'a> {
     lo: &'a [f64],
     hi: &'a [f64],
     stop: Stop<'a>,
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl Around<'_> {
@@ -496,8 +495,13 @@ impl Problem for Around<'_> {
     }
 
     fn evaluate(&self, z: &Vec<f64>) -> Evaluation {
-        // A stopped solve's result is thrown away: answer at once.
+        use std::sync::atomic::Ordering;
+        // A stopped solve's result is thrown away: answer at once and stop polling `stop`.
+        if self.stopped.load(Ordering::Relaxed) {
+            return Evaluation::new(vec![f64::MAX]);
+        }
         if (self.stop)() {
+            self.stopped.store(true, Ordering::Relaxed);
             return Evaluation::new(vec![f64::MAX]);
         }
         SCRATCH.with_borrow_mut(|(x, coef)| {
@@ -517,6 +521,7 @@ fn search(ev: &Evaluator, x: &mut [f64], lo: &[f64], hi: &[f64], stop: Stop<'_>)
         lo,
         hi,
         stop,
+        stopped: std::sync::atomic::AtomicBool::new(false),
     };
     let best = CmaEs::new(
         CmaEsConfig {
@@ -531,6 +536,9 @@ fn search(ev: &Evaluator, x: &mut [f64], lo: &[f64], hi: &[f64], stop: Stop<'_>)
     )
     .run(&problem)
     .best;
+    if problem.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(best) = best else { return };
     let (mut y, mut scratch) = (Vec::new(), Vec::new());
     problem.params(&best.decision, &mut y);

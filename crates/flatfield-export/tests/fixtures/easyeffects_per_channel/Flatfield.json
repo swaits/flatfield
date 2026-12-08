@@ -115,7 +115,7 @@
       "bypass": false,
       "dithering": "None",
       "gain-boost": false,
-      "input-gain": 0.0,
+      "input-gain": -0.2,
       "lookahead": 5.0,
       "mode": "Herm Thin",
       "output-gain": 0.0,
