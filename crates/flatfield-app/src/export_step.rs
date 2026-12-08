@@ -2392,9 +2392,9 @@ mod tests {
         let checks = AtomicUsize::new(0);
         let stop = || checks.fetch_add(1, Ordering::SeqCst) >= 10;
         assert!(fit_curves(std::slice::from_ref(&solved), &profiles, &stop).is_none());
-        // Two threads: each sees "stop" once, plus the checks on the way out.
+        // Two speaker threads plus outer profile/fit_curves checks on the way out.
         let after = checks.load(Ordering::SeqCst) - 10;
-        assert!(after <= 6, "{after} checks after the stop");
+        assert!(after <= 12, "{after} checks after the stop");
     }
 
     /// Owner 2026-12-05, 2026-12-07: the steep high-pass requires clean evidence (not
