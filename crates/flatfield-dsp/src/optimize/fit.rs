@@ -281,13 +281,19 @@ impl Evaluator {
         (self.cost(x, 0.0, &mut Vec::new()).max(0.0) / self.weight.max(1e-12)).sqrt()
     }
 
+    /// Filter `k`'s dB response at every point, for parameters `x` (its three), using
+    /// `engine`'s filter arithmetic.
+    fn filter_db_for(&self, k: usize, x: &[f64], engine: Engine, out: &mut [f64]) {
+        let c = self.coef(k, x, engine);
+        filter_db_u_exact(c, &self.u0, &self.u1, &self.u2, &self.u3, out);
+    }
+
     /// Filter `k`'s dB response at every point, for parameters `x` (its three), by the
     /// textbook arithmetic whatever the engine: the polish differences it for its
     /// Jacobian, and an engine that rounds its coefficients to single precision has no
     /// usable difference at that step (its cost still decides every step taken).
     fn filter_db(&self, k: usize, x: &[f64], out: &mut [f64]) {
-        let c = self.coef(k, x, Engine::Textbook);
-        filter_db_u_exact(c, &self.u0, &self.u1, &self.u2, &self.u3, out);
+        self.filter_db_for(k, x, Engine::Textbook, out);
     }
 }
 
@@ -340,7 +346,8 @@ fn polish(
     let mut now = ev.cost(x, pen, &mut scratch);
     let mut lambda = 1e-2;
     let (mut db, mut jac) = (vec![0.0; nf * n], vec![0.0; np * n]);
-    let (mut tmp, mut hj, mut c) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let (mut tmp, mut tb_ref, mut hj, mut c) =
+        (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     let (mut hv, mut gv) = (vec![0.0; n], vec![0.0; n]);
     let (mut a, mut grad) = (vec![0.0; np * np], vec![0.0; np]);
     let (mut m, mut rhs) = (vec![0.0; np * np], vec![0.0; np]);
@@ -362,7 +369,13 @@ fn polish(
         for k in 0..nf {
             let xk = [x[3 * k], x[3 * k + 1], x[3 * k + 2]];
             let db_k = &mut db[k * n..(k + 1) * n];
-            ev.filter_db(k, &xk, db_k);
+            ev.filter_db_for(k, &xk, ev.engine, db_k);
+            let ref_db: &[f64] = if ev.engine == Engine::Textbook {
+                db_k
+            } else {
+                ev.filter_db(k, &xk, &mut tb_ref);
+                &tb_ref
+            };
             for j in 0..3 {
                 let p = 3 * k + j;
                 let col = &mut jac[p * n..(p + 1) * n];
@@ -373,7 +386,7 @@ fn polish(
                 let mut y = xk;
                 y[j] += H;
                 ev.filter_db(k, &y, &mut tmp);
-                for ((o, t), d) in col.iter_mut().zip(&tmp).zip(&db[k * n..(k + 1) * n]) {
+                for ((o, t), d) in col.iter_mut().zip(&tmp).zip(ref_db) {
                     *o = (t - d) / H;
                 }
             }
@@ -700,6 +713,11 @@ struct Fit<'a> {
     /// the dense one.
     aim: Evaluator,
     aim_dense: Evaluator,
+    /// Smooth textbook-arithmetic mirrors of `aim` and `aim_dense` when `job.engine`
+    /// quantizes coefficients (`Engine::EasyEffects`), so greedy placement and LM do not
+    /// stall on `f32` quantization plateaus before the final engine polish.
+    aim_smooth: Option<Evaluator>,
+    aim_dense_smooth: Option<Evaluator>,
     /// Error against the measurements, on the dense grid: what a candidate is judged by.
     dense: Evaluator,
 }
@@ -782,6 +800,7 @@ impl Fit<'_> {
     /// do stays at 0 dB.
     fn fill(
         &self,
+        ev: &Evaluator,
         mut placed: Vec<bool>,
         x: &mut [f64],
         lo: &mut [f64],
@@ -801,14 +820,14 @@ impl Fit<'_> {
                 return None;
             }
             let (g_lo, g_hi) = (self.slots[k].lo[1].min(0.0), self.slots[k].hi[1].max(0.0));
-            let curves = self.aim.curves(x);
+            let curves = ev.curves(x);
             // The weighted mean, over the regions this filter passes, of what is left.
             let (mut res, mut w) = (vec![0.0; n], vec![0.0; n]);
             for (r, c) in curves.iter().enumerate() {
-                if !self.aim.applies[r].contains(&k) {
+                if !ev.applies[r].contains(&k) {
                     continue;
                 }
-                let reg = &self.aim.regions[r];
+                let reg = &ev.regions[r];
                 for i in 0..n {
                     res[i] += -reg.b[i] - reg.v[i] * c[i];
                     w[i] += reg.v[i];
@@ -857,7 +876,7 @@ impl Fit<'_> {
                 hi[3 * k + j] = h[j];
             }
             placed[k] = true;
-            polish(&self.aim, x, lo, hi, SOFT, GREEDY_ITERS, stop)?;
+            polish(ev, x, lo, hi, SOFT, GREEDY_ITERS, stop)?;
         }
         Some(())
     }
@@ -865,8 +884,13 @@ impl Fit<'_> {
     /// The candidate grown from `seed`: filled, then fitted to the ideal curve.
     fn run(&self, seed: &Seed, stop: Stop<'_>) -> Option<Cand> {
         let (mut x, mut lo, mut hi) = self.start(seed);
-        self.fill(seed.placed.clone(), &mut x, &mut lo, &mut hi, stop)?;
-        polish(&self.aim, &mut x, &lo, &hi, SOFT, CURVE_ITERS, stop)?;
+        let smooth = self.aim_smooth.as_ref().unwrap_or(&self.aim);
+        self.fill(smooth, seed.placed.clone(), &mut x, &mut lo, &mut hi, stop)?;
+        polish(smooth, &mut x, &lo, &hi, SOFT, CURVE_ITERS, stop)?;
+        if let (Some(s_aim), Some(s_dense)) = (&self.aim_smooth, &self.aim_dense_smooth) {
+            polish(s_aim, &mut x, &lo, &hi, STIFF, POLISH_ITERS, stop)?;
+            polish(s_dense, &mut x, &lo, &hi, STIFF, DENSE_ITERS, stop)?;
+        }
         self.finish(x, lo, hi, stop)
     }
 
@@ -912,8 +936,8 @@ pub(super) fn refine(
     let one = |part: &Part| -> Option<(Vec<[f64; 3]>, bool)> {
         let started = std::time::Instant::now();
         let slots: Vec<Filt> = part.filters.iter().map(|&k| bank[k]).collect();
-        let on = |f: &[f64], r: Vec<Region>| Evaluator {
-            engine: job.engine,
+        let on_engine = |engine: Engine, f: &[f64], r: Vec<Region>| Evaluator {
+            engine,
             ..Evaluator::new(
                 &f.iter().chain(&guard).copied().collect::<Vec<_>>(),
                 job.fs,
@@ -922,6 +946,7 @@ pub(super) fn refine(
                 &part.regions,
             )
         };
+        let on = |f: &[f64], r: Vec<Region>| on_engine(job.engine, f, r);
         let each = |f: &dyn Fn(usize) -> Region| -> Vec<Region> {
             part.regions.iter().map(|&r| f(r)).collect()
         };
@@ -945,11 +970,21 @@ pub(super) fn refine(
             };
             guarded(&all, guard.len())
         };
+        let smooth = job.engine != Engine::Textbook;
         let fit = Fit {
             job,
             slots: &slots,
             aim: on(job.grid, each(&|r| guarded(&job.aims[r], guard.len()))),
             aim_dense: on(job.dense, each(&aim_dense)),
+            aim_smooth: smooth.then(|| {
+                on_engine(
+                    Engine::Textbook,
+                    job.grid,
+                    each(&|r| guarded(&job.aims[r], guard.len())),
+                )
+            }),
+            aim_dense_smooth: smooth
+                .then(|| on_engine(Engine::Textbook, job.dense, each(&aim_dense))),
             dense: on(job.dense, each(&|r| guarded(&job.regions[r], guard.len()))),
         };
         let previous = job
@@ -979,7 +1014,13 @@ pub(super) fn refine(
         // The global search, around the best so far.
         let b = &cands[lowest(&cands)];
         let mut y = b.x.clone();
-        search(&fit.aim, &mut y, &b.lo, &b.hi, stop);
+        search(
+            fit.aim_smooth.as_ref().unwrap_or(&fit.aim),
+            &mut y,
+            &b.lo,
+            &b.hi,
+            stop,
+        );
         if y != b.x {
             let c = fit.finish(y, b.lo.clone(), b.hi.clone(), stop)?;
             cands.push(c);

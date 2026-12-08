@@ -2602,15 +2602,15 @@ fn proof_6_golden_limiter_settings() {
         laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
         Some(-4.7711)
     );
-    assert_eq!(cleaner.ee.correction.preamp_db, -9.25);
+    assert_eq!(cleaner.ee.correction.preamp_db, -9.65);
     assert_eq!(
         cleaner.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-9.6265)
+        Some(-10.0265)
     );
-    assert_eq!(bandlimited.ee.correction.preamp_db, -7.10);
+    assert_eq!(bandlimited.ee.correction.preamp_db, -7.15);
     assert_eq!(
         bandlimited.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-7.6746)
+        Some(-7.7246)
     );
     assert_eq!(
         bandlimited.ee_json["output"]["filter#0"]["frequency"].as_f64(),

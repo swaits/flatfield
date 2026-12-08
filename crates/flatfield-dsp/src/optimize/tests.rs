@@ -2522,4 +2522,102 @@ fn solve_from_keeps_what_still_fits_and_replaces_what_does_not() {
     }
 }
 
+/// Bug 2: `Engine::EasyEffects` must track `Engine::Textbook` (and `ideal`) across the
+/// full playable band including >10 kHz, never dropping a >10 kHz correction peak due
+/// to `f32` quantization stalling `polish`.
+#[test]
+fn easyeffects_matches_textbook_above_10khz() {
+    let freqs = grid();
+    let c = easyeffects();
+    let shelf = |f0: f64, gain_db: f64| FilterSpec::HighShelf {
+        f0,
+        q: 0.7,
+        gain_db,
+    };
+    let spec = [
+        FilterSpec::Highpass { f0: 210.0, q: 0.7 },
+        FilterSpec::Highpass { f0: 210.0, q: 0.7 },
+        pk(450.0, 2.5, 1.4),
+        pk(1_200.0, -2.0, 1.1),
+        pk(2_800.0, -5.0, 2.2),
+        pk(4_200.0, -4.5, 1.6),
+        pk(10_200.0, -7.5, 3.0),
+        shelf(11_500.0, -20.0),
+    ];
+    let base: Vec<f64> = curve(&spec, &freqs)
+        .iter()
+        .enumerate()
+        .map(|(i, x)| if freqs[i] < 79.0 { f64::NAN } else { x - 22.0 })
+        .collect();
+    // Include spot-to-spot variation around 2.8 kHz and 10 kHz like a real nearfield laptop.
+    let p0 = base.clone();
+    let p1: Vec<f64> = base
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if v.is_nan() {
+                v
+            } else {
+                v + curve(&[pk(2_800.0, -3.5, 5.0), pk(10_000.0, -3.0, 4.0)], &freqs)[i]
+            }
+        })
+        .collect();
+    let p2: Vec<f64> = base
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if v.is_nan() {
+                v
+            } else {
+                v + curve(&[pk(10_200.0, 3.5, 4.0)], &freqs)[i]
+            }
+        })
+        .collect();
+    let chans = vec![ChannelMeasurements {
+        name: "Left".into(),
+        positions: vec![p0, p1, p2],
+        weights: vec![1.0, 1.0, 0.5],
+    }];
+    let regs = prepare(&freqs, &chans, &Target::nearfield(), &Rules::nearfield());
+    let id = ideal(&freqs, &regs);
+    let tb = realize_for(
+        &freqs,
+        &regs,
+        &id,
+        &c,
+        ChannelMode::PerChannel,
+        Engine::Textbook,
+        &never,
+    )
+    .unwrap();
+    let ee = realize_for(
+        &freqs,
+        &regs,
+        &id,
+        &c,
+        ChannelMode::PerChannel,
+        Engine::EasyEffects,
+        &never,
+    )
+    .unwrap();
+    let tb_c = session_analysis::corr_curve(&tb, 0, c.sample_rate, &freqs);
+    let ee_c = session_analysis::corr_curve(&ee, 0, c.sample_rate, &freqs);
+    let mut worst = 0.0f64;
+    let mut worst_hz = 0.0;
+    for (i, &f) in freqs.iter().enumerate() {
+        if regs[0].held[i] {
+            let diff = (tb_c[i] - ee_c[i]).abs();
+            if diff > worst {
+                worst = diff;
+                worst_hz = f;
+            }
+        }
+    }
+    eprintln!("Textbook vs EasyEffects worst diff: {worst:.3} dB at {worst_hz:.1} Hz");
+    assert!(
+        worst < 0.5,
+        "Engine::EasyEffects diverged from Engine::Textbook by {worst:.3} dB at {worst_hz:.1} Hz"
+    );
+}
+
 mod low_end_report;

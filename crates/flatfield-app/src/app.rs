@@ -2309,7 +2309,7 @@ impl FlatfieldApp {
                         if let Some(c) = caps
                             .iter_mut()
                             .rev()
-                            .find(|c| c.entry.target_label == sc.label)
+                            .find(|c| c.entry.target_label == sc.label && !c.entry.spoiled)
                         {
                             c.entry.model_adjust_db = Some(sc.curve.adjust_db.clone());
                         }

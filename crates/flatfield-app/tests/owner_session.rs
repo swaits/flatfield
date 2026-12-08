@@ -668,10 +668,7 @@ fn owner_session_export() {
             .expect("profile");
         let full = matches!(
             profile.format,
-            FormatId::Pipewire
-                | FormatId::Easyeffects
-                | FormatId::EqualizerApo
-                | FormatId::Camilladsp
+            FormatId::Pipewire | FormatId::EqualizerApo | FormatId::Camilladsp
         );
         let mut read = 0;
         for &curve in &curves {
@@ -783,6 +780,7 @@ fn owner_session_export() {
             }
             // The one EasyEffects preset per sound (the equalizer's, and the convolver
             // files'): a limiter after the correction, nothing added to the level.
+            let mut written_hp: Option<f64> = None;
             for f in mine.iter().filter(|f| {
                 matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
                     && f.extension().is_some_and(|e| e == "json")
@@ -797,14 +795,28 @@ fn owner_session_export() {
                     v.high_pass_hz,
                     v.input_gain_db
                 );
-                // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
-                // nothing shows the speaker needs protecting: no high-pass.
-                assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
+                if app.close_mic_curves().is_empty() {
+                    // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
+                    // nothing shows the speaker needs protecting: no high-pass.
+                    assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
+                }
+                written_hp = written_hp.or(v.high_pass_hz);
                 if profile.format == FormatId::Easyeffects {
                     assert_eq!(v.input_gain_db, 0.0, "the preamp is the one knob: {v:?}");
                 } else {
                     assert!(v.input_gain_db >= 0.0, "{v:?}");
                 }
+            }
+            if let Some(hp) = written_hp.or_else(|| {
+                let lows: Vec<f64> = solved
+                    .for_curve(curve)
+                    .map(|s| s.regions.iter().map(|r| r.playable_low_hz).collect())
+                    .unwrap_or_default();
+                (!app.close_mic_curves().is_empty())
+                    .then(|| flatfield_export::high_pass_for(&lows))
+                    .flatten()
+            }) {
+                want.shared.extend(flatfield_export::high_pass_specs(hp));
             }
             let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
             let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
@@ -834,7 +846,20 @@ fn owner_session_export() {
                     curve.name()
                 ));
             }
-            if peak > 0.0 {
+            if profile.format == FormatId::Easyeffects {
+                // EasyEffects optimizes for its own APO (DR) f32 engine rather than holding
+                // PipeWire's exact bank, so check Laptop matches Review within 0.5 dB
+                // (never dropping bands by 3-4 dB) and every curve stays within 1.0 dB.
+                let tol = if curve.name() == "Laptop" { 0.5 } else { 1.0 };
+                if worst > tol {
+                    failures.push(format!(
+                        "{} / {}: {worst:.3} dB from Review's correction (limit {tol:.2} dB)",
+                        profile.id,
+                        curve.name()
+                    ));
+                }
+            }
+            if !flatfield_export::has_limiter(profile.format) && peak > 0.0 {
                 failures.push(format!(
                     "{} / {}: +{peak:.3} dB, over full scale",
                     profile.id,
