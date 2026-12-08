@@ -1049,12 +1049,16 @@ impl FrequencyChart<'_> {
         let small = FontId::proportional(11.0);
         let muted = tokens.text_muted;
         let plot = g.plot;
-        // The widest quiet range is named in place (others are the same hatch).
-        if let Some(&(a, b)) = self
-            .quiet
-            .iter()
-            .max_by(|x, y| (x.1 / x.0).total_cmp(&(y.1 / y.0)))
-        {
+        // The widest quiet range inside the played range is named in place (outside it,
+        // `edge_labels` already names the dimmed sides; others keep the same hatch).
+        let quiet_in_range = self.quiet.iter().filter_map(|&(a, b)| {
+            let (a, b) = match self.plays {
+                Some((lo, hi)) => (a.max(lo), b.min(hi)),
+                None => (a, b),
+            };
+            (b > a).then_some((a, b))
+        });
+        if let Some((a, b)) = quiet_in_range.max_by(|x, y| (x.1 / x.0).total_cmp(&(y.1 / y.0))) {
             let (xa, xb) = (g.x_of(a).max(plot.left()), g.x_of(b).min(plot.right()));
             let words = match xb - xa {
                 w if w >= 120.0 => "Too quiet to measure",
