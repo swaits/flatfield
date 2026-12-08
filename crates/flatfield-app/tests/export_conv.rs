@@ -452,14 +452,26 @@ fn b_every_filter_file_holds_reviews_correction() {
                         s.low_ends.iter().copied().fold(f64::INFINITY, f64::min)
                     });
                     let freqs = log_grid(20.0, 20_000.0, 48);
-                    let want = s.review.response_db(ch, fs, &freqs);
+                    let want_eq = s.review.response_db(ch, fs, &freqs);
+                    let hp_db: Vec<f64> = match flatfield_export::high_pass_for(&s.low_ends) {
+                        Some(f0) => {
+                            let c = flatfield_dsp::biquad::Cascade::from_specs(
+                                &flatfield_export::high_pass_specs(f0),
+                                f64::from(rate),
+                            );
+                            freqs
+                                .iter()
+                                .map(|&f| 20.0 * c.response(f).norm().max(1e-30).log10())
+                                .collect()
+                        }
+                        None => vec![0.0; freqs.len()],
+                    };
                     let got = flatfield_export::fir::response_db(h, f64::from(rate), &freqs);
                     let (mut from_low, mut from_20) = (0.0f64, 0.0f64);
-                    for ((f, a), b) in freqs.iter().zip(&want).zip(&got) {
-                        let e = (a - b).abs();
-                        from_20 = from_20.max(e);
+                    for (((f, eq), hp), b) in freqs.iter().zip(&want_eq).zip(&hp_db).zip(&got) {
+                        from_20 = from_20.max((eq + hp - b).abs());
                         if *f >= low {
-                            from_low = from_low.max(e);
+                            from_low = from_low.max((eq - b).abs());
                         }
                     }
                     let w = &mut worst[si * RATES.len() + ri];
@@ -493,7 +505,12 @@ fn c_app_files_name_files_beside_them() {
     let mut failures = Vec::new();
     for s in sets() {
         for f in &s.files {
-            match flatfield_export::verify(&s.realized, &s.profile, std::slice::from_ref(f)) {
+            match flatfield_export::verify_with_high_pass(
+                &s.realized,
+                &s.profile,
+                std::slice::from_ref(f),
+                &s.low_ends,
+            ) {
                 Ok(r) if r.passed => {}
                 Ok(r) => failures.push(format!(
                     "{}: {} reads back {:.3} dB off",
@@ -701,17 +718,18 @@ fn worst_of(name: &str, measured: &[Vec<f64>], want: &[Vec<f64>]) -> f64 {
     worst
 }
 
-/// Review's correction at every tone, per speaker; with `limiting`, plus the preset's
-/// high-pass and limiter input gain.
+/// Review's correction at every tone, per speaker, including the steep high-pass baked
+/// into the filter files (and with `limiting`, the limiter input gain).
 fn want(s: &Set, limiting: Option<Limiting>) -> Vec<Vec<f64>> {
+    let hp = flatfield_export::high_pass_for(&s.low_ends);
     (0..s.review.channels.len())
         .map(|ch| {
             let mut c = s.review.clone();
+            c.channels[ch]
+                .filters
+                .extend(hp.into_iter().flat_map(flatfield_export::high_pass_specs));
             if let Some(v) = limiting {
                 c.preamp_db += v.input_gain_db;
-                c.channels[ch]
-                    .filters
-                    .extend(v.high_pass_hz.map(flatfield_export::high_pass_spec));
             }
             c.response_db(ch, FS, &tones())
         })

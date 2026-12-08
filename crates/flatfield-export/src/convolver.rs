@@ -95,12 +95,14 @@ fn home() -> String {
         .unwrap_or_else(|| "/home/you".to_string())
 }
 
-/// The impulse per speaker for `correction` at `rate` and `taps`.
+/// The impulse per speaker for `correction` at `rate` and `taps`, with an optional
+/// 4th-order Butterworth high-pass at `high_pass_hz`.
 pub(crate) fn impulses(
     correction: &Correction,
     profile: &Profile,
     rate: u32,
     taps: usize,
+    high_pass_hz: Option<f64>,
 ) -> Vec<Vec<f64>> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
@@ -118,6 +120,7 @@ pub(crate) fn impulses(
                 profile.constraints.sample_rate,
                 f64::from(rate),
                 taps,
+                high_pass_hz,
             )
         })
         .collect()
@@ -134,18 +137,24 @@ pub(crate) fn write(
     let name = label.name;
     let q = quantize_correction(correction, &profile.constraints);
     let speakers = effective_channels(&q).len();
+    let hp = crate::high_pass_for(low_end_hz);
     let mut written = Vec::new();
     // The standard size at 48 kHz first: the file read back as "the" correction.
     for size in SIZES {
         for rate in RATES {
             let path = out_dir.join(wav_name(name, rate, size));
-            fir::write_wav(&path, &impulses(correction, profile, rate, size.taps), rate)?;
+            fir::write_wav(
+                &path,
+                &impulses(correction, profile, rate, size.taps, hp),
+                rate,
+            )?;
             written.push(path);
         }
     }
     if speakers == 2 {
         // EasyEffects loads impulses only as `.irs` files (a WAV by another name) from
-        // its impulse folder: the same filter, ready to copy there.
+        // its impulse folder: the same filter (with any high-pass already baked in),
+        // ready to copy there.
         let irs = out_dir.join(irs_name(name));
         fs::copy(&written[0], &irs).map_err(|e| ExportError::WriteFailed {
             path: irs.clone(),
@@ -153,9 +162,10 @@ pub(crate) fn write(
         })?;
         written.push(irs);
         let path = out_dir.join(easyeffects_name(name));
-        // The one EasyEffects preset: the filter (it holds the preamp), then the same
-        // high-pass and limiter as the equalizer preset's, at the same output gain.
-        let settings = crate::easyeffects::limiting(correction, profile, low_end_hz, speaker);
+        // The one EasyEffects preset: the filter (.irs already holds the preamp and any
+        // high-pass), then the limiter at the same output gain (no second filter#0).
+        let mut settings = crate::easyeffects::limiting(correction, profile, low_end_hz, speaker);
+        settings.high_pass_hz = None;
         written.push(write_text(
             &path,
             &easyeffects_text(&irs_name(name), Some(settings)),

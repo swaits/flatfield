@@ -62,17 +62,23 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
     label: Label<'_>,
+    high_pass_hz: Option<f64>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
     let freqs = sample_grid(&profile.constraints);
     let fs = profile.constraints.sample_rate;
 
-    // Build an evaluation copy that is guaranteed to have at least one channel entry.
+    // Build an evaluation copy that is guaranteed to have at least one channel entry,
+    // including the steep high-pass when one applies.
+    let mut shared = q.shared.clone();
+    if let Some(hp_f0) = high_pass_hz {
+        shared.extend(crate::high_pass_specs(hp_f0));
+    }
     let eval_corr = Correction {
         mode: q.mode,
         preamp_db: q.preamp_db,
-        shared: q.shared.clone(),
+        shared,
         channels: channels.clone(),
     };
 

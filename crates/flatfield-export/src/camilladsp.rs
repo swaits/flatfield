@@ -34,9 +34,10 @@ pub(crate) fn title_line(title: &str) -> String {
 
 fn write_biquad_filter(out: &mut String, name: &str, spec: FilterSpec, constraints: &Constraints) {
     let (kind, f0, q, gain_db) = match spec {
-        FilterSpec::Peaking { f0, q, gain_db } => ("Peaking", f0, q, gain_db),
-        FilterSpec::LowShelf { f0, q, gain_db } => ("Lowshelf", f0, q, gain_db),
-        FilterSpec::HighShelf { f0, q, gain_db } => ("Highshelf", f0, q, gain_db),
+        FilterSpec::Peaking { f0, q, gain_db } => ("Peaking", f0, q, Some(gain_db)),
+        FilterSpec::LowShelf { f0, q, gain_db } => ("Lowshelf", f0, q, Some(gain_db)),
+        FilterSpec::HighShelf { f0, q, gain_db } => ("Highshelf", f0, q, Some(gain_db)),
+        FilterSpec::Highpass { f0, q } => ("Highpass", f0, q, None),
         _ => return,
     };
     let _ = writeln!(out, "  {name}:");
@@ -48,11 +49,13 @@ fn write_biquad_filter(out: &mut String, name: &str, spec: FilterSpec, constrain
         "      freq: {}",
         fmt_num(f0, constraints.freq_decimals)
     );
-    let _ = writeln!(
-        out,
-        "      gain: {}",
-        fmt_num(gain_db, constraints.gain_decimals)
-    );
+    if let Some(gain_db) = gain_db {
+        let _ = writeln!(
+            out,
+            "      gain: {}",
+            fmt_num(gain_db, constraints.gain_decimals)
+        );
+    }
     let _ = writeln!(out, "      q: {}", fmt_num(q, constraints.q_decimals));
 }
 
@@ -77,7 +80,11 @@ fn write_delay_filter(out: &mut String, name: &str, delay_ms: f64) {
     out.push_str("      subsample: true\n");
 }
 
-pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
+pub(crate) fn render(
+    correction: &Correction,
+    profile: &Profile,
+    high_pass_hz: Option<f64>,
+) -> String {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
     let ch_count = channels.len();
@@ -116,6 +123,14 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
         let name = format!("shared_{}", i + 1);
         write_biquad_filter(&mut out, &name, spec, &profile.constraints);
         global_names.push(name);
+    }
+
+    if let Some(hp_f0) = high_pass_hz {
+        for (i, spec) in crate::high_pass_specs(hp_f0).into_iter().enumerate() {
+            let name = format!("highpass_{}", i + 1);
+            write_biquad_filter(&mut out, &name, spec, &profile.constraints);
+            global_names.push(name);
+        }
     }
 
     let mut per_ch_names: Vec<Vec<String>> = vec![Vec::new(); ch_count];
@@ -179,9 +194,10 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
     label: Label<'_>,
+    high_pass_hz: Option<f64>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let path = out_dir.join(label.file(&["for CamillaDSP"], "yml"));
-    let mut content = render(correction, profile);
+    let mut content = render(correction, profile, high_pass_hz);
     if let Some(shown) = label.shown() {
         content = content.replacen("---\n", &format!("---\n{}", title_line(&shown)), 1);
     }
@@ -228,12 +244,24 @@ fn finish_filter(name: &str, raw: RawFilterDef, path: &Path) -> Result<ParsedFil
                 .get("type")
                 .ok_or_else(|| err(format!("Biquad filter '{name}' missing parameters.type")))?;
             let f0 = get_f64("freq")?;
-            let gain_db = get_f64("gain")?;
             let q = get_f64("q")?;
             let spec = match btype.as_str() {
-                "Peaking" => FilterSpec::Peaking { f0, q, gain_db },
-                "Lowshelf" => FilterSpec::LowShelf { f0, q, gain_db },
-                "Highshelf" => FilterSpec::HighShelf { f0, q, gain_db },
+                "Peaking" => FilterSpec::Peaking {
+                    f0,
+                    q,
+                    gain_db: get_f64("gain")?,
+                },
+                "Lowshelf" => FilterSpec::LowShelf {
+                    f0,
+                    q,
+                    gain_db: get_f64("gain")?,
+                },
+                "Highshelf" => FilterSpec::HighShelf {
+                    f0,
+                    q,
+                    gain_db: get_f64("gain")?,
+                },
+                "Highpass" => FilterSpec::Highpass { f0, q },
                 other => {
                     return Err(err(format!(
                         "unsupported CamillaDSP Biquad type '{other}' in '{name}'"

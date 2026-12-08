@@ -12,6 +12,7 @@ use std::fs;
 use std::path::Path;
 
 use flatfield_dsp::Complex64;
+use flatfield_dsp::biquad::Cascade;
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::fft::{irfft, rfft};
 
@@ -23,13 +24,17 @@ const FADE_SHARE: f64 = 0.25;
 /// One channel's minimum-phase correction filter, `taps` samples at `fs_file`, from
 /// channel `ch` of `q`, whose magnitude is evaluated at its own rate `fs_correction` (the
 /// rate Review's correction is shown at). Above that rate's Nyquist (only for a file at a
-/// higher rate), the magnitude holds its value just below it.
+/// higher rate), the magnitude holds its value just below it. When `high_pass_hz` is set,
+/// the exact minimum-phase 4th-order Butterworth high-pass is cascaded onto the faded EQ
+/// impulse at `fs_file` (avoiding any log(0) DC singularity in the real cepstrum and any
+/// window-sidelobe floor in the stopband).
 pub(crate) fn design(
     q: &Correction,
     ch: usize,
     fs_correction: f64,
     fs_file: f64,
     taps: usize,
+    high_pass_hz: Option<f64>,
 ) -> Vec<f64> {
     let n = (taps * 8).next_power_of_two().max(1 << 17);
     let bins = n / 2 + 1;
@@ -73,7 +78,20 @@ pub(crate) fn design(
         let x = (i as f64 + 0.5) / fade as f64;
         *v *= 0.5 * (1.0 + (std::f64::consts::PI * x).cos());
     }
+    if let Some(f0) = high_pass_hz {
+        Cascade::from_specs(&crate::high_pass_specs(f0), fs_file).process(&mut h);
+    }
     h
+}
+
+/// Whether the impulse response `h` (at `fs`) carries a high-pass filter: its DC gain
+/// sits more than 60 dB below its 1 kHz level (a pure EQ without a high-pass has finite
+/// DC gain within its shelf limits; a high-pass zeros DC).
+#[must_use]
+pub fn has_high_pass(h: &[f64], fs: f64) -> bool {
+    let dc_db = 20.0 * h.iter().sum::<f64>().abs().max(1e-30).log10();
+    let mid_db = response_db(h, fs, &[1_000.0])[0];
+    dc_db < mid_db - 60.0
 }
 
 /// Magnitude in dB of the impulse `h` (at `fs`) at each of `freqs`, evaluated exactly
@@ -247,7 +265,7 @@ mod tests {
         let want = q.response_db(0, 48_000.0, &grid);
         for fs in [48_000.0, 44_100.0] {
             for taps in [4096usize, 8192, 16384, 32768, 65536] {
-                let h = design(&q, 0, 48_000.0, fs, taps);
+                let h = design(&q, 0, 48_000.0, fs, taps, None);
                 let got = response_db(&h, fs, &grid);
                 let worst = |lo: f64| {
                     grid.iter()
@@ -263,7 +281,7 @@ mod tests {
                 );
             }
         }
-        let h = design(&q, 0, 48_000.0, 48_000.0, 65536);
+        let h = design(&q, 0, 48_000.0, 48_000.0, 65536, None);
         let got = response_db(&h, 48_000.0, &grid);
         let worst = want
             .iter()

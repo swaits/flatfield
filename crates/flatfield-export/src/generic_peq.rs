@@ -28,6 +28,13 @@ use crate::{ExportError, Profile};
 const KIND: &str = "EQ filter list";
 
 fn format_rew_filter(idx: usize, spec: FilterSpec, constraints: &Constraints) -> Option<String> {
+    if let FilterSpec::Highpass { f0, q } = spec {
+        return Some(format!(
+            "Filter {idx}: ON HPQ Fc {} Hz Q {}",
+            fmt_num(f0, constraints.freq_decimals),
+            fmt_num(q, constraints.q_decimals),
+        ));
+    }
     let (kind, f0, q, gain_db) = match spec {
         FilterSpec::Peaking { f0, q, gain_db } => ("PK", f0, q, gain_db),
         FilterSpec::LowShelf { f0, q, gain_db } => ("LSQ", f0, q, gain_db),
@@ -47,6 +54,7 @@ fn render_channel_file(
     total_preamp_db: f64,
     delay_ms: f64,
     filters: &[FilterSpec],
+    high_pass_hz: Option<f64>,
     profile: &Profile,
 ) -> String {
     let mut out = String::new();
@@ -70,10 +78,21 @@ fn render_channel_file(
         "Preamp: {} dB",
         fmt_num(total_preamp_db, profile.constraints.gain_decimals)
     );
-    for (i, &spec) in filters.iter().enumerate() {
-        if let Some(line) = format_rew_filter(i + 1, spec, &profile.constraints) {
+    let mut idx = 0usize;
+    for &spec in filters {
+        idx += 1;
+        if let Some(line) = format_rew_filter(idx, spec, &profile.constraints) {
             out.push_str(&line);
             out.push('\n');
+        }
+    }
+    if let Some(hp_f0) = high_pass_hz {
+        for spec in crate::high_pass_specs(hp_f0) {
+            idx += 1;
+            if let Some(line) = format_rew_filter(idx, spec, &profile.constraints) {
+                out.push_str(&line);
+                out.push('\n');
+            }
         }
     }
     out
@@ -84,6 +103,7 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
     label: Label<'_>,
+    high_pass_hz: Option<f64>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
@@ -96,6 +116,7 @@ pub(crate) fn write(
             q.preamp_db + first_gain,
             first_delay,
             &q.shared,
+            high_pass_hz,
             profile,
         );
         let label = Label {
@@ -114,6 +135,7 @@ pub(crate) fn write(
             q.preamp_db + ch.gain_db,
             ch.delay_ms,
             &filters,
+            high_pass_hz,
             profile,
         );
         let speaker = speaker_variant(&ch.name);

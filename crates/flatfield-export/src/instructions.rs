@@ -6,7 +6,7 @@
 //! and never modifies system audio settings itself.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use flatfield_dsp::correction::Correction;
 
@@ -65,19 +65,12 @@ pub(crate) fn raise_volume_note(amount: &str) -> String {
     )
 }
 
-/// Whether the EasyEffects preset at `path` holds a high-pass. It holds none with a
-/// subwoofer or on speakers that play near full range, and the text must not claim one;
-/// nor where there is no preset to read.
-pub(crate) fn has_high_pass(path: &Path) -> bool {
-    matches!(crate::read_limiting(path), Ok(Some(v)) if v.high_pass_hz.is_some())
-}
-
 /// The last part of the EasyEffects steps: what the one preset does about the volume
 /// (its level, the limiter it carries, and a high-pass before the limiter when it has
 /// one). It is a [`Step`] so that the README and the web page both show it.
 fn volume_step(high_pass: bool) -> Step {
     let high_pass = if high_pass {
-        "a gentle high-pass filter well below the lowest bass your speakers play, then "
+        "a steep high-pass filter well below the lowest bass your speakers play, then "
     } else {
         ""
     };
@@ -246,7 +239,6 @@ pub(crate) fn sheet(
         FormatId::Easyeffects => primary,
         _ => "",
     };
-    let dir = written_files.first().and_then(|p| p.parent());
 
     let mut notes = vec![
         "**Do not stack this on top of another EQ.** Turn off any other equalizer or sound enhancement first (for example EasyEffects, another PipeWire filter chain, or Windows audio enhancements), or your speakers will be corrected twice and sound wrong.".to_string(),
@@ -405,7 +397,7 @@ pub(crate) fn sheet(
     steps.push(Step::new(VERIFY_STEP));
     // The EasyEffects preset: its steps end with what it does about the volume.
     if !preset_file.is_empty() {
-        let high_pass = dir.is_some_and(|dir| has_high_pass(&dir.join(preset_file)));
+        let high_pass = crate::has_high_pass(profile.format, written_files);
         steps.push(volume_step(high_pass));
     }
 

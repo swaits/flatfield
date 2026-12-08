@@ -32,6 +32,13 @@ fn apo_channel_id(name: &str, index: usize) -> String {
 }
 
 fn format_filter_line(idx: usize, spec: FilterSpec, constraints: &Constraints) -> Option<String> {
+    if let FilterSpec::Highpass { f0, q } = spec {
+        return Some(format!(
+            "Filter {idx}: ON HPQ Fc {} Hz Q {}",
+            fmt_num(f0, constraints.freq_decimals),
+            fmt_num(q, constraints.q_decimals),
+        ));
+    }
     let (kind, f0, q, gain_db) = match spec {
         FilterSpec::Peaking { f0, q, gain_db } => ("PK", f0, q, gain_db),
         FilterSpec::LowShelf { f0, q, gain_db } => ("LSC", f0, q, gain_db),
@@ -46,7 +53,11 @@ fn format_filter_line(idx: usize, spec: FilterSpec, constraints: &Constraints) -
     ))
 }
 
-pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
+pub(crate) fn render(
+    correction: &Correction,
+    profile: &Profile,
+    high_pass_hz: Option<f64>,
+) -> String {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
 
@@ -66,10 +77,21 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
         fmt_num(q.preamp_db, profile.constraints.gain_decimals)
     );
 
-    for (i, &spec) in q.shared.iter().enumerate() {
-        if let Some(line) = format_filter_line(i + 1, spec, &profile.constraints) {
+    let mut shared_idx = 0usize;
+    for &spec in &q.shared {
+        shared_idx += 1;
+        if let Some(line) = format_filter_line(shared_idx, spec, &profile.constraints) {
             out.push_str(&line);
             out.push('\n');
+        }
+    }
+    if let Some(hp_f0) = high_pass_hz {
+        for spec in crate::high_pass_specs(hp_f0) {
+            shared_idx += 1;
+            if let Some(line) = format_filter_line(shared_idx, spec, &profile.constraints) {
+                out.push_str(&line);
+                out.push('\n');
+            }
         }
     }
 
@@ -108,9 +130,10 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
     label: Label<'_>,
+    high_pass_hz: Option<f64>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let path = out_dir.join(label.file(&["for Equalizer APO"], "txt"));
-    let content = render(correction, profile);
+    let content = render(correction, profile, high_pass_hz);
     Ok(vec![write_text(&path, &content)?])
 }
 
@@ -170,13 +193,31 @@ pub(crate) fn parse_filter_line(line: &str) -> Result<Option<FilterSpec>, String
         }
     }
     let f0 = f0.ok_or_else(|| format!("missing Fc in '{line}'"))?;
-    let gain_db = gain_db.ok_or_else(|| format!("missing Gain in '{line}'"))?;
-    let q = q.ok_or_else(|| format!("missing Q in '{line}'"))?;
 
     let spec = match kind.to_ascii_uppercase().as_str() {
-        "PK" | "PEQ" => FilterSpec::Peaking { f0, q, gain_db },
-        "LSC" | "LSQ" | "LS" => FilterSpec::LowShelf { f0, q, gain_db },
-        "HSC" | "HSQ" | "HS" => FilterSpec::HighShelf { f0, q, gain_db },
+        "HPQ" => {
+            let q = q.ok_or_else(|| format!("missing Q in '{line}'"))?;
+            FilterSpec::Highpass { f0, q }
+        }
+        "HP" => FilterSpec::Highpass {
+            f0,
+            q: q.unwrap_or(std::f64::consts::FRAC_1_SQRT_2),
+        },
+        "PK" | "PEQ" => {
+            let gain_db = gain_db.ok_or_else(|| format!("missing Gain in '{line}'"))?;
+            let q = q.ok_or_else(|| format!("missing Q in '{line}'"))?;
+            FilterSpec::Peaking { f0, q, gain_db }
+        }
+        "LSC" | "LSQ" | "LS" => {
+            let gain_db = gain_db.ok_or_else(|| format!("missing Gain in '{line}'"))?;
+            let q = q.ok_or_else(|| format!("missing Q in '{line}'"))?;
+            FilterSpec::LowShelf { f0, q, gain_db }
+        }
+        "HSC" | "HSQ" | "HS" => {
+            let gain_db = gain_db.ok_or_else(|| format!("missing Gain in '{line}'"))?;
+            let q = q.ok_or_else(|| format!("missing Q in '{line}'"))?;
+            FilterSpec::HighShelf { f0, q, gain_db }
+        }
         other => return Err(format!("unsupported filter type '{other}' in '{line}'")),
     };
     Ok(Some(spec))

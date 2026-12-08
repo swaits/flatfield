@@ -415,13 +415,13 @@ pub(crate) fn parse(
 // https://wwmm.github.io/easyeffects/plugins/filter.html,
 // https://wwmm.github.io/easyeffects/plugins/limiter.html.
 
-/// The high-pass corner sits this factor below the lowest measured low end: a 2nd-order
-/// Butterworth (12 dB/octave) there is down 0.094 dB at the low end
-/// (`10·log10(1 + 2.6⁻⁴)`), 0.006 dB an octave above it and 16 dB two octaves below it.
-pub const HIGH_PASS_BELOW_LOW_END: f64 = 2.6;
+/// The high-pass corner sits this factor below the lowest evidenced playable low edge:
+/// a 4th-order Butterworth (24 dB/octave) there is down 0.008 dB at the edge
+/// (`10·log10(1 + 2.2⁻⁸)`), 0.00003 dB an octave above it, 24.1 dB one octave below the
+/// corner, and stays above 20 Hz for any edge above [`NO_HIGH_PASS_AT_OR_BELOW_HZ`].
+pub const HIGH_PASS_BELOW_LOW_END: f64 = 2.2;
 /// No high-pass when the speaker's measured low end is at or below this: it plays (near)
-/// the bottom of the measured range, and a corner 1.4 octaves lower would do nothing
-/// useful.
+/// the bottom of the measured range, and a corner below it would do nothing useful.
 pub const NO_HIGH_PASS_AT_OR_BELOW_HZ: f64 = 50.0;
 /// Limiter ceiling, dBFS.
 pub const LIMITER_THRESHOLD_DB: f64 = -1.0;
@@ -434,7 +434,8 @@ pub const LIMITER_OVERSAMPLING: &str = "True Peak/24 bit";
 /// What the preset plays after the correction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limiting {
-    /// High-pass corner, Hz (2nd-order Butterworth); `None` for a full-range speaker.
+    /// High-pass corner, Hz (4th-order Butterworth, 24 dB/octave); `None` for a
+    /// full-range speaker or when the high-pass is already baked into the impulse file.
     pub high_pass_hz: Option<f64>,
     /// Limiter input gain, dB: the sound's output gain less the preamp the preset's
     /// correction already carries (0 when that preamp is the output gain).
@@ -447,21 +448,19 @@ pub struct Limiting {
     pub lookahead_ms: f64,
 }
 
-/// The high-pass corner for speakers whose measured low ends are `low_end_hz`.
+/// The high-pass corner for speakers whose evidenced playable low edges are `low_end_hz`.
 pub fn high_pass_for(low_end_hz: &[f64]) -> Option<f64> {
     let lowest = low_end_hz.iter().copied().fold(f64::INFINITY, f64::min);
     (lowest.is_finite() && lowest > NO_HIGH_PASS_AT_OR_BELOW_HZ)
         .then(|| round_to(lowest / HIGH_PASS_BELOW_LOW_END, Some(1)))
 }
 
-/// The high-pass as a filter spec (EasyEffects' `BWC (BT)` x1 high-pass: a 2nd-order
-/// Butterworth, the same as RBJ's with Q = 1/√2; proven in the real engine by
-/// `easyeffects_limiter`).
-pub fn high_pass_spec(f0: f64) -> FilterSpec {
-    FilterSpec::Highpass {
-        f0,
-        q: std::f64::consts::FRAC_1_SQRT_2,
-    }
+/// The steep high-pass as two cascaded 2nd-order filter specs (4th-order Butterworth,
+/// 24 dB/octave — matches EasyEffects' `BWC (BT)` x2 high-pass, PipeWire's two
+/// `bq_highpass` biquads, CamillaDSP's two `Biquad Highpass` filters, Equalizer APO /
+/// Generic PEQ's two `HPQ` filters, and the convolver `.wav`/`.irs` impulse).
+pub fn high_pass_specs(f0: f64) -> [FilterSpec; 2] {
+    volume::high_pass_specs(f0)
 }
 
 /// A deterministic pink noise (Paul Kellet's refined filter on a xorshift white noise),
@@ -652,7 +651,7 @@ pub(crate) fn add_limiting(
                 "mode": "BWC (BT)",
                 "output-gain": 0.0,
                 "quality": 0.0,
-                "slope": "x1",
+                "slope": "x2",
                 "type": "High-pass",
                 "width": 4.0
             }),

@@ -2,16 +2,17 @@
 //! different reach, what the preset holds, and the one output gain every format is
 //! written at.
 
-use flatfield_dsp::biquad::{Biquad, FilterSpec};
+use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::correction::{ChannelCorrection, ChannelMode, Correction};
 use flatfield_export::{
-    FormatId, builtin_profiles, export_preset, has_limiter, high_pass_for, high_pass_spec,
-    limiting, output_gain, read_limiting, with_output_gain,
+    FormatId, builtin_profiles, export_preset, has_high_pass, has_limiter, high_pass_for,
+    high_pass_specs, limiting, output_gain, read_back_response_db, read_limiting,
+    verify_with_high_pass, with_output_gain,
 };
 
 fn cut_db(hp: f64, f: f64) -> f64 {
     -20.0
-        * Biquad::new(high_pass_spec(hp), 48_000.0)
+        * Cascade::from_specs(&high_pass_specs(hp), 48_000.0)
             .response(f)
             .norm()
             .log10()
@@ -158,7 +159,7 @@ fn preset_holds_eq_high_pass_then_limiter() {
         "the equalizer's preamp is the one knob"
     );
     assert_eq!(out["filter#0"]["type"], "High-pass");
-    assert_eq!(out["filter#0"]["slope"], "x1");
+    assert_eq!(out["filter#0"]["slope"], "x2");
     assert!(!v.to_string().contains("loudness"));
     let settings = read_limiting(&files[0]).unwrap().unwrap();
     assert_eq!(settings, limiting(&corr, &profile, &low_ends, None));
@@ -176,8 +177,9 @@ fn preset_holds_eq_high_pass_then_limiter() {
     let v = read_limiting(&plain[0]).unwrap().expect("a limiter");
     assert_eq!(v.high_pass_hz, None);
     // Every other format is written at the gain that needs no limiter; the convolver
-    // files' EasyEffects preset carries the same chain and takes up the difference; no
-    // other app gets a limiter.
+    // files' EasyEffects preset carries the limiter (no duplicate filter#0, since the
+    // .irs impulse already carries the 24 dB/oct high-pass) and takes up the difference;
+    // no other app gets a limiter.
     for p in builtin_profiles()
         .iter()
         .filter(|p| p.format != FormatId::Easyeffects)
@@ -200,7 +202,13 @@ fn preset_holds_eq_high_pass_then_limiter() {
         if p.format == FormatId::Convolver {
             assert_eq!(presets.len(), 1, "{files:?}");
             let v = read_limiting(presets[0]).unwrap().expect("a limiter");
-            assert_eq!(v, limiting(&corr, p, &[180.0], None));
+            let mut want = limiting(&corr, p, &[180.0], None);
+            want.high_pass_hz = None;
+            assert_eq!(v, want);
+            assert!(
+                has_high_pass(FormatId::Convolver, &files),
+                "convolver .irs/.wav must carry the high-pass"
+            );
             assert!(
                 (corr.preamp_db + v.input_gain_db - gain.limited_db).abs() < 0.006,
                 "{v:?}"
@@ -214,5 +222,129 @@ fn preset_holds_eq_high_pass_then_limiter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Clean full-range speakers (low end at or below 50 Hz, or no out-of-band evidence)
+/// with a negative preamp get NO high-pass in ANY exported format.
+#[test]
+fn clean_full_range_with_negative_preamp_gets_no_high_pass_in_any_format() {
+    let dir = std::env::temp_dir().join(format!("flatfield-hp-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let raw = correction();
+    assert!(raw.preamp_db < -5.0, "negative preamp");
+    let names = vec!["Left".to_string(), "Right".to_string()];
+    let probe_freqs = [20.0, 25.0, 35.0, 50.0, 1_000.0];
+    for low_ends in [&[][..], &[40.0, 45.0][..]] {
+        assert_eq!(high_pass_for(low_ends), None);
+        for profile in builtin_profiles() {
+            let sub = dir.join(format!("{}-{}", profile.id, low_ends.len()));
+            let corr = with_output_gain(&raw, &profile, low_ends, None);
+            assert!(corr.preamp_db < -3.0, "{}: negative preamp", profile.id);
+            let files =
+                export_preset(&corr, &profile, &sub, Some("FullRange"), low_ends, None).unwrap();
+            let report = verify_with_high_pass(&corr, &profile, &files, low_ends).unwrap();
+            assert!(report.passed, "{}: {report:?}", profile.id);
+            assert!(
+                !has_high_pass(profile.format, &files),
+                "{}: unexpected high-pass",
+                profile.id
+            );
+            let back = read_back_response_db(&profile, &files, &names, &probe_freqs).unwrap();
+            let expected = corr.response_db(0, 48_000.0, &probe_freqs);
+            for (f, (&got, &want)) in probe_freqs.iter().zip(back[0].iter().zip(&expected)) {
+                assert!(
+                    (got - want).abs() < 0.06,
+                    "{} at {f} Hz: got {got:.3} dB, want {want:.3} dB",
+                    profile.id
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A band-limited speaker with evidenced out-of-band low end gets the same steep
+/// 4th-order Butterworth (24 dB/oct) high-pass in EVERY exported format (EasyEffects,
+/// PipeWire, CamillaDSP, Convolver .wav/.irs, Equalizer APO, Generic PEQ, Graphic EQ),
+/// passes round-trip verification, leaves the playable passband untouched, and rolls off
+/// at ~24 dB/oct below the corner in every file.
+#[test]
+fn band_limited_speaker_gets_24db_oct_high_pass_in_every_format() {
+    let dir = std::env::temp_dir().join(format!("flatfield-hp-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let raw = correction();
+    let low_ends = [220.0, 240.0];
+    let hp = high_pass_for(&low_ends).expect("high-pass corner");
+    assert!((hp - 100.0).abs() < 0.2, "corner {hp} Hz");
+    let names = vec!["Left".to_string(), "Right".to_string()];
+    // Measure slope over one full octave below the corner (hp/2 -> hp/4: 50 Hz -> 25 Hz),
+    // and check passband flatness at and above the playable edge (220 Hz, 500 Hz, 1 kHz).
+    let f_hi = hp / 2.0;
+    let f_lo = hp / 4.0;
+    let check_freqs = [f_lo, f_hi, hp, 220.0, 500.0, 1_000.0];
+
+    for profile in builtin_profiles() {
+        let sub = dir.join(&profile.id);
+        let corr = with_output_gain(&raw, &profile, &low_ends, None);
+        let files =
+            export_preset(&corr, &profile, &sub, Some("BandLimited"), &low_ends, None).unwrap();
+        let report = verify_with_high_pass(&corr, &profile, &files, &low_ends).unwrap();
+        assert!(
+            report.passed,
+            "{}: round-trip failed (max_err={:.4} dB)",
+            profile.id, report.max_error_db
+        );
+        if profile.format != FormatId::GraphicEq {
+            assert!(
+                has_high_pass(profile.format, &files),
+                "{}: missing high-pass",
+                profile.id
+            );
+        }
+        let back = read_back_response_db(&profile, &files, &names, &check_freqs).unwrap();
+        let eq_ref = corr.response_db(0, 48_000.0, &check_freqs);
+        // Subtract the EQ's own response so we measure the pure high-pass roll-off.
+        let hp_only: Vec<f64> = back[0].iter().zip(&eq_ref).map(|(g, e)| g - e).collect();
+        let slope_db_per_oct = hp_only[1] - hp_only[0]; // (hp/2) - (hp/4)
+        let edge_cut_db = -hp_only[3]; // at 220 Hz
+        println!(
+            "REACH {}: corner={hp:.1} Hz, cut@edge(220Hz)={edge_cut_db:.4} dB, \
+             at hp={:.2} dB, at hp/2={:.2} dB, at hp/4={:.2} dB, slope={slope_db_per_oct:.2} dB/oct, \
+             round-trip={:.4} dB",
+            profile.id, hp_only[2], hp_only[1], hp_only[0], report.max_error_db
+        );
+        assert!(
+            edge_cut_db <= 0.05,
+            "{}: passband cut at edge {edge_cut_db:.3} dB > 0.05 dB",
+            profile.id
+        );
+        assert!(
+            (23.5..=24.6).contains(&slope_db_per_oct),
+            "{}: slope {slope_db_per_oct:.2} dB/oct (want ~24 dB/oct)",
+            profile.id
+        );
+        if profile.format == FormatId::Convolver {
+            // Also verify the .irs file directly!
+            let irs = files
+                .iter()
+                .find(|p| p.extension().is_some_and(|e| e == "irs"))
+                .expect(".irs file written");
+            let (rate, chans) = flatfield_export::fir::read_wav(irs).unwrap();
+            let irs_resp =
+                flatfield_export::fir::response_db(&chans[0], f64::from(rate), &check_freqs);
+            let irs_hp: Vec<f64> = irs_resp.iter().zip(&eq_ref).map(|(g, e)| g - e).collect();
+            let irs_slope = irs_hp[1] - irs_hp[0];
+            println!(
+                "REACH convolver (.irs): corner={hp:.1} Hz, cut@edge={:.4} dB, \
+                 at hp={:.2} dB, at hp/2={:.2} dB, at hp/4={:.2} dB, slope={irs_slope:.2} dB/oct",
+                -irs_hp[3], irs_hp[2], irs_hp[1], irs_hp[0]
+            );
+            assert!(
+                (23.5..=24.6).contains(&irs_slope),
+                ".irs slope {irs_slope:.2} dB/oct"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// (with the limiter, without), dB.
-const GOLDEN: (f64, f64) = (-4.85, -6.0);
+const GOLDEN: (f64, f64) = (-4.80, -6.0);

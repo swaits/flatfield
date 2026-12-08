@@ -93,8 +93,8 @@ struct AppJob {
     /// correction differs between speakers (written beside it, see
     /// [`flatfield_export::export_one_eq`]).
     one_eq: BTreeMap<HouseCurve, Correction>,
-    /// Each speaker's high-pass evidence per house curve, for the EasyEffects
-    /// presets' high-pass; the low ends are decided in the save from the gain
+    /// Each speaker's high-pass evidence per house curve, for every format's
+    /// steep high-pass; the low ends are decided in the save from the gain
     /// actually written ([`written_low_ends`]).
     high_pass: BTreeMap<HouseCurve, Vec<HighPassGate>>,
     /// The measured speakers per house curve ([`measured_speaker`]): each sound's
@@ -644,16 +644,12 @@ impl ExportState {
                     })
                     .collect();
                 // No evidence, no high-pass: with a subwoofer the low end belongs to
-                // the speaker system and is never cut; and only a speaker whose roll-off
-                // was measured clean and that needs protecting there gets one
-                // ([`high_pass_low_end`]), every speaker or none. The decision waits
-                // for the gain actually written ([`written_low_ends`]).
+                // the speaker system and is never cut; otherwise every format gets the
+                // same steep high-pass below the evidenced playable low edge when
+                // out-of-band or real low-end strain is measured ([`written_low_ends`]).
                 let high_pass = corrections
                     .iter()
-                    .filter(|_| {
-                        matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
-                            && !self.has_subwoofer
-                    })
+                    .filter(|_| !self.has_subwoofer)
                     .filter_map(|(curve, _)| {
                         let s = solved.for_curve(*curve)?;
                         let gates: Vec<HighPassGate> = s
@@ -669,9 +665,6 @@ impl ExportState {
                     .collect();
                 let speakers = corrections
                     .iter()
-                    .filter(|_| {
-                        matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
-                    })
                     .filter_map(|(curve, _)| {
                         let s = solved.for_curve(*curve)?;
                         Some((*curve, measured_speaker(&s.freqs, &s.regions)?))
@@ -714,7 +707,7 @@ impl ExportState {
         }
         let sub_md = if self.has_subwoofer {
             "You have a subwoofer: keep it on, at the volume it was measured at. The \
-             EasyEffects presets have **no high-pass filter** here, so the \
+             exported presets have **no high-pass filter** here, so the \
              subwoofer's bass is never cut.\n\n"
         } else {
             ""
@@ -1251,27 +1244,39 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                     if idx == 0 {
                         recommended.get_or_insert(name);
                     }
-                    let verification = flatfield_export::verify(correction, &app.profile, &written)
-                        .map_err(|e| e.to_string());
+                    let verification = flatfield_export::verify_with_high_pass(
+                        correction,
+                        &app.profile,
+                        &written,
+                        &low_ends,
+                    )
+                    .map_err(|e| e.to_string());
                     // The one-EQ file beside it, checked the same way (its steps are not
                     // the per-speaker file's: `written` stays the per-speaker files).
                     let mut one_eq_files = Vec::new();
                     if let Some(one) = app.one_eq.get(curve) {
+                        let one_low_ends = written_low_ends(app.high_pass.get(curve), one, speaker);
                         let one = &flatfield_export::with_output_gain(
                             one,
                             &app.profile,
-                            &low_ends,
+                            &one_low_ends,
                             speaker,
                         );
-                        let check = flatfield_export::export_one_eq(
+                        let check = flatfield_export::export_one_eq_preset(
                             one,
                             &app.profile,
                             &dir,
                             Some(&file_name),
+                            &one_low_ends,
                         )
                         .and_then(|files| {
                             one_eq_files = files;
-                            flatfield_export::verify(one, &app.profile, &one_eq_files)
+                            flatfield_export::verify_with_high_pass(
+                                one,
+                                &app.profile,
+                                &one_eq_files,
+                                &one_low_ends,
+                            )
                         })
                         .map_err(|e| e.to_string());
                         match check {
@@ -1966,48 +1971,65 @@ pub fn measured_speaker(
     })
 }
 
-/// The gate's extra drive, dB: how far the output gain actually written
-/// (`written_gain_db`, the total into the limiter) sits under full scale, the cut the
-/// written preset takes (not the solver's preamp, which it replaces). A band measured to
-/// fail within this much over the plain sweep is protected.
+/// Real low-end drive over the plain sweep, dB: the correction's actual EQ boost at the
+/// low-end band (`boost_db`, preamp excluded) plus the written output gain
+/// (`written_gain_db`), floored at 0 dB. Overall headroom/preamp alone (`-written_gain_db`)
+/// never counts as extra bass drive when the low end is not boosted.
 #[must_use]
-pub fn extra_drive_db(written_gain_db: f64) -> f64 {
-    (-written_gain_db).max(0.0)
+pub fn low_end_drive_db(boost_db: f64, written_gain_db: f64) -> f64 {
+    (boost_db + written_gain_db).max(0.0)
 }
 
-/// The low end an EasyEffects preset may put its high-pass under, for one speaker
-/// (`None`: no high-pass). The high-pass takes away bass, so it needs evidence (owner
-/// 2026-12-05; the v3 export's corner at 170.8 Hz cut 9.8 dB at 100 Hz from a low end
-/// "measured" in room noise and bought nothing back,
-/// `docs/findings/2026-12-05-laptop-bass.md`):
+/// Channel `ch`'s EQ gain (filters and channel trim, preamp excluded) at `freq_hz`, dB.
+fn channel_eq_gain_db(correction: &Correction, ch: usize, freq_hz: f64) -> f64 {
+    let idx = ch.min(correction.channels.len().saturating_sub(1));
+    let filters = if correction.channels.is_empty() {
+        correction.shared.clone()
+    } else {
+        correction.filters_for(idx)
+    };
+    let trim = correction.channels.get(idx).map_or(0.0, |c| c.gain_db);
+    let cascade = flatfield_dsp::biquad::Cascade::from_specs(&filters, 48_000.0);
+    flatfield_dsp::response::db(cascade.response(freq_hz)) + trim
+}
+
+/// The evidenced playable low edge a preset may put its steep high-pass under, for one
+/// speaker (`None`: no high-pass). The high-pass takes away deep bass, so it requires
+/// clean evidence (owner 2026-12-05, 2026-12-07):
 ///
 /// 1. the response from the corner ([`flatfield_export::HIGH_PASS_BELOW_LOW_END`] under the
-///    low end) up to the low end was measured at ≥ 10 dB over the noise at every spot
-///    (close-mic or ear position): nothing there is too quiet to measure; and
-/// 2. the speaker needs protecting there: a band at or below the low end was measured (a
-///    stored session: predicted from its distortion) to distort or stop getting louder at
-///    no more than `extra_db` over the plain sweep, the written output gain's cut
-///    under full scale ([`extra_drive_db`]).
+///    playable low edge) up to the playable low edge was measured at ≥ 10 dB over the
+///    noise at every spot (close-mic or ear position): nothing there is too quiet to
+///    measure; and
+/// 2. either the speaker has an evidenced out-of-bounds low-frequency range it cannot play
+///    (`playable_low_hz` above [`flatfield_export::NO_HIGH_PASS_AT_OR_BELOW_HZ`] and above
+///    the sweep floor, so the measured response genuinely fell ≥ 20 dB under mid-band), or
+///    a band at or below `lf_cutoff_hz` was measured to distort or stop rising within the
+///    real low-end drive `drive_db` ([`low_end_drive_db`]).
 #[must_use]
 pub fn high_pass_low_end(
     freqs: &[f64],
     region: &flatfield_dsp::target::ChannelRegion,
     limits: &flatfield_dsp::push::Limits,
-    extra_db: f64,
+    drive_db: f64,
 ) -> Option<f64> {
     let gate = high_pass_gate(freqs, region, limits);
-    (gate.measured && gate.worst_bad_db.is_some_and(|d| d <= extra_db)).then_some(gate.low_hz)
+    let strain_exceeded = gate.strained.iter().any(|&(_, bad)| bad <= drive_db);
+    (gate.measured && (gate.out_of_band || strain_exceeded)).then_some(gate.low_hz)
 }
 
 /// One speaker's high-pass evidence, gathered where the measurement is at hand; the
 /// decision itself waits for the gain actually written ([`written_low_ends`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct HighPassGate {
+    /// Evidenced playable low edge (`region.playable_low_hz`), Hz.
     low_hz: f64,
-    /// Nothing from the corner to the low end was too quiet to measure.
+    /// Nothing from the corner to `low_hz` was too quiet to measure.
     measured: bool,
-    /// Smallest failed boost at or below the low end, dB over the plain sweep.
-    worst_bad_db: Option<f64>,
+    /// Cleanly measured out-of-bounds low-frequency range above the full-range threshold.
+    out_of_band: bool,
+    /// Bands `(hz, bad_db)` at or below `lf_cutoff_hz` that distorted or stopped rising.
+    strained: Vec<(f64, f64)>,
 }
 
 fn high_pass_gate(
@@ -2015,33 +2037,39 @@ fn high_pass_gate(
     region: &flatfield_dsp::target::ChannelRegion,
     limits: &flatfield_dsp::push::Limits,
 ) -> HighPassGate {
-    let low = region.lf_cutoff_hz;
+    let low = region.playable_low_hz;
     let corner = low / flatfield_export::HIGH_PASS_BELOW_LOW_END;
+    let measured = freqs
+        .iter()
+        .zip(&region.quiet)
+        .all(|(&f, &q)| !(q && f >= corner && f <= low));
+    let out_of_band = measured
+        && low > flatfield_export::NO_HIGH_PASS_AT_OR_BELOW_HZ
+        && low > freqs.first().copied().unwrap_or(0.0);
+    let strained = limits
+        .bands
+        .iter()
+        .filter(|b| {
+            b.hz <= region.lf_cutoff_hz
+                && matches!(
+                    b.why,
+                    flatfield_dsp::push::Why::Distorts | flatfield_dsp::push::Why::NoRise
+                )
+        })
+        .filter_map(|b| b.bad_db.map(|d| (b.hz, d)))
+        .collect();
     HighPassGate {
         low_hz: low,
-        measured: freqs
-            .iter()
-            .zip(&region.quiet)
-            .all(|(&f, &q)| !(q && f >= corner && f <= low)),
-        worst_bad_db: limits
-            .bands
-            .iter()
-            .filter(|b| {
-                b.hz <= low
-                    && matches!(
-                        b.why,
-                        flatfield_dsp::push::Why::Distorts | flatfield_dsp::push::Why::NoRise
-                    )
-            })
-            .filter_map(|b| b.bad_db)
-            .reduce(f64::min),
+        measured,
+        out_of_band,
+        strained,
     }
 }
 
-/// Every speaker's low end for the preset's high-pass, or none (every speaker or
-/// none): decided in the background save from the output gain actually written.
+/// Every speaker's evidenced playable low edge for the high-pass, or none (every speaker
+/// or none): decided in the background save from the output gain actually written.
 /// A high-pass changes that gain (either way: its phase turn can raise a loud
-/// master's peaks), so the evidence must hold both at the gain without one and at the
+/// master's peaks), so strain evidence must hold both at the gain without one and at the
 /// gain written with it; both reads are kept, so the save does not compute them again.
 fn written_low_ends(
     gates: Option<&Vec<HighPassGate>>,
@@ -2053,17 +2081,23 @@ fn written_low_ends(
     };
     if gates
         .iter()
-        .any(|g| !g.measured || g.worst_bad_db.is_none())
+        .any(|g| !g.measured || (!g.out_of_band && g.strained.is_empty()))
     {
         return Vec::new();
     }
     let low_ends: Vec<f64> = gates.iter().map(|g| g.low_hz).collect();
+    if gates.iter().all(|g| g.out_of_band) {
+        return low_ends;
+    }
     let needed_at = |high_pass: &[f64]| {
         let written = flatfield_export::output_gain(correction, high_pass, speaker).limited_db;
-        let extra = extra_drive_db(written);
-        gates
-            .iter()
-            .all(|g| g.worst_bad_db.is_some_and(|d| d <= extra))
+        gates.iter().enumerate().all(|(ch, g)| {
+            g.out_of_band
+                || g.strained.iter().any(|&(hz, bad)| {
+                    let boost = channel_eq_gain_db(correction, ch, hz);
+                    bad <= low_end_drive_db(boost, written)
+                })
+        })
     };
     if needed_at(&[]) && needed_at(&low_ends) {
         low_ends
@@ -2353,14 +2387,13 @@ mod tests {
         assert!(after <= 6, "{after} checks after the stop");
     }
 
-    /// Owner 2026-12-05: the preset's high-pass only from clean data, and only when the
-    /// speaker needs protecting. A laptop rolling off at 450 Hz: with its bass too quiet to
-    /// measure, no high-pass even though it distorts; measured clean and distorting at the
-    /// drive the limiter gives back, one; clean but not distorting, none.
+    /// Owner 2026-12-05, 2026-12-07: the steep high-pass requires clean evidence (not
+    /// room noise) and either an evidenced out-of-bounds low-frequency range or measured
+    /// strain under real low-end drive; a clean full-range speaker gets none.
     #[test]
     fn high_pass_needs_clean_bass_and_a_reason() {
         let freqs = flatfield_dsp::target::grid();
-        let roll = |quiet_below: f64| {
+        let roll = |knee_hz: f64, quiet_below: f64| {
             let positions = vec![
                 freqs
                     .iter()
@@ -2368,7 +2401,7 @@ mod tests {
                         if f < quiet_below {
                             f64::NAN
                         } else {
-                            80.0 - 12.0 * (450.0 / f).log2().max(0.0)
+                            80.0 - 12.0 * (knee_hz / f).log2().max(0.0)
                         }
                     })
                     .collect(),
@@ -2394,76 +2427,125 @@ mod tests {
             }
         }
         let clean = flatfield_dsp::push::Limits::new();
-        let noisy = roll(200.0);
-        let measured = roll(60.0);
-        println!(
-            "low ends: noisy {:.0} Hz, measured {:.0} Hz",
-            noisy.lf_cutoff_hz, measured.lf_cutoff_hz
-        );
+        let noisy = roll(450.0, 200.0);
+        let measured = roll(450.0, 40.0);
+        let full_range = roll(35.0, 10.0);
+        // Too quiet to measure below the edge: never high-pass, even if distorting.
         assert_eq!(high_pass_low_end(&freqs, &noisy, &distorts, 6.0), None);
+        // Evidenced out-of-bounds low end (measured cleanly below playable_low_hz): gets
+        // high-pass below playable_low_hz.
         assert_eq!(
             high_pass_low_end(&freqs, &measured, &distorts, 6.0),
-            Some(measured.lf_cutoff_hz)
+            Some(measured.playable_low_hz)
         );
-        assert_eq!(high_pass_low_end(&freqs, &measured, &clean, 6.0), None);
+        assert_eq!(
+            high_pass_low_end(&freqs, &measured, &clean, 0.0),
+            Some(measured.playable_low_hz)
+        );
+        // Clean full-range speaker (plays near full range, no strain): never high-passed.
+        assert_eq!(high_pass_low_end(&freqs, &full_range, &clean, 0.0), None);
+        assert_eq!(
+            flatfield_export::high_pass_for(&[full_range.playable_low_hz]),
+            None
+        );
     }
 
-    /// The gate's extra drive comes from the output gain actually written, not the
-    /// solver's preamp: the correction arrives with a −12 dB preamp and is written
-    /// higher, so a band failing between the written gain's cut and 12 dB gets no
-    /// high-pass (the preamp's reading would add one), one failing within the written
-    /// cut does.
+    /// The strain gate uses real low-end drive (actual low-end boost + written output
+    /// gain), NEVER headroom/preamp (`-written_gain`) alone: a +12 dB mid-band boost with
+    /// negative preamp gives 0 dB low-end drive (no high-pass), while an actual low-end
+    /// boost that pushes `boost + written_gain` past `bad_db` triggers it.
     #[test]
-    fn high_pass_uses_the_written_gain() {
-        assert_eq!(extra_drive_db(-2.0), 2.0);
-        assert_eq!(extra_drive_db(1.0), 0.0);
-        let mut correction = make_correction(0.0);
-        correction.preamp_db = -12.0;
-        for c in &mut correction.channels {
+    fn high_pass_gates_on_real_low_end_drive_not_headroom() {
+        assert_eq!(low_end_drive_db(0.0, -6.0), 0.0);
+        assert_eq!(low_end_drive_db(10.0, -6.0), 4.0);
+        assert_eq!(low_end_drive_db(2.0, -6.0), 0.0);
+        assert_eq!(low_end_drive_db(0.0, 1.0), 1.0);
+
+        // Mid-band +12 dB boost only (0 dB boost at 55 Hz): negative written gain must
+        // NOT count as extra bass drive!
+        let mut mid_only = make_correction(0.0);
+        mid_only.preamp_db = -12.0;
+        for c in &mut mid_only.channels {
             c.filters = vec![FilterSpec::Peaking {
                 f0: 1_000.0,
-                q: 0.5,
+                q: 1.0,
                 gain_db: 12.0,
             }];
         }
-        // A corner (55 / 2.6 Hz) low enough that the high-pass hardly moves the gain.
-        let written = flatfield_export::output_gain(&correction, &[], None).limited_db;
-        let cut = extra_drive_db(written);
-        assert!(cut > 1.0 && cut + 0.75 < 12.0, "{written}");
         let gates = |bad: f64| {
             vec![HighPassGate {
-                low_hz: 55.0,
+                low_hz: 60.0,
                 measured: true,
-                worst_bad_db: Some(bad),
+                out_of_band: false,
+                strained: vec![(55.0, bad)],
             }]
         };
-        assert!(written_low_ends(Some(&gates(cut + 0.75)), &correction, None).is_empty());
+        assert!(
+            written_low_ends(Some(&gates(1.0)), &mid_only, None).is_empty(),
+            "negative preamp/headroom alone must never trigger high-pass"
+        );
+
+        // Real low-end boost at 55 Hz (+10 dB): drive = boost + written_gain > 0.
+        let mut bass_boost = make_correction(0.0);
+        bass_boost.preamp_db = -10.0;
+        for c in &mut bass_boost.channels {
+            c.filters = vec![FilterSpec::Peaking {
+                f0: 55.0,
+                q: 1.0,
+                gain_db: 10.0,
+            }];
+        }
+        let written_no_hp = flatfield_export::output_gain(&bass_boost, &[], None).limited_db;
+        let written_with_hp = flatfield_export::output_gain(&bass_boost, &[60.0], None).limited_db;
+        let boost = channel_eq_gain_db(&bass_boost, 0, 55.0);
+        let drive_min =
+            low_end_drive_db(boost, written_no_hp).min(low_end_drive_db(boost, written_with_hp));
+        assert!(
+            drive_min > 1.0,
+            "expected real low-end drive > 1 dB, got {drive_min}"
+        );
+        assert!(written_low_ends(Some(&gates(drive_min + 1.0)), &bass_boost, None).is_empty());
         assert_eq!(
-            written_low_ends(Some(&gates(cut - 0.75)), &correction, None),
-            vec![55.0]
+            written_low_ends(Some(&gates(drive_min - 0.5)), &bass_boost, None),
+            vec![60.0]
         );
     }
 
-    /// The save's decision ([`written_low_ends`]): every speaker measured clean and
-    /// failing at the written gain's extra drive gives every low end; one speaker
-    /// short of either gives none.
+    /// The save's decision ([`written_low_ends`]): every speaker must qualify cleanly;
+    /// one noisy or unstrained non-out-of-band speaker gives none.
     #[test]
     fn written_low_ends_needs_every_speaker() {
         let correction = make_correction(0.0);
-        let gate = |low_hz: f64, measured: bool, worst_bad_db: Option<f64>| HighPassGate {
-            low_hz,
-            measured,
-            worst_bad_db,
-        };
-        let both = vec![gate(300.0, true, Some(0.0)), gate(320.0, true, Some(0.0))];
+        let gate =
+            |low_hz: f64, measured: bool, out_of_band: bool, bad: Option<f64>| HighPassGate {
+                low_hz,
+                measured,
+                out_of_band,
+                strained: bad.map(|d| (low_hz, d)).into_iter().collect(),
+            };
+        let both = vec![
+            gate(300.0, true, false, Some(0.0)),
+            gate(320.0, true, false, Some(0.0)),
+        ];
         assert_eq!(
             written_low_ends(Some(&both), &correction, None),
             vec![300.0, 320.0]
         );
-        let far = vec![gate(300.0, true, Some(0.0)), gate(320.0, true, Some(12.0))];
+        let far = vec![
+            gate(300.0, true, false, Some(0.0)),
+            gate(320.0, true, false, Some(12.0)),
+        ];
         assert!(written_low_ends(Some(&far), &correction, None).is_empty());
-        let quiet = vec![gate(300.0, true, Some(0.0)), gate(320.0, false, Some(0.0))];
+        let quiet = vec![
+            gate(300.0, true, true, Some(0.0)),
+            gate(320.0, false, false, Some(0.0)),
+        ];
         assert!(written_low_ends(Some(&quiet), &correction, None).is_empty());
+        let oob = vec![gate(300.0, true, true, None), gate(320.0, true, true, None)];
+        assert_eq!(
+            written_low_ends(Some(&oob), &correction, None),
+            vec![300.0, 320.0]
+        );
         assert!(written_low_ends(None, &correction, None).is_empty());
     }
 

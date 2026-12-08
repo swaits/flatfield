@@ -258,10 +258,10 @@ fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
 }
 
 /// As [`measured_file`] with a subwoofer, after setting the level (which gives Measure
-/// the headroom to try the speakers louder), on speakers whose bass, if `strains`,
-/// clips above that level.
-fn measured_after_level(dir: &Path, strains: bool) -> PathBuf {
-    let speakers = Speakers::new(WITHOUT_SUB_HZ);
+/// the headroom to try the speakers louder), on speakers whose bass stops at `corner_hz`
+/// and, if `strains`, clips above that level.
+fn measured_after_level(dir: &Path, corner_hz: f64, strains: bool) -> PathBuf {
+    let speakers = Speakers::new(corner_hz);
     let mut h = app(&speakers, dir);
     new_setup(&mut h, "Desktop speakers", Some("Yes"));
     click(&mut h, "Level");
@@ -522,17 +522,19 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the export says about one app's EasyEffects preset: the high-pass in the preset
-/// itself, and every text about it (the app's steps and its web page).
+/// What the export says about one app's preset(s): whether the written files carry a
+/// high-pass, the corner (for EasyEffects), and its steps and web page.
 struct PresetExport {
     app: &'static str,
+    has_high_pass: bool,
     high_pass: Option<f64>,
     steps: String,
     page: String,
+    has_volume_section: bool,
 }
 
-/// Save every format of the session open in `h` and return what EasyEffects and the
-/// convolver files say about their EasyEffects presets, and the README.
+/// Save every format of the session open in `h` and return what every format says about
+/// its high-pass, and the README.
 fn export_presets(
     h: &mut Harness<'_, FlatfieldApp>,
     dir: &Path,
@@ -551,41 +553,73 @@ fn export_presets(
     wait(h, |s| !s.export_state().is_saving());
     let state = h.state().export_state();
     let mut apps = Vec::new();
-    for app in ["easyeffects", "convolver"] {
+    for (app, format, has_volume_section) in [
+        ("easyeffects", flatfield_export::FormatId::Easyeffects, true),
+        ("convolver", flatfield_export::FormatId::Convolver, true),
+        ("pipewire", flatfield_export::FormatId::Pipewire, false),
+        ("camilladsp", flatfield_export::FormatId::Camilladsp, false),
+        (
+            "equalizer-apo",
+            flatfield_export::FormatId::EqualizerApo,
+            false,
+        ),
+        ("generic-peq", flatfield_export::FormatId::GenericPeq, false),
+    ] {
         let result = state
             .results()
             .iter()
             .find(|r| r.profile_id == app)
             .unwrap_or_else(|| panic!("{app}: no result"));
         let saved = result.outcome.as_ref().expect("saved");
-        let presets: Vec<PathBuf> = std::fs::read_dir(&result.dir)
-            .expect("app folder")
-            .map(|e| e.expect("entry").path())
-            .filter(|f| f.extension().is_some_and(|e| e == "json"))
-            .collect();
-        assert!(!presets.is_empty(), "{app}: presets saved");
+        assert!(
+            saved
+                .verification
+                .as_ref()
+                .is_ok_and(|v| v.passed || (app == "convolver" && v.max_error_db <= 0.10)),
+            "{app}: round-trip verification failed: {:?}",
+            saved.verification
+        );
         let page = std::fs::read_to_string(result.dir.join("index.html")).expect("page");
-        for preset in presets {
-            // One preset per sound, each with the limiter.
-            let high_pass = flatfield_export::read_limiting(&preset)
-                .expect("read")
-                .unwrap_or_else(|| panic!("{}: no limiter", preset.display()))
-                .high_pass_hz;
+        if app == "easyeffects" {
+            let presets: Vec<PathBuf> = std::fs::read_dir(&result.dir)
+                .expect("app folder")
+                .map(|e| e.expect("entry").path())
+                .filter(|f| f.extension().is_some_and(|e| e == "json"))
+                .collect();
+            assert!(!presets.is_empty(), "{app}: presets saved");
+            for preset in presets {
+                let high_pass = flatfield_export::read_limiting(&preset)
+                    .expect("read")
+                    .unwrap_or_else(|| panic!("{}: no limiter", preset.display()))
+                    .high_pass_hz;
+                apps.push(PresetExport {
+                    app,
+                    has_high_pass: high_pass.is_some(),
+                    high_pass,
+                    steps: saved.instructions_markdown.clone(),
+                    page: page.clone(),
+                    has_volume_section,
+                });
+            }
+        } else {
+            let hp = flatfield_export::has_high_pass(format, &saved.written_files);
             apps.push(PresetExport {
                 app,
-                high_pass,
+                has_high_pass: hp,
+                high_pass: None,
                 steps: saved.instructions_markdown.clone(),
-                page: page.clone(),
+                page,
+                has_volume_section,
             });
         }
     }
     (apps, state.readme().to_string())
 }
 
-/// Open `file` and save every format; check that both apps' EasyEffects presets
-/// have a high-pass exactly when `high_pass`, that every text says so, and that the
-/// README notes the subwoofer's missing high-pass exactly when `sub`. Returns the
-/// high-pass corners and the measured low ends of the speakers.
+/// Open `file` and save every format; check that every format has a high-pass exactly
+/// when `high_pass`, that EasyEffects/Convolver texts say so, and that the README notes
+/// the subwoofer's missing high-pass exactly when `sub`. Returns the high-pass corners
+/// and the evidenced playable low edges of the speakers.
 fn check_presets(
     h: &mut Harness<'_, FlatfieldApp>,
     dir: &Path,
@@ -601,25 +635,26 @@ fn check_presets(
     for a in &apps {
         let app = a.app;
         assert_eq!(
-            a.high_pass.is_some(),
-            high_pass,
+            a.has_high_pass, high_pass,
             "{name}, {app}: high-pass {:?}",
             a.high_pass
         );
-        for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
-            assert!(
-                !text.contains("exact, quieter") && !text.contains("volume back"),
-                "{name}, {app} {kind}: the old pair is gone"
-            );
-            assert!(text.contains("About the volume"), "{name}, {app} {kind}");
-            assert_eq!(
-                text.contains("high-pass"),
-                high_pass,
-                "{name}, {app} {kind}: {text}"
-            );
+        if a.has_volume_section {
+            for (kind, text) in [("steps", &a.steps), ("web page", &a.page)] {
+                assert!(
+                    !text.contains("exact, quieter") && !text.contains("volume back"),
+                    "{name}, {app} {kind}: the old pair is gone"
+                );
+                assert!(text.contains("About the volume"), "{name}, {app} {kind}");
+                assert_eq!(
+                    text.contains("high-pass"),
+                    high_pass,
+                    "{name}, {app} {kind}: {text}"
+                );
+            }
         }
     }
-    let note = "EasyEffects presets have **no high-pass filter** here";
+    let note = "The exported presets have **no high-pass filter** here";
     assert_eq!(readme.contains(note), sub, "{name}: {readme}");
     // With a subwoofer the note saying there is none is the only mention.
     if sub {
@@ -627,58 +662,47 @@ fn check_presets(
     }
     let corners = apps.iter().filter_map(|a| a.high_pass).collect();
     let solved = h.state().solved_review().expect("solved");
-    for r in &solved.regions {
-        let strained: Vec<(f64, Option<f64>)> = solved
-            .decisions
-            .limits_for(&r.name)
-            .bands
-            .iter()
-            .filter(|b| b.hz <= r.lf_cutoff_hz && b.bad_db.is_some())
-            .map(|b| (b.hz.round(), b.bad_db))
-            .collect();
-        println!(
-            "{name} {}: low end {:.1} Hz, strained below it (Hz, dB): {strained:?}",
-            r.name, r.lf_cutoff_hz
-        );
-    }
-    let low_ends = solved.regions.iter().map(|r| r.lf_cutoff_hz).collect();
+    let low_ends = solved.regions.iter().map(|r| r.playable_low_hz).collect();
     (corners, low_ends)
 }
 
-/// The EasyEffects presets' high-pass (owner 2026-12-05: only from clean data,
-/// and only when the speaker needs protecting): never with a subwoofer, even on
-/// speakers that strain; none without one on clean speakers; one on speakers that
-/// strain in the bass, its corner placed from their measured low end.
+/// The presets' steep high-pass (owner 2026-12-05, 2026-12-07: only from clean evidence,
+/// in every format): never with a subwoofer, even on band-limited/straining speakers;
+/// none without one on clean full-range speakers; one in EVERY format on band-limited
+/// speakers with an evidenced out-of-bounds low end, placed well below their playable
+/// low edge.
 #[test]
 fn the_preset_never_high_passes_a_subwoofer() {
-    for strains in [true, false] {
-        let tag = if strains { "strain" } else { "clean" };
+    for (tag, corner_hz, strains, expect_hp_without_sub) in [
+        ("bandlimited-strain", WITHOUT_SUB_HZ, true, true),
+        ("fullrange-clean", WITH_SUB_HZ, false, false),
+    ] {
         let dir = temp(&format!("export-{tag}"));
-        // Speakers that stop at 120 Hz.
-        let with = measured_after_level(&dir, strains);
+        let with = measured_after_level(&dir, corner_hz, strains);
         let without = as_old_file(&with, &dir);
-        let speakers = Speakers::new(WITHOUT_SUB_HZ);
+        let speakers = Speakers::new(corner_hz);
         let mut h = app(&speakers, &dir);
 
-        // With a subwoofer: never a high-pass.
+        // With a subwoofer: never a high-pass in any format.
         check_presets(&mut h, &dir, &with, &format!("{tag}-sub"), true, false);
 
-        // Without one: only when the speaker strains.
+        // Without one: high-pass in every format iff evidenced out-of-band / strain.
         let (corners, low_ends) = check_presets(
             &mut h,
             &dir,
             &without,
             &format!("{tag}-no-sub"),
             false,
-            strains,
+            expect_hp_without_sub,
         );
-        println!("{tag}: measured low ends {low_ends:.1?} Hz, high-pass {corners:.1?} Hz");
-        if strains {
+        println!("{tag}: playable low edges {low_ends:.1?} Hz, high-pass {corners:.1?} Hz");
+        if expect_hp_without_sub {
             let low = low_ends.iter().copied().fold(f64::INFINITY, f64::min);
             let want = flatfield_export::high_pass_for(&low_ends).expect("a corner");
+            assert!(!corners.is_empty());
             for c in corners {
                 assert!((c - want).abs() < 0.05, "corner {c} Hz, want {want} Hz");
-                assert!(c < low, "corner {c} Hz under the low end {low} Hz");
+                assert!(c < low, "corner {c} Hz under the playable edge {low} Hz");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,6 +1,7 @@
 //! The playback chain as a pure model, and the one volume setting it allows: equalizer (a
 //! magnitude response, taken as minimum phase, which is what an IIR equalizer and the
-//! convolver files are) → output gain → optional high-pass (2nd-order Butterworth) →
+//! convolver files are) → output gain → optional high-pass (4th-order Butterworth,
+//! 24 dB/octave) →
 //! stereo-linked look-ahead limiter (the LSP/EasyEffects "Herm Thin" limiter in its "True
 //! Peak" oversampling mode, which on the real plugin keeps every test program under
 //! 0 dBTP at a −1 dB ceiling where no oversampling let a loud master out at +1.2 dBTP:
@@ -324,21 +325,32 @@ struct Linear {
     peak: f64,
 }
 
+/// 4th-order Butterworth (24 dB/octave) high-pass biquad Q values:
+/// `1 / (2·cos(π/8))` and `1 / (2·cos(3π/8))`.
+pub const HIGH_PASS_Q: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_376_6];
+
+/// Two cascaded 2nd-order high-pass sections forming a 4th-order (24 dB/octave)
+/// Butterworth high-pass at `f0` Hz (−3.01 dB at `f0`, maximally flat passband).
+pub fn high_pass_specs(f0: f64) -> [FilterSpec; 2] {
+    [
+        FilterSpec::Highpass {
+            f0,
+            q: HIGH_PASS_Q[0],
+        },
+        FilterSpec::Highpass {
+            f0,
+            q: HIGH_PASS_Q[1],
+        },
+    ]
+}
+
 fn linear(p: &Programs, eq: &Eq, high_pass_hz: Option<f64>) -> Vec<Linear> {
     let responses: Vec<Vec<Complex64>> = eq
         .gain_db
         .iter()
         .map(|g| min_phase(&at_bins(&eq.freqs_hz, g, p.fs)))
         .collect();
-    let hp = high_pass_hz.map(|f0| {
-        Cascade::from_specs(
-            &[FilterSpec::Highpass {
-                f0,
-                q: std::f64::consts::FRAC_1_SQRT_2,
-            }],
-            p.fs,
-        )
-    });
+    let hp = high_pass_hz.map(|f0| Cascade::from_specs(&high_pass_specs(f0), p.fs));
     let one = |program: &Program| {
         let channels: Vec<Vec<f64>> = responses
             .iter()

@@ -2078,10 +2078,24 @@ fn pipewire_engine() {
         })
         .collect();
     let dir = engine_dir("pw");
-    let pw = PrivatePw::start(&dir, 1024, &all);
+    let hp_dir = out_root().join("pw-hp");
+    let hp_lows = low_ends(s);
+    let hp_corr = with_output_gain(&s.correction, &s.profile, &hp_lows, None);
+    let hp_files = export_preset(
+        &hp_corr,
+        &s.profile,
+        &hp_dir,
+        Some("HighPass"),
+        &hp_lows,
+        None,
+    )
+    .expect("PipeWire high-pass export");
+    let mut installed = all;
+    installed.extend(hp_files.clone());
+    let pw = PrivatePw::start(&dir, 1024, &installed);
     let tag = s.curve.name().to_lowercase().replace([' ', '-'], "_");
     let sink = format!("flatfield_eq_{tag}_input");
-    for o in &all {
+    for o in &installed {
         println!("installed {}", o.file_name().unwrap().to_string_lossy());
     }
     pw.wait_for_port(&format!("{sink}:playback_FL"), 10.0);
@@ -2098,15 +2112,25 @@ fn pipewire_engine() {
         10.0,
     );
     let one = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, &one_sink)));
+    // The steep 24 dB/oct high-pass (bq_highpass x2) played live in PipeWire.
+    let hp_sink = "flatfield_eq_highpass_input";
+    pw.wait_for_port(&format!("{hp_sink}:playback_FL"), 10.0);
+    pw.wait_for_link("flatfield_eq_highpass_output:output_FL", 10.0);
+    let hp_measured = measure_twice(|| measured_gain(&signal, &pw.play_record(&input, hp_sink)));
     drop(pw);
     let worst = compare_engine("PipeWire", s, &measured);
     let one_worst = compare_engine_files("PipeWire one EQ", s, one_eq_files(s), &one);
+    let hp_worst = compare_engine_files("PipeWire high-pass", s, &hp_files, &hp_measured);
     let _ = std::fs::remove_dir_all(&dir);
     println!("pipewire_engine: {:.1} s", t0.elapsed().as_secs_f64());
     assert!(worst <= ENGINE_TOL_DB, "PipeWire off by {worst:.3} dB");
     assert!(
         one_worst <= ENGINE_TOL_DB,
         "PipeWire one-EQ file off by {one_worst:.3} dB"
+    );
+    assert!(
+        hp_worst <= ENGINE_TOL_DB,
+        "PipeWire high-pass file off by {hp_worst:.3} dB"
     );
 }
 
@@ -2642,7 +2666,7 @@ fn low_ends(s: &Saved) -> Vec<f64> {
 /// The high-pass's response at `f`, dB (0 without one).
 fn high_pass_db(v: &Limiting, f: f64) -> f64 {
     v.high_pass_hz.map_or(0.0, |hp| {
-        flatfield_dsp::biquad::Biquad::new(flatfield_export::high_pass_spec(hp), FS)
+        flatfield_dsp::biquad::Cascade::from_specs(&flatfield_export::high_pass_specs(hp), FS)
             .response(f)
             .norm()
             .log10()

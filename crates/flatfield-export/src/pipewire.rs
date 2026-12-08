@@ -6,6 +6,7 @@
 //! Uses only PipeWire's built-in DSP nodes:
 //! - `mixer` (`"Gain 1"` linear amplitude) for clip-safe preamp and per-channel level trim
 //! - `bq_peaking`, `bq_lowshelf`, `bq_highshelf` (`"Freq"`, `"Q"`, `"Gain"`) for PEQ
+//! - `bq_highpass` (`"Freq"`, `"Q"`) for the optional 4th-order Butterworth high-pass
 //! - `delay` (`config."max-delay"`, `control."Delay (s)"`) for per-channel time alignment
 //! - `copy` as a passthrough node if a channel has no active processing
 
@@ -51,6 +52,7 @@ fn build_chain_nodes(
     prefix: &str,
     total_gain_db: f64,
     filters: &[FilterSpec],
+    high_pass_hz: Option<f64>,
     delay_ms: f64,
     constraints: &Constraints,
 ) -> Vec<NodeSpec> {
@@ -87,6 +89,23 @@ fn build_chain_nodes(
                 ("Gain", fmt_num(gain_db, constraints.gain_decimals)),
             ],
         });
+    }
+
+    if let Some(hp_f0) = high_pass_hz {
+        for (idx, spec) in crate::high_pass_specs(hp_f0).into_iter().enumerate() {
+            let (f0, q) = spec.f0_q();
+            nodes.push(NodeSpec {
+                name: format!("{prefix}_hp_{}", idx + 1),
+                label: "bq_highpass",
+                input_port: "In",
+                output_port: "Out",
+                config: vec![],
+                control: vec![
+                    ("Freq", fmt_num(f0, constraints.freq_decimals)),
+                    ("Q", fmt_num(q, constraints.q_decimals)),
+                ],
+            });
+        }
     }
 
     if constraints.delay && delay_ms > 1e-9 {
@@ -138,7 +157,11 @@ fn render_node(out: &mut String, node: &NodeSpec) {
     out.push_str("                    }\n");
 }
 
-pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
+pub(crate) fn render(
+    correction: &Correction,
+    profile: &Profile,
+    high_pass_hz: Option<f64>,
+) -> String {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
     let positions: Vec<String> = channels
@@ -167,6 +190,7 @@ pub(crate) fn render(correction: &Correction, profile: &Profile) -> String {
             &prefix,
             q.preamp_db + ch.gain_db,
             &filters,
+            high_pass_hz,
             ch.delay_ms,
             &profile.constraints,
         );
@@ -260,9 +284,10 @@ pub(crate) fn write(
     profile: &Profile,
     out_dir: &Path,
     label: Label<'_>,
+    high_pass_hz: Option<f64>,
 ) -> Result<Vec<PathBuf>, ExportError> {
     let path = out_dir.join(label.file(&["for PipeWire"], "conf"));
-    let mut content = render(correction, profile);
+    let mut content = render(correction, profile, high_pass_hz);
     if let Some(shown) = label.shown() {
         // Every curve is its own output device, so several can be installed at once.
         let tag = safe_channel_stem(&shown).to_lowercase().replace('-', "_");
@@ -353,6 +378,17 @@ fn node_to_chain_step(
                 _ => unreachable!(),
             };
             filters.push(spec);
+        }
+        "bq_highpass" => {
+            let f0 = *node
+                .control
+                .get("Freq")
+                .ok_or_else(|| err(format!("node '{}' missing Freq", node.name)))?;
+            let q = *node
+                .control
+                .get("Q")
+                .ok_or_else(|| err(format!("node '{}' missing Q", node.name)))?;
+            filters.push(FilterSpec::Highpass { f0, q });
         }
         "delay" => {
             let secs = *node

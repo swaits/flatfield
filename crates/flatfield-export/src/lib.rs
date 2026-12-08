@@ -186,13 +186,14 @@ pub fn export_named(
     export_preset(correction, profile, out_dir, name, &[], None)
 }
 
-/// [`export_named`] with what was measured: each speaker's low end (`low_end_hz`; empty
-/// for none) and the speakers' responses per spot (`speaker`). There is one preset per
-/// sound and format. It is written at the preamp `correction` carries: give it the sound's
-/// output gain first ([`with_output_gain`]). Where the format has a limiter (EasyEffects,
-/// and the convolver files' EasyEffects preset) the preset carries the limiter in
-/// true-peak mode and a high-pass below a measured low end ([`high_pass_for`]), and the
-/// limiter's input gain brings whatever preamp was given to the output gain
+/// [`export_named`] with what was measured: each speaker's evidenced playable low edge
+/// (`low_end_hz`; empty for none) and the speakers' responses per spot (`speaker`). There
+/// is one preset per sound and format. It is written at the preamp `correction` carries:
+/// give it the sound's output gain first ([`with_output_gain`]). Every format applies the
+/// same steep 4th-order Butterworth (24 dB/octave) high-pass below `low_end_hz` when
+/// [`high_pass_for`] returns a corner. Where the format has a limiter (EasyEffects, and
+/// the convolver files' EasyEffects preset) the preset carries the limiter in true-peak
+/// mode, and the limiter's input gain brings whatever preamp was given to the output gain
 /// ([`limiting`]), with loudness judged through `speaker`.
 pub fn export_preset(
     correction: &Correction,
@@ -222,15 +223,16 @@ fn write(
     low_end_hz: &[f64],
     speaker: Option<&flatfield_dsp::volume::Speaker>,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    let hp = high_pass_for(low_end_hz);
     match profile.format {
-        FormatId::Pipewire => pipewire::write(correction, profile, out_dir, label),
+        FormatId::Pipewire => pipewire::write(correction, profile, out_dir, label, hp),
         FormatId::Easyeffects => {
             easyeffects::write(correction, profile, out_dir, label, low_end_hz, speaker)
         }
-        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir, label),
-        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, label),
-        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, label),
-        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, label),
+        FormatId::EqualizerApo => equalizer_apo::write(correction, profile, out_dir, label, hp),
+        FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, label, hp),
+        FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, label, hp),
+        FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, label, hp),
         FormatId::Convolver => {
             convolver::write(correction, profile, out_dir, label, low_end_hz, speaker)
         }
@@ -241,7 +243,7 @@ pub use names::{SAME_EQ, device_name, export_name};
 
 pub use easyeffects::{
     HIGH_PASS_BELOW_LOW_END, LIMITER_OVERSAMPLING, LIMITER_THRESHOLD_DB, Limiting,
-    NO_HIGH_PASS_AT_OR_BELOW_HZ, high_pass_for, high_pass_spec, limiting, output_gain,
+    NO_HIGH_PASS_AT_OR_BELOW_HZ, high_pass_for, high_pass_specs, limiting, output_gain,
     reference_signals,
 };
 
@@ -294,6 +296,62 @@ pub fn read_limiting(path: &Path) -> Result<Option<Limiting>, ExportError> {
     easyeffects::parse_limiting(path)
 }
 
+/// Whether the exported files for `format` contain a high-pass filter.
+pub fn has_high_pass(format: FormatId, written_paths: &[PathBuf]) -> bool {
+    let has_hp_spec = |c: &Correction| {
+        c.shared
+            .iter()
+            .chain(c.channels.iter().flat_map(|ch| ch.filters.iter()))
+            .any(|s| matches!(s, flatfield_dsp::biquad::FilterSpec::Highpass { .. }))
+    };
+    let config_paths: Vec<PathBuf> = written_paths
+        .iter()
+        .filter(|p| {
+            !matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("md") | Some("html")
+            )
+        })
+        .cloned()
+        .collect();
+    let names = vec!["Left".to_string(), "Right".to_string()];
+    match format {
+        FormatId::Easyeffects => config_paths
+            .iter()
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .is_some_and(|p| matches!(read_limiting(p), Ok(Some(v)) if v.high_pass_hz.is_some())),
+        FormatId::Convolver => config_paths
+            .iter()
+            .find(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("irs") | Some("wav")
+                )
+            })
+            .is_some_and(|p| {
+                fir::read_wav(p).is_ok_and(|(rate, chans)| {
+                    chans
+                        .first()
+                        .is_some_and(|h| fir::has_high_pass(h, f64::from(rate)))
+                })
+            }),
+        FormatId::Pipewire => config_paths
+            .first()
+            .is_some_and(|p| pipewire::parse(p, &names).is_ok_and(|c| has_hp_spec(&c))),
+        FormatId::Camilladsp => config_paths
+            .first()
+            .is_some_and(|p| camilladsp::parse(p, &names).is_ok_and(|c| has_hp_spec(&c))),
+        FormatId::EqualizerApo => config_paths
+            .first()
+            .is_some_and(|p| equalizer_apo::parse(p, &names).is_ok_and(|c| has_hp_spec(&c))),
+        FormatId::GenericPeq => {
+            !config_paths.is_empty()
+                && generic_peq::parse(&config_paths, &names).is_ok_and(|c| has_hp_spec(&c))
+        }
+        FormatId::GraphicEq => false,
+    }
+}
+
 /// Whether `format` gets a one-EQ file beside its per-speaker one: not EasyEffects, whose
 /// preset is a full per-speaker EQ wherever it plays, nor the convolver files, which hold
 /// one filter per speaker in one file.
@@ -322,6 +380,18 @@ pub fn export_one_eq(
     out_dir: &Path,
     name: Option<&str>,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    export_one_eq_preset(correction, profile, out_dir, name, &[])
+}
+
+/// [`export_one_eq`] with each speaker's evidenced playable low edge (`low_end_hz`), so
+/// the one-EQ file carries the same steep high-pass as the per-speaker file.
+pub fn export_one_eq_preset(
+    correction: &Correction,
+    profile: &Profile,
+    out_dir: &Path,
+    name: Option<&str>,
+    low_end_hz: &[f64],
+) -> Result<Vec<PathBuf>, ExportError> {
     if !has_one_eq_file(profile.format) {
         return Err(ExportError::UnsupportedCorrection {
             profile: profile.name.clone(),
@@ -339,7 +409,7 @@ pub fn export_one_eq(
         name,
         same_eq: true,
     };
-    write(correction, profile, out_dir, label, &[], None)
+    write(correction, profile, out_dir, label, low_end_hz, None)
 }
 
 /// Check that the written file matches the predicted correction: parse the exported
@@ -350,6 +420,17 @@ pub fn verify(
     correction: &Correction,
     profile: &Profile,
     written_paths: &[PathBuf],
+) -> Result<VerificationReport, ExportError> {
+    verify_with_high_pass(correction, profile, written_paths, &[])
+}
+
+/// [`verify`] for files exported with `low_end_hz` (checking the steep high-pass as well
+/// as the EQ filters and gains).
+pub fn verify_with_high_pass(
+    correction: &Correction,
+    profile: &Profile,
+    written_paths: &[PathBuf],
+    low_end_hz: &[f64],
 ) -> Result<VerificationReport, ExportError> {
     let config_paths: Vec<PathBuf> = written_paths
         .iter()
@@ -364,9 +445,10 @@ pub fn verify(
         });
     }
 
+    let hp = high_pass_for(low_end_hz);
     let quantized = quantize_correction(correction, &profile.constraints);
     let expected_channels = format::effective_channels(&quantized);
-    let eval_quantized = Correction {
+    let mut eval_quantized = Correction {
         mode: quantized.mode,
         preamp_db: quantized.preamp_db,
         shared: quantized.shared.clone(),
@@ -377,7 +459,30 @@ pub fn verify(
     let grid48 = log_grid_48ppo(20.0, 20_000.0);
 
     if profile.format == FormatId::Convolver {
-        return verify_convolver(&eval_quantized, profile, &config_paths, &grid48);
+        return verify_convolver(&eval_quantized, profile, &config_paths, &grid48, hp);
+    }
+
+    if let Some(hp_f0) = hp {
+        match profile.format {
+            FormatId::GraphicEq => {
+                eval_quantized.shared.extend(high_pass_specs(hp_f0));
+            }
+            FormatId::Pipewire
+            | FormatId::Camilladsp
+            | FormatId::EqualizerApo
+            | FormatId::GenericPeq => {
+                for spec in high_pass_specs(hp_f0) {
+                    let (f0, q) = spec.f0_q();
+                    eval_quantized
+                        .shared
+                        .push(flatfield_dsp::biquad::FilterSpec::Highpass {
+                            f0: format::round_to(f0, profile.constraints.freq_decimals),
+                            q: format::round_to(q, profile.constraints.q_decimals),
+                        });
+                }
+            }
+            FormatId::Easyeffects | FormatId::Convolver => {}
+        }
     }
 
     if profile.format == FormatId::GraphicEq {
@@ -520,7 +625,8 @@ pub fn read_back_response_db(
             if let Some(v) = easyeffects::parse_limiting(first)? {
                 c.preamp_db += v.input_gain_db;
                 for ch in &mut c.channels {
-                    ch.filters.extend(v.high_pass_hz.map(high_pass_spec));
+                    ch.filters
+                        .extend(v.high_pass_hz.into_iter().flat_map(high_pass_specs));
                 }
             }
             c
@@ -548,6 +654,7 @@ fn verify_convolver(
     profile: &Profile,
     paths: &[PathBuf],
     grid: &[f64],
+    high_pass_hz: Option<f64>,
 ) -> Result<VerificationReport, ExportError> {
     let grid: Vec<f64> = grid
         .iter()
@@ -560,6 +667,15 @@ fn verify_convolver(
     let mut delay_worst = vec![0.0f64; expected.channels.len()];
     for (path, rate, resp) in convolver::read_back(paths, &grid)? {
         let r = f64::from(rate);
+        let hp_db: Vec<f64> = match high_pass_hz {
+            Some(f0) => {
+                let cascade = flatfield_dsp::biquad::Cascade::from_specs(&high_pass_specs(f0), r);
+                grid.iter()
+                    .map(|&f| 20.0 * cascade.response(f).norm().max(1e-30).log10())
+                    .collect()
+            }
+            None => vec![0.0; grid.len()],
+        };
         for (d, c) in delay_worst.iter_mut().zip(&expected.channels) {
             let asked = c.delay_ms / 1000.0 * r;
             *d = d.max((asked.round() - asked).abs() / r * 1000.0);
@@ -579,8 +695,9 @@ fn verify_convolver(
             let want = expected.response_db(ch, fs, &grid);
             let e = want
                 .iter()
+                .zip(&hp_db)
                 .zip(got)
-                .map(|(a, b)| (a - b).abs())
+                .map(|((a, hp), b)| (a + hp - b).abs())
                 .fold(0.0f64, f64::max);
             worst[ch] = worst[ch].max(e);
         }
