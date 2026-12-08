@@ -560,6 +560,11 @@ fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
 /// spot disagreement is held back): it moved these numbers by up to 4.24 dB. The
 /// Measure loop does not run here.
 ///
+/// Re-written again for the fit-to-ideal optimizer (the realized filters now follow the
+/// ideal curve): up to 3.60 dB from the numbers before, the same on the commit before the
+/// Measure-loop fixes (b3a71ac) to the last digit. Review's own error went from 1.49 to
+/// 1.20 dB; both corrections scored alike (level free, weighted): 0.97 before, 0.63 now.
+///
 /// [`swept_from_hz`]: flatfield_app::review::swept_from_hz
 #[test]
 fn old_session_opens_and_solves_like_before() {

@@ -29,7 +29,8 @@
 //!
 //! [`Model::judge`] is the stop rule, band by band: a band is done within tolerance of
 //! the target, and blocked at its proven limit, where the speaker does not deliver the
-//! gain played (no correction can follow the band), or when two rounds brought it no
+//! gain played (the latest raise came through at less than half: its gain is held at
+//! what came through), or when two rounds brought it no
 //! closer. A band even the ideal per-band solve leaves off the target, and that
 //! measured just that, is outside what the correction aims for (under the speaker's
 //! low end, a narrow dip the target lets be, a boost cap): it is not judged. A
@@ -55,6 +56,8 @@ pub const SHRINK: f64 = 0.5;
 pub const IMPROVE_DB: f64 = 0.1;
 /// A gain this close to its limit is at it, dB.
 pub const AT_LIMIT_DB: f64 = 0.25;
+/// The share of a raise in gain that must come through, or the band does not follow it.
+pub const FOLLOWS: f64 = 0.5;
 /// Rounds a model remembers (the oldest goes first).
 pub const MEMORY: usize = 8;
 
@@ -71,10 +74,9 @@ pub enum State {
     Within,
     /// Blocked: short of the target with its gain at the lift limit.
     AtLimit,
-    /// Blocked: the ideal per-band solve reaches the band, but the band does not
-    /// follow the gain played: its measured level moved by at most half of the gain
-    /// change (the delivery slope at its least, [`E_RANGE`]). Another round would
-    /// play more for nothing.
+    /// Blocked: the band does not follow the gain played: the latest raise of its gain
+    /// came through at less than half ([`FOLLOWS`]). Another round would play more for
+    /// nothing, so its gain is held at what it delivered ([`Model::hold`]).
     Unfollowable,
     /// Blocked: off the target and no closer than two rounds ago.
     Stalled,
@@ -194,6 +196,10 @@ pub struct Model {
     pub e: Vec<f64>,
     /// The band left the model: its gain steps from the last measurement alone.
     pub fallback: Vec<bool>,
+    /// A band whose latest raise did not come through: the gain it is held at (the
+    /// gain before the raise plus what of the raise came through), dB; `NaN` for a
+    /// band that follows.
+    pub hold: Vec<f64>,
     /// The last round's measured minus predicted, level taken out, dB.
     pub gap: Vec<f64>,
     /// The last round's gain, over the median gain of the level bands, dB.
@@ -234,6 +240,7 @@ impl Model {
             r: vec![0.0; n],
             e: vec![1.0; n],
             fallback: vec![false; n],
+            hold: vec![f64::NAN; n],
             gap: vec![0.0; n],
             c: vec![0.0; n],
             m: raw.to_vec(),
@@ -323,6 +330,19 @@ impl Model {
                 }
             }
             self.prev_gap[i] = g;
+            // Whether the latest raise came through: against the round before (the
+            // plain sweep, at gain 0, before the second round). A raise, or a
+            // shortfall, no bigger than the tolerance says nothing: it is noise.
+            let (pc, pm) = if self.held >= 2 {
+                let h = (self.held - 2) * n;
+                (self.hist_c[h + i], self.hist_m[h + i])
+            } else {
+                (0.0, self.raw[i])
+            };
+            let (dc, dm) = (self.c[i] - pc, self.m[i] - pm);
+            if dc > tol && dc - dm > tol && dm < FOLLOWS * dc {
+                self.hold[i] = pc + dm.max(0.0);
+            }
             // Slope over every round and the plain sweep (gain 0, level `raw`).
             let k = (self.held + 1) as f64;
             let (mut sc, mut sm) = (0.0, self.raw[i]);
@@ -368,11 +388,16 @@ impl Model {
     /// last round's `err` (measured minus target, level matched), safeguarded
     /// ([`safeguard`]). A band whose `err` is not finite keeps its gain, and so does a
     /// band [`Self::judge`] found blocked: asking for more there changes nothing in
-    /// the band and bends the filters around it.
+    /// the band and bends the filters around it. A band that does not follow
+    /// ([`State::Unfollowable`]) goes back to [`Self::hold`].
     pub fn plan(&mut self, err: &[f64], out: &mut [f64]) {
         let tol = self.tolerance_db();
         for i in 0..out.len() {
             let (x, c) = (err[i], self.c[i]);
+            if self.state[i] == State::Unfollowable && self.hold[i].is_finite() {
+                out[i] = self.hold[i];
+                continue;
+            }
             if !x.is_finite() || !self.m[i].is_finite() || self.state[i].blocked() {
                 out[i] = c;
                 continue;
@@ -404,10 +429,11 @@ impl Model {
     /// when short with its gain at the limit ([`State::AtLimit`]). A band even the
     /// ideal leaves off by more than tolerance, and that measured that leftover
     /// within tolerance, is where the correction's own rules put it: not judged
-    /// ([`State::Out`]). It is blocked when the ideal reaches it but it does not
-    /// follow the gain played ([`State::Unfollowable`], from [`Self::observe`]'s
-    /// slope: call this after it); or when it is no closer than two rounds ago by
-    /// more than the repeatability ([`State::Stalled`], and it stays so while it is
+    /// ([`State::Out`]). It is blocked when it does not follow the gain played
+    /// ([`State::Unfollowable`]: [`Self::observe`] set its [`Self::hold`], so call
+    /// this after it); when it was on the curve the round before and drifted off at
+    /// the same gain by no more than twice the tolerance; or when it is no closer than
+    /// two rounds ago by more than the repeatability ([`State::Stalled`], and it stays so while it is
     /// off the target).
     pub fn judge(
         &mut self,
@@ -428,21 +454,25 @@ impl Model {
             let x = err[i];
             self.err[i] = x;
             let was = self.state[i];
+            // On the curve a round ago, and off now by no more than twice the
+            // tolerance with its gain all but unchanged: how sweeps differ, which no
+            // further round takes out.
+            let drifted = was == State::Within
+                && x.abs() <= 2.0 * tol
+                && self.held >= 2
+                && (self.c[i] - self.hist_c[(self.held - 2) * err.len() + i]).abs() <= tol;
             self.state[i] = if !chased[i] || !x.is_finite() {
                 State::Out
             } else if x.abs() <= tol {
                 State::Within
+            } else if self.hold[i].is_finite() {
+                State::Unfollowable
             } else if x < 0.0 && c[i] >= hi[i] - AT_LIMIT_DB {
                 State::AtLimit
             } else if predicted[i].abs() > tol && (x - predicted[i]).abs() <= tol {
                 State::Out
-            } else if predicted[i].abs() <= tol
-                && self.rounds > 0
-                && self.c[i].abs() > 2.0 * tol
-                && self.e[i] <= E_RANGE.0
-            {
-                State::Unfollowable
             } else if was == State::Stalled
+                || drifted
                 || (self.prev2_err[i].is_finite() && x.abs() > self.prev2_err[i].abs() - better)
             {
                 State::Stalled
@@ -689,9 +719,9 @@ mod tests {
         assert!((rmse(&[3.0, 4.0, 100.0], &[true, true, false]) - 12.5f64.sqrt()).abs() < 1e-12);
     }
 
-    /// A band the ideal reaches but that plays none of a 6 dB boost does not follow:
-    /// blocked at once. A band that delivers 75 % of it (compression) follows, and
-    /// one that delivers all of it is done.
+    /// A band that plays none of a 6 dB boost does not follow: blocked at once and
+    /// held at what it delivered (nothing). A band that delivers 75 % of it
+    /// (compression) follows, and one that delivers all of it is done.
     #[test]
     fn a_band_that_does_not_follow_the_gain_is_unfollowable() {
         let raw = [0.0, 0.0, -6.0, -6.0, -6.0];
@@ -716,6 +746,41 @@ mod tests {
             m.e
         );
         assert!(m.state[2].blocked());
+        let mut plan = [0.0; 5];
+        m.plan(&y, &mut plan);
+        assert_eq!((m.hold[2], plan[2]), (0.0, 0.0));
+        assert!(m.hold[3].is_nan() && m.hold[4].is_nan(), "{:?}", m.hold);
+    }
+
+    /// A raise that comes through at first and then stops: the first raise follows,
+    /// the next one (+3 dB asked, +0.5 delivered) does not, and the band is held at
+    /// the gain before it plus what came through. A cut that moves nothing says
+    /// nothing about raises.
+    #[test]
+    fn the_latest_raise_decides() {
+        let level = [true, false, false];
+        let mut m = Model::new(&[0.0, -9.0, 3.0]);
+        m.observe(&[0.0, 4.0, -4.0], &[0.0, -5.0, 3.0], &level);
+        assert!(m.hold.iter().all(|h| h.is_nan()), "{:?}", m.hold);
+        m.observe(&[0.0, 7.0, -4.0], &[0.0, -4.5, 3.0], &level);
+        assert_eq!(m.hold[1], 4.5);
+        assert!(m.hold[2].is_nan());
+    }
+
+    /// A band on the curve that drifts just off it at the same gain is how sweeps
+    /// differ: no more rounds. One that drifts far off, or whose gain moved, stays
+    /// open.
+    #[test]
+    fn a_small_drift_off_the_curve_at_the_same_gain_is_stalled() {
+        let mut m = Model::new(&[0.0; 4]);
+        let (level, on) = ([true, false, false, false], [true; 4]);
+        let (hi, pred) = ([12.0; 4], [0.0; 4]);
+        m.observe(&[0.0, 2.0, 2.0, 2.0], &[0.0, 2.0, 2.0, 2.0], &level);
+        assert!(m.judge(&[0.0; 4], &pred, &[0.0, 2.0, 2.0, 2.0], &hi, &on));
+        let c = [0.0, 2.0, 2.0, 1.0];
+        m.observe(&c, &[0.0, 1.4, 0.5, 0.4], &level);
+        assert!(!m.judge(&[0.0, -0.6, -1.5, -0.6], &pred, &c, &hi, &on));
+        assert_eq!(m.state[1..], [State::Stalled, State::Open, State::Open]);
     }
 
     #[test]
