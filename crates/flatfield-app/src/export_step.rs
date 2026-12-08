@@ -1967,8 +1967,9 @@ pub fn measured_speaker(
 }
 
 /// The gate's extra drive, dB: how far the output gain actually written
-/// (`written_gain_db`, the total into the limiter) sits under full scale. A band
-/// measured to fail within this much over the plain sweep is protected.
+/// (`written_gain_db`, the total into the limiter) sits under full scale, the cut the
+/// written preset takes (not the solver's preamp, which it replaces). A band measured to
+/// fail within this much over the plain sweep is protected.
 #[must_use]
 pub fn extra_drive_db(written_gain_db: f64) -> f64 {
     (-written_gain_db).max(0.0)
@@ -2039,9 +2040,9 @@ fn high_pass_gate(
 
 /// Every speaker's low end for the preset's high-pass, or none (every speaker or
 /// none): decided in the background save from the output gain actually written.
-/// The gain is first read with no high-pass — the same read the save then writes
-/// at when no high-pass follows, and a little under the gain a high-pass allows,
-/// so the gate only ever errs toward keeping the bass.
+/// A high-pass changes that gain (either way: its phase turn can raise a loud
+/// master's peaks), so the evidence must hold both at the gain without one and at the
+/// gain written with it; both reads are kept, so the save does not compute them again.
 fn written_low_ends(
     gates: Option<&Vec<HighPassGate>>,
     correction: &Correction,
@@ -2056,13 +2057,16 @@ fn written_low_ends(
     {
         return Vec::new();
     }
-    let written = flatfield_export::output_gain(correction, &[], speaker).limited_db;
-    let extra = extra_drive_db(written);
-    if gates
-        .iter()
-        .all(|g| g.worst_bad_db.is_some_and(|d| d <= extra))
-    {
-        gates.iter().map(|g| g.low_hz).collect()
+    let low_ends: Vec<f64> = gates.iter().map(|g| g.low_hz).collect();
+    let needed_at = |high_pass: &[f64]| {
+        let written = flatfield_export::output_gain(correction, high_pass, speaker).limited_db;
+        let extra = extra_drive_db(written);
+        gates
+            .iter()
+            .all(|g| g.worst_bad_db.is_some_and(|d| d <= extra))
+    };
+    if needed_at(&[]) && needed_at(&low_ends) {
+        low_ends
     } else {
         Vec::new()
     }
@@ -2404,53 +2408,38 @@ mod tests {
     }
 
     /// The gate's extra drive comes from the output gain actually written, not the
-    /// solver's preamp: a speaker distorting at +4 dB needs no high-pass when the
-    /// written gain is −2 dB (extra drive 2 dB), even though the old reading from a
-    /// −12 dB solver preamp (12 dB) would add one.
+    /// solver's preamp: the correction arrives with a −12 dB preamp and is written
+    /// higher, so a band failing between the written gain's cut and 12 dB gets no
+    /// high-pass (the preamp's reading would add one), one failing within the written
+    /// cut does.
     #[test]
     fn high_pass_uses_the_written_gain() {
         assert_eq!(extra_drive_db(-2.0), 2.0);
-        assert_eq!(extra_drive_db(-6.0), 6.0);
         assert_eq!(extra_drive_db(1.0), 0.0);
-        let freqs = flatfield_dsp::target::grid();
-        let positions = vec![
-            freqs
-                .iter()
-                .map(|&f| {
-                    if f < 60.0 {
-                        f64::NAN
-                    } else {
-                        80.0 - 12.0 * (450.0 / f).log2().max(0.0)
-                    }
-                })
-                .collect(),
-        ];
-        let ch = ChannelMeasurements {
-            name: "Left".into(),
-            positions,
-            weights: vec![1.0],
-        };
-        let measured = flatfield_dsp::target::prepare(
-            &freqs,
-            &[ch],
-            &flatfield_dsp::target::Target::nearfield(),
-            &flatfield_dsp::target::Rules::nearfield(),
-        )
-        .remove(0);
-        let mut distorts = flatfield_dsp::push::Limits::new();
-        for b in &mut distorts.bands {
-            if (150.0..=300.0).contains(&b.hz) {
-                b.bad_db = Some(4.0);
-                b.why = flatfield_dsp::push::Why::Distorts;
-            }
+        let mut correction = make_correction(0.0);
+        correction.preamp_db = -12.0;
+        for c in &mut correction.channels {
+            c.filters = vec![FilterSpec::Peaking {
+                f0: 1_000.0,
+                q: 0.5,
+                gain_db: 12.0,
+            }];
         }
+        // A corner (55 / 2.6 Hz) low enough that the high-pass hardly moves the gain.
+        let written = flatfield_export::output_gain(&correction, &[], None).limited_db;
+        let cut = extra_drive_db(written);
+        assert!(cut > 1.0 && cut + 0.75 < 12.0, "{written}");
+        let gates = |bad: f64| {
+            vec![HighPassGate {
+                low_hz: 55.0,
+                measured: true,
+                worst_bad_db: Some(bad),
+            }]
+        };
+        assert!(written_low_ends(Some(&gates(cut + 0.75)), &correction, None).is_empty());
         assert_eq!(
-            high_pass_low_end(&freqs, &measured, &distorts, extra_drive_db(-2.0)),
-            None
-        );
-        assert_eq!(
-            high_pass_low_end(&freqs, &measured, &distorts, extra_drive_db(-6.0)),
-            Some(measured.lf_cutoff_hz)
+            written_low_ends(Some(&gates(cut - 0.75)), &correction, None),
+            vec![55.0]
         );
     }
 

@@ -245,6 +245,8 @@ pub use easyeffects::{
     reference_signals,
 };
 
+use easyeffects::largest_boost_db;
+
 /// Whether `format`'s preset ends in a limiter (EasyEffects). The convolver files are
 /// played by apps without one too, so they count as having none; their EasyEffects
 /// preset's limiter takes up the difference.
@@ -267,7 +269,9 @@ pub fn with_output_gain(
     let gain_db = if has_limiter(profile.format) {
         gain.limited_db
     } else {
+        // The whole band the file plays, under 10 Hz included ([`largest_boost_db`]).
         gain.unlimited_db
+            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(correction))
     };
     // Rounded down to what the format can write, so that the file plays at exactly
     // this gain and never above it.

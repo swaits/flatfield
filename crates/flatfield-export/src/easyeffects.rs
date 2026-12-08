@@ -519,6 +519,45 @@ pub fn reference_signals(fs: f64) -> [Vec<f64>; 2] {
 /// format, so a sound's gain is computed once.
 const GAIN_FS: f64 = 48_000.0;
 
+/// What `correction`'s filters and level trims play, preamp left out.
+fn equalizer_of(correction: &Correction) -> volume::Eq {
+    equalizer_on(
+        correction,
+        flatfield_dsp::response::log_grid(10.0, 21_600.0, 48),
+    )
+}
+
+fn equalizer_on(correction: &Correction, freqs: Vec<f64>) -> volume::Eq {
+    let eval = Correction {
+        mode: correction.mode,
+        preamp_db: 0.0,
+        shared: correction.shared.clone(),
+        channels: effective_channels(correction),
+    };
+    volume::Eq {
+        gain_db: (0..eval.channels.len())
+            .map(|ch| eval.response_db(ch, GAIN_FS, &freqs))
+            .collect(),
+        freqs_hz: freqs,
+    }
+}
+
+/// The largest gain `correction`'s filters and level trims give any speaker at any
+/// frequency, dB, preamp left out: written at the output gain `g`, a file plays no
+/// frequency more than `g` plus this over the uncorrected signal.
+pub(crate) fn largest_boost_db(correction: &Correction) -> f64 {
+    // From 1 Hz to just under Nyquist: a shelf may still be rising under the test
+    // programs' range, and a format with no limiter must not clip there either.
+    equalizer_on(
+        correction,
+        flatfield_dsp::response::log_grid(1.0, 23_990.0, 96),
+    )
+    .gain_db
+    .iter()
+    .flatten()
+    .fold(f64::NEG_INFINITY, |a, g| a.max(*g))
+}
+
 /// The sound's one output gain ([`flatfield_dsp::volume::output_gain`]) for `correction`
 /// on speakers whose measured low ends are `low_end_hz`, with loudness judged through
 /// `speaker` (the measured responses per spot; `None`: the signal's own loudness, as if
@@ -530,19 +569,7 @@ pub fn output_gain(
     low_end_hz: &[f64],
     speaker: Option<&volume::Speaker>,
 ) -> std::sync::Arc<volume::OutputGain> {
-    let freqs = flatfield_dsp::response::log_grid(10.0, 21_600.0, 48);
-    let eval = Correction {
-        mode: correction.mode,
-        preamp_db: 0.0,
-        shared: correction.shared.clone(),
-        channels: effective_channels(correction),
-    };
-    let eq = volume::Eq {
-        gain_db: (0..eval.channels.len())
-            .map(|ch| eval.response_db(ch, GAIN_FS, &freqs))
-            .collect(),
-        freqs_hz: freqs,
-    };
+    let eq = equalizer_of(correction);
     let flat = volume::Speaker::flat(eq.gain_db.len());
     volume::output_gain(
         &eq,

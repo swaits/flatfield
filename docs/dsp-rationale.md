@@ -175,7 +175,7 @@ A point of a measured response counts only where it stands **10 dB over the room
 
 A too-quiet point is never drawn (charts show a hatched "Too quiet to measure" band), never sets a low end, and gets no aim, boost or cut: `target::prepare` reads it as NaN (weight 0, out of range, deviation 0). Distortion counts only harmonics 10 dB over the noise read through their own windows; with none, a band's distortion is unknown, never a number. On the owner's laptop session (fault 51) the bass under ~180–215 Hz sat 0–8 dB over a 117 Hz hum and was read as 30–300 % distortion; now 134–163 of each curve's 480 points are marked, and none of them reaches the solve (`owner_session_reads_the_real_arrival`).
 
-The saved preset's high-pass is set only from clean data: every point from the low end down to the high-pass corner (low end / 2.6) is measured, and a band at or under the low end distorts or does not rise within the written output gain's cut under full scale (`export_step::high_pass_low_end`). On the owner's session no channel qualifies, so no high-pass, and the bass is left uncut under 450 Hz (it was a 170.8 Hz high-pass removing 9.8 dB at 100 Hz).
+The saved preset's high-pass is set only from clean data: every point from the low end down to the high-pass corner (low end / 2.6) is measured, and a band at or under the low end distorts or does not rise within the written output gain's cut under full scale (`export_step::high_pass_low_end`, `extra_drive_db`). On the owner's session no channel qualifies, so no high-pass, and the bass is left uncut under 450 Hz (it was a 170.8 Hz high-pass removing 9.8 dB at 100 Hz).
 
 ## A laptop's response is room-free
 

@@ -478,7 +478,7 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
                 assert!(file.ends_with(" sound.json"), "{file}");
                 assert!(
                     flatfield_export::read_limiting(
-                        &ok.written_files
+                        ok.written_files
                             .iter()
                             .find(|f| f.ends_with(file))
                             .expect("the preset")

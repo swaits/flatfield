@@ -296,6 +296,8 @@ struct Saved {
     /// EasyEffects' preset written with the speakers' measured low ends (so with its
     /// high-pass where they allow one), in a folder of its own.
     limited: Option<Result<Vec<PathBuf>, String>>,
+    /// That preset's output gain less this set's (a high-pass changes the gain), dB.
+    limited_shift_db: f64,
     /// Each speaker's realized error vs the target, its ideal's error, and its error
     /// uncorrected (weighted, as the solver reports them), dB.
     errors: Vec<(f64, f64, f64)>,
@@ -415,10 +417,16 @@ fn save_all(
             };
             let low_ends: Vec<f64> = solved.regions.iter().map(|r| r.lf_cutoff_hz).collect();
             // The same preset with the speakers' measured low ends given (its high-pass),
-            // in a folder of its own.
+            // in a folder of its own, at the gain Save writes with that high-pass.
+            let with_low_ends = if profile.format == FormatId::Easyeffects {
+                with_output_gain(raw, &profile, &low_ends, None)
+            } else {
+                correction.clone()
+            };
+            let limited_shift_db = with_low_ends.preamp_db - correction.preamp_db;
             let limited = (profile.format == FormatId::Easyeffects && files.is_ok()).then(|| {
                 export_preset(
-                    &correction,
+                    &with_low_ends,
                     &profile,
                     &pdir.join("with low ends"),
                     Some(curve.name()),
@@ -433,6 +441,8 @@ fn save_all(
                 .filter(|_| has_one_eq_file(profile.format))
                 .filter(|_| files.is_ok() && !flatfield_export::is_one_eq(&correction))
                 .map(|one| {
+                    // As Save writes it: at its own output gain.
+                    let one = &with_output_gain(one, &profile, &[], None);
                     let files = export_one_eq(one, &profile, &pdir, Some(curve.name()))
                         .map_err(|e| e.to_string());
                     let (verify, read_back) = match &files {
@@ -507,6 +517,7 @@ fn save_all(
                 one_eq,
                 regions: solved.regions.clone(),
                 limited,
+                limited_shift_db,
                 errors,
             }
         })
@@ -674,6 +685,15 @@ fn b_nothing_above_0_db() {
     let dense = dense_grid();
     for s in matrix() {
         let Some(Ok(rb)) = &s.read_back else { continue };
+        if flatfield_export::has_limiter(s.profile.format) {
+            // Its output gain may lift a boosted band over 0 dB: the preset's limiter
+            // holds the ceiling (`j_easyeffects_presets`, `easyeffects_limiter`).
+            let first = &s.files.as_ref().expect("read back, so saved")[0];
+            if !matches!(read_limiting(first), Ok(Some(_))) {
+                fails.push(format!("{}: no limiter", s.what));
+            }
+            continue;
+        }
         for (ci, r) in rb.iter().enumerate() {
             let (i, peak) = r
                 .iter()
@@ -746,6 +766,24 @@ fn band(lo: f64, hi: f64) -> Vec<usize> {
         .collect()
 }
 
+/// How much louder `s`'s file is meant to be than `t`'s, dB: the difference of their
+/// output gains when only one of the two formats has a limiter (which may then not be
+/// the quieter one), else nothing, so the two files must match outright.
+fn gain_apart_db(s: &Saved, t: &Saved, fails: &mut Vec<String>) -> f64 {
+    let limiter = |x: &Saved| flatfield_export::has_limiter(x.profile.format);
+    if limiter(s) == limiter(t) {
+        return 0.0;
+    }
+    let apart = s.correction.preamp_db - t.correction.preamp_db;
+    if (limiter(s) && apart < -1e-9) || (limiter(t) && apart > 1e-9) {
+        fails.push(format!(
+            "{} and {}: the format with the limiter is {apart:+.2} dB off, quieter",
+            s.what, t.profile.id
+        ));
+    }
+    apart
+}
+
 #[test]
 fn d_every_format_reads_back_the_correction() {
     let mut fails = Vec::new();
@@ -806,10 +844,11 @@ fn d_every_format_reads_back_the_correction() {
                 continue;
             }
             let Some(Ok(rt)) = &t.read_back else { continue };
+            let apart = gain_apart_db(s, t, &mut fails);
             for ci in 0..rb.len() {
                 let err = audible
                     .iter()
-                    .map(|&i| (rb[ci][i] - rt[ci][i]).abs())
+                    .map(|&i| (rb[ci][i] - rt[ci][i] - apart).abs())
                     .fold(0.0, f64::max);
                 if err > READ_BACK_TOL_DB {
                     fails.push(format!(
@@ -1293,8 +1332,10 @@ fn g_full_formats_hold_reviews_correction() {
                 continue;
             }
             let Some(Ok(rt)) = &t.read_back else { continue };
+            let apart = gain_apart_db(s, t, &mut fails);
             for ci in 0..rb.len() {
-                let (i, err) = dist(&rb[ci], &rt[ci]);
+                let level: Vec<f64> = rt[ci].iter().map(|v| v + apart).collect();
+                let (i, err) = dist(&rb[ci], &level);
                 worst = worst.max(err);
                 if err > ONE_CORRECTION_TOL_DB {
                     fails.push(format!(
@@ -2336,8 +2377,10 @@ fn easyeffects_level_trim() {
         };
         for (corr, file) in &sets {
             let measured = ee.play(file);
+            // The preset's limiter brings the level to the sound's output gain.
+            let up = read_limiting(file).unwrap().expect("limiter").input_gain_db;
             for (ci, tones) in measured.iter().enumerate() {
-                let want = corr.preamp_db + corr.channels[ci].gain_db;
+                let want = corr.preamp_db + up + corr.channels[ci].gain_db;
                 for got in tones {
                     worst = worst.max((got - want).abs());
                 }
@@ -2631,7 +2674,11 @@ fn j_easyeffects_presets() {
             .iter()
             .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, [want_name.clone()], "one preset per sound");
+        assert_eq!(
+            names,
+            std::slice::from_ref(&want_name),
+            "one preset per sound"
+        );
         if !matches!(read_limiting(&files[0]), Ok(Some(v)) if v.input_gain_db == 0.0) {
             fails.push(format!("{}: no limiter at 0 dB input gain", s.what));
         }
@@ -2652,7 +2699,9 @@ fn j_easyeffects_presets() {
         }
         let (file, v) = limited_preset_of(s).expect("the preset's limiter");
         checked += 1;
-        match flatfield_export::verify(&s.correction, &s.profile, vb_files) {
+        let mut written = s.correction.clone();
+        written.preamp_db += s.limited_shift_db;
+        match flatfield_export::verify(&written, &s.profile, vb_files) {
             Ok(r) if r.passed => {}
             other => fails.push(format!("{}: equalizer round trip {other:?}", s.what)),
         }
@@ -2663,7 +2712,7 @@ fn j_easyeffects_presets() {
             let review = s.primary.response_db(ci, FS, &freqs);
             for (k, &f) in freqs.iter().enumerate() {
                 let eq = resp[k] - v.input_gain_db - high_pass_db(&v, f);
-                let off = (eq - review[k]).abs();
+                let off = (eq - review[k] - s.limited_shift_db).abs();
                 worst = worst.max(off);
                 if off > ONE_CORRECTION_TOL_DB {
                     fails.push(format!(
@@ -3482,9 +3531,9 @@ fn limiter_behaviour(ee: &PrivateEe, s: &Saved) -> Vec<String> {
     let b = ab("attack", json!(0.25), "attack 0.25");
     // Shorter than the written attack by enough to read only when that is 2.5 ms or more.
     let readable = v.attack_ms >= 2.5;
-    check(!readable || b.pre_ms + 1 <= base.pre_ms, "attack");
+    check(!readable || b.pre_ms < base.pre_ms, "attack");
     let b = ab("lookahead", json!(1.0), "lookahead 1");
-    check(!readable || b.pre_ms + 1 <= base.pre_ms, "lookahead");
+    check(!readable || b.pre_ms < base.pre_ms, "lookahead");
     // From 5 ms up the release makes no difference to this probe: the engine holds the
     // written value (read back above), and these only show what it plays.
     for (ms, tag) in [(5.0, "release 5"), (10.0, "release 10")] {
