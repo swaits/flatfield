@@ -54,12 +54,14 @@ pub fn paint_home_indicator(ui: &mut egui::Ui, size: f32, active: bool, tokens: 
     p.line(walls.to_vec(), s);
 }
 
-/// Paint a step indicator in the left rail (check circle, active ring, or muted ring).
+/// Paint a step indicator in the left rail (check circle, active ring, muted ring, or
+/// dimmed locked ring).
 pub fn paint_step_indicator(
     ui: &mut egui::Ui,
     size: f32,
     active: bool,
     completed: bool,
+    locked: bool,
     tokens: &Tokens,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
@@ -67,7 +69,7 @@ pub fn paint_step_indicator(
     let c = rect.center();
     let r = size * 0.36;
 
-    if completed {
+    if completed && !locked {
         p.circle_stroke(c, r, Stroke::new(1.5, tokens.ok));
         let check = [
             pos2(c.x - r * 0.45, c.y + r * 0.05),
@@ -75,11 +77,16 @@ pub fn paint_step_indicator(
             pos2(c.x + r * 0.50, c.y - r * 0.35),
         ];
         p.line(check.to_vec(), Stroke::new(1.6, tokens.ok));
-    } else if active {
+    } else if active && !locked {
         p.circle_stroke(c, r, Stroke::new(1.6, tokens.accent));
         p.circle_filled(c, r * 0.42, tokens.accent);
     } else {
-        p.circle_stroke(c, r, Stroke::new(1.25, tokens.text_muted));
+        let color = if locked {
+            tokens.text_muted.gamma_multiply(0.45)
+        } else {
+            tokens.text_muted
+        };
+        p.circle_stroke(c, r, Stroke::new(1.25, color));
     }
 }
 

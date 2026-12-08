@@ -246,13 +246,25 @@ fn measure_with(h: &mut Harness<'_, FlatfieldApp>, button: &str) {
     assert_eq!(h.state().error_message(), None);
 }
 
+fn advance_to_level(h: &mut Harness<'_, FlatfieldApp>) {
+    press(h, "Next: Connect");
+    press(h, "Next: Level");
+    assert_eq!(h.state().screen(), Screen::Level);
+}
+
+fn advance_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
+    advance_to_level(h);
+    press(h, "Next: Measure");
+    assert_eq!(h.state().screen(), Screen::Measure);
+}
+
 /// A saved session of one measured spot on speakers whose bass stops at `corner_hz`,
 /// of a desk with the subwoofer question answered by `answer`.
 fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
     let speakers = Speakers::new(corner_hz);
     let mut h = app(&speakers, dir);
     new_setup(&mut h, "Desktop speakers", Some(answer));
-    click(&mut h, "Measure");
+    advance_to_measure(&mut h);
     measure_with(&mut h, "Measure spot 1");
     saved_path(h)
 }
@@ -264,7 +276,7 @@ fn measured_after_level(dir: &Path, corner_hz: f64, strains: bool) -> PathBuf {
     let speakers = Speakers::new(corner_hz);
     let mut h = app(&speakers, dir);
     new_setup(&mut h, "Desktop speakers", Some("Yes"));
-    click(&mut h, "Level");
+    advance_to_level(&mut h);
     press(&mut h, "Start test sound");
     wait(&mut h, |s| {
         s.level_view()
@@ -375,16 +387,21 @@ fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
         ("Home theater", None, true),
     ] {
         new_setup(&mut h, card, answer);
-        for step in ["Level", "Measure"] {
-            click(&mut h, step);
-            assert_eq!(shows(&h, REMINDER), sub, "{card} {answer:?} on {step}");
-            assert!(!shows(&h, QUESTION), "{card}: answered");
-        }
+        advance_to_level(&mut h);
+        assert_eq!(shows(&h, REMINDER), sub, "{card} {answer:?} on Level");
+        assert!(!shows(&h, QUESTION), "{card}: answered");
+        press(&mut h, "Next: Measure");
+        assert_eq!(h.state().screen(), Screen::Measure);
+        assert_eq!(shows(&h, REMINDER), sub, "{card} {answer:?} on Measure");
+        assert!(!shows(&h, QUESTION), "{card}: answered");
     }
 
-    // Skipping the question by the rail: it is asked again, and nothing is measured
-    // until it is answered.
-    new_setup(&mut h, "Desktop speakers", None);
+    // Changing to Desktop speakers after reaching Measure leaves the question unanswered:
+    // returning to Level/Measure asks it again and disables measuring until answered.
+    new_setup(&mut h, "Laptop", None);
+    advance_to_measure(&mut h);
+    click(&mut h, "What you're tuning");
+    click(&mut h, "Desktop speakers");
     for step in ["Level", "Measure"] {
         click(&mut h, step);
         assert!(shows(&h, QUESTION), "asked on {step}");
@@ -401,7 +418,7 @@ fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
     let speakers = Speakers::new(WITH_SUB_HZ);
     let mut h = app(&speakers, &dir);
     new_setup(&mut h, "Desktop speakers", Some("Yes"));
-    click(&mut h, "Measure");
+    advance_to_measure(&mut h);
 
     // The subwoofer playing (35 Hz): nothing to say.
     measure_with(&mut h, "Measure spot 1");
@@ -418,6 +435,12 @@ fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
     assert!((90.0..180.0).contains(&low), "without the sub: {low:.0} Hz");
     assert!(shows(&h, "Spot 2 has much less deep bass than spot 1"));
     assert!(enabled(&h, "Next spot"), "going on is never blocked");
+
+    // Finish spot 3 so Measure completes and unlocks Review & Export.
+    speakers.set_corner(WITH_SUB_HZ);
+    press(&mut h, "Next spot");
+    measure_with(&mut h, "Measure spot 3");
+    wait(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
 
     // Review and Export say it too, and lead back to the spot.
     for step in ["Review", "Export"] {
@@ -440,7 +463,7 @@ fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
     speakers.set_corner(WITHOUT_SUB_HZ);
     for (answer, warned) in [("Yes", true), ("No", false)] {
         new_setup(&mut h, "Desktop speakers", Some(answer));
-        click(&mut h, "Measure");
+        advance_to_measure(&mut h);
         measure_with(&mut h, "Measure spot 1");
         assert_eq!(shows(&h, "Spot 1 has no deep bass"), warned, "{answer}");
         assert_eq!(h.state().missing_sub().is_some(), warned);
@@ -763,9 +786,10 @@ fn the_subwoofer_words_fit_and_no_stray_dots_sit_by_next_export() {
         let mut h = app_sized(&speakers, &dir, size, false);
         h.state_mut().start_new_measurement();
         h.step();
-        h.state_mut().set_screen(Screen::Measure);
+        advance_to_measure(&mut h);
         // A desk, question unanswered.
         h.state_mut().set_screen(Screen::Scenario);
+        h.step();
         click(&mut h, "Desktop speakers");
         h.state_mut().set_screen(Screen::Measure);
         h.step();
@@ -794,7 +818,12 @@ fn the_subwoofer_words_fit_and_no_stray_dots_sit_by_next_export() {
         }
         assert!(shows(&h, "Spot 1 has no deep bass"));
         assert_measure_fits(&h, size, "finding");
-        h.state_mut().set_screen(Screen::Review);
+        for spot in 2..=h.state().spot_count() {
+            press(&mut h, "Next spot");
+            measure_with(&mut h, &format!("Measure spot {spot}"));
+        }
+        press(&mut h, "Next: Review");
+        assert_eq!(h.state().screen(), Screen::Review);
         wait(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
         let bar =
             egui::Rect::from_min_max(egui::pos2(0.0, size.y - BOTTOM_BAR_HEIGHT), size.to_pos2());
@@ -840,14 +869,18 @@ fn sub_screenshots() {
         .save(out.join("sub-setup-420.png"))
         .unwrap();
     click(&mut h, "Yes");
-    click(&mut h, "Measure");
+    advance_to_measure(&mut h);
     measure_with(&mut h, "Measure spot 1");
     h.run_steps(5);
     h.render()
         .expect("render")
         .save(out.join("sub-measure-420.png"))
         .unwrap();
-    h.state_mut().set_screen(Screen::Review);
+    for spot in 2..=h.state().spot_count() {
+        press(&mut h, "Next spot");
+        measure_with(&mut h, &format!("Measure spot {spot}"));
+    }
+    press(&mut h, "Next: Review");
     wait(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.run_steps(5);
     h.render()

@@ -239,6 +239,28 @@ fn level_backend(gain: f64) -> Arc<FakeBackend> {
     Arc::new(be)
 }
 
+fn go_to_connect(h: &mut Harness<'_, FlatfieldApp>) {
+    click_button(h, "New measurement");
+    h.step();
+    click_button(h, "Next: Connect");
+    h.step();
+    assert_eq!(h.state().screen(), Screen::Connect);
+}
+
+fn go_to_level(h: &mut Harness<'_, FlatfieldApp>) {
+    go_to_connect(h);
+    click_button(h, "Next: Level");
+    h.step();
+    assert_eq!(h.state().screen(), Screen::Level);
+}
+
+fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
+    go_to_level(h);
+    click_button(h, "Next: Measure");
+    h.step();
+    assert_eq!(h.state().screen(), Screen::Measure);
+}
+
 #[test]
 fn level_screen_shows_stop_while_playing_and_escape_stops() {
     let (backend, started_rx) = GatedFakeBackend::for_stop();
@@ -246,8 +268,7 @@ fn level_screen_shows_stop_while_playing_and_escape_stops() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     settle(&mut harness);
-    harness.state_mut().set_screen(Screen::Level);
-    harness.step();
+    go_to_level(&mut harness);
     assert!(harness.query_by_label("Set the volume").is_some());
     assert!(harness.query_by_label("Stop sound").is_none());
 
@@ -271,8 +292,7 @@ fn level_screen_shows_stop_while_playing_and_escape_stops() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend2, true));
     settle(&mut harness2);
-    harness2.state_mut().set_screen(Screen::Level);
-    harness2.step();
+    go_to_level(&mut harness2);
     click_button(&mut harness2, "Start test sound");
     harness2.step();
     wait_signal(&mut harness2, &started_rx2);
@@ -289,8 +309,7 @@ fn level_good_then_continue_uses_same_digital_level_for_measure() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     settle(&mut harness);
-    harness.state_mut().set_screen(Screen::Level);
-    harness.step();
+    go_to_level(&mut harness);
     click_button(&mut harness, "Start test sound");
     step_until(&mut harness, |s| {
         s.level_view()
@@ -385,8 +404,7 @@ fn paced_app(hold: bool, countdown_s: f64) -> Harness<'static, FlatfieldApp> {
             a
         });
     settle(&mut h);
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
+    go_to_measure(&mut h);
     h
 }
 
@@ -597,8 +615,7 @@ fn error_states_render_in_plain_words() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(|cc| FlatfieldApp::new(cc, Arc::new(NoMicBackend), true));
     settle(&mut harness_no_mic);
-    harness_no_mic.state_mut().set_screen(Screen::Connect);
-    harness_no_mic.step();
+    go_to_connect(&mut harness_no_mic);
     assert!(harness_no_mic.query_by_label("Not plugged in").is_some());
 
     // Sample rate mismatch state.
@@ -611,8 +628,7 @@ fn error_states_render_in_plain_words() {
             a
         });
     settle(&mut harness);
-    harness.state_mut().set_screen(Screen::Measure);
-    harness.step();
+    go_to_measure(&mut harness);
     click_button(&mut harness, "Measure spot 1");
     step_until(&mut harness, |s| !s.is_measuring());
     harness.step();
@@ -661,8 +677,7 @@ fn render_flow_screenshots() {
         h.step();
         drop_cal_file(&mut h, "umik1_7103946.txt", cal_bytes);
         h.step();
-        h.state_mut().set_screen(Screen::Measure);
-        h.step();
+        go_to_measure(&mut h);
         click_button(&mut h, "Measure spot 1");
         // Mid-spot: round 2, the Right sweep through the correction, halfway.
         step_until(&mut h, |s| {
@@ -693,23 +708,52 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     settle(&mut harness);
+    // On cold Home all six calibration steps are locked and clicking them stays on Home.
+    for label in [
+        "What you're tuning",
+        "Connect",
+        "Level",
+        "Measure",
+        "Review",
+        "Export",
+    ] {
+        click_rail(&mut harness, label);
+        assert_eq!(
+            harness.state().screen(),
+            Screen::Home,
+            "cold Home keeps {label} locked"
+        );
+    }
+    // Opening a saved session unlocks every step; each rail click lands on the first click.
+    let dir = std::env::temp_dir().join(format!("flatfield-rail-nav-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.flatfield");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/old_session_2spot.flatfield"),
+        &path,
+    )
+    .unwrap();
+    harness.state_mut().open_session(&path);
+    harness.run_steps(2);
     for (label, screen, title) in [
         ("Level", Screen::Level, "Set the volume"),
         ("Connect", Screen::Connect, "Speakers and microphone"),
         (
             "Measure",
             Screen::Measure,
-            "Spot 1 of 3 — Mic at your left ear",
+            "Spot 3 of 3 — Mic where the middle of your head is, facing the screen",
         ),
         (
             "Review",
             Screen::Review,
-            "Nothing measured yet. Measure a spot first.",
+            "How your speakers sound across your listening spots, and how the correction fixes them.",
         ),
         (
             "Export",
             Screen::Export,
-            "Measure at least one spot and review your correction before exporting.",
+            "Save correction files and step-by-step setup instructions for your sound app.",
         ),
         (
             "What you're tuning",
@@ -722,6 +766,7 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
         assert_eq!(harness.state().screen(), screen, "after clicking {label}");
         assert!(harness.query_by_label(title).is_some(), "{title}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The rail and the Measure screen say the same thing at every spot, in the
@@ -732,8 +777,9 @@ fn rail_and_screen_spot_wording_match_at_every_spot() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(|cc| FlatfieldApp::new(cc, synthetic_laptop_backend(), true));
     settle(&mut h);
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
+    // Before reaching Measure, the rail does not show "Spot 1 of 3".
+    assert!(h.query_by_label("Spot 1 of 3").is_none());
+    go_to_measure(&mut h);
     for i in 0..3 {
         click_button(&mut h, &format!("Spot {}", i + 1));
         h.run_steps(2);
@@ -761,8 +807,7 @@ fn fake_sweep_progress_moves_and_every_speaker_gets_a_sample_per_round() {
             a
         });
     settle(&mut h);
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
+    go_to_measure(&mut h);
     click_button(&mut h, "Measure spot 1");
     let mut values: Vec<u64> = Vec::new();
     for _ in 0..FRAME_CAP {

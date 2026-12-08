@@ -640,11 +640,6 @@ pub struct SpeakerReviewPlot {
     pub miss_after_db: f64,
     /// "Closer to the curve: 2.5 → 1.4 dB · 5.0 dB quieter".
     pub loudness: String,
-    /// Each remaining gap from the curve and why it is there, low to high
-    /// ("Below 90 Hz: speaker can't play this low").
-    pub gaps: Vec<String>,
-    /// Where each of `gaps` is, Hz: the chart's numbered pins, one per note, in order.
-    pub pins: Vec<f64>,
     /// The most lift each band of the played range was measured clean at
     /// (`push::Band::clean_db`; log10 Hz, dB): the correction strip's limit line.
     pub proven: Vec<PlotPoint>,
@@ -1546,7 +1541,6 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
         id: sp.chart_id.as_str(),
         f_lo: from,
         plays: Some((low, sp.high_edge_hz)),
-        pins: &sp.pins,
         proven: &sp.proven,
         // Shaded only when the person turned the range down under where it plays.
         broad_above: (sp.upper_limit_hz < sp.high_edge_hz * 0.99).then_some(sp.upper_limit_hz),
@@ -1823,12 +1817,10 @@ pub fn compute_solve_from_until(
             err_before,
             err_after,
         );
-        let sp = with_gaps(
+        let sp = with_loudness_and_proven(
             sp,
-            &freqs,
             reg,
             &decisions.limits_for(&channels[ci].name),
-            decisions,
             primary.correction.preamp_db,
         );
         speaker_plots.push(sp);
@@ -2182,27 +2174,17 @@ fn build_speaker_plot(
         miss_before_db: rms(&avg_db),
         miss_after_db: rms(&pred_db),
         loudness: String::new(),
-        gaps: Vec::new(),
-        pins: Vec::new(),
         proven: Vec::new(),
     }
 }
 
-/// A gap smaller than this (dB, a band's mean distance from the curve) is not listed.
-pub const GAP_DB: f64 = 1.5;
-/// Most gaps listed per speaker.
-const MAX_GAPS: usize = 4;
-
-/// `sp` with its loudness line and its gaps: each 1/3-octave band of the corrected
-/// range (from 20 Hz) whose predicted response is more than [`GAP_DB`] off the curve,
-/// with the reason, neighbouring bands with the same reason joined. `limits` are the
-/// speaker's measured boost limits, `preamp_db` the correction's preamp.
-fn with_gaps(
+/// `sp` with its loudness line and the correction strip's proven-lift line over the
+/// speaker's played range. `limits` are the speaker's measured boost limits, `preamp_db`
+/// the correction's preamp.
+fn with_loudness_and_proven(
     mut sp: SpeakerReviewPlot,
-    freqs: &[f64],
     reg: &ChannelRegion,
     limits: &Limits,
-    decisions: &Decisions,
     preamp_db: f64,
 ) -> SpeakerReviewPlot {
     sp.loudness = format!(
@@ -2211,104 +2193,6 @@ fn with_gaps(
         sp.miss_after_db,
         (-preamp_db).max(0.0)
     );
-    let pred: Vec<f64> = sp.predicted_curve.iter().map(|p| p.y).collect();
-    let target: Vec<f64> = sp.target_curve.iter().map(|p| p.y).collect();
-    // The lines start where the measurements' sweep did, this far up the grid.
-    let skip = freqs.len() - pred.len();
-    let edge = 2f64.powf(1.0 / 6.0);
-    let mut rows: Vec<(f64, f64, f64, String)> = Vec::new();
-    let mut below = false;
-    for b in &limits.bands {
-        if b.hz < NEARFIELD_F1_HZ || b.hz > sp.upper_limit_hz {
-            continue;
-        }
-        let idx: Vec<usize> = (skip..freqs.len())
-            .filter(|&i| freqs[i] >= b.hz / edge && freqs[i] < b.hz * edge)
-            .collect();
-        if idx.is_empty() {
-            continue;
-        }
-        let off = idx
-            .iter()
-            .map(|&i| pred[i - skip] - target[i - skip])
-            .sum::<f64>()
-            / idx.len() as f64;
-        // Too quiet to measure: said once, below.
-        if off.is_nan() || off.abs() <= GAP_DB {
-            continue;
-        }
-        if b.hz / edge <= reg.playable_low_hz {
-            // One line for everything below the low end (a band that reaches below it
-            // too), never a dB figure there.
-            below |= off < 0.0;
-            continue;
-        }
-        let w = idx.iter().map(|&i| reg.weight[i]).sum::<f64>() / idx.len() as f64;
-        // The most the correction lifts anywhere in the band.
-        let lifted = idx
-            .iter()
-            .map(|&i| sp.correction[i - skip].y)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let why = if off > 0.0 {
-            "louder than the curve; the filters can't follow it closer".to_string()
-        } else if b.hz < reg.lf_cutoff_hz {
-            // Below the LF cutoff only a boost measured clean is played.
-            "close to the speaker's low end, lifted only as far as it measured clean".to_string()
-        } else if b.hz < 2.0 * reg.lf_cutoff_hz && lifted > 0.0 {
-            // The excursion guard ([`flatfield_dsp::target::EXCURSION_DB_PER_OCT`]).
-            "close to the speaker's low end, where a bigger lift would overdrive it".to_string()
-        } else if w < 0.3 {
-            "moves with your head, so it is left alone".to_string()
-        } else if b.bad_db.is_none() && decisions.max_boost_db < push::CEILING_DB - 0.25 {
-            format!("your boost limit (+{:.0} dB)", decisions.max_boost_db)
-        } else {
-            match (b.why, b.bad_db) {
-                (push::Why::Distorts, Some(bad)) => format!("distorts above +{bad:.1} dB"),
-                (push::Why::NoRise, Some(bad)) => format!("gets no louder above +{bad:.1} dB"),
-                _ if lifted >= push::CEILING_DB - 0.5 => {
-                    format!(
-                        "already +{:.0} dB, the most Flatfield boosts",
-                        push::CEILING_DB
-                    )
-                }
-                _ => "the filters can't follow it closer".to_string(),
-            }
-        };
-        match rows.last_mut() {
-            Some(last) if last.3 == why && (b.hz / last.1).log2() < 0.4 => {
-                last.1 = b.hz;
-                last.2 = if off.abs() > last.2.abs() {
-                    off
-                } else {
-                    last.2
-                };
-            }
-            _ => rows.push((b.hz, b.hz, off, why)),
-        }
-    }
-    // Each note with where its pin goes.
-    let low_end = below.then(|| {
-        let words = format!(
-            "Below {} — speaker can't play this low",
-            crate::measure_loop::hz_words(reg.playable_low_hz)
-        );
-        (reg.playable_low_hz, words)
-    });
-    let quiet = sp.quiet.first().map(|&(lo, hi)| {
-        let first = sp.overall_measured.first().map_or(0.0, |p| 10f64.powf(p.x));
-        let words = if lo <= first * 1.01 {
-            format!(
-                "Below {} — too quiet to measure, left as it is",
-                crate::measure_loop::hz_words(hi)
-            )
-        } else {
-            format!(
-                "Around {} — too quiet to measure, left as it is",
-                crate::measure_loop::hz_words((lo * hi).sqrt())
-            )
-        };
-        ((lo * hi).sqrt(), words)
-    });
     let (lo, hi) = (reg.playable_low_hz, reg.hf_cutoff_hz);
     sp.proven = limits
         .bands
@@ -2319,31 +2203,6 @@ fn with_gaps(
     if sp.proven.iter().all(|p| p.y <= 0.0) {
         sp.proven.clear();
     }
-    (sp.pins, sp.gaps) = quiet
-        .into_iter()
-        .chain(low_end)
-        .chain(
-            rows.into_iter()
-                .take(MAX_GAPS - usize::from(below) - usize::from(!sp.quiet.is_empty()))
-                .map(|(lo, hi, off, why)| {
-                    let at = if (hi / lo).log2() < 0.1 {
-                        format!("Around {}", crate::measure_loop::hz_words(lo))
-                    } else {
-                        format!(
-                            "{}–{}",
-                            crate::measure_loop::hz_words(lo),
-                            crate::measure_loop::hz_words(hi)
-                        )
-                    };
-                    let words = format!(
-                        "{at}: {:.1} dB {} — {why}",
-                        off.abs(),
-                        if off < 0.0 { "short" } else { "over" }
-                    );
-                    ((lo * hi).sqrt(), words)
-                }),
-        )
-        .unzip();
     sp
 }
 

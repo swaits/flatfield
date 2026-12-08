@@ -99,8 +99,6 @@ pub struct FrequencyChart<'a> {
     /// Where the speaker plays (lowest, highest), Hz: lit, the rest dimmed as filtered
     /// out and not counted, both edges marked and named. After starts at its low edge.
     pub plays: Option<(f64, f64)>,
-    /// Numbered pins (Hz), 1 up: one per note under the chart, in the notes' order.
-    pub pins: &'a [f64],
     /// The most lift each band proved it takes (log10 Hz, dB): a dotted line in the
     /// Correction lane, with a dot where the correction presses against it.
     pub proven: &'a [PlotPoint],
@@ -513,10 +511,7 @@ impl FrequencyChart<'_> {
             opt(self.low_end),
             opt(self.broad_above),
         ];
-        let marks = (plays.into_iter())
-            .chain([self.pins.len() as u64])
-            .chain(self.pins.iter().map(|f| f.to_bits()))
-            .chain(words(8, self.proven));
+        let marks = (plays.into_iter()).chain(words(8, self.proven));
         let quiet = [self.quiet.len() as u64].into_iter().chain(
             self.quiet
                 .iter()
@@ -576,7 +571,6 @@ impl FrequencyChart<'_> {
             pa,
             pb,
         ];
-        let pins = self.pins.iter().map(|f| f.to_bits());
         let quiet = self
             .quiet
             .iter()
@@ -585,7 +579,6 @@ impl FrequencyChart<'_> {
         let curve = self.header.map_or("", |h| h.curve);
         curves
             .chain(scalars.map(f64::to_bits))
-            .chain(pins)
             .chain(quiet)
             .chain(curve.bytes().map(u64::from))
             .chain([flags])
@@ -885,8 +878,7 @@ impl FrequencyChart<'_> {
     }
 
     /// The played range over the curves: outside it dimmed (filtered out, not counted)
-    /// with the house curve left whole, both edges marked through both panels, and the
-    /// numbered pins on the bands held short.
+    /// with the house curve left whole, and both edges marked through both panels.
     fn range(
         &self,
         r: &mut Rec<'_>,
@@ -926,42 +918,6 @@ impl FrequencyChart<'_> {
         let edge = Stroke::new(1.2, tokens.accent_text.gamma_multiply(0.75));
         for x in [xa, xb] {
             r.seg(pos2(x, plot.top() - EDGE_H + 4.0), pos2(x, bottom), edge);
-        }
-        if self.pins.is_empty() {
-            return;
-        }
-        names.push("Pins");
-        let ink = Stroke::new(1.2, tokens.text);
-        let after = self.line(Line::After).map(|a| self.drawn(Line::After, a));
-        // A pin's head never overlaps the one before it: it steps right, on a leader.
-        let mut last_head = f32::NEG_INFINITY;
-        for (i, &hz) in self.pins.iter().enumerate() {
-            let x = g.x_of(hz);
-            let lx = hz.log10();
-            let a = after
-                .filter(|a| a.first().is_some_and(|q| q.x <= lx + 1e-9))
-                .and_then(|a| at(a, lx));
-            let t = self.line(Line::Target).and_then(|t| at(t, lx)).or(a);
-            let y = |db: f64| g.y_of(db).clamp(plot.top() + 18.0, plot.bottom() - 2.0);
-            let yt = t.map_or(plot.top() + 18.0, y);
-            if let Some(ya) = a.map(y) {
-                r.seg(pos2(x, yt), pos2(x, ya), ink);
-            }
-            r.seg(pos2(x - 3.0, yt), pos2(x + 3.0, yt), ink);
-            let c = pos2(x.max(last_head + 16.0), yt - 11.0);
-            last_head = c.x;
-            if c.x > x + 0.5 {
-                r.seg(pos2(x, yt), c, ink);
-            }
-            r.add(Shape::circle_filled(c, 7.0, tokens.text));
-            let n = (i + 1).to_string();
-            r.text(
-                c,
-                Align2::CENTER_CENTER,
-                &n,
-                semibold(9.5),
-                tokens.surface_card,
-            );
         }
     }
 
@@ -1600,9 +1556,9 @@ fn chip(ui: &mut Ui, tokens: &Tokens, job: LayoutJob, tinted: bool) {
 }
 
 /// One speaker's card content, the same on Measure + tune and Review (`docs/charts.md`
-/// §12): Review's chart of `sp` for `curve` ([`crate::review::speaker_chart`]), its
-/// loudness line and its notes. `id` replaces the chart's own (`review:<name>`) so each
-/// screen keeps its own [`painted`] record.
+/// §12): Review's chart of `sp` for `curve` ([`crate::review::speaker_chart`]) and its
+/// loudness line. `id` replaces the chart's own (`review:<name>`) so each screen keeps
+/// its own [`painted`] record.
 pub(crate) fn speaker_card(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -1622,30 +1578,6 @@ pub(crate) fn speaker_card(
                 .text_style(egui::TextStyle::Small)
                 .color(tokens.text),
         );
-    }
-    // A card's fixed height is sized for at most four notes (`card_height`); Review
-    // lists at most four (`MAX_GAPS` in review.rs) and no card shows more.
-    debug_assert!(sp.gaps.len() <= 4, "speaker card notes: {}", sp.gaps.len());
-    // Numbered as the chart's pins.
-    for (i, g) in sp.gaps.iter().take(4).enumerate() {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            let p = ui.painter();
-            p.circle_filled(r.center(), 7.0, tokens.text);
-            let n = (i + 1).to_string();
-            p.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                n,
-                semibold(9.5),
-                tokens.surface_card,
-            );
-            let words = RichText::new(g)
-                .text_style(egui::TextStyle::Small)
-                .color(tokens.text_muted);
-            ui.add(egui::Label::new(words).wrap());
-        });
     }
 }
 
@@ -1713,17 +1645,13 @@ pub fn speaker_cards(
 }
 
 /// A Measure card's height at `width`: [`speaker_card`] at its tallest (every chip,
-/// wide numbers, the loudness line and the most notes, long ones) in Review's frame,
-/// laid out once per width and kept.
+/// wide numbers and the loudness line) in Review's frame, laid out once per width and kept.
 fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> f32 {
     let key = Id::unique(("measure-card-h", width.round() as i32, pad));
     if let Some(h) = ui.data(|d| d.get_temp::<f32>(key)) {
         return h;
     }
     let line = vec![PlotPoint::new(1.7, 0.0), PlotPoint::new(4.3, 0.0)];
-    let gap = "8.8 kHz–18.8 kHz: 88.8 dB louder than the curve — \
-               boost held at +8 dB until a measurement proves more"
-        .to_string();
     let sp = crate::review::SpeakerReviewPlot {
         name: "Right".into(),
         title: "Right speaker".into(),
@@ -1748,9 +1676,6 @@ fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> f32 {
         miss_before_db: 88.8,
         miss_after_db: 88.8,
         loudness: "Closer to the curve: 88.8 → 88.8 dB · 88.8 dB quieter".into(),
-        // Review lists at most four notes per speaker (`MAX_GAPS` in review.rs).
-        gaps: vec![gap; 4],
-        pins: vec![5_000.0, 8_000.0, 10_000.0, 16_000.0],
         proven: vec![PlotPoint::new(3.7, 6.0), PlotPoint::new(4.2, 6.0)],
     };
     let mut sizing = ui.new_child(
@@ -1869,33 +1794,33 @@ mod tests {
         }
     }
 
-    /// The played range: dimmed outside, edges named with the given numbers, pins, and
-    /// the proven-lift line with a dot where the correction reaches it.
+    /// The played range: dimmed outside, edges named with the given numbers, no numbered
+    /// pins, and the proven-lift line with a dot where the correction reaches it.
     #[test]
-    fn played_range_edges_pins_and_proven_lift() {
+    fn played_range_edges_and_proven_lift_without_pins() {
         let (b, t, corr) = (line(|_| -3.0), line(|_| 0.0), line(|_| 3.0));
         let proven = [PlotPoint::new(2.5, 6.0), PlotPoint::new(3.0, 3.0)];
-        let pins = [1_000.0, 4_000.0];
         let c = FrequencyChart {
             plays: Some((249.0, 13_665.0)),
-            pins: &pins,
             proven: &proven,
             correction: Some(&corr),
             ..chart(vec![(Line::Before, &b), (Line::Target, &t)])
         };
         let (ctx, g) = paint(&c, 1200.0);
         let layers = painted(&ctx, "t");
-        for want in ["ProvenLift", "Range", "Pins"] {
+        for want in ["ProvenLift", "Range"] {
             assert!(layers.contains(&want), "{layers:?}");
         }
+        assert!(!layers.contains(&"Pins"), "no numbered pins: {layers:?}");
         let words = drawn_words(&ctx, "t");
-        for want in [
-            "lowest it plays · 249 Hz",
-            "highest it plays · 13.7 kHz",
-            "1",
-            "2",
-        ] {
+        for want in ["lowest it plays · 249 Hz", "highest it plays · 13.7 kHz"] {
             assert!(words.iter().any(|w| w == want), "{want}: {words:?}");
+        }
+        for pin in ["1", "2", "3", "4"] {
+            assert!(
+                !words.iter().any(|w| w == pin),
+                "pin {pin} drawn: {words:?}"
+            );
         }
         assert!(g.plot.top() >= EDGE_H);
         assert_eq!(hz_edge(2_000.0), "2 kHz");

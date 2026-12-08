@@ -101,7 +101,8 @@ fn app(backend: Arc<PwLaptop>) -> Harness<'static, FlatfieldApp> {
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
-    click(&mut h, "Connect", false);
+    click(&mut h, "New measurement", true);
+    click(&mut h, "Next: Connect", true);
     h
 }
 
@@ -136,7 +137,7 @@ fn effects_note_hidden_until_verified() {
 fn route_through_easyeffects_refuses_plainly() {
     let mut h = app(PwLaptop::new(true, 1));
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Level", false);
+    click(&mut h, "Next: Level", true);
     click(&mut h, "Start test sound", true);
     step_until(&mut h, |s| {
         !s.is_level_running() && s.error_message().is_some()
@@ -204,7 +205,8 @@ fn unreadable_sound_server_lists_nothing_and_refuses() {
         h.state().error_message(),
         Some(flatfield_audio::pipewire::CANNOT_VERIFY)
     );
-    click(&mut h, "Connect", false);
+    click(&mut h, "New measurement", true);
+    click(&mut h, "Next: Connect", true);
     assert!(h.query_by_value("Built-in speakers").is_none());
     assert!(h.query_by_value("UMIK-2 measurement microphone").is_none());
     assert!(h.query_by_value("System default output").is_none());

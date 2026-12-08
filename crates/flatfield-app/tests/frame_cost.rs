@@ -65,24 +65,63 @@ fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
         .click();
 }
 
+fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
+    for label in [
+        "New measurement",
+        "Next: Connect",
+        "Next: Level",
+        "Next: Measure",
+    ] {
+        click_button(h, label);
+        h.step();
+    }
+    assert_eq!(h.state().screen(), Screen::Measure);
+}
+
+fn finish_measure(h: &mut Harness<'_, FlatfieldApp>) {
+    let total = h.state().spot_count();
+    for spot in 1..=total {
+        if spot > 1 {
+            click_button(h, "Next spot");
+            h.step();
+        }
+        click_button(h, &format!("Measure spot {spot}"));
+        h.step();
+        while h.state().is_measuring() {
+            h.step();
+        }
+        h.step();
+    }
+    while let Some(label) = h.state().close_mic_next() {
+        click_button(
+            h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+        );
+        h.step();
+        while h.state().is_measuring() {
+            h.step();
+        }
+        h.step();
+    }
+}
+
 #[test]
 fn frame_cost_per_page_and_no_enumeration_in_update() {
     let (mut harness, enumerations) = harness();
-    // Two measured spots so Measure and Review draw real content.
-    harness.state_mut().set_screen(Screen::Measure);
-    harness.step();
-    for _ in 0..2 {
-        let label = format!("Measure spot {}", harness.state().current_spot() + 1);
-        click_button(&mut harness, &label);
+    // Measured session so Measure, Review and Export are unlocked and draw real content.
+    go_to_measure(&mut harness);
+    finish_measure(&mut harness);
+    assert_eq!(
+        harness.state().measured_spots(),
+        harness.state().spot_count()
+    );
+    for _ in 0..5000 {
         harness.step();
-        while harness.state().is_measuring() {
-            harness.step();
+        if !harness.state().is_solving() && harness.state().solved_review().is_some() {
+            break;
         }
-        harness.step();
-        click_button(&mut harness, "Next spot");
-        harness.step();
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert_eq!(harness.state().measured_spots(), 2);
     let before = enumerations.load(Ordering::SeqCst);
     let mut worst = 0.0f64;
     for (name, screen) in SCREENS {
@@ -127,20 +166,12 @@ const SCREENS: &[(&str, Screen)] = &[
 #[test]
 fn review_stays_responsive_while_solving() {
     let (mut harness, _) = harness();
-    harness.state_mut().set_screen(Screen::Measure);
-    harness.step();
-    for _ in 0..2 {
-        let label = format!("Measure spot {}", harness.state().current_spot() + 1);
-        click_button(&mut harness, &label);
-        harness.step();
-        while harness.state().is_measuring() {
-            harness.step();
-        }
-        harness.step();
-        click_button(&mut harness, "Next spot");
-        harness.step();
-    }
-    assert_eq!(harness.state().measured_spots(), 2);
+    go_to_measure(&mut harness);
+    finish_measure(&mut harness);
+    assert_eq!(
+        harness.state().measured_spots(),
+        harness.state().spot_count()
+    );
 
     // Let initial solve complete so Review has existing curves to display while updating.
     harness.state_mut().set_screen(Screen::Review);
@@ -310,31 +341,14 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
     one(&mut h, "Next: Connect", true, "Speakers and microphone");
     one(&mut h, "Next: Level", true, "Set the volume");
     one(&mut h, "Back", true, "Speakers and microphone");
+    one(&mut h, "Next: Level", true, "Set the volume");
     one(
         &mut h,
-        "Measure",
-        false,
+        "Next: Measure",
+        true,
         "Spot 1 of 3 — Mic at your left ear",
     );
-    one(
-        &mut h,
-        "Review",
-        false,
-        "Nothing measured yet. Measure a spot first.",
-    );
-    one(
-        &mut h,
-        "Export",
-        false,
-        "Measure at least one spot and review your correction before exporting.",
-    );
-    one(
-        &mut h,
-        "Back",
-        true,
-        "Nothing measured yet. Measure a spot first.",
-    );
-    one(&mut h, "Back", true, "Spot 1 of 3 — Mic at your left ear");
+    one(&mut h, "Back", true, "Set the volume");
     one(&mut h, "What you're tuning", false, "What are you tuning?");
     one(&mut h, "Home", false, "Measure your speakers");
     println!("ACTION_FRAME worst={worst:.3} ms");
@@ -559,8 +573,7 @@ fn eight_spot_session(dir: &std::path::Path) -> std::path::PathBuf {
             .set_session_store(Some(dir.join("first")), None);
         h.state_mut()
             .load_cal_bytes("umik2_8107550.txt", CAL.as_bytes());
-        h.state_mut().set_screen(Screen::Measure);
-        h.step();
+        go_to_measure(&mut h);
         click_button(&mut h, "Measure spot 1");
         h.step();
         while h.state().is_measuring() {
@@ -679,8 +692,7 @@ fn scratch_dir(tag: &str) -> std::path::PathBuf {
 #[test]
 fn measure_screen_with_charts_stays_under_16_ms() {
     let (mut h, _) = harness();
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
+    go_to_measure(&mut h);
     click_button(&mut h, "Measure spot 1");
     // The click lands on the next frame.
     h.step();

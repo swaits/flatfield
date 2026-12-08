@@ -313,7 +313,9 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     measure_current_spot(&mut h);
     click(&mut h, "Next spot", true);
     measure_current_spot(&mut h);
-    assert_eq!(h.state().measured_spots(), 2);
+    click(&mut h, "Next spot", true);
+    measure_current_spot(&mut h);
+    assert_eq!(h.state().measured_spots(), 3);
     let before = curves_of(&h);
 
     // The autosave exists as soon as the takes do, still unpacked.
@@ -336,8 +338,8 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
         .count();
     // Rounds follow the Measure loop's stop rule (a band off the curve keeps a spot
     // going until it is within tolerance, at its limit or no longer improving), so
-    // the count is the loop's own: three sweeps for every round of both spots.
-    let rounds: usize = (0..2)
+    // the count is the loop's own: three sweeps for every round of all spots.
+    let rounds: usize = (0..3)
         .map(|i| h.state().loop_view_of(i).expect("view").rounds)
         .sum();
     assert_eq!(
@@ -366,7 +368,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     );
 
     // Leaving Review for Home finishes (zips) the session; Home lists it.
-    click(&mut h, "Review", false);
+    click(&mut h, "Next: Review", true);
     assert_eq!(h.state().screen(), Screen::Review);
     click(&mut h, "Home", false);
     assert_eq!(h.state().screen(), Screen::Home);
@@ -375,7 +377,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     assert!(!work_dir_for(&path).exists(), "work dir removed");
     h.step();
     assert!(
-        h.query_by_label_contains("2 spots measured").is_some(),
+        h.query_by_label_contains("3 spots measured").is_some(),
         "recent entry on Home"
     );
     // Title and info line both carry the scenario name.
@@ -388,7 +390,7 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     click(&mut h, "Open", true);
     settle_files(&mut h);
     assert_eq!(h.state().screen(), Screen::Review);
-    assert_eq!(h.state().measured_spots(), 2);
+    assert_eq!(h.state().measured_spots(), 3);
     assert_same_curves(&before, &curves_of(&h));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -677,8 +679,7 @@ fn reopened_session_solves_from_the_loops_model() {
             })
             .collect()
     };
-    click(&mut h, "Review", false);
-    assert_eq!(h.state().screen(), Screen::Review);
+    // Background Review already solved from spot 1 while on Measure.
     let was = solve(&mut h);
     reopen(&mut h);
     assert_eq!(h.state().screen(), Screen::Review);

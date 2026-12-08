@@ -1,6 +1,6 @@
 //! The played range on Review's chart (Measure draws the same `speaker_card`): lit where
-//! the speaker plays, both edges named with the solver's numbers, numbered pins that
-//! match the numbered notes, the score's "counted where it plays" range, and the
+//! the speaker plays, both edges named with the solver's numbers, no numbered pins or
+//! gap reason descriptions, the score's "counted where it plays" range, and the
 //! Correction lane's proven-lift line wherever a band measured clean above 0 dB; at
 //! phone width and desktop width, and with the card's height unchanged by a reflow.
 //!
@@ -102,7 +102,7 @@ fn cards(h: &Harness<'_, FlatfieldApp>) -> Vec<egui::Rect> {
 }
 
 #[test]
-fn played_range_edges_pins_score_and_limit_line_at_phone_and_desktop_width() {
+fn played_range_edges_score_and_limit_line_without_pins_at_phone_and_desktop_width() {
     let mut failures = Vec::new();
     for w in [360.0f32, 1280.0] {
         let dir = temp(&format!("w{w}"));
@@ -115,11 +115,9 @@ fn played_range_edges_pins_score_and_limit_line_at_phone_and_desktop_width() {
             let words = drawn_words(&h.ctx, id);
             let (lo, hi) = (edge(low(sp)), edge(sp.high_edge_hz));
             println!(
-                "{w} {}: plays {lo} – {hi}, scored to {}, {} notes, pins {:?}, proven {:?}",
+                "{w} {}: plays {lo} – {hi}, scored to {}, proven {:?}",
                 sp.name,
                 edge(sp.upper_limit_hz),
-                sp.gaps.len(),
-                sp.pins,
                 sp.proven.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()
             );
             if !layers.contains(&"Range") {
@@ -139,33 +137,27 @@ fn played_range_edges_pins_score_and_limit_line_at_phone_and_desktop_width() {
                     sp.name
                 ));
             }
-            // One numbered pin per note, numbered as the notes are.
-            if sp.pins.len() != sp.gaps.len() || sp.gaps.len() > 4 {
-                fail(format!(
-                    "{}: {} pins for {} notes",
-                    sp.name,
-                    sp.pins.len(),
-                    sp.gaps.len()
-                ));
+            // No numbered pin markers and no numbered reason descriptions below the chart.
+            if layers.contains(&"Pins") {
+                fail(format!("{}: Pins layer still drawn in {layers:?}", sp.name));
             }
-            for n in 1..=sp.gaps.len() {
-                if !has(&n.to_string()) {
-                    fail(format!("{}: pin {n} not drawn", sp.name));
+            for n in ["1", "2", "3", "4"] {
+                if has(n) {
+                    fail(format!("{}: numbered pin {n} drawn in {words:?}", sp.name));
                 }
             }
-            if has(&(sp.gaps.len() + 1).to_string()) {
-                fail(format!("{}: a pin past the notes", sp.name));
-            }
-            if layers.contains(&"Pins") == sp.gaps.is_empty() {
-                fail(format!(
-                    "{}: Pins layer vs {} notes",
-                    sp.name,
-                    sp.gaps.len()
-                ));
-            }
-            for g in &sp.gaps {
-                if h.query_all_by_label(g).next().is_none() {
-                    fail(format!("{}: note {g:?} not shown", sp.name));
+            for forbidden in [
+                "can't play this low",
+                "too quiet to measure, left as it is",
+                "the filters can't follow it closer",
+                "distorts above +",
+                "gets no louder above +",
+            ] {
+                if h.query_all_by_label_contains(forbidden).next().is_some() {
+                    fail(format!(
+                        "{}: gap note {forbidden:?} still rendered",
+                        sp.name
+                    ));
                 }
             }
             // The score's range is the counted range.
@@ -278,14 +270,26 @@ fn measure_draws_the_same_range_from_its_live_solve() {
             sp.proven.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()
         );
         assert!(layers.contains(&"Range"), "{}: {layers:?}", sp.name);
+        assert!(!layers.contains(&"Pins"), "{}: {layers:?}", sp.name);
         let lo = format!("lowest it plays · {}", edge(low(sp)));
         let hi = format!("highest it plays · {}", edge(sp.high_edge_hz));
         assert!(words.contains(&lo) && words.contains(&hi), "{words:?}");
+        for n in ["1", "2", "3", "4"] {
+            assert!(!words.iter().any(|w| w == n), "{}: pin {n} drawn", sp.name);
+        }
         let proven = sp.proven.iter().any(|p| p.y > 0.0);
         assert_eq!(layers.contains(&"ProvenLift"), proven, "{}", sp.name);
-        assert_eq!(sp.pins.len(), sp.gaps.len(), "{}", sp.name);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no button {label:?}"))
+        .click();
+    h.step();
+    h.step();
 }
 
 /// Measure after spot 1 on the synthetic laptop, `size` wide.
@@ -303,12 +307,12 @@ fn measure(size: Vec2, wgpu: bool, dir: &Path) -> Harness<'static, FlatfieldApp>
         a
     });
     step_until(&mut h, "devices", |s| !s.devices_loading());
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    h.get_all_by_label("Measure spot 1")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Measure spot 1")
-        .click();
+    click_button(&mut h, "New measurement");
+    click_button(&mut h, "Next: Connect");
+    click_button(&mut h, "Next: Level");
+    click_button(&mut h, "Next: Measure");
+    assert_eq!(h.state().screen(), Screen::Measure);
+    click_button(&mut h, "Measure spot 1");
     step_until(&mut h, "the spot", |s| {
         s.measured_spots() == 1 && !s.is_measuring()
     });

@@ -309,6 +309,7 @@ fn repaint_waker(ctx: &egui::Context) -> Waker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Go(Screen),
+    Advance(Screen),
     LevelNext,
     MeasureSpot,
     GoSpot(usize),
@@ -673,7 +674,12 @@ pub struct FlatfieldApp {
     /// Each spot's measured low end, Hz, for the missing-subwoofer check
     /// (precomputed with `overall`).
     spot_low_ends: Vec<Option<f64>>,
+    /// True once a session has started ("New measurement" or opening a saved session).
+    has_active_session: bool,
     scenario_confirmed: bool,
+    connect_confirmed: bool,
+    level_confirmed: bool,
+    export_unlocked: bool,
     active_level: Option<ActiveLevel>,
     level_view: Option<LevelUpdate>,
     level_setting: Option<LevelUpdate>,
@@ -816,7 +822,11 @@ impl FlatfieldApp {
             kind: ScenarioKind::Laptop,
             sub_answer: None,
             spot_low_ends: Vec::new(),
+            has_active_session: false,
             scenario_confirmed: false,
+            connect_confirmed: false,
+            level_confirmed: false,
+            export_unlocked: false,
             active_level: None,
             level_view: None,
             level_setting: None,
@@ -1097,10 +1107,21 @@ impl FlatfieldApp {
         Scenario::from_session_kind(self.kind)
     }
 
-    /// Switch screens. Ignored while a spot is being measured; stops the
-    /// level test sound if it is playing.
+    /// Whether a measurement session is active (started via "New measurement" or opened
+    /// from disk). On cold Home this is `false` and all six calibration steps are locked.
+    #[must_use]
+    pub fn has_active_session(&self) -> bool {
+        self.has_active_session
+    }
+
+    /// Switch screens. Ignored while a spot is being measured, while opening a session,
+    /// or when `screen` is still locked; stops the level test sound if it is playing.
     pub fn set_screen(&mut self, screen: Screen) {
-        if self.is_measuring() || self.is_opening() || screen == self.screen {
+        if self.is_measuring()
+            || self.is_opening()
+            || screen == self.screen
+            || !self.step_unlocked(screen)
+        {
             return;
         }
         if self.screen == Screen::Review {
@@ -1109,9 +1130,6 @@ impl FlatfieldApp {
         if self.screen == Screen::Export {
             self.export.leave();
         }
-        if self.screen == Screen::Scenario {
-            self.scenario_confirmed = true;
-        }
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
@@ -1119,6 +1137,27 @@ impl FlatfieldApp {
             self.refresh_recents();
         }
         self.screen = screen;
+    }
+
+    /// Advance forward via the bottom bar's primary button, confirming the current step
+    /// and unlocking the next step in order.
+    fn advance_screen(&mut self, next: Screen) {
+        if self.is_measuring() || self.is_opening() || !self.has_active_session {
+            return;
+        }
+        match (self.screen, next) {
+            (Screen::Scenario, Screen::Connect) => {
+                self.scenario_confirmed = true;
+            }
+            (Screen::Connect, Screen::Level) => {
+                self.connect_confirmed = true;
+            }
+            (Screen::Review, Screen::Export) => {
+                self.export_unlocked = true;
+            }
+            _ => {}
+        }
+        self.set_screen(next);
     }
 
     /// Start a clean new measurement session from Home.
@@ -1132,9 +1171,13 @@ impl FlatfieldApp {
         self.start_packing();
         self.autosave = None;
         self.active_session_path = None;
+        self.has_active_session = true;
         self.opened_from_disk = false;
         self.recovery_notice = None;
         self.scenario_confirmed = false;
+        self.connect_confirmed = false;
+        self.level_confirmed = false;
+        self.export_unlocked = false;
         self.level_view = None;
         self.level_setting = None;
         self.safe_ceiling = None;
@@ -1158,8 +1201,10 @@ impl FlatfieldApp {
         // A new measurement is the setup its card on the picker says.
         self.kind = self.scenario().to_session_kind();
         self.export = ExportState::new(self.kind);
-        self.error_message = None;
-        self.retry = None;
+        if self.retry != Some(Retry::Devices) {
+            self.error_message = None;
+            self.retry = None;
+        }
         self.screen = Screen::Scenario;
     }
 
@@ -1252,12 +1297,16 @@ impl FlatfieldApp {
         self.recovery_notice = loaded.recovery_notice;
         self.active_session_path = Some(path.clone());
         self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
+        self.has_active_session = true;
         self.opened_from_disk = true;
         self.kind = session.manifest.scenario;
         self.sub_answer = session.manifest.has_subwoofer;
         self.review.set_scenario(self.kind);
         self.export.sync_scenario(self.kind);
         self.scenario_confirmed = true;
+        self.connect_confirmed = true;
+        self.level_confirmed = true;
+        self.export_unlocked = self.autosave.is_none();
         if let Some(cal) = loaded.calibration {
             self.calibration = Some(cal);
         }
@@ -2713,6 +2762,7 @@ impl FlatfieldApp {
             self.level_setting = Some(view);
             self.safe_ceiling = None;
         }
+        self.level_confirmed = true;
         self.screen = Screen::Measure;
     }
 
@@ -2743,6 +2793,7 @@ impl FlatfieldApp {
                     self.level_dbfs = out.last.digital_dbfs;
                     self.level_setting = Some(out.last);
                     self.safe_ceiling = None;
+                    self.level_confirmed = true;
                     self.screen = Screen::Measure;
                 } else if out.stopped {
                     self.level_note = Some("Test sound stopped.".to_string());
@@ -2849,26 +2900,56 @@ impl FlatfieldApp {
         ctx.request_repaint();
     }
 
+    /// Measuring is finished with nothing playing, every spot measured and no
+    /// close-mic sweep still asked for.
+    fn is_measured(&self) -> bool {
+        self.has_active_session
+            && !self.is_measuring()
+            && ((self.opened_from_disk && self.autosave.is_none())
+                || (self.spots.iter().all(Option::is_some) && self.close_mic_next().is_none()))
+    }
+
+    /// Whether a step in the left rail is unlocked and clickable.
+    #[must_use]
+    pub fn step_unlocked(&self, s: Screen) -> bool {
+        if s == Screen::Home {
+            return true;
+        }
+        if !self.has_active_session {
+            return false;
+        }
+        match s {
+            Screen::Home => true,
+            Screen::Scenario => true,
+            Screen::Connect => self.opened_from_disk || self.scenario_confirmed,
+            Screen::Level => self.opened_from_disk || self.connect_confirmed,
+            Screen::Measure => self.opened_from_disk || self.level_confirmed,
+            Screen::Review => self.opened_from_disk || self.is_measured(),
+            Screen::Export => {
+                self.export_unlocked
+                    || (self.opened_from_disk && self.autosave.is_none())
+                    || (self.step_unlocked(Screen::Review) && self.review.solved().is_some())
+            }
+        }
+    }
+
     /// Whether a step shows its rail checkmark: only once it is finished.
     #[must_use]
     pub fn step_ticked(&self, s: Screen) -> bool {
-        // Measuring is finished with nothing playing, every spot measured and no
-        // close-mic sweep still asked for. Review works from the first spot on, but
-        // is never ticked before that.
-        let measured = || {
-            !self.is_measuring()
-                && ((self.opened_from_disk && self.autosave.is_none())
-                    || (self.spots.iter().all(Option::is_some) && self.close_mic_next().is_none()))
-        };
+        if !self.has_active_session {
+            return false;
+        }
+        // Review works from the first spot on, but is never ticked before measuring finishes.
+        let measured = self.is_measured();
         // A session opened from disk already went through the measurement
         // steps (SPEC §4); a resumed unfinished one still has to finish
         // Measure before it counts as done.
         if self.opened_from_disk {
             return match s {
                 Screen::Home => false,
-                Screen::Review => measured() && self.review.solved().is_some(),
+                Screen::Review => measured && self.review.solved().is_some(),
                 Screen::Export => self.export.has_saved(),
-                Screen::Measure => measured(),
+                Screen::Measure => measured,
                 Screen::Scenario | Screen::Connect | Screen::Level => true,
             };
         }
@@ -2876,15 +2957,14 @@ impl FlatfieldApp {
             Screen::Home => false,
             Screen::Scenario => self.scenario_confirmed,
             Screen::Connect => {
-                self.selected_output.is_some()
+                self.connect_confirmed
+                    && self.selected_output.is_some()
                     && self.selected_input.is_some()
                     && (self.calibration.is_some() || !self.selected_input_is_umik())
-                    && self.screen != Screen::Connect
-                    && self.scenario_confirmed
             }
-            Screen::Level => self.level_setting.is_some(),
-            Screen::Measure => measured(),
-            Screen::Review => measured() && self.review.solved().is_some(),
+            Screen::Level => self.level_confirmed && self.level_setting.is_some(),
+            Screen::Measure => measured,
+            Screen::Review => measured && self.review.solved().is_some(),
             Screen::Export => self.export.has_saved(),
         }
     }
@@ -2899,12 +2979,12 @@ impl FlatfieldApp {
                 next(Screen::Connect),
                 // A saved measurement is never made to answer just to look around.
                 !self.needs_sub_answer() || self.opened_from_disk,
-                Action::Go(Screen::Connect),
+                Action::Advance(Screen::Connect),
             )),
             Screen::Connect => Some((
                 next(Screen::Level),
                 self.selected_output.is_some() && self.selected_input.is_some(),
-                Action::Go(Screen::Level),
+                Action::Advance(Screen::Level),
             )),
             Screen::Level => Some((next(Screen::Measure), true, Action::LevelNext)),
             Screen::Measure => {
@@ -2936,8 +3016,8 @@ impl FlatfieldApp {
             }
             Screen::Review => Some((
                 next(Screen::Export),
-                self.measured_spots() > 0,
-                Action::Go(Screen::Export),
+                self.measured_spots() > 0 && self.step_unlocked(Screen::Export),
+                Action::Advance(Screen::Export),
             )),
             Screen::Export => None,
         }
@@ -2946,6 +3026,7 @@ impl FlatfieldApp {
     fn run_action(&mut self, a: Action, ctx: &egui::Context) {
         match a {
             Action::Go(s) => self.set_screen(s),
+            Action::Advance(s) => self.advance_screen(s),
             Action::LevelNext => self.continue_to_measure(),
             Action::MeasureSpot => self.start_spot(ctx),
             Action::GoSpot(i) => self.go_spot(i),
@@ -3010,15 +3091,23 @@ impl FlatfieldApp {
                 for target in Screen::ALL {
                     let label = target.label();
                     let active = target == self.screen;
+                    let unlocked = self.step_unlocked(target);
+                    let locked = !unlocked;
                     let completed = self.step_ticked(target);
-                    let text_color = tokens.text;
+                    let text_color = if locked {
+                        tokens.text_muted.gamma_multiply(0.55)
+                    } else {
+                        tokens.text
+                    };
 
                     // The whole row is the click target, registered up front so
                     // the very first click lands (no one-frame sense delay).
+                    // Locked steps use hover-only sense so clicking them does nothing.
                     let row_h = 40.0;
                     let row_w = ui.available_width();
                     let busy = self.is_measuring() || self.is_opening();
-                    let sense = if !busy {
+                    let clickable = !busy && unlocked;
+                    let sense = if clickable {
                         egui::Sense::click()
                     } else {
                         egui::Sense::hover()
@@ -3027,12 +3116,12 @@ impl FlatfieldApp {
                     if collapsed {
                         // Expanded rows are named by their visible label.
                         resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+                            egui::WidgetInfo::labeled(egui::Role::Button, clickable, label)
                         });
                     }
                     let fill = if active {
                         tokens.accent_tint
-                    } else if resp.hovered() && !busy {
+                    } else if resp.hovered() && clickable {
                         tokens.border.gamma_multiply(0.25)
                     } else {
                         Color32::TRANSPARENT
@@ -3061,14 +3150,16 @@ impl FlatfieldApp {
                             if target == Screen::Home {
                                 paint_home_indicator(ui, 18.0, active, tokens);
                             } else {
-                                paint_step_indicator(ui, 18.0, active, completed, tokens);
+                                paint_step_indicator(ui, 18.0, active, completed, locked, tokens);
                             }
                             if !collapsed {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(label).color(text_color));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let note = match target {
-                                        Screen::Measure => self.spot_wording(),
+                                        Screen::Measure if self.step_unlocked(Screen::Measure) => {
+                                            self.spot_wording()
+                                        }
                                         _ => String::new(),
                                     };
                                     if !note.is_empty() {
@@ -3083,7 +3174,7 @@ impl FlatfieldApp {
                         },
                     );
 
-                    if resp.clicked() {
+                    if clickable && resp.clicked() {
                         self.set_screen(target);
                         ui.ctx().request_discard("rail click");
                     }

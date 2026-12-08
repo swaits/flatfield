@@ -97,12 +97,17 @@ fn owner_path_on_real_umik() {
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, false));
     step_until(&mut h, |s| !s.devices_loading());
-    click(&mut h, "Connect", false);
+    click(&mut h, "New measurement", true);
+    click(&mut h, "Next: Connect", true);
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     h.step();
     assert!(h.query_by_label_contains("CARD=").is_none());
     for round in 0..2 {
-        click(&mut h, "Level", false);
+        if round == 0 {
+            click(&mut h, "Next: Level", true);
+        } else {
+            click(&mut h, "Level", false);
+        }
         assert_eq!(h.state().screen(), Screen::Level);
         let start = if round == 0 {
             "Start test sound"

@@ -97,25 +97,49 @@ fn opened_session_measure_shows_reviews_chart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no button {label:?}"))
+        .click();
+    h.step();
+    h.step();
+}
+
 /// Measured live: mid-spot Measure + tune draws the loop's latest solve (the live feed);
-/// once the spot is in and Review has solved it, both screens show the same input.
+/// once measuring finishes and Review has solved it, both screens show the same input.
 #[test]
 fn measured_spot_measure_shows_reviews_chart() {
     let dir = temp("live");
     let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    h.get_all_by_label("Measure spot 1")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Measure spot 1")
-        .click();
+    click_button(&mut h, "New measurement");
+    click_button(&mut h, "Next: Connect");
+    click_button(&mut h, "Next: Level");
+    click_button(&mut h, "Next: Measure");
+    assert_eq!(h.state().screen(), Screen::Measure);
+    click_button(&mut h, "Measure spot 1");
     step_until(&mut h, "a solve during the spot", |s| {
         s.is_measuring() && s.loop_view_of(0).is_some_and(|v| v.solve.is_some())
     });
     let live = SPEAKERS.map(|s| shown_input(&h.ctx, &format!("measure:{s}")));
     assert!(live.iter().all(Option::is_some), "no live chart: {live:x?}");
     step_until(&mut h, "the spot", |s| !s.is_measuring());
-    h.state_mut().set_screen(Screen::Review);
+    for spot in 2..=h.state().spot_count() {
+        click_button(&mut h, "Next spot");
+        click_button(&mut h, &format!("Measure spot {spot}"));
+        step_until(&mut h, &format!("spot {spot}"), |s| {
+            s.measured_spots() == spot && !s.is_measuring()
+        });
+    }
+    while let Some(label) = h.state().close_mic_next() {
+        click_button(
+            &mut h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+        );
+        step_until(&mut h, "close-mic", |s| !s.is_measuring());
+    }
+    click_button(&mut h, "Next: Review");
+    assert_eq!(h.state().screen(), Screen::Review);
     step_until(&mut h, "Review's solve", |a| {
         !a.is_solving() && a.solved_review().is_some()
     });

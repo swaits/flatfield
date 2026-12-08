@@ -204,22 +204,50 @@ fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
     h.step();
 }
 
-/// Two measured spots, reviewed, on the Export screen with every app's numbers ready.
+/// Navigate via the guided flow from Home to Measure (loading the UMIK-2 calibration on Connect).
+fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
+    click(h, "New measurement", true);
+    click(h, "Next: Connect", true);
+    if load_cal {
+        h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+        h.step();
+    }
+    click(h, "Next: Level", true);
+    click(h, "Next: Measure", true);
+    assert_eq!(h.state().screen(), Screen::Measure);
+}
+
+/// Finish all measurement spots (and any close-mic sweeps) on Measure.
+fn finish_all_spots(h: &mut Harness<'_, FlatfieldApp>) {
+    let total = h.state().spot_count();
+    for spot in 1..=total {
+        if spot > 1 {
+            click(h, "Next spot", true);
+        }
+        click(h, &format!("Measure spot {spot}"), true);
+        step_until(h, |s| !s.is_measuring());
+        h.step();
+    }
+    while let Some(label) = h.state().close_mic_next() {
+        click(
+            h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+            true,
+        );
+        step_until(h, |s| !s.is_measuring());
+        h.step();
+    }
+}
+
+/// Measured spots, reviewed, on the Export screen with every app's numbers ready.
 fn app_on_export() -> Harness<'static, FlatfieldApp> {
     let mut h = app(Laptop::new(0, None));
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Measure", false);
-    for _ in 0..2 {
-        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
-        click(&mut h, &lbl, true);
-        step_until(&mut h, |s| !s.is_measuring());
-        h.step();
-        click(&mut h, "Next spot", true);
-    }
-    click(&mut h, "Review", false);
+    go_to_measure(&mut h, true);
+    finish_all_spots(&mut h);
+    click(&mut h, "Next: Review", true);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-    click(&mut h, "Export", false);
+    click(&mut h, "Next: Export", true);
     assert_eq!(h.state().screen(), Screen::Export);
     assert!(
         h.query_by_label(WORKING).is_some(),
@@ -281,18 +309,12 @@ fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp>
 #[test]
 fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
     let mut h = app(Laptop::new(0, None));
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Measure", false);
-    for _ in 0..2 {
-        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
-        click(&mut h, &lbl, true);
-        step_until(&mut h, |s| !s.is_measuring());
-        h.step();
-        click(&mut h, "Next spot", true);
-    }
-    assert_eq!(h.state().measured_spots(), 2);
+    go_to_measure(&mut h, true);
+    finish_all_spots(&mut h);
+    let total = h.state().spot_count();
+    assert_eq!(h.state().measured_spots(), total);
 
-    click(&mut h, "Review", false);
+    click(&mut h, "Next: Review", true);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
 
@@ -305,7 +327,7 @@ fn check_1_review_shows_2_graphs_3_curves_and_max_boost_3_caps_correction() {
         assert!(!sp.overall_measured.is_empty());
         assert!(!sp.target_curve.is_empty());
         assert!(!sp.predicted_curve.is_empty());
-        assert_eq!(sp.spot_curves.len(), 2);
+        assert_eq!(sp.spot_curves.len(), total);
     }
     // Each speaker's chart is the shared chart (chart.rs), its layers painted in the
     // spec's order: context first, the answer (After) last.
@@ -368,16 +390,9 @@ fn review_knobs_drive_one_resolve_per_settled_drag() {
     // widget that is actually on screen, and the knobs sit in the Advanced
     // section at the bottom of Review.
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(1280.0, 1600.0));
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Measure", false);
-    for _ in 0..2 {
-        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
-        click(&mut h, &lbl, true);
-        step_until(&mut h, |s| !s.is_measuring());
-        h.step();
-        click(&mut h, "Next spot", true);
-    }
-    click(&mut h, "Review", false);
+    go_to_measure(&mut h, true);
+    finish_all_spots(&mut h);
+    click(&mut h, "Next: Review", true);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
     // The four plain-language knobs live in the one "Advanced settings" section.
@@ -515,7 +530,8 @@ fn decisions_round_trip_through_json_with_laptop_defaults() {
 #[test]
 fn connect_page_reads_in_plain_words() {
     let mut h = app(Laptop::new(0, None));
-    click(&mut h, "Connect", false);
+    click(&mut h, "New measurement", true);
+    click(&mut h, "Next: Connect", true);
     assert!(
         h.query_by_label_contains("CARD=").is_none(),
         "raw ALSA id shown"
@@ -690,8 +706,25 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Spot 1", true);
     assert_eq!(h.state().current_spot(), 0);
 
-    // Review: solve finishes, shows summary sentence, 2 speaker graphs, Advanced fold-out, Next: Refine.
-    click(&mut h, "Review", false);
+    // Finish spot 3 (and any close-mic sweeps) so Measure completes and unlocks Review.
+    click(&mut h, "Next spot", true);
+    assert_eq!(h.state().current_spot(), 2);
+    click(&mut h, "Measure spot 3", true);
+    step_until(&mut h, |s| !s.is_measuring());
+    h.step();
+    while let Some(label) = h.state().close_mic_next() {
+        click(
+            &mut h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+            true,
+        );
+        step_until(&mut h, |s| !s.is_measuring());
+        h.step();
+    }
+    assert_eq!(h.state().measured_spots(), 3);
+
+    // Review: solve finishes, shows summary sentence, 2 speaker graphs, Advanced fold-out, Next: Export.
+    click(&mut h, "Next: Review", true);
     assert_eq!(st(&h), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
@@ -699,7 +732,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     let (before, after) = h.state().solved_review().unwrap().session_miss();
     assert!(
         h.query_by_label(&format!(
-            "Across your 2 spots: {}.",
+            "Across your 3 spots: {}.",
             flatfield_app::chart::miss_words(before, after)
         ))
         .is_some()
@@ -796,7 +829,7 @@ fn whole_path_every_rail_item_and_primary_button() {
         assert_eq!(st(&h), screen, "rail {label}");
     }
     // Measurements survive moving around.
-    assert_eq!(h.state().measured_spots(), 2);
+    assert_eq!(h.state().measured_spots(), 3);
 }
 
 #[test]
@@ -862,7 +895,7 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md written");
     assert_eq!(readme, h.state().export_state().readme());
     // What was measured and the summary result.
-    assert!(readme.contains("2 listening spots"), "{readme}");
+    assert!(readme.contains("3 listening spots"), "{readme}");
     assert!(readme.contains("(Left and Right)"));
     let summary = h.state().solved_review().unwrap().summary_sentence.clone();
     assert!(readme.contains(&summary), "summary result in README");
@@ -1118,8 +1151,11 @@ fn export_saving_over_removes_only_the_files_flatfield_wrote() {
 #[test]
 fn device_error_says_what_to_do_and_try_again_works() {
     let mut h = app(Laptop::new(1, None));
+    click(&mut h, "New measurement", true);
+    click(&mut h, "Next: Connect", true);
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Level", false);
+    h.step();
+    click(&mut h, "Next: Level", true);
     click(&mut h, "Start test sound", true);
     step_until(&mut h, |s| {
         !s.is_level_running() && s.error_message().is_some()
@@ -1170,18 +1206,9 @@ fn render_review_and_export_screenshots() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     h.state_mut().set_theme_mode(flatfield_app::ThemeMode::Dark);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Measure", false);
-    for _ in 0..3 {
-        let lbl = format!("Measure spot {}", h.state().current_spot() + 1);
-        click(&mut h, &lbl, true);
-        step_until(&mut h, |s| !s.is_measuring());
-        h.step();
-        if h.query_by_label("Next spot").is_some() {
-            click(&mut h, "Next spot", true);
-        }
-    }
-    click(&mut h, "Review", false);
+    go_to_measure(&mut h, true);
+    finish_all_spots(&mut h);
+    click(&mut h, "Next: Review", true);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.run_steps(3);
     // Review mid-solve: a knob changed, the old curves stay under the working state.
@@ -1229,8 +1256,7 @@ fn measure_charts_fit_the_window_at_every_width() {
         (420.0, 860.0),
     ] {
         let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
-        h.state_mut().set_screen(Screen::Measure);
-        h.step();
+        go_to_measure(&mut h, false);
         h.step();
         let r = h.state().measure_charts_rect().expect("charts drawn");
         eprintln!("{w}x{hgt}: charts {r:?}");
@@ -1272,8 +1298,7 @@ fn measured_spot_page_is_never_wider_than_the_window() {
         h.step();
     }
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(1280.0, 720.0));
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    h.state_mut().set_screen(Screen::Measure);
+    go_to_measure(&mut h, true);
     let tops_empty = SIZES.map(|(w, hgt)| {
         resize(&mut h, w, hgt);
         h.state().measure_charts_rect().expect("charts")
@@ -1382,7 +1407,7 @@ fn measured_spot_page_is_never_wider_than_the_window() {
 fn measure_page_fits_the_width_at_phone_width() {
     let (w, hgt) = (420.0, 860.0);
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
-    h.state_mut().set_screen(Screen::Measure);
+    go_to_measure(&mut h, false);
     let mut failures = Vec::new();
     let mut height = None;
     for i in 0..h.state().spot_count() {
@@ -1409,8 +1434,7 @@ fn measure_page_fits_the_width_at_phone_width() {
 fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
     let (w, hgt) = (420.0, 860.0);
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
+    go_to_measure(&mut h, false);
     h.step();
     h.step();
     let charts = h.state().measure_charts_rect().expect("charts drawn");
@@ -1643,8 +1667,7 @@ fn measure_words_are_whole_and_the_spot_drawing_never_overlaps() {
     let mut failures = std::collections::BTreeSet::new();
     for (w, hgt) in [(420.0, 860.0), (600.0, 900.0), (1280.0, 720.0)] {
         let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
-        h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-        h.state_mut().set_screen(Screen::Measure);
+        go_to_measure(&mut h, true);
         h.run_steps(3);
         let first = h.state().measure_charts_rect().expect("charts");
         let mut check = |h: &Harness<'_, FlatfieldApp>, when: &str| {

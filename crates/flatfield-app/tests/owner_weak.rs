@@ -156,9 +156,6 @@ fn check(s: &SolvedReview) -> Vec<String> {
             s.primary.correction.preamp_db,
             r.lf_cutoff_hz
         );
-        for g in &sp.gaps {
-            println!("   note: {g}");
-        }
         // The spots' weighted mean off the curve, before and after, a sixth of an octave
         // smoothed.
         let off: Vec<f64> = (0..s.freqs.len())

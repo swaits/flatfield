@@ -1,11 +1,27 @@
-//! A step in the side nav is ticked only after it is finished (owner 2026-12-07: "Review"
-//! turned green while he was still measuring).
+//! Guided sidebar stepper & completion ticks:
+//! - On cold Home all six calibration steps are dimmed and locked (unclickable, 0 green
+//!   checkmarks, no "Spot 1 of 3" subtitle).
+//! - Clicking Home from "What you're tuning" does not falsely tick "What you're tuning"
+//!   or "Connect".
+//! - Steps unlock and tick strictly in forward progression; completed steps stay clickable
+//!   to go back; Measure and Review tick only after measuring finishes.
+//! - Opening a saved session unlocks "What you're tuning" through "Export", ticks
+//!   completed steps, and lands on Review.
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::{FlatfieldApp, Screen, synthetic_laptop_backend};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+
+const CALIBRATION_STEPS: [Screen; 6] = [
+    Screen::Scenario,
+    Screen::Connect,
+    Screen::Level,
+    Screen::Measure,
+    Screen::Review,
+    Screen::Export,
+];
 
 #[track_caller]
 fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
@@ -32,6 +48,34 @@ fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
     h.step();
 }
 
+fn click_rail(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .next()
+        .unwrap_or_else(|| panic!("no rail label {label}"))
+        .click();
+    h.step();
+    h.step();
+}
+
+fn new_harness(tag: &str) -> (Harness<'static, FlatfieldApp>, std::path::PathBuf) {
+    let dir =
+        std::env::temp_dir().join(format!("flatfield-nav-ticks-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sessions = dir.join("sessions");
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe(move |cc| {
+            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            a.set_countdown_s(0.0);
+            a.set_session_store(Some(sessions), None);
+            a
+        });
+    step_until(&mut h, |s| !s.devices_loading());
+    h.step();
+    (h, dir)
+}
+
 /// Neither Measure nor Review is ticked, `when`.
 fn unfinished(a: &FlatfieldApp, when: &str) {
     for s in [Screen::Measure, Screen::Review, Screen::Export] {
@@ -52,35 +96,153 @@ fn measure_unticked(h: &mut Harness<'_, FlatfieldApp>, button: &str) {
 }
 
 #[test]
-fn measure_and_review_are_ticked_only_after_measuring_is_finished() {
-    let dir = std::env::temp_dir().join(format!("flatfield-nav-ticks-{}", std::process::id()));
+fn cold_home_locks_all_six_steps_with_no_checkmarks_or_spot_subtitle() {
+    let (mut h, dir) = new_harness("cold-home");
+    assert_eq!(h.state().screen(), Screen::Home);
+    assert!(!h.state().has_active_session());
+    assert!(h.state().step_unlocked(Screen::Home));
+    assert!(!h.state().step_ticked(Screen::Home));
+
+    // Zero green checkmarks, all six steps locked, and no "Spot 1 of 3" subtitle.
+    for s in CALIBRATION_STEPS {
+        assert!(
+            !h.state().step_unlocked(s),
+            "{} must be locked on cold Home",
+            s.label()
+        );
+        assert!(
+            !h.state().step_ticked(s),
+            "{} must not be ticked on cold Home",
+            s.label()
+        );
+    }
+    assert!(
+        h.query_by_label_contains("Spot 1 of").is_none(),
+        "no Spot X of Y subtitle on blank Home"
+    );
+
+    // Clicking any locked rail step keeps screen == Screen::Home, and set_screen enforces the lock.
+    for s in CALIBRATION_STEPS {
+        click_rail(&mut h, s.label());
+        assert_eq!(
+            h.state().screen(),
+            Screen::Home,
+            "clicking locked {} must stay on Home",
+            s.label()
+        );
+        h.state_mut().set_screen(s);
+        h.step();
+        assert_eq!(
+            h.state().screen(),
+            Screen::Home,
+            "set_screen({s:?}) must stay on Home while locked"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let sessions = dir.join("sessions");
-    let mut h = Harness::builder()
-        .with_size(Vec2::new(1280.0, 800.0))
-        .build_eframe(move |cc| {
-            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
-            a.set_countdown_s(0.0);
-            a.set_session_store(Some(sessions), None);
-            a
-        });
-    step_until(&mut h, |s| !s.devices_loading());
+}
+
+#[test]
+fn home_from_scenario_does_not_tick_scenario_or_connect_and_stays_resumable() {
+    let (mut h, dir) = new_harness("home-from-scenario");
     click(&mut h, "New measurement");
+    assert_eq!(h.state().screen(), Screen::Scenario);
+    assert!(h.state().has_active_session());
+    assert!(h.state().step_unlocked(Screen::Scenario));
+    for s in [
+        Screen::Connect,
+        Screen::Level,
+        Screen::Measure,
+        Screen::Review,
+        Screen::Export,
+    ] {
+        assert!(!h.state().step_unlocked(s), "{} still locked", s.label());
+    }
+    for s in Screen::ALL {
+        assert!(!h.state().step_ticked(s), "{} not ticked yet", s.label());
+    }
+    assert!(
+        h.query_by_label_contains("Spot 1 of").is_none(),
+        "no Spot X of Y before reaching Measure"
+    );
+
+    // Clicking Home from "What you're tuning" does NOT tick Scenario or Connect.
+    click_rail(&mut h, "Home");
+    assert_eq!(h.state().screen(), Screen::Home);
+    assert!(
+        !h.state().step_ticked(Screen::Scenario),
+        "leaving Scenario for Home must not tick Scenario"
+    );
+    assert!(
+        !h.state().step_ticked(Screen::Connect),
+        "Connect must never auto-tick in the background"
+    );
+    assert!(
+        !h.state().step_unlocked(Screen::Connect),
+        "Connect must remain locked until Next: Connect"
+    );
+    // Session stays resumable via the unlocked Scenario step.
+    click_rail(&mut h, "What you're tuning");
+    assert_eq!(h.state().screen(), Screen::Scenario);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn measure_and_review_are_ticked_only_after_measuring_is_finished() {
+    let (mut h, dir) = new_harness("forward");
+
+    // Step 1: Scenario.
+    click(&mut h, "New measurement");
+    assert_eq!(h.state().screen(), Screen::Scenario);
+    assert!(!h.state().step_ticked(Screen::Scenario));
+    assert!(!h.state().step_unlocked(Screen::Connect));
+
+    // Advance to Step 2: Connect.
     click(&mut h, "Next: Connect");
+    assert_eq!(h.state().screen(), Screen::Connect);
+    assert!(h.state().step_ticked(Screen::Scenario));
+    assert!(h.state().step_unlocked(Screen::Connect));
+    assert!(!h.state().step_ticked(Screen::Connect));
+    assert!(!h.state().step_unlocked(Screen::Level));
+    assert!(h.query_by_label_contains("Spot 1 of").is_none());
+
+    // Revisiting completed Scenario works and does NOT falsely tick Connect.
+    click_rail(&mut h, "What you're tuning");
+    assert_eq!(h.state().screen(), Screen::Scenario);
+    assert!(!h.state().step_ticked(Screen::Connect));
+    click_rail(&mut h, "Connect");
+    assert_eq!(h.state().screen(), Screen::Connect);
+
+    // Load calibration and advance to Step 3: Level.
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level");
+    assert_eq!(h.state().screen(), Screen::Level);
+    assert!(h.state().step_ticked(Screen::Connect));
+    assert!(h.state().step_unlocked(Screen::Level));
+    assert!(!h.state().step_ticked(Screen::Level));
+    assert!(!h.state().step_unlocked(Screen::Measure));
+    assert!(h.query_by_label_contains("Spot 1 of").is_none());
+
     click(&mut h, "Start test sound");
     step_until(&mut h, |s| {
         s.level_view().is_some_and(|v| v.assessment.is_some())
     });
     assert!(!h.state().step_ticked(Screen::Level), "still setting level");
+    assert!(!h.state().step_unlocked(Screen::Measure));
+
+    // Advance to Step 4: Measure.
     click(&mut h, "Next: Measure");
     step_until(&mut h, |s| {
         s.screen() == Screen::Measure && !s.is_level_running()
     });
     assert!(h.state().step_ticked(Screen::Level), "level is finished");
+    assert!(h.state().step_unlocked(Screen::Measure));
+    assert!(
+        h.query_by_label("Spot 1 of 3").is_some(),
+        "Spot X of Y appears once Measure is reached"
+    );
+    assert!(!h.state().step_unlocked(Screen::Review));
+    assert!(!h.state().step_unlocked(Screen::Export));
     unfinished(h.state(), "before the first spot");
 
     for spot in 1..=3 {
@@ -88,14 +250,20 @@ fn measure_and_review_are_ticked_only_after_measuring_is_finished() {
             click(&mut h, "Next spot");
         }
         measure_unticked(&mut h, &format!("Measure spot {spot}"));
-        // Review works its correction out in the background, from the spots so far.
+        // Review works its correction out in the background, from the spots so far,
+        // but stays locked and unticked until measuring is completely finished.
         step_until(&mut h, |s| s.solved_review().is_some());
         if spot < 3 {
             unfinished(h.state(), &format!("after spot {spot} of 3"));
+            assert!(!h.state().step_unlocked(Screen::Review));
+            assert!(!h.state().step_unlocked(Screen::Export));
+            click_rail(&mut h, "Review");
+            assert_eq!(h.state().screen(), Screen::Measure);
         }
     }
     while let Some(label) = h.state().close_mic_next() {
         unfinished(h.state(), "with a close-mic sweep still to do");
+        assert!(!h.state().step_unlocked(Screen::Review));
         measure_unticked(
             &mut h,
             &format!("Measure {} speaker up close", label.to_lowercase()),
@@ -103,10 +271,59 @@ fn measure_and_review_are_ticked_only_after_measuring_is_finished() {
     }
     step_until(&mut h, |s| s.solved_review().is_some());
     assert!(h.state().step_ticked(Screen::Measure), "measuring is done");
+    assert!(h.state().step_unlocked(Screen::Review), "review unlocked");
     assert!(h.state().step_ticked(Screen::Review), "review is ready");
+    assert!(h.state().step_unlocked(Screen::Export), "export unlocked");
     assert!(!h.state().step_ticked(Screen::Export), "nothing saved");
+
+    // Completed earlier steps remain clickable to go back.
+    click_rail(&mut h, "Connect");
+    assert_eq!(h.state().screen(), Screen::Connect);
+    click_rail(&mut h, "Measure");
+    assert_eq!(h.state().screen(), Screen::Measure);
 
     // Measuring a spot again: neither is finished until it is.
     measure_unticked(&mut h, "Measure this spot again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_saved_session_unlocks_through_export_and_lands_on_review() {
+    let (mut h, dir) = new_harness("saved-session");
+    let path = dir.join("old.flatfield");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/old_session_2spot.flatfield"),
+        &path,
+    )
+    .unwrap();
+    h.state_mut().open_session(&path);
+    h.run_steps(2);
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert!(h.state().has_active_session());
+    for s in CALIBRATION_STEPS {
+        assert!(
+            h.state().step_unlocked(s),
+            "saved session unlocks {}",
+            s.label()
+        );
+    }
+    for s in [
+        Screen::Scenario,
+        Screen::Connect,
+        Screen::Level,
+        Screen::Measure,
+    ] {
+        assert!(
+            h.state().step_ticked(s),
+            "saved session ticks {}",
+            s.label()
+        );
+    }
+    assert!(!h.state().step_ticked(Screen::Export));
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    assert!(h.state().step_ticked(Screen::Review));
+    click_rail(&mut h, "Export");
+    assert_eq!(h.state().screen(), Screen::Export);
     let _ = std::fs::remove_dir_all(&dir);
 }

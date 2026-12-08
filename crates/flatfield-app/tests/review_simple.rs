@@ -153,20 +153,35 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
     h
 }
 
-/// Measure two spots and land on a solved Review screen.
+/// Measure all spots through the guided flow and land on a solved Review screen.
 fn review_solved(h: &mut Harness<'_, FlatfieldApp>) {
+    click(h, "New measurement", true);
+    click(h, "Next: Connect", true);
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(h, "Measure", false);
-    for spot in 1..=2 {
+    h.step();
+    click(h, "Next: Level", true);
+    click(h, "Next: Measure", true);
+    assert_eq!(h.state().screen(), Screen::Measure);
+    let total = h.state().spot_count();
+    for spot in 1..=total {
+        if spot > 1 {
+            click(h, "Next spot", true);
+        }
         click(h, &format!("Measure spot {spot}"), true);
         step_until(h, |s| !s.is_measuring());
         h.step();
-        if spot == 1 {
-            click(h, "Next spot", true);
-        }
     }
-    assert_eq!(h.state().measured_spots(), 2);
-    click(h, "Review", false);
+    while let Some(label) = h.state().close_mic_next() {
+        click(
+            h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+            true,
+        );
+        step_until(h, |s| !s.is_measuring());
+        h.step();
+    }
+    assert_eq!(h.state().measured_spots(), total);
+    click(h, "Next: Review", true);
     assert_eq!(h.state().screen(), Screen::Review);
     step_until(h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
@@ -459,18 +474,7 @@ fn render_review_simple_screenshots() {
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
     h.state_mut().set_theme_mode(flatfield_app::ThemeMode::Dark);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
-    click(&mut h, "Measure", false);
-    for spot in 1..=2 {
-        click(&mut h, &format!("Measure spot {spot}"), true);
-        step_until(&mut h, |s| !s.is_measuring());
-        h.step();
-        if spot == 1 {
-            click(&mut h, "Next spot", true);
-        }
-    }
-    click(&mut h, "Review", false);
-    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    review_solved(&mut h);
     h.run_steps(3);
     h.render()
         .expect("render default view")

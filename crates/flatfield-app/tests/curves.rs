@@ -143,9 +143,13 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
     h
 }
 
-/// Measure two spots and land on a solved Review screen.
+/// Measure all spots through the guided flow and land on a solved Review screen.
 fn review_solved(h: &mut Harness<'_, FlatfieldApp>) {
+    click(h, "New measurement", true);
+    click(h, "Next: Connect", true);
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.step();
+    click(h, "Next: Level", true);
     // No Level step here: measure as if it read 79 dB SPL in every band through the
     // calibrated mic, so the ear limit holds every band to 6 dB louder (the fixed limit
     // these curves were checked against). Without a reading the ceiling assumes a loud
@@ -156,17 +160,28 @@ fn review_solved(h: &mut Harness<'_, FlatfieldApp>) {
             bands: vec![(50.0, 79.0), (1_000.0, 79.0), (16_000.0, 79.0)],
             calibrated: true,
         });
-    click(h, "Measure", false);
-    for spot in 1..=2 {
+    click(h, "Next: Measure", true);
+    assert_eq!(h.state().screen(), Screen::Measure);
+    let total = h.state().spot_count();
+    for spot in 1..=total {
+        if spot > 1 {
+            click(h, "Next spot", true);
+        }
         click(h, &format!("Measure spot {spot}"), true);
         step_until(h, |s| !s.is_measuring());
         h.step();
-        if spot == 1 {
-            click(h, "Next spot", true);
-        }
     }
-    assert_eq!(h.state().measured_spots(), 2);
-    click(h, "Review", false);
+    while let Some(label) = h.state().close_mic_next() {
+        click(
+            h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+            true,
+        );
+        step_until(h, |s| !s.is_measuring());
+        h.step();
+    }
+    assert_eq!(h.state().measured_spots(), total);
+    click(h, "Next: Review", true);
     assert_eq!(h.state().screen(), Screen::Review);
     step_until(h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
@@ -222,8 +237,8 @@ fn curve_buttons_switch_instantly_without_solving() {
     // One solve per change of measurements (each measured spot starts one, and each
     // covers every curve); from here on, no click may add another.
     assert!(
-        (1..=2).contains(&solves),
-        "{solves} solves for two measured spots"
+        (1..=3).contains(&solves),
+        "{solves} solves for three measured spots"
     );
     // Click each curve (default last, so every click is a change).
     let mut order = curves[1..].to_vec();

@@ -78,10 +78,52 @@ fn review_session(h: &mut Harness<'_, FlatfieldApp>, dir: &Path) {
     );
 }
 
+fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap_or_else(|| panic!("no button {label:?}"))
+        .click();
+    h.step();
+    h.step();
+}
+
+fn go_to_level(h: &mut Harness<'_, FlatfieldApp>) {
+    click_button(h, "New measurement");
+    click_button(h, "Next: Connect");
+    click_button(h, "Next: Level");
+    assert_eq!(h.state().screen(), Screen::Level);
+}
+
+fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
+    go_to_level(h);
+    click_button(h, "Next: Measure");
+    assert_eq!(h.state().screen(), Screen::Measure);
+}
+
+fn finish_measure(h: &mut Harness<'_, FlatfieldApp>) {
+    let total = h.state().spot_count();
+    for spot in 1..=total {
+        if spot > 1 {
+            click_button(h, "Next spot");
+        }
+        click_button(h, &format!("Measure spot {spot}"));
+        step_until(h, &format!("spot {spot}"), |s| {
+            s.measured_spots() == spot && !s.is_measuring()
+        });
+    }
+    while let Some(label) = h.state().close_mic_next() {
+        click_button(
+            h,
+            &format!("Measure {} speaker up close", label.to_lowercase()),
+        );
+        step_until(h, "close-mic", |s| !s.is_measuring());
+    }
+}
+
 /// Review draws each speaker through chart.rs: BroadOnly, Grid + lane (with the proven-lift
-/// line), Spread, Before, Target, After, then the played range dimmed around and pinned,
-/// labels; the header numbers are the solve's. (The played range replaced the can't-lift
-/// hatch on Review; chart.rs's layer-order test still covers that layer.)
+/// line), Spread, Before, Target, After, then the played range dimmed around (no numbered
+/// pins), labels; the header numbers are the solve's. (The played range replaced the
+/// can't-lift hatch on Review; chart.rs's layer-order test still covers that layer.)
 #[test]
 fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
     let dir = temp("review");
@@ -100,7 +142,6 @@ fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
             "Target",
             "After",
             "Range",
-            "Pins",
             "Labels",
         ]
         .into_iter()
@@ -108,9 +149,9 @@ fn review_chart_is_the_shared_chart_with_the_solves_numbers() {
         // Broad-only is shaded only when the person turned the range down.
         .filter(|l| *l != "BroadOnly" || sp.upper_limit_hz < sp.high_edge_hz * 0.99)
         .filter(|l| *l != "ProvenLift" || !sp.proven.is_empty())
-        .filter(|l| *l != "Pins" || !sp.gaps.is_empty())
         .collect();
         assert_eq!(order, want, "{}", sp.name);
+        assert!(!order.contains(&"Pins"), "{}: no numbered pins", sp.name);
         println!(
             "{}: {:.2} dB -> {:.2} dB, low end {:.0} Hz, up to {:.0} Hz",
             sp.name, sp.miss_before_db, sp.miss_after_db, sp.lf_cutoff_hz, sp.upper_limit_hz
@@ -223,34 +264,25 @@ fn review_chips_and_cards_fit_a_narrow_window() {
 /// The recorded session's speakers play low enough that no band is beyond help, so
 /// its narrow-window test never covers a speaker with bass it cannot play. The
 /// synthetic laptop speaker is one (its drive stops at 150 Hz): measured here, the
-/// chip that says where it plays — the "Can't help — bass below N" chip's successor
-/// — and the can't-play-this-low note fit at phone width (360 px).
+/// chip that says where it plays fits at phone width (360 px) and no numbered pin
+/// descriptions are shown.
 #[test]
 fn unhelpable_speakers_chip_fits_at_phone_width() {
     let dir = temp("unhelpable");
     let mut h = harness(Vec2::new(360.0, 860.0), false, &dir);
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    h.get_all_by_label("Measure spot 1")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Measure spot 1")
-        .click();
-    step_until(&mut h, "the spot", |s| {
-        s.measured_spots() == 1 && !s.is_measuring()
-    });
-    h.state_mut().set_screen(Screen::Review);
+    go_to_measure(&mut h);
+    finish_measure(&mut h);
+    click_button(&mut h, "Next: Review");
+    assert_eq!(h.state().screen(), Screen::Review);
     step_until(&mut h, "Review's solve", |s| {
         !s.is_solving() && s.solved_review().is_some()
     });
     h.run_steps(3);
     let s = h.state().solved_review().unwrap().clone();
     // The synthetic speaker cannot play its lowest bands: the help stops above the
-    // sweep's start and a note says so.
+    // sweep's start, and no numbered reason description is rendered below the chart.
     for sp in &s.speaker_plots {
-        println!(
-            "{}: plays from {:.0} Hz, gaps {:?}",
-            sp.name, sp.lf_cutoff_hz, sp.gaps
-        );
+        println!("{}: plays from {:.0} Hz", sp.name, sp.lf_cutoff_hz);
         assert!(
             sp.lf_cutoff_hz > 20.0,
             "{}: no unhelpable band below {:.0} Hz",
@@ -259,14 +291,10 @@ fn unhelpable_speakers_chip_fits_at_phone_width() {
         );
     }
     assert!(
-        s.speaker_plots
-            .iter()
-            .any(|sp| sp.gaps.iter().any(|g| g.contains("can't play this low"))),
-        "no can't-play-this-low note: {:?}",
-        s.speaker_plots
-            .iter()
-            .map(|sp| &sp.gaps)
-            .collect::<Vec<_>>()
+        h.query_all_by_label_contains("can't play this low")
+            .next()
+            .is_none(),
+        "numbered reason descriptions should not be rendered"
     );
     let page = h.state().page_content_rect().expect("page drawn");
     assert!(
@@ -345,27 +373,22 @@ fn measure_charts_are_reviews_chart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One number for one session on every screen: after a whole spot, Measure's number
+/// One number for one session on every screen: after measuring finishes, Measure's number
 /// for each speaker is the one Review shows for the same measurements, and the
 /// session list's number is Review's summary number.
 #[test]
 fn measure_review_and_session_list_show_one_number() {
     let dir = temp("one-number");
     let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    h.get_all_by_label("Measure spot 1")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Measure spot 1")
-        .click();
-    step_until(&mut h, "the spot", |s| {
-        s.measured_spots() == 1 && !s.is_measuring()
+    go_to_measure(&mut h);
+    finish_measure(&mut h);
+    step_until(&mut h, "Review's solve on Measure", |s| {
+        !s.is_solving() && s.solved_review().is_some()
     });
     h.run_steps(2);
-    let v = h.state().loop_view_of(0).unwrap();
-    let measure: Vec<String> = v
-        .solve
-        .as_ref()
+    let measure: Vec<String> = h
+        .state()
+        .solved_review()
         .expect("a solve")
         .speaker_plots
         .iter()
@@ -377,7 +400,8 @@ fn measure_review_and_session_list_show_one_number() {
             "Measure: {words:?} not shown"
         );
     }
-    h.state_mut().set_screen(Screen::Review);
+    click_button(&mut h, "Next: Review");
+    assert_eq!(h.state().screen(), Screen::Review);
     step_until(&mut h, "Review's solve", |s| {
         !s.is_solving() && s.solved_review().is_some()
     });
@@ -432,12 +456,8 @@ fn measure_review_and_session_list_show_one_number() {
 
 /// Measure spot 1 until a solve has set the target and the prediction.
 fn measure_until_corrected(h: &mut Harness<'_, FlatfieldApp>) {
-    h.state_mut().set_screen(Screen::Measure);
-    h.step();
-    h.get_all_by_label("Measure spot 1")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Measure spot 1")
-        .click();
+    go_to_measure(h);
+    click_button(h, "Measure spot 1");
     step_until(h, "a solve during the spot", |s| {
         s.loop_view_of(0).is_some_and(|v| {
             v.rounds >= 2
@@ -471,12 +491,8 @@ fn chart_screenshots() {
     // Level, with a reading in: the sentence on how much louder Measure may play.
     let dir = temp("shot-level");
     let mut h = harness(Vec2::new(420.0, 860.0), true, &dir);
-    h.state_mut().set_screen(Screen::Level);
-    h.step();
-    h.get_all_by_label("Start test sound")
-        .find(|n| n.accesskit_node().role() == egui::Role::Button)
-        .expect("Start test sound")
-        .click();
+    go_to_level(&mut h);
+    click_button(&mut h, "Start test sound");
     step_until(&mut h, "a level reading", |s| {
         s.level_view()
             .and_then(|v| v.assessment.as_ref())
@@ -505,9 +521,9 @@ fn chart_screenshots() {
 }
 
 /// Review: under each speaker's chart, the accuracy gain beside its loudness cost, and
-/// every remaining gap with its reason.
+/// no numbered reason descriptions below the chart.
 #[test]
-fn review_shows_loudness_cost_and_gap_reasons() {
+fn review_shows_loudness_cost_and_no_gap_reasons() {
     let dir = temp("gaps");
     let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
     review_session(&mut h, &dir);
@@ -521,9 +537,6 @@ fn review_shows_loudness_cost_and_gap_reasons() {
         .collect();
     for sp in &s.speaker_plots {
         println!("{}: {}", sp.name, sp.loudness);
-        for g in &sp.gaps {
-            println!("  {g}");
-        }
         assert!(
             sp.loudness.starts_with("Closer to the curve: "),
             "{}",
@@ -531,19 +544,19 @@ fn review_shows_loudness_cost_and_gap_reasons() {
         );
         assert!(sp.loudness.contains("dB quieter"), "{}", sp.loudness);
         assert!(labels.contains(&sp.loudness), "{} not shown", sp.loudness);
-        assert!(!sp.gaps.is_empty(), "{}: no gaps listed", sp.name);
-        for g in &sp.gaps {
-            assert!(g.contains(" — "), "{g}");
-            assert!(labels.contains(g), "{g} not shown");
-        }
     }
-    // The low end is the speaker's: the first listed gap below it says so.
-    assert!(
-        s.speaker_plots
-            .iter()
-            .any(|sp| sp.gaps.iter().any(|g| g.contains("can't play this low"))),
-        "no low-end gap"
-    );
+    for forbidden in [
+        "can't play this low",
+        "too quiet to measure, left as it is",
+        "the filters can't follow it closer",
+        "distorts above +",
+        "gets no louder above +",
+    ] {
+        assert!(
+            labels.iter().all(|l| !l.contains(forbidden)),
+            "gap description {forbidden:?} should not be rendered"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

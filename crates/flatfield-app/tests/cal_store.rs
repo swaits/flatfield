@@ -3,7 +3,7 @@
 //! says so, even after the original file is deleted.
 
 use egui::Vec2;
-use egui_kittest::{Harness, kittest::Queryable as _};
+use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::{CalStore, FlatfieldApp, Screen};
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, PlayRecordRequest, RecordRequest, Result,
@@ -81,8 +81,14 @@ fn app(store: &Path) -> Harness<'static, FlatfieldApp> {
         }
         std::thread::yield_now();
     }
-    h.state_mut().set_screen(Screen::Connect);
-    h.run_steps(2);
+    for label in ["New measurement", "Next: Connect"] {
+        h.get_all_by_label(label)
+            .find(|n| n.accesskit_node().role() == egui::Role::Button)
+            .unwrap_or_else(|| panic!("no button {label:?}"))
+            .click();
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().screen(), Screen::Connect);
     h
 }
 

@@ -1390,9 +1390,9 @@ fn every_shown_number_matches_the_drawn_data() {
     assert!((mine - session).abs() < 1e-9);
     assert!((review.session_miss().1 - session).abs() < 1e-9);
 
-    // Review's lines under each chart, from its drawn curves.
+    // Review's loudness line under each chart, from its drawn curves.
     let solve = solve_of(&view, &flat, false);
-    let (mut gaps, mut losses) = (0, 0);
+    let mut losses = 0;
     for sp in &solve.speaker_plots {
         println!("{}: {}", sp.name, sp.loudness);
         let low = sp.lf_cutoff_hz.max(20.0);
@@ -1440,99 +1440,10 @@ fn every_shown_number_matches_the_drawn_data() {
             );
             losses += 1;
         }
-
-        // Each 1/3-octave band's mean distance of the drawn prediction from the target.
-        let edge = 2f64.powf(1.0 / 6.0);
-        let bands: Vec<(f64, f64)> = flatfield_dsp::push::centres()
-            .into_iter()
-            .filter(|&c| c >= 20.0 && c <= sp.upper_limit_hz)
-            .filter_map(|c| {
-                let d: Vec<f64> = sp
-                    .predicted_curve
-                    .iter()
-                    .zip(&sp.target_curve)
-                    .filter(|(p, _)| {
-                        let f = 10f64.powf(p.x);
-                        f >= c / edge && f < c * edge
-                    })
-                    .map(|(p, t)| p.y - t.y)
-                    .collect();
-                (!d.is_empty()).then(|| (c, d.iter().sum::<f64>() / d.len() as f64))
-            })
-            .collect();
-        let words = flatfield_app::measure_loop::hz_words;
-        let limits = &view
-            .proven
-            .iter()
-            .find(|p| p.0 == sp.name)
-            .expect("limits")
-            .1;
-        let mut spans = Vec::new();
-        for g in &sp.gaps {
-            println!("  {g}");
-            gaps += 1;
-            if let Some(rest) = g.strip_prefix("Below ") {
-                assert!(rest.starts_with(&words(sp.lf_cutoff_hz)), "{g}");
-                assert!(
-                    bands.iter().any(|b| b.0 <= sp.lf_cutoff_hz && b.1 < -1.5),
-                    "{g}: nothing short below the low end"
-                );
-                continue;
-            }
-            let (at, rest) = g.split_once(": ").expect(g);
-            let at = at.strip_prefix("Around ").unwrap_or(at);
-            let (a, b) = at.split_once('\u{2013}').unwrap_or((at, at));
-            let find = |w: &str| bands.iter().position(|x| words(x.0) == w).expect(g);
-            let (i, j) = (find(a), find(b));
-            let worst = bands[i..=j]
-                .iter()
-                .map(|x| x.1)
-                .fold(0.0f64, |m, v| if v.abs() > m.abs() { v } else { m });
-            let (n, rest) = rest.split_once(" dB ").expect(g);
-            let n: f64 = n.parse().expect(g);
-            let (side, why) = rest.split_once(" \u{2014} ").expect(g);
-            assert!(
-                (n - worst.abs()).abs() <= 0.0501,
-                "{g}: drawn {worst:.3} dB"
-            );
-            assert_eq!(side, if worst < 0.0 { "short" } else { "over" }, "{g}");
-            // A reason that quotes a number quotes the measured limit of its band.
-            let band = &limits.bands[limits.band_of(bands[i].0)];
-            for quoted in ["distorts above +", "gets no louder above +"] {
-                if let Some(v) = why.strip_prefix(quoted) {
-                    let bad = band.bad_db.expect(g);
-                    assert!(v.starts_with(&format!("{bad:.1}")), "{g}: {band:?}");
-                }
-            }
-            if why.starts_with("already +12") {
-                assert!(band.clean_db > 11.7, "{g}: {band:?}");
-            }
-            if why.starts_with("boost held at +6") {
-                assert!(
-                    band.clean_db == 0.0 && band.bad_db.is_none(),
-                    "{g}: {band:?}"
-                );
-            }
-            spans.push((i, j));
-        }
-        // With room left in the list, no gap in range goes unsaid.
-        if sp.gaps.len() < 4 {
-            for (i, b) in bands.iter().enumerate() {
-                if b.0 > sp.lf_cutoff_hz && b.1.abs() > 1.5 {
-                    assert!(
-                        spans.iter().any(|s| (s.0..=s.1).contains(&i)),
-                        "{}: {:.0} Hz is {:.2} dB off and not listed",
-                        sp.name,
-                        b.0,
-                        b.1
-                    );
-                }
-            }
-        }
     }
     println!(
         "checked from the drawn data: {checked} round errors, 1 session error, {losses} \
-         loudness-line numbers, {gaps} gap lines"
+         loudness-line numbers"
     );
 }
 

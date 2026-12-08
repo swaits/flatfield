@@ -117,7 +117,8 @@ fn app(backend: Arc<Hotplug>) -> Harness<'static, FlatfieldApp> {
         .build_eframe(move |cc| FlatfieldApp::new(cc, backend, true));
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
-    click(&mut h, "Connect", false);
+    click(&mut h, "New measurement", true);
+    click(&mut h, "Next: Connect", true);
     h
 }
 
