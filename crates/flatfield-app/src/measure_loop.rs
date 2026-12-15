@@ -72,7 +72,7 @@ use flatfield_audio::spot::{
 };
 use flatfield_audio::{
     AudioError, Backend, CaptureProgress, MeasureError, MeasureRequest, MeasureResult,
-    PlayRecordRequest, SweepFilter, dbfs_to_linear,
+    PlayRecordRequest, SweepFilter, SweepPreset, dbfs_to_linear,
 };
 use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::Cascade;
@@ -130,6 +130,14 @@ pub struct LoopRequest {
     /// Each speaker's close-mic bass curve so far (a laptop), joined below as Review
     /// joins it.
     pub close_mic: Vec<SpeakerCurve>,
+}
+
+impl LoopRequest {
+    /// An ungated nearfield sweep keeps the short window used by the raw capture.
+    /// Only a room sweep uses the longer window, independently of time gating.
+    fn ungated_nearfield(&self) -> bool {
+        !self.room_free && self.base.preset == SweepPreset::Laptop
+    }
 }
 
 /// What the loop is doing right now.
@@ -368,7 +376,9 @@ fn rebuild_like_reopen(
     let Some(mut rebuilt) = SpotMeasurement::from_captures(req.spot + 1, captures, cal) else {
         return;
     };
-    rebuilt = rebuilt.for_setup(req.room_free, &req.close_mic, cal);
+    if !req.ungated_nearfield() {
+        rebuilt = rebuilt.for_setup(req.room_free, &req.close_mic, cal);
+    }
     if let Some((plain, _)) = &mut plain_and_charts {
         plain.clone_from(&rebuilt.curves);
     }
@@ -399,14 +409,14 @@ pub fn played(base: &MeasureRequest, f: &SweepFilter) -> PlayedCorrection {
 
 /// Check every shared playable band down to the sub bass for Stereo.
 /// Laptop keeps its 50 Hz stopping threshold.
-fn bands_in_range(solved: &crate::review::SolvedReview, room_free: bool) -> Vec<f64> {
+fn bands_in_range(solved: &crate::review::SolvedReview, preset: SweepPreset) -> Vec<f64> {
     if solved.regions.is_empty() {
         return Vec::new();
     }
-    let bands = if room_free {
-        stopping::band_centres(50.0, 20_000.0)
-    } else {
+    let bands = if preset == SweepPreset::Room {
         push::centres()
+    } else {
+        stopping::band_centres(50.0, 20_000.0)
     };
     bands
         .into_iter()
@@ -866,7 +876,11 @@ pub fn run_spot(
         .map(|l| {
             let l = l.clone();
             Box::new(move |ir: &Ir| {
-                setup_curve(ir, &l, NEARFIELD_F1_HZ, req.room_free, &req.close_mic, None)
+                if req.ungated_nearfield() {
+                    MeasuredCurve::from_ir(ir, None)
+                } else {
+                    setup_curve(ir, &l, NEARFIELD_F1_HZ, req.room_free, &req.close_mic, None)
+                }
             }) as Box<Read>
         })
         .collect();
@@ -1727,7 +1741,7 @@ pub fn run_spot(
             }
         }
         let corr = s.primary.correction.clone();
-        bands = bands_in_range(&s, req.room_free);
+        bands = bands_in_range(&s, req.base.preset);
         let filters =
             corr.shared.len() + corr.channels.iter().map(|c| c.filters.len()).sum::<usize>();
         // The charts show the next round's correction: the target from this solve and
