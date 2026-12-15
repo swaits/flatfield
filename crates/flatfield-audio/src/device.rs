@@ -52,6 +52,9 @@ mod alsa_quiet {
     pub(crate) fn silence() {}
 }
 
+/// CoreAudio or WASAPI: no ALSA names and no PipeWire.
+const NATIVE: bool = cfg!(not(target_os = "linux"));
+
 /// A negotiated/default stream configuration, in plain data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamConfigDesc {
@@ -94,6 +97,11 @@ impl DeviceInfo {
         plain_name(&self.name, self.card_desc.as_deref(), input)
     }
 
+    /// True if the device records (`input`) or plays (not `input`).
+    pub(crate) fn has(&self, input: bool) -> bool {
+        if input { self.is_input } else { self.is_output }
+    }
+
     /// The default config relevant to direction, for display.
     pub fn default_config(&self, input: bool) -> Option<&StreamConfigDesc> {
         if input {
@@ -122,13 +130,17 @@ fn desc(c: &cpal::SupportedStreamConfig) -> StreamConfigDesc {
     }
 }
 
+/// Add `configs` to the device's rates and channel count; true if there are
+/// any. WASAPI and CoreAudio answer the direction a device does not have
+/// with an empty list, not an error.
 fn collect_supported(
-    configs: cpal::SupportedInputConfigs,
+    configs: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
     rates: &mut Vec<u32>,
     max_ch: &mut u16,
-) -> Vec<cpal::SupportedStreamConfigRange> {
-    let mut out = Vec::new();
+) -> bool {
+    let mut any = false;
     for r in configs {
+        any = true;
         *max_ch = (*max_ch).max(r.channels());
         for &rate in COMMON_RATES {
             if rate >= r.min_sample_rate().0
@@ -138,9 +150,8 @@ fn collect_supported(
                 rates.push(rate);
             }
         }
-        out.push(r);
     }
-    out
+    any
 }
 
 /// Enumerate all input and output devices on the default host.
@@ -160,33 +171,21 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
         let mut rates: Vec<u32> = Vec::new();
         let mut max_ch: u16 = 0;
 
-        let in_configs = dev.supported_input_configs().ok().map(|c| {
-            collect_supported(c, &mut rates, &mut max_ch);
-        });
-        let mut out_configs_count = 0usize;
-        if let Ok(cfgs) = dev.supported_output_configs() {
-            for r in cfgs {
-                out_configs_count += 1;
-                max_ch = max_ch.max(r.channels());
-                for &rate in COMMON_RATES {
-                    if rate >= r.min_sample_rate().0
-                        && rate <= r.max_sample_rate().0
-                        && !rates.contains(&rate)
-                    {
-                        rates.push(rate);
-                    }
-                }
-            }
-        }
+        let has_in = dev
+            .supported_input_configs()
+            .is_ok_and(|c| collect_supported(c, &mut rates, &mut max_ch));
+        let has_out = dev
+            .supported_output_configs()
+            .is_ok_and(|c| collect_supported(c, &mut rates, &mut max_ch));
         let default_in = dev.default_input_config().ok().map(|c| desc(&c));
         let default_out = dev.default_output_config().ok().map(|c| desc(&c));
-        let is_input = in_configs.is_some() || default_in.is_some();
-        let is_output = out_configs_count > 0 || default_out.is_some();
+        let is_input = has_in || default_in.is_some();
+        let is_output = has_out || default_out.is_some();
         rates.sort_unstable();
         out.push(DeviceInfo {
             is_measurement_mic: is_input && is_measurement_mic(&name),
-            is_default_input: def_in.as_ref() == Some(&Some(name.clone())),
-            is_default_output: def_out.as_ref() == Some(&Some(name.clone())),
+            is_default_input: is_input && def_in.as_ref() == Some(&Some(name.clone())),
+            is_default_output: is_output && def_out.as_ref() == Some(&Some(name.clone())),
             name,
             is_input,
             is_output,
@@ -196,6 +195,11 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
             max_channels: max_ch,
             card_desc: None,
         });
+    }
+    if NATIVE {
+        // Not ALSA aliases: a headset's speakers and microphone may be two
+        // devices with one name, so nothing is merged.
+        return Ok(out);
     }
     Ok(collapse_devices(out, &sound_cards()))
 }
@@ -355,6 +359,9 @@ pub fn resolve_device_name(query: &str, input: bool) -> Result<String> {
     if server == crate::pipewire::Server::Unverifiable {
         return Err(AudioError::NotDirect(crate::pipewire::CANNOT_VERIFY.into()));
     }
+    if server == crate::pipewire::Server::Native {
+        return select_native(&enumerate_devices()?, query, input);
+    }
     if let Some(g) = server.graph() {
         let devs: Vec<DeviceInfo> = g
             .devices()
@@ -392,12 +399,43 @@ pub fn resolve_device_name(query: &str, input: bool) -> Result<String> {
     resolve_device(&refs, query, input).map(|name| name.to_string())
 }
 
+/// The CoreAudio or WASAPI device `query` names in this direction.
+fn select_native(devs: &[DeviceInfo], query: &str, input: bool) -> Result<String> {
+    let devs = devs.iter().filter(|d| d.has(input));
+    let mut names: Vec<&str> = devs.map(|d| d.name.as_str()).collect();
+    let name = resolve_device(&names, query, input)?;
+    names.retain(|n| *n == name);
+    only_one(names, name, input).map(str::to_string)
+}
+
+/// The one device called `name`. Two with one name cannot be told apart, so
+/// neither is opened.
+pub(crate) fn only_one<T>(mut hits: Vec<T>, name: &str, input: bool) -> Result<T> {
+    match (hits.pop(), hits.is_empty()) {
+        (None, _) => Err(AudioError::DeviceNotFound(name.to_string())),
+        (Some(d), true) => Ok(d),
+        (Some(_), false) => Err(AudioError::AmbiguousDevice(format!(
+            "more than one {} is called \"{name}\"; unplug or rename the others",
+            if input { "microphone" } else { "output" }
+        ))),
+    }
+}
+
 /// Find a device by exact name, else unique case-insensitive substring,
 /// else (when several substring matches) the direct-hardware device among
 /// them. Preferring `front:CARD=` / `hw:` style names over `sysdefault` and
 /// other plugin names matters because plugin PCMs report virtual rates while
 /// the direct-hardware PCM reports the card's real rates.
 pub(crate) fn find_device(host: &cpal::Host, name: &str, input: bool) -> Result<cpal::Device> {
+    if NATIVE {
+        let hits = host
+            .devices()
+            .map_err(|e| AudioError::Backend(e.to_string()))?
+            .filter(|d| d.name().is_ok_and(|n| n == name))
+            .filter(|d| default_config(d, input).is_ok())
+            .collect();
+        return only_one(hits, name, input);
+    }
     let ql = name.to_ascii_lowercase();
     let mut candidates: Vec<String> = Vec::new();
     // First pass: an exact match returns immediately; otherwise collect the
@@ -525,6 +563,21 @@ fn ambiguous_error(query: &str, candidates: &[&str], input: bool) -> AudioError 
     ))
 }
 
+fn default_config(dev: &cpal::Device, input: bool) -> Result<cpal::SupportedStreamConfig> {
+    if input {
+        dev.default_input_config()
+    } else {
+        dev.default_output_config()
+    }
+    .map_err(|e| AudioError::Backend(e.to_string()))
+}
+
+/// cpal switches a CoreAudio input to the rate asked for, but leaves an
+/// output at its `own` rate and lets the system resample without saying so.
+fn would_resample(input: bool, own: u32, requested: u32) -> bool {
+    !input && own != requested
+}
+
 /// Pick a supported config: prefer F32 with at least `min_channels`, at
 /// `requested` rate if any config range includes it (returns that config
 /// pinned at the requested rate), else the device default config.
@@ -551,6 +604,10 @@ pub(crate) fn pick_config(
             std::cmp::Reverse(r.channels()),
         )
     });
+    let own = default_config(dev, input).map(|c| c.sample_rate().0);
+    if NATIVE && would_resample(input, own?, requested) {
+        ranges.clear();
+    }
     for r in &ranges {
         if r.channels() >= min_channels
             && requested >= r.min_sample_rate().0
@@ -560,12 +617,7 @@ pub(crate) fn pick_config(
             return Ok((cfg, requested));
         }
     }
-    let default = if input {
-        dev.default_input_config()
-    } else {
-        dev.default_output_config()
-    }
-    .map_err(|e| AudioError::Backend(e.to_string()))?;
+    let default = default_config(dev, input)?;
     let rate = default.sample_rate().0;
     Ok((default, rate))
 }
@@ -758,5 +810,43 @@ mod tests {
         assert!(msg.contains("front:CARD=UMIK2,DEV=1"), "{msg}");
         assert!(msg.contains("--input"), "{msg}");
         assert!(msg.contains("choose one exactly"), "{msg}");
+    }
+
+    /// WASAPI speakers answer "input configs?" with an empty list: that is
+    /// no microphone. A fixed-rate output is never opened at another rate.
+    #[test]
+    fn direction_and_rate_come_from_real_configs() {
+        let (mut rates, mut ch) = (Vec::new(), 0);
+        assert!(!collect_supported(std::iter::empty(), &mut rates, &mut ch));
+        let (lo, hi) = (cpal::SampleRate(44_100), cpal::SampleRate(48_000));
+        let size = cpal::SupportedBufferSize::Unknown;
+        let r = cpal::SupportedStreamConfigRange::new(2, lo, hi, size, cpal::SampleFormat::F32);
+        assert!(collect_supported([r].into_iter(), &mut rates, &mut ch));
+        assert_eq!((rates, ch), (vec![44_100, 48_000], 2));
+        assert!(would_resample(false, 44_100, 48_000));
+        assert!(!would_resample(false, 48_000, 48_000) && !would_resample(true, 44_100, 48_000));
+    }
+
+    #[test]
+    fn native_names_resolve_by_direction_and_refuse_twins() {
+        let dev = |(name, input)| DeviceInfo {
+            is_input: input,
+            is_output: !input,
+            ..info(name)
+        };
+        let umik = "Umik-1  Gain: 18dB";
+        let names = [("Pods", false), ("Pods", true), (umik, true)];
+        let devs = [names, [("Twin", false), ("Twin", false), ("Amp", false)]];
+        let devs = devs.concat().into_iter().map(dev).collect::<Vec<_>>();
+        assert_eq!(select_native(&devs, "Pods", true).unwrap(), "Pods");
+        assert_eq!(select_native(&devs, "umik", true).unwrap(), umik);
+        for (q, input) in [("umik", false), ("Amp", true), ("x", false)] {
+            let err = select_native(&devs, q, input).unwrap_err();
+            assert_eq!(err, AudioError::DeviceNotFound(q.into()));
+        }
+        for q in ["Twin", "twi", "p"] {
+            let err = select_native(&devs, q, false).unwrap_err();
+            assert!(matches!(err, AudioError::AmbiguousDevice(_)), "{q}: {err}");
+        }
     }
 }

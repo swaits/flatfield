@@ -4,7 +4,9 @@
 //! hardware nodes and each stream opens the ALSA `pipewire` PCM aimed at its
 //! node, pinned there (see [`crate::pipewire`]); raw ALSA `hw:`/`front:`
 //! devices are never opened then. Only with no sound server do we enumerate
-//! and open raw ALSA devices through cpal.
+//! and open raw ALSA devices through cpal. On CoreAudio and WASAPI devices
+//! open directly by name and direction; there is no graph to check there, so
+//! a run only proves the devices are still present at the rate it used.
 //!
 //! Threading: the input and output callbacks run on audio threads. They
 //! never allocate or lock — the input callback only pushes `f32` samples
@@ -21,7 +23,7 @@
 use crate::backend::{
     Backend, Capture, LoopStreamRequest, PlayRecordRequest, RecordRequest, check_rates,
 };
-use crate::device::{enumerate_devices, find_device, pick_config};
+use crate::device::{enumerate_devices, find_device, only_one, pick_config};
 use crate::pipewire::{self, GraphSource, PwGraph, Server};
 use crate::safety::SafetyProcessor;
 use crate::{AudioError, DeviceInfo, Result};
@@ -47,6 +49,7 @@ const PW_RING_FRAMES: usize = 0;
 const RECHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// Callbacks a PipeWire stream thread calls with interleaved `f32`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum PwCb {
     Input(InputCb),
     Output(OutputCb),
@@ -137,20 +140,48 @@ impl CpalBackend {
     }
 
     /// The graph to open `names` in, or `None` for raw ALSA (only with no
-    /// sound server at all, and only for direct sound-card devices). A
-    /// server that cannot be read refuses.
-    fn graph_for(&self, names: &[&str]) -> Result<Option<PwGraph>> {
-        let all_pw = names.iter().all(|n| pipewire::node_of(n).is_some());
+    /// sound server at all, and only for direct sound-card devices) and for
+    /// CoreAudio or WASAPI devices of the right direction. A server that
+    /// cannot be read refuses. `names` are `(name, is_capture)`.
+    fn graph_for(&self, names: &[(&str, bool)]) -> Result<Option<PwGraph>> {
+        let all_pw = names.iter().all(|(n, _)| pipewire::node_of(n).is_some());
         match self.source.snapshot() {
             Server::Graph(g) if all_pw => Ok(Some(g)),
             Server::Graph(_) => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
             Server::Unverifiable => Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
-            Server::None if names.iter().any(|n| pipewire::node_of(n).is_some()) => Err(
+            Server::None if names.iter().any(|(n, _)| pipewire::node_of(n).is_some()) => Err(
                 AudioError::Backend("the PipeWire sound server is not running".into()),
             ),
-            Server::None if names.iter().all(|n| crate::device::is_card_pcm(n)) => Ok(None),
+            Server::Native => names
+                .iter()
+                .try_for_each(|&(n, input)| self.native_device(n, input).map(drop))
+                .map(|()| None),
+            Server::None if names.iter().all(|(n, _)| crate::device::is_card_pcm(n)) => Ok(None),
             Server::None => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
         }
+    }
+}
+
+impl CpalBackend {
+    /// The one CoreAudio or WASAPI device called `name` with this direction.
+    fn native_device(&self, name: &str, input: bool) -> Result<DeviceInfo> {
+        let mut devs = (self.raw_devices)()?;
+        devs.retain(|d| d.name == name && d.has(input));
+        only_one(devs, name, input)
+    }
+
+    /// After a CoreAudio or WASAPI run: each `(name, is_capture, rate)` must
+    /// still be there at the rate it was opened at, else the result is
+    /// thrown away. Says nothing about the route, which neither reports.
+    fn native_unchanged(&self, used: &[(&str, bool, u32)]) -> Result<()> {
+        let same = |&(name, input, rate): &(&str, bool, u32)| {
+            let now = self.native_device(name, input);
+            now.is_ok_and(|d| d.default_config(input).map(|c| c.sample_rate) == Some(rate))
+        };
+        if self.source.snapshot() != Server::Native || used.iter().all(same) {
+            return Ok(());
+        }
+        Err(AudioError::NotDirect(pipewire::DEVICE_CHANGED.into()))
     }
 }
 
@@ -606,6 +637,7 @@ impl Stream {
         !matches!(self, Self::Cpal(_))
     }
     fn stop(self) {
+        #[cfg_attr(not(target_os = "linux"), allow(irrefutable_let_patterns))]
         if let Self::Cpal(s) = &self {
             let _ = s.pause();
         }
@@ -887,6 +919,7 @@ impl Backend for CpalBackend {
                 Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
                 None,
             ),
+            Server::Native => ((self.raw_devices)(), None),
             // No sound server: direct sound-card devices only, never the
             // system default or a mixing/plugin PCM.
             Server::None => (
@@ -915,7 +948,7 @@ impl Backend for CpalBackend {
         req: PlayRecordRequest,
     ) -> Result<Capture> {
         let play_on = req.output_channels();
-        let graph = self.graph_for(&[output_name, input_name])?;
+        let graph = self.graph_for(&[(output_name, false), (input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let routes = graph
             .as_ref()
@@ -1039,6 +1072,8 @@ impl Backend for CpalBackend {
         let result = result.and_then(|()| watch.finish().map_or(Ok(()), Err));
         drop(watch);
         let result = result.and_then(|()| self.recheck(&expect, &routes));
+        let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
+        let result = result.and_then(|()| self.native_unchanged(&used));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1060,7 +1095,7 @@ impl Backend for CpalBackend {
         on_chunk: &mut dyn FnMut(&[f64]),
     ) -> Result<()> {
         let play_on = req.channels();
-        let graph = self.graph_for(&[output_name, input_name])?;
+        let graph = self.graph_for(&[(output_name, false), (input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
         let routes = graph
             .as_ref()
@@ -1106,6 +1141,7 @@ impl Backend for CpalBackend {
         if req.loop_samples.is_empty() {
             return Ok(());
         }
+        let (in_rate, out_rate) = (input.rate, output.rate);
         let (mut in_stream, mut out_stream) = (input.stream, output.stream);
         let loop_f32: Vec<f32> = req.loop_samples.iter().map(|&s| s as f32).collect();
         let mut at = 0usize;
@@ -1162,6 +1198,8 @@ impl Backend for CpalBackend {
         };
         drop(watch);
         let result = result.and_then(|()| self.recheck(&expect, &routes));
+        let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
+        let result = result.and_then(|()| self.native_unchanged(&used));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1169,7 +1207,7 @@ impl Backend for CpalBackend {
     }
 
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
-        let graph = self.graph_for(&[input_name])?;
+        let graph = self.graph_for(&[(input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true)])?;
         let routes = graph
             .as_ref()
@@ -1223,6 +1261,8 @@ impl Backend for CpalBackend {
         };
         drop(watch);
         let result = result.and_then(|()| self.recheck(&expect, &routes));
+        let used = [(input_name, true, in_rate)];
+        let result = result.and_then(|()| self.native_unchanged(&used));
         in_stream.stop();
         result?;
         flags.check_overflow()?;
@@ -1746,6 +1786,54 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert_eq!(refusal(err), pipewire::NOT_HARDWARE, "{n}");
         }
+    }
+
+    /// A headset's speakers and microphone share a name; two outputs do too.
+    fn native_devices() -> Result<Vec<DeviceInfo>> {
+        let fake = crate::FakeBackend::delay_gain(0, 1.0).devices()?;
+        let names = [
+            ("Pods", false),
+            ("Pods", true),
+            ("Umik-1  Gain: 18dB", true),
+        ];
+        let names = names.into_iter().chain([("Twin", false); 2]);
+        Ok(names
+            .map(|(name, input)| DeviceInfo {
+                name: name.into(),
+                ..fake.iter().find(|d| d.has(input)).unwrap().clone()
+            })
+            .collect())
+    }
+
+    /// CoreAudio and WASAPI names are listed and accepted as they are, but
+    /// only in the direction the device has and never when two match; one
+    /// that left, gained a twin or changed rate by the end spoils the run.
+    #[test]
+    fn native_devices_open_by_name_and_direction() {
+        let be = CpalBackend::with_detection(Arc::new(Steady(|| Server::Native)), native_devices);
+        assert_eq!((be.devices().unwrap().len(), be.effects_note()), (5, None));
+        let mic = ("Umik-1  Gain: 18dB", true);
+        assert_eq!(be.graph_for(&[("Pods", false), mic]).unwrap(), None);
+        assert_eq!(be.graph_for(&[("Pods", true)]).unwrap(), None);
+        for gone in [(mic.0, false), ("x", true), ("pipewire:NODE=x", true)] {
+            let err = be.graph_for(&[mic, gone]).unwrap_err();
+            assert_eq!(err, AudioError::DeviceNotFound(gone.0.into()));
+        }
+        let err = be.graph_for(&[("Twin", false), mic]).unwrap_err();
+        assert!(matches!(err, AudioError::AmbiguousDevice(_)), "{err}");
+
+        let ok = ("Pods", false, 48_000);
+        be.native_unchanged(&[ok, (mic.0, true, 48_000)]).unwrap();
+        for bad in [
+            ("Pods", false, 44_100),
+            ("x", true, 48_000),
+            ("Twin", false, 48_000),
+        ] {
+            let err = be.native_unchanged(&[ok, bad]).unwrap_err();
+            assert_eq!(refusal(err), pipewire::DEVICE_CHANGED, "{bad:?}");
+        }
+        let be = CpalBackend::with_detection(Arc::new(Steady(none)), raw_never);
+        be.native_unchanged(&[("x", true, 48_000)]).unwrap();
     }
 
     /// PipeWire running: only its hardware nodes are listed, raw ALSA is
