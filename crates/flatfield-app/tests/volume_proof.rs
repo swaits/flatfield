@@ -2602,10 +2602,34 @@ fn proof_6_golden_limiter_settings() {
         laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
         Some(-4.4211)
     );
-    assert_eq!(cleaner.ee.correction.preamp_db, -9.65);
+    // Switching only glibc's FMA dispatch changes which of two nearly tied
+    // filter fits wins for this speaker. Check the precise gain pair for the
+    // actual filters, including that even one step louder fails the limit.
+    let mut filters = cleaner.ee.correction.clone();
+    filters.preamp_db = 0.0;
+    let freqs_hz = flatfield_dsp::response::log_grid(10.0, 21_600.0, 48);
+    let eq = flatfield_dsp::volume::Eq {
+        gain_db: (0..2)
+            .map(|ch| filters.response_db(ch, RATE, &freqs_hz))
+            .collect(),
+        freqs_hz,
+    };
+    let safe = |gain| {
+        flatfield_dsp::volume::work(&eq, None, gain, LIMITER_THRESHOLD_DB, RATE)
+            .iter()
+            .all(|program| program.within_rule())
+    };
+    let (preamp, input) = if safe(-9.65) {
+        (-9.65, -10.0265)
+    } else {
+        assert!(safe(-9.75));
+        (-9.75, -10.1265)
+    };
+    assert!(!safe(preamp + flatfield_dsp::volume::STEP_DB));
+    assert_eq!(cleaner.ee.correction.preamp_db, preamp);
     assert_eq!(
         cleaner.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-10.0265)
+        Some(input)
     );
     assert_eq!(bandlimited.ee.correction.preamp_db, -7.00);
     assert_eq!(
