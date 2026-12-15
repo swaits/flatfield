@@ -12,7 +12,7 @@ A precise, honest speaker correction tool that anyone can use in ten minutes. It
 
 - **Tagline:** *Make your speakers tell the truth.*
 - **Alternates:** *Measure once. Sound right everywhere.* · *Hear what's really there.*
-- **One-liner:** Flatfield measures your speakers with a calibrated mic and builds the correction for whatever EQ you already use: laptop, desk, living room, home theater or car.
+- **One-liner:** Flatfield measures built-in laptop speakers, desk monitors, or room stereo with a calibrated mic and builds a correction for your EQ.
 
 ## Voice
 

@@ -22,13 +22,17 @@ Flatfield automates the right steps in the right order and makes the expert choi
 
 ### 1. Pick your setup and target curve
 
-Choose what you're tuning (such as your laptop speakers) and pick the target curve you want to measure and tune to up front.
+Choose **Laptop** for built-in laptop speakers or **Stereo** for desk monitors or room speakers. Stereo supports 2.0 and 2.1 with the subwoofer playing as part of the left/right system. Leave the subwoofer on during measurement. Separate LFE management is outside Stereo. **Home theater** is listed as a setup choice and multichannel calibration is still pending.
+
+Pick the target curve independently of the setup. Stereo defaults to **Harman room**. Existing sessions still open.
 
 ![Setup screen showing Laptop and Laptop target curve selected](docs/images/01-setup.png)
 
 ### 2. Measure across your listening spots
 
-Flatfield guides you through each listening spot (for a laptop: left ear, center of head, and right ear), plays sweeps in rounds, builds the correction live, and automatically stops once every band settles. If low bass is buried in room noise, it prompts for a quick 2 cm close-mic sweep per speaker and joins it seamlessly onto your ear-position curves.
+Flatfield guides you through each listening spot (for a laptop: left ear, center of head, and right ear), plays sweeps in rounds, builds the correction live, and automatically stops once every band settles. For Laptop, if low bass is buried in room noise, Flatfield prompts for a quick 2 cm close-mic sweep per speaker and joins it seamlessly onto your ear-position curves.
+
+For Stereo, choose 1–8 seats. For one seat, measure at left, center, and right at ear height. For multiple seats, use exactly one mic position at ear height per seat, with equal weight for every seat. Stereo measurements retain the room response.
 
 ![Measure screen showing the 3-spot laptop diagram and live Spotlight speaker chart](docs/images/02-measure.png)
 
@@ -58,7 +62,7 @@ Save a single folder containing ready-to-use files for EasyEffects, PipeWire, Ca
 
 - **Working today on Linux:** build and run from source with `cargo run --release`.
 - **Laptop calibration** is working end-to-end.
-- **Next up:** fleshing out and verifying the other setups (desk, stereo room, home theater, car), followed by Windows and macOS support.
+- **Next up:** physical verification of Stereo setups, multichannel Home theater calibration, and Windows and macOS support.
 
 The full design and technical plan live in [SPEC.md](SPEC.md).
 

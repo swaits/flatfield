@@ -22,7 +22,7 @@ on Linux is proven by a real engine run (`crates/flatfield-app/tests/export_conv
 - **Sizes:** standard, 32768 taps (0.68 s at 48 kHz), used by every app file; light
   (`– light`), 16384 taps, for slow machines. Bigger is closer at the lowest bass but
   costs more CPU; 8192 taps missed 0.05 dB in the deep-bass rooms (0.075 dB at 20 Hz,
-  home theater and stereo room with the Harman room curve), so it is not offered.
+  the simulated home theater and stereo room fixtures with the Harman room curve), so it is not offered.
 - **Delay:** a speaker's delay (the solver sets none today) is written as whole samples,
   within half a sample (11 µs at 44.1 kHz).
 - **EasyEffects' copy:** EasyEffects loads impulses only as `.irs` files from its impulse
@@ -32,7 +32,7 @@ on Linux is proven by a real engine run (`crates/flatfield-app/tests/export_conv
 
 Measured errors against Review's correction, read back from the files (worst over every
 case, curve, mode and speaker of `export_conv`: the recorded laptop with every curve and
-mode, a simulated laptop, car, stereo room and home theater with every curve, and one
+mode, simulated laptop, car, stereo room and home theater fixtures with every curve, and one
 speaker; 28 sounds), 2026-12-04:
 
 | Size | Rate | From the speaker's low end | From 20 Hz |

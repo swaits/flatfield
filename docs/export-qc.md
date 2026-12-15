@@ -12,11 +12,12 @@ build time, in `cargo test`, never at runtime. The harness is one file:
   opening and analysis (`regenerate_fixture`, which also checks the curves give the same
   level anchors as the app's own solve). It is run through every house curve its
   scenario offers.
-- **Simulated sessions**, one per scenario kind (laptop, desktop, desktop workstation,
+- **Simulated sessions**, including legacy scenario fixtures (laptop, desktop, desktop workstation,
   stereo room, home theater, car, van), each with a different level difference between
   the speakers (−1.25 dB like the real laptop, up to 4 dB for a car), plus one single
   speaker and one 5.1 layout (the app measures two speakers today; the exporters already
-  take more).
+  take more). The fixtures exercise exports and session compatibility. They do not
+  represent physical verification or the choices for a new setup.
 - **Every channel mode**: bass separate / treble shared, each speaker separately, one
   correction for both.
 - **Every format**: PipeWire, EasyEffects, Equalizer APO, CamillaDSP, generic PEQ,
