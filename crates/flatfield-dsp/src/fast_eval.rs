@@ -78,17 +78,14 @@ pub(crate) fn four_sin2_scalar(f: f64, fs: f64) -> f64 {
         x
     };
     let u = y * y;
+    let tail = -8.0 / 467_775.0
+        + u * (16.0 / 42_567_525.0
+            + u * (-4.0 / 638_512_875.0
+                + u * (8.0 / 97_692_469_875.0 + u * (-8.0 / 9_280_784_638_125.0))));
     let p = u
         * (4.0
             + u * (-4.0 / 3.0
-                + u * (8.0 / 45.0
-                    + u * (-4.0 / 315.0
-                        + u * (8.0 / 14_175.0
-                            + u * (-8.0 / 467_775.0
-                                + u * (16.0 / 42_567_525.0
-                                    + u * (-4.0 / 638_512_875.0
-                                        + u * (8.0 / 97_692_469_875.0
-                                            + u * (-8.0 / 9_280_784_638_125.0))))))))));
+                + u * (8.0 / 45.0 + u * (-4.0 / 315.0 + u * (8.0 / 14_175.0 + u * tail)))));
     if hi { 4.0 - p } else { p }
 }
 
@@ -105,16 +102,14 @@ pub(crate) fn ten_log10_scalar(x: f64) -> f64 {
     let m = f64::from_bits(bits.wrapping_sub((e_i as u64) << 52));
     let s = (m - 1.0) / (m + 1.0);
     let s2 = s * s;
+    let tail = TWENTY_LOG10_E / 11.0
+        + s2 * (TWENTY_LOG10_E / 13.0
+            + s2 * (TWENTY_LOG10_E / 15.0
+                + s2 * (TWENTY_LOG10_E / 17.0 + s2 * (TWENTY_LOG10_E / 19.0))));
     let poly = TWENTY_LOG10_E
         + s2 * (TWENTY_LOG10_E / 3.0
             + s2 * (TWENTY_LOG10_E / 5.0
-                + s2 * (TWENTY_LOG10_E / 7.0
-                    + s2 * (TWENTY_LOG10_E / 9.0
-                        + s2 * (TWENTY_LOG10_E / 11.0
-                            + s2 * (TWENTY_LOG10_E / 13.0
-                                + s2 * (TWENTY_LOG10_E / 15.0
-                                    + s2 * (TWENTY_LOG10_E / 17.0
-                                        + s2 * (TWENTY_LOG10_E / 19.0)))))))));
+                + s2 * (TWENTY_LOG10_E / 7.0 + s2 * (TWENTY_LOG10_E / 9.0 + s2 * tail))));
     (e_i as f64) * TEN_LOG10_2 + s * poly
 }
 
