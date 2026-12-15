@@ -3072,11 +3072,12 @@ fn whole(x: &[[f32; 2]], n: usize) -> bool {
 /// later sample then sits a block early, and a reading lined up by one offset
 /// ([`lag_of`]) compares the wrong samples there. Each 0.1 s stretch, from 1.25 s in (the
 /// start may be cut) to the end, must correlate with the signal at the offset found in
-/// the middle at least half as well as the middle does.
+/// the middle at least half as well as the middle does. Both channels must
+/// follow that same offset. Summing them hides a one-channel dropout.
 fn one_offset(signal: &[[f32; 2]], rec: &[[f32; 2]]) -> bool {
     let lag = lag_of(signal, rec);
     let n = 4_800usize;
-    let corr = |m: usize| -> f64 {
+    let corr = |m: usize, ch: usize| -> f64 {
         let r = m as i64 + lag;
         if r < 0 || r as usize + n > rec.len() || m + n > signal.len() {
             return 0.0;
@@ -3084,8 +3085,8 @@ fn one_offset(signal: &[[f32; 2]], rec: &[[f32; 2]]) -> bool {
         let r = r as usize;
         let (mut xy, mut xx, mut yy) = (0.0f64, 0.0f64, 0.0f64);
         for i in 0..n {
-            let x = (signal[m + i][0] + signal[m + i][1]) as f64;
-            let y = (rec[r + i][0] + rec[r + i][1]) as f64;
+            let x = signal[m + i][ch] as f64;
+            let y = rec[r + i][ch] as f64;
             xy += x * y;
             xx += x * x;
             yy += y * y;
@@ -3093,15 +3094,13 @@ fn one_offset(signal: &[[f32; 2]], rec: &[[f32; 2]]) -> bool {
         xy / (xx * yy).sqrt().max(1e-30)
     };
     let (a0, a1) = active(signal);
-    let mid = corr((a0 + a1) / 2);
-    let mut m = a0 + 60_000;
-    while m + n <= a1 {
-        if corr(m) < 0.5 * mid {
-            return false;
-        }
-        m += n;
-    }
-    mid > 0.0
+    (0..2).all(|ch| {
+        let mid = corr((a0 + a1) / 2, ch);
+        mid > 0.0
+            && (a0 + 60_000..=a1.saturating_sub(n))
+                .step_by(n)
+                .all(|m| corr(m, ch) >= 0.5 * mid)
+    })
 }
 
 /// [`one_offset`] keeps a whole recording and refuses one that skipped a 4096-frame block
@@ -3116,6 +3115,16 @@ fn one_offset_refuses_a_skipped_block() {
     rec.extend(signal.iter().map(|f| [0.5 * f[0], 0.5 * f[1]]));
     rec.extend(vec![[0.0f32; 2]; 14_400]);
     assert!(one_offset(&signal, &rec), "a whole recording");
+    // The graph can also start one channel a quantum late. The other
+    // channel alone still lines the stereo sum up with the source.
+    for ch in 0..2 {
+        let mut late = rec.clone();
+        for (i, frame) in late.iter_mut().enumerate() {
+            frame[ch] = i.checked_sub(4096).map_or(0.0, |j| rec[j][ch]);
+        }
+        assert!(whole(&late, signal.len()));
+        assert!(!one_offset(&signal, &late), "channel {ch} a block late");
+    }
     let mut skipped = rec.clone();
     skipped.drain(14_400 + 200_000..14_400 + 200_000 + 4_096);
     assert!(
