@@ -21,7 +21,7 @@
 use egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use flatfield_app::review::one_eq;
+use flatfield_app::review::{SolvedReview, one_eq};
 use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
 use flatfield_dsp::fft;
 use flatfield_dsp::sweep::{Sweep, SweepParams};
@@ -102,11 +102,86 @@ const GATE_IDEAL_DB: f64 = 0.5;
 /// −4.4 / −4.8 / −8.1 dB (3.6 dB apart), weight 0.06 (bass-measure, 2026-12-05).
 const POSITION_DIP_RANGE_DB: f64 = 0.5 * (DIP_AGREE_DB.0 + DIP_AGREE_DB.1);
 
+fn house_deviation(r: &ChannelRegion, i: usize) -> f64 {
+    r.deviation_db
+        .iter()
+        .zip(&r.position_weights)
+        .map(|(d, w)| w * d[i])
+        .sum()
+}
+
+/// Reconstruct the weaker speaker's achievable level from the two independent
+/// solves. Neither the paired ideal nor the correction being tested sets this bar.
+fn check_pair_offsets(solved: &SolvedReview) {
+    if solved.primary.correction.mode == flatfield_dsp::correction::ChannelMode::Global {
+        for r in &solved.regions {
+            assert!(r.pair_offset_db.iter().all(|&x| x == 0.0));
+        }
+        return;
+    }
+    let (original, ideal) = solved.unpaired.as_deref().expect("unpaired laptop solve");
+    let freqs = &solved.freqs;
+    assert_eq!(original.len(), 2);
+    assert_eq!(solved.regions.len(), 2);
+    let mut expected = vec![0.0_f64; freqs.len()];
+    for (ci, r) in original.iter().enumerate() {
+        let curve = &ideal.curves_db[ci];
+        let paired = &solved.regions[ci];
+        assert_eq!(r.target_db, paired.target_db);
+        assert_eq!(r.deviation_db, paired.deviation_db);
+        assert_eq!(r.position_weights, paired.position_weights);
+        assert!(r.pair_offset_db.iter().all(|&x| x == 0.0));
+        assert!(
+            r.rms_error_db(curve) < r.rms_error_db(&vec![0.0; freqs.len()]),
+            "{}: unpaired ideal did not improve house error",
+            r.name
+        );
+
+        // Interpolate through noise-masked gaps in log frequency, holding the ends.
+        let measured: Vec<_> = (0..freqs.len())
+            .filter(|&i| !r.quiet[i])
+            .map(|i| (freqs[i].log2(), house_deviation(r, i) + curve[i]))
+            .collect();
+        let power: Vec<_> = freqs
+            .iter()
+            .map(|f| {
+                let x = f.log2();
+                let j = measured.partition_point(|&(u, _)| u < x);
+                let (lo, a) = measured[j.saturating_sub(1)];
+                let (hi, b) = measured[j.min(measured.len() - 1)];
+                let db = if lo == hi {
+                    a
+                } else {
+                    a + (b - a) * (x - lo) / (hi - lo)
+                };
+                10f64.powf(db.clamp(-80.0, 40.0) / 10.0)
+            })
+            .collect();
+        let smoothed = flatfield_dsp::smoothing::fractional_octave(freqs, &power, 3.0);
+        for (offset, p) in expected.iter_mut().zip(smoothed) {
+            *offset = offset.min(10.0 * p.log10());
+        }
+    }
+    for r in &solved.regions {
+        for (i, &want) in expected.iter().enumerate() {
+            let got = r.pair_offset_db[i];
+            assert!(
+                (got - want).abs() < 1e-9,
+                "{} at {} Hz: pair offset {got}, expected {want}",
+                r.name,
+                freqs[i]
+            );
+        }
+    }
+}
+
 /// The correction gate's findings for one channel.
 #[derive(Default)]
 struct Gate {
     /// Points that fail the gate.
     failures: Vec<String>,
+    /// Short of the house move but already within tolerance of the verified pair.
+    held_by_pair: Vec<String>,
     /// Flagged points on the shoulder of a position-dependent dip: their boost limit is
     /// ramped down toward the protected dip (see `target::prepare`) and even the ideal
     /// correction under the same limits falls short of the gate's required move there.
@@ -117,7 +192,7 @@ struct Gate {
 /// The correction gate, per grid point (an octave-band mean lets a cut peak cancel an
 /// unfilled dip, and lets a deliberately unfilled null drag a band; findings 2026-12-03):
 /// every in-range point above the LF cutoff whose weight is at least [`GATE_WEIGHT`] and
-/// whose position-weighted deviation is more than [`GATE_OFF_DB`] off target must be
+/// whose position-weighted deviation is more than [`GATE_OFF_DB`] off the paired target must be
 /// moved toward the target by at least [`GATE_MOVE_DB`], or as far as its own limit
 /// allows if that is less. A flagged boost point whose limit was lowered by the ramp
 /// from a neighbouring protected, position-dependent dip (weight below [`GATE_WEIGHT`],
@@ -164,26 +239,33 @@ fn gate(freqs: &[f64], r: &ChannelRegion, corr: &[f64], ideal: &[f64]) -> Gate {
         if !r.in_range[i] || freqs[i] < r.lf_cutoff_hz || r.weight[i] < GATE_WEIGHT {
             continue;
         }
-        let d: f64 = r
-            .deviation_db
-            .iter()
-            .zip(&r.position_weights)
-            .map(|(d, v)| v * d[i])
-            .sum();
-        // Movement toward the target, and the most the limits allow in that direction.
-        let (moved, allowed) = if d < -GATE_OFF_DB {
+        let house = house_deviation(r, i);
+        let d = house - r.pair_offset_db[i];
+        // Inside the pair tolerance, check the original house move for reporting.
+        let within_pair = d.abs() <= GATE_OFF_DB;
+        let off = if within_pair { house } else { d };
+        let (moved, allowed) = if off < -GATE_OFF_DB {
             (corr[i], r.max_db[i])
-        } else if d > GATE_OFF_DB {
+        } else if off > GATE_OFF_DB {
             (-corr[i], -r.min_db[i])
         } else {
             continue;
         };
         let need = GATE_MOVE_DB.min(allowed) - 0.05;
-        if moved < need {
+        let spoiled = within_pair && (d + corr[i]).abs() > GATE_OFF_DB;
+        if moved < need || spoiled {
             let line = format!(
-                "{:.0} Hz: {d:.2} dB off target, correction {:.2} dB, ideal {:.2} dB, own limit allows {allowed:.2} dB, weight {:.2}",
-                freqs[i], corr[i], ideal[i], r.weight[i]
+                "{:.0} Hz: {house:.2} dB off house, pair offset {:.2} dB, {d:.2} dB off pair, correction {:.2} dB, ideal {:.2} dB, own limit allows {allowed:.2} dB, weight {:.2}",
+                freqs[i], r.pair_offset_db[i], corr[i], ideal[i], r.weight[i]
             );
+            if spoiled {
+                out.failures.push(line);
+                continue;
+            }
+            if within_pair {
+                out.held_by_pair.push(line);
+                continue;
+            }
             // Held back only where the ideal (many narrow filters, same limits) cannot
             // make the move either: a shortfall the ideal avoids is the realization's.
             // A ramp-shoulder point the realized bank follows to within GATE_IDEAL_DB of
@@ -203,6 +285,37 @@ fn gate(freqs: &[f64], r: &ChannelRegion, corr: &[f64], ideal: &[f64]) -> Gate {
         }
     }
     out
+}
+
+#[test]
+fn gate_requires_movement_in_the_direction_of_the_paired_target() {
+    use flatfield_dsp::target::{ChannelMeasurements, Rules, Target, prepare};
+    let freqs = [500.0, 1000.0, 2000.0];
+    let channel = ChannelMeasurements {
+        name: "Left".into(),
+        positions: vec![vec![0.0; 3]; 2],
+        weights: vec![3.0, 1.0],
+    };
+    let mut regions = prepare(&freqs, &[channel], &Target::flat(), &Rules::nearfield());
+    let r = &mut regions[0];
+    r.deviation_db[0][1] = -8.0; // Weighted mean −6 dB, arithmetic mean −4 dB.
+    let mut check = |offset, correction| {
+        r.pair_offset_db[1] = offset;
+        gate(&freqs, r, &[0.0, correction, 0.0], &[0.0; 3])
+    };
+    // The house calls for a boost, but this pair needs a cut.
+    assert_eq!(check(-10.0, 1.0).failures.len(), 1);
+    assert!(check(-10.0, -1.0).failures.is_empty());
+    assert_eq!(check(-2.99, 0.0).failures.len(), 1);
+    assert_eq!(check(-2.99, 0.94).failures.len(), 1);
+    assert!(check(-2.99, 0.95).failures.is_empty());
+    assert_eq!(check(-3.0, 0.0).held_by_pair.len(), 1);
+    assert_eq!(check(-3.0, -1.0).failures.len(), 1);
+    assert_eq!(check(0.0, 0.0).failures.len(), 1);
+    // Exactly on the house curve, but 4 dB above the pair.
+    r.deviation_db[0][1] = 0.0;
+    r.pair_offset_db[1] = -4.0;
+    assert_eq!(gate(&freqs, r, &[0.0; 3], &[0.0; 3]).failures.len(), 1);
 }
 
 /// How far a mid-band reading may be from what its recording holds, dB. The reading
@@ -370,6 +483,7 @@ fn owner_session_reads_the_real_arrival() {
     assert!(misread.is_empty(), "{}", misread.join("; "));
 
     let corr = &solved.primary.correction;
+    check_pair_offsets(solved);
     println!(
         "{:>22} {}",
         "band Hz",
@@ -377,6 +491,7 @@ fn owner_session_reads_the_real_arrival() {
     );
     let mut gate_failures = Vec::new();
     let mut held_back = 0;
+    let mut held_by_pair = 0;
     for (ci, reg) in solved.regions.iter().enumerate() {
         let trim = corr.channels[ci].gain_db;
         let off = corr.preamp_db + trim;
@@ -407,6 +522,11 @@ fn owner_session_reads_the_real_arrival() {
         );
         row("per-spot error before", &per_spot_error(freqs, reg, &zero));
         row("per-spot error after", &per_spot_error(freqs, reg, &curve));
+        assert!(
+            reg.rms_error_db(&curve) < reg.rms_error_db(&zero),
+            "{}: no improvement against the house curve",
+            reg.name
+        );
         let n = reg.deviation_db.len() as f64;
         let mean_dev: Vec<f64> = (0..freqs.len())
             .map(|i| reg.deviation_db.iter().map(|d| d[i]).sum::<f64>() / n)
@@ -495,6 +615,10 @@ fn owner_session_reads_the_real_arrival() {
         for g in &found.held_back {
             println!("HELD BACK BY A POSITION-DEPENDENT DIP {} {g}", reg.name);
         }
+        for g in &found.held_by_pair {
+            println!("HELD BY PAIR {} {g}", reg.name);
+        }
+        held_by_pair += found.held_by_pair.len();
         gate_failures.extend(
             found
                 .failures
@@ -504,7 +628,7 @@ fn owner_session_reads_the_real_arrival() {
         held_back += found.held_back.len();
     }
     println!(
-        "gate: {} point(s) flagged; {held_back} point(s) held back by a position-dependent dip (listed, not failures)",
+        "gate: {} point(s) flagged; {held_by_pair} held by pair; {held_back} held back by a position-dependent dip",
         gate_failures.len()
     );
 
