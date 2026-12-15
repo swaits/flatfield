@@ -243,11 +243,18 @@ fn scenario_defaults() {
         (ScenarioKind::StereoRoom, HouseCurve::HarmanRoom),
         (ScenarioKind::HomeTheater, HouseCurve::HarmanRoom),
         (ScenarioKind::Car, HouseCurve::Car),
+        (ScenarioKind::Van, HouseCurve::Car),
     ] {
         assert_eq!(default_curve(sc), want, "{sc:?}");
         assert!(curves_for(sc).contains(&HouseCurve::Flat), "{sc:?}");
         let mut r = ReviewState::new();
         r.set_scenario(sc);
+        // Only new Stereo sessions opt into evenly spaced room filters.
+        assert_eq!(
+            r.decisions().to_rules().bank_density.is_empty(),
+            sc == ScenarioKind::Stereo,
+            "{sc:?}"
+        );
         assert_eq!(
             r.decisions().target,
             TargetPreset::from_curve(want),

@@ -12,7 +12,7 @@ use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{
     self, ChannelMeasurement, RefParams, StimulusPlan, TimingConfig, TimingError,
 };
-use flatfield_session::{CaptureKind, SessionCapture, SpotSpec};
+use flatfield_session::{CaptureKind, ScenarioKind, SessionCapture, SpotSpec};
 use std::sync::Arc;
 
 /// One take: its sweep's lowest frequency (Hz) and what the timing search made of it.
@@ -761,9 +761,25 @@ pub fn bass_too_quiet(spots: &[Option<SpotMeasurement>]) -> bool {
 pub const CLOSE_MIC_MAX_HZ: f64 = 1_000.0;
 
 impl SpotMeasurement {
+    /// Saved setups predating Stereo kept the original ungated six-cycle reading
+    /// from `from_captures`. Reuse it on reopen and when resuming a measurement.
+    #[must_use]
+    pub fn for_scenario(
+        self,
+        kind: ScenarioKind,
+        close: &[SpeakerCurve],
+        cal: Option<&Calibration>,
+    ) -> Self {
+        match kind {
+            ScenarioKind::Laptop => self.for_setup(true, close, cal),
+            ScenarioKind::Stereo => self.for_setup(false, close, cal),
+            _ => self,
+        }
+    }
+
     /// This spot's curves for the setup: a laptop's room-free
     /// ([`MeasuredCurve::from_ir_room_free`]) with each speaker's close-mic bass joined
-    /// below ([`join_close_mic`]); every other setup keeps the room with the 15-cycle
+    /// below ([`join_close_mic`]); Stereo keeps the room with the 15-cycle
     /// room FDW ([`MeasuredCurve::from_ir_room`], owner 2026-12-05: "laptop room-free,
     /// other setups keep the room; their room bass is what needs fixing").
     #[must_use]

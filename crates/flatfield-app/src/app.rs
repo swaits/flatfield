@@ -460,11 +460,11 @@ fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<Loade
     };
     // A laptop's curves are room-free with the close-mic bass joined below; every other
     // setup keeps the room (owner 2026-12-05).
-    let laptop = opened.session.manifest.scenario == ScenarioKind::Laptop;
+    let kind = opened.session.manifest.scenario;
     let close_mic = crate::spots::close_mic_curves(&opened.session.captures, cal);
     let spots = analyse_spots(n_spots, &opened.session.captures, cal)
         .into_iter()
-        .map(|m| m.map(|m| m.for_setup(laptop, &close_mic, cal)))
+        .map(|m| m.map(|m| m.for_scenario(kind, &close_mic, cal)))
         .collect();
     Ok(LoadedSession {
         close_mic,
@@ -2306,7 +2306,7 @@ impl FlatfieldApp {
         let mut base = MeasureRequest::new(output_device, input_device);
         base.level_dbfs = self.level_dbfs;
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        base.preset = if self.scenario() == Scenario::Stereo {
+        base.preset = if self.kind == ScenarioKind::Stereo {
             SweepPreset::Room
         } else {
             SweepPreset::Laptop
@@ -2694,7 +2694,6 @@ impl FlatfieldApp {
         }
         self.spot_run = None;
         let cal = self.calibration.as_ref().map(|c| c.cal.clone());
-        let laptop = self.kind == ScenarioKind::Laptop;
         if let (Some(label), Ok(m)) = (&close, &res) {
             // A close-mic sweep: that speaker's bass, joined onto every spot's curves.
             self.error_message = None;
@@ -2708,7 +2707,7 @@ impl FlatfieldApp {
             for slot in &mut self.spots {
                 *slot = slot
                     .take()
-                    .map(|m| m.for_setup(laptop, &self.close_mic, cal.as_ref()));
+                    .map(|m| m.for_scenario(self.kind, &self.close_mic, cal.as_ref()));
             }
             self.review.notify_measurements_changed();
             self.rebuild_overall();
@@ -2721,7 +2720,7 @@ impl FlatfieldApp {
                     s.headline = format!("Spot {} measured", spot + 1);
                     s.targets.clone_from(&m.targets);
                 }
-                self.spots[spot] = Some(m.for_setup(laptop, &self.close_mic, cal.as_ref()));
+                self.spots[spot] = Some(m.for_scenario(self.kind, &self.close_mic, cal.as_ref()));
                 // The safe ceiling the first spot probed holds for every later spot.
                 if let Ok(v) = self.loop_view(spot).lock()
                     && !v.ceiling.is_empty()

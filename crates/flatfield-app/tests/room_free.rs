@@ -13,6 +13,7 @@ use flatfield_dsp::deconv::Ir;
 use flatfield_dsp::sim::{Reflection, Rng, SimSystem};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+use flatfield_session::ScenarioKind;
 use std::sync::Arc;
 
 const FS: f64 = 48_000.0;
@@ -93,9 +94,16 @@ fn one_laptop_in_two_rooms_reads_the_same() {
     let a = spot(measure(&room_a, 0.5, 1), "Left");
     let b = spot(measure(&room_b, 0.5, 2), "Left");
 
-    // Every other setup keeps the room with the 15-cycle room FDW (never time-gated).
-    let kept_a = a.clone().for_setup(false, &close, None);
-    let kept_b = b.clone().for_setup(false, &close, None);
+    // A saved Desktop keeps the original short ungated reading.
+    let legacy = a.clone().for_scenario(ScenarioKind::Desktop, &close, None);
+    assert_eq!(
+        legacy.curves[0].curve.uncalibrated_db,
+        a.curves[0].curve.uncalibrated_db
+    );
+
+    // Stereo keeps the room with the 15-cycle room FDW (never time-gated).
+    let kept_a = a.clone().for_scenario(ScenarioKind::Stereo, &close, None);
+    let kept_b = b.clone().for_scenario(ScenarioKind::Stereo, &close, None);
     let want_room_a = MeasuredCurve::from_ir_room(a.curves[0].ir.as_ref().unwrap(), None, 20.0);
     assert_eq!(
         kept_a.curves[0].curve.uncalibrated_db,
@@ -104,8 +112,8 @@ fn one_laptop_in_two_rooms_reads_the_same() {
     assert!(kept_a.curves[0].curve.room_free_from_hz.is_none());
 
     let in_room = apart(&kept_a.curves[0].curve, &kept_b.curves[0].curve, 200.0);
-    let fa = a.clone().for_setup(true, &close, None);
-    let fb = b.clone().for_setup(true, &close, None);
+    let fa = a.clone().for_scenario(ScenarioKind::Laptop, &close, None);
+    let fb = b.clone().for_scenario(ScenarioKind::Laptop, &close, None);
     let gated_a = MeasuredCurve::from_ir_room_free(a.curves[0].ir.as_ref().unwrap(), None, 20.0);
     let gated_b = MeasuredCurve::from_ir_room_free(b.curves[0].ir.as_ref().unwrap(), None, 20.0);
     let fc_a = join_close_mic(&gated_a, &close[0].curve, None).unwrap().1;

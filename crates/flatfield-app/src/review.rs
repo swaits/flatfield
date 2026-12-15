@@ -532,10 +532,12 @@ impl Decisions {
             upper_limit_hz: Some(self.correct_up_to_hz),
             broad_above_limit: false,
             room_free_from_hz: self.room_free_from_hz,
-            ..if self.scenario == ScenarioKind::Laptop {
-                Rules::nearfield()
-            } else {
+            // Archived setups used the same spacing as Laptop. Keep their filters
+            // reproducible even when the saved target is a room curve.
+            ..if self.scenario == ScenarioKind::Stereo {
                 Rules::room()
+            } else {
+                Rules::nearfield()
             }
         }
     }
