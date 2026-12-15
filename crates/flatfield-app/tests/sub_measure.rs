@@ -746,7 +746,7 @@ fn check_presets(
     (corners, low_ends)
 }
 
-fn assert_stereo_solve(h: &mut Harness<'_, FlatfieldApp>) {
+fn assert_stereo_solve(h: &mut Harness<'_, FlatfieldApp>) -> [f64; 2] {
     wait(h, |s| !s.is_solving() && s.solved_review().is_some());
     let solved = h.state().solved_review().unwrap();
     assert_eq!(solved.spot_count, 2);
@@ -768,6 +768,7 @@ fn assert_stereo_solve(h: &mut Harness<'_, FlatfieldApp>) {
     for label in ["Left", "Right"] {
         assert!(level(0, label, 250.0) - level(1, label, 250.0) > 3.0);
     }
+    [solved.before_error_db, solved.after_error_db]
 }
 
 fn assert_stereo_archive(path: &Path, kind: ScenarioKind, sub: bool) {
@@ -872,7 +873,8 @@ fn stereo_measures_refines_saves_and_exports_two_seats() {
         assert_eq!(h.state().missing_sub(), None);
         press(&mut h, "Next: Review");
         assert_eq!(h.state().screen(), Screen::Review);
-        assert_stereo_solve(&mut h);
+        let errors = assert_stereo_solve(&mut h);
+        eprintln!("Two seats with sub = {sub}, error before/after EQ in dB: {errors:?}");
         let kind = h.state().scenario().to_session_kind();
         let path = saved_path(h);
         assert_stereo_archive(&path, kind, sub);
@@ -883,7 +885,13 @@ fn stereo_measures_refines_saves_and_exports_two_seats() {
         assert_eq!(h.state().screen(), Screen::Review);
         assert_eq!(h.state().has_subwoofer(), sub);
         assert_eq!(h.state().scenario().to_session_kind(), kind);
-        assert_stereo_solve(&mut h);
+        let restored = assert_stereo_solve(&mut h);
+        for (live, reopened) in errors.into_iter().zip(restored) {
+            assert!(
+                (live - reopened).abs() < 0.01,
+                "{live} became {reopened} dB"
+            );
+        }
         let (apps, readme) = export_presets(&mut h, &dir, "Stereo");
         assert!(readme.contains("Harman room"));
         if sub {
