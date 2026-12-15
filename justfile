@@ -1,10 +1,12 @@
-# Builds and tests run on idle CPU time only (Linux SCHED_IDLE), so they can never starve
-# the audio server: measured 2026-12-02, builds at `nice` caused 5 output dropouts in 30 s
-# of the level loop; paused builds gave 0; SCHED_IDLE builds gave 0-1 (docs/performance.md).
+# Keep compilers on idle CPU time to protect live audio (docs/performance.md).
+# The tests launch their own audio servers. They need normal scheduling to record.
 idle := `command -v chrt >/dev/null 2>&1 && echo "chrt --idle 0" || true`
 
 check:
-    {{idle}} sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && "{{just_executable()}}" test && cargo deny check'
+    cargo fmt --all --check
+    {{idle}} cargo clippy --workspace --all-targets -- -D warnings
+    "{{just_executable()}}" test
+    cargo deny check
 
 # Cargo runs test programs one after another, and many slow ones keep only 1-3 cores
 # busy, so they run side by side here. Afterwards, one at a time: programs that assert
@@ -16,13 +18,14 @@ test jobs="4":
     set -euo pipefail
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
-    cargo test --workspace --no-run --message-format=json-render-diagnostics > "$out/build.json"
+    {{idle}} cargo test --workspace --no-run --message-format=json-render-diagnostics > "$out/build.json"
     # One line per test program: name, package folder, program.
     jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
         | "\(.target.name) \(.manifest_path | rtrimstr("/Cargo.toml")) \(.executable)"' \
         "$out/build.json" > "$out/programs"
     test -s "$out/programs" || { echo "no test programs found"; exit 1; }
-    alone=" flatfield_app flatfield flatfield_audio pipewire_real pw_orphan rtkit_limit spot_timing frame_cost pipewire_devices real_device export_qc export_conv "
+    alone=" flatfield_app flatfield flatfield_audio pipewire_real pw_orphan rtkit_limit spot_timing frame_cost pipewire_devices real_device "
+    engines=" export_qc export_conv "
     # Run the named programs one after another, each as cargo would (in its package folder).
     run() {
         local name dir exe began log
@@ -42,13 +45,15 @@ test jobs="4":
     names=$(cut -d' ' -f1 "$out/programs" | sort -u)
     rest=""
     for n in $names; do
-        [[ "$alone $first " == *" $n "* ]] || rest+=" $n"
+        [[ "$alone $engines $first " == *" $n "* ]] || rest+=" $n"
     done
     export out
     export -f run
     printf '%s\n' $first $rest \
         | xargs -d '\n' -P {{jobs}} -I NAMES bash -c 'run NAMES'
     run $alone
+    # Keep each live recording clear of the other engines in the same program.
+    RUST_TEST_THREADS=1 run $engines
     if [ -e "$out/failed" ]; then
         grep '^FAILED:' "$out/failed"
         exit 1

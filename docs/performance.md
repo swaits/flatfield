@@ -192,4 +192,6 @@ Measured with the real-device test `level_loop_output_does_not_pulse` (30 s of t
 | paused (SIGSTOP) | 0 | 0 / 0 | 0.000 dB |
 | `chrt --idle 0` (SCHED_IDLE) | 0, then 1 when new non-idle builds started | 0 / 0, then 1 / 2 | 0.011 dB, then 0.29 dB |
 
-So `just check` runs everything under `chrt --idle 0`, and every build or test a worker starts by hand must too. The real-device audio tests themselves run at normal priority.
+On Linux, `just check` uses `chrt --idle 0` for Clippy and test compilation. The tests themselves use normal scheduling. The private PipeWire and EasyEffects servers inherit their test process’s scheduling policy, so running them at idle priority can starve the recordings.
+
+Under a load average of 65 on 16 logical CPUs, EasyEffects failed to link and PipeWire dropped both recordings. With normal scheduling and one engine test at a time, the same binaries measured the EasyEffects convolver within 0.0035 dB and the PipeWire convolver within 0.0247 dB. The two export test programs run their tests sequentially to keep those recordings separate.
