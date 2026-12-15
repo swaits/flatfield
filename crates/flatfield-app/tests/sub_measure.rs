@@ -10,7 +10,7 @@ use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::measure_loop::{LoopView, status_line};
 use flatfield_app::sub::{ASSUMED, DEEP_BASS_HZ, QUESTION, REMINDER};
 use flatfield_app::theme::BOTTOM_BAR_HEIGHT;
-use flatfield_app::{FlatfieldApp, RecentSessions, Screen};
+use flatfield_app::{Decisions, FlatfieldApp, RecentSessions, Screen, TargetPreset};
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
     Result, StreamConfigDesc,
@@ -20,7 +20,7 @@ use flatfield_dsp::sim::{Rng, SimSystem};
 use flatfield_session::{ChannelLayout, Manifest, ScenarioKind, Session};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
 /// The fake speakers' low end with the subwoofer playing, and without it, Hz.
@@ -32,11 +32,13 @@ const STRAIN_BELOW_HZ: f64 = 120.0;
 
 /// Speakers whose bass stops at a corner the test sets, in a room with steady noise.
 struct Speakers {
-    corner: Arc<AtomicU64>,
+    corner: AtomicU64,
     /// The amplitude the bass clips above (infinite: never).
-    clip: Arc<AtomicU64>,
+    clip: AtomicU64,
     level: FakeBackend,
-    measure: FakeBackend,
+    take: AtomicU64,
+    /// Zero keeps the plain bass-test speaker. Seats 1 and 2 hear different room modes.
+    seat: AtomicUsize,
 }
 
 fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
@@ -61,34 +63,16 @@ fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
 
 impl Speakers {
     fn new(corner_hz: f64) -> Arc<Self> {
-        let corner = Arc::new(AtomicU64::new(corner_hz.to_bits()));
-        let now = Arc::clone(&corner);
-        let clip = Arc::new(AtomicU64::new(f64::INFINITY.to_bits()));
-        let limit = Arc::clone(&clip);
-        let n = AtomicU64::new(0);
         let mut level = FakeBackend::delay_gain(240, 0.092);
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
             .collect();
         Arc::new(Self {
-            corner,
-            clip,
+            corner: AtomicU64::new(corner_hz.to_bits()),
+            clip: AtomicU64::new(f64::INFINITY.to_bits()),
             level,
-            measure: FakeBackend::with_closure(move |played| {
-                let f0 = f64::from_bits(now.load(Ordering::SeqCst));
-                let mut sys = SimSystem::flat(48_000.0);
-                let hp = FilterSpec::Highpass { f0, q: 0.707 };
-                sys.speaker = Cascade::from_specs(&[hp, hp], 48_000.0);
-                sys.gain = 0.3;
-                sys.latency_s = 0.012;
-                let driven = strain(played, f64::from_bits(limit.load(Ordering::SeqCst)));
-                let mut y = sys.run(&driven, 48_000);
-                let mut room = Rng::new(1 + n.fetch_add(1, Ordering::SeqCst));
-                for v in &mut y {
-                    *v += 3e-5 * room.gaussian();
-                }
-                y
-            }),
+            take: AtomicU64::new(0),
+            seat: AtomicUsize::new(0),
         })
     }
 
@@ -131,7 +115,54 @@ impl Backend for Speakers {
         ])
     }
     fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
-        self.measure.play_record(o, i, req)
+        let f0 = f64::from_bits(self.corner.load(Ordering::SeqCst));
+        let limit = f64::from_bits(self.clip.load(Ordering::SeqCst));
+        let seed = 1 + self.take.fetch_add(1, Ordering::SeqCst);
+        let seat = self.seat.load(Ordering::SeqCst);
+        let channels = req.output_channels();
+        FakeBackend::with_closure(move |played| {
+            let mut sys = SimSystem::flat(48_000.0);
+            let hp = FilterSpec::Highpass { f0, q: 0.707 };
+            sys.speaker = Cascade::from_specs(&[hp, hp], sys.fs);
+            sys.gain = 0.3;
+            sys.latency_s = 0.012;
+            let driven = if seat == 0 {
+                strain(played, limit)
+            } else {
+                // Feed the actual, possibly corrected sweep to each active speaker.
+                // The dip needs boost, the 900 Hz peak identifies Left, and the
+                // 250 Hz room mode swaps from peak to dip at the second seat.
+                let mut driven = vec![0.0; played.len()];
+                for &channel in &channels {
+                    let mut path = played.to_vec();
+                    let peak = |f0, gain_db| FilterSpec::Peaking {
+                        f0,
+                        q: 1.5,
+                        gain_db,
+                    };
+                    Cascade::from_specs(
+                        &[
+                            peak(3_200.0, -9.0),
+                            peak(900.0, if channel == 0 { 5.0 } else { -1.0 }),
+                            peak(250.0, if seat == 1 { 3.0 } else { -3.0 }),
+                        ],
+                        sys.fs,
+                    )
+                    .process(&mut path);
+                    for (sum, x) in driven.iter_mut().zip(path) {
+                        *sum += x;
+                    }
+                }
+                driven
+            };
+            let mut y = sys.run(&driven, 48_000);
+            let mut room = Rng::new(seed);
+            for v in &mut y {
+                *v += 3e-5 * room.gaussian();
+            }
+            y
+        })
+        .play_record(o, i, req)
     }
     fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
         self.level.record(i, req)
@@ -259,11 +290,11 @@ fn advance_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
 }
 
 /// A saved session of one measured spot on speakers whose bass stops at `corner_hz`,
-/// of a desk with the subwoofer question answered by `answer`.
+/// of a stereo setup with the subwoofer question answered by `answer`.
 fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
     let speakers = Speakers::new(corner_hz);
     let mut h = app(&speakers, dir);
-    new_setup(&mut h, "Desktop speakers", Some(answer));
+    new_setup(&mut h, "Stereo", Some(answer));
     advance_to_measure(&mut h);
     measure_with(&mut h, "Measure spot 1");
     saved_path(h)
@@ -275,7 +306,7 @@ fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
 fn measured_after_level(dir: &Path, corner_hz: f64, strains: bool) -> PathBuf {
     let speakers = Speakers::new(corner_hz);
     let mut h = app(&speakers, dir);
-    new_setup(&mut h, "Desktop speakers", Some("Yes"));
+    new_setup(&mut h, "Stereo", Some("Yes"));
     advance_to_level(&mut h);
     press(&mut h, "Start test sound");
     wait(&mut h, |s| {
@@ -334,17 +365,19 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
     assert!(!shows(&h, QUESTION) && !shows(&h, "Subwoofer"));
     assert!(enabled(&h, "Next: Connect"));
 
-    for card in ["Desktop speakers", "Car"] {
-        click(&mut h, card);
-        assert!(shows(&h, QUESTION), "{card} asks");
-        assert!(!enabled(&h, "Next: Connect"), "{card}: answer first");
-        assert!(shows(&h, "Choose Yes or No"));
-        click(&mut h, "Yes");
-        assert!(h.state().has_subwoofer(), "{card}");
-        assert!(enabled(&h, "Next: Connect"));
-        click(&mut h, "No");
-        assert!(!h.state().has_subwoofer() && !h.state().needs_sub_answer());
+    for removed in ["Desktop speakers", "Stereo room", "Car"] {
+        assert!(h.query_by_label(removed).is_none(), "{removed}");
     }
+    click(&mut h, "Stereo");
+    assert!(shows(&h, QUESTION));
+    assert!(!enabled(&h, "Next: Connect"), "answer first");
+    assert!(shows(&h, "Choose Yes or No"));
+    click(&mut h, "Yes");
+    assert!(h.state().has_subwoofer());
+    assert!(enabled(&h, "Next: Connect"));
+    click(&mut h, "No");
+    assert!(!h.state().has_subwoofer() && !h.state().needs_sub_answer());
+    assert!(enabled(&h, "Next: Connect"));
 
     click(&mut h, "Home theater");
     assert!(!shows(&h, QUESTION), "home theater is not asked");
@@ -352,7 +385,7 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
     assert!(h.state().has_subwoofer());
     assert!(enabled(&h, "Next: Connect"));
 
-    // Kinds only a saved file carries: asked on the setup page, never forced.
+    // A saved file without an answer is asked on the setup page, never forced.
     for kind in [
         ScenarioKind::StereoRoom,
         ScenarioKind::DesktopWorkstation,
@@ -375,15 +408,36 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
 }
 
 #[test]
+fn stereo_seats_range_from_one_to_eight_with_three_spots_for_a_single_listener() {
+    let dir = temp("seat-count");
+    let speakers = Speakers::new(WITHOUT_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    new_setup(&mut h, "Stereo", Some("No"));
+    assert_eq!(h.state().spot_weights(), [1.0, 0.5, 1.0]);
+    assert!(!enabled(&h, "Remove seat"));
+    for seats in 2..=8 {
+        press(&mut h, "Add seat");
+        assert_eq!(h.state().spot_count(), seats);
+        assert_eq!(h.state().spot_weights(), vec![1.0; seats]);
+    }
+    assert!(!enabled(&h, "Add seat"));
+    for _ in 1..8 {
+        press(&mut h, "Remove seat");
+    }
+    assert_eq!(h.state().spot_count(), 3);
+    assert_eq!(h.state().spot_weights(), [1.0, 0.5, 1.0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
     let dir = temp("reminder");
     let speakers = Speakers::new(WITH_SUB_HZ);
     let mut h = app(&speakers, &dir);
     for (card, answer, sub) in [
         ("Laptop", None, false),
-        ("Desktop speakers", Some("Yes"), true),
-        ("Desktop speakers", Some("No"), false),
-        ("Car", Some("Yes"), true),
+        ("Stereo", Some("Yes"), true),
+        ("Stereo", Some("No"), false),
         ("Home theater", None, true),
     ] {
         new_setup(&mut h, card, answer);
@@ -396,12 +450,12 @@ fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
         assert!(!shows(&h, QUESTION), "{card}: answered");
     }
 
-    // Changing to Desktop speakers after reaching Measure leaves the question unanswered:
+    // Changing to Stereo after reaching Measure leaves the question unanswered:
     // returning to Level/Measure asks it again and disables measuring until answered.
     new_setup(&mut h, "Laptop", None);
     advance_to_measure(&mut h);
     click(&mut h, "What you're tuning");
-    click(&mut h, "Desktop speakers");
+    click(&mut h, "Stereo");
     for step in ["Level", "Measure"] {
         click(&mut h, step);
         assert!(shows(&h, QUESTION), "asked on {step}");
@@ -417,7 +471,7 @@ fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
     let dir = temp("missing");
     let speakers = Speakers::new(WITH_SUB_HZ);
     let mut h = app(&speakers, &dir);
-    new_setup(&mut h, "Desktop speakers", Some("Yes"));
+    new_setup(&mut h, "Stereo", Some("Yes"));
     advance_to_measure(&mut h);
 
     // The subwoofer playing (35 Hz): nothing to say.
@@ -462,7 +516,7 @@ fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
     // Never on: no spot has deep bass. Without a declared sub, nothing to say.
     speakers.set_corner(WITHOUT_SUB_HZ);
     for (answer, warned) in [("Yes", true), ("No", false)] {
-        new_setup(&mut h, "Desktop speakers", Some(answer));
+        new_setup(&mut h, "Stereo", Some(answer));
         advance_to_measure(&mut h);
         measure_with(&mut h, "Measure spot 1");
         assert_eq!(shows(&h, "Spot 1 has no deep bass"), warned, "{answer}");
@@ -536,10 +590,13 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     h.step();
     h.step();
     assert!(shows(&h, "Spot 1 has no deep bass"));
-    // Picking another card does not forget the subwoofer of what was measured.
-    for card in ["Car", "Home theater", "Desktop speakers"] {
-        click(&mut h, "What you're tuning");
+    // A captured session keeps both its setup and the answer.
+    click(&mut h, "What you're tuning");
+    let setup = h.state().scenario();
+    for card in ["Laptop", "Home theater"] {
         click(&mut h, card);
+        assert_eq!(h.state().scenario(), setup);
+        assert_eq!(h.state().measured_spots(), 1);
         assert!(h.state().has_subwoofer(), "{card}: the answer is kept");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -689,6 +746,154 @@ fn check_presets(
     (corners, low_ends)
 }
 
+fn assert_stereo_solve(h: &mut Harness<'_, FlatfieldApp>) {
+    wait(h, |s| !s.is_solving() && s.solved_review().is_some());
+    let solved = h.state().solved_review().unwrap();
+    assert_eq!(solved.spot_count, 2);
+    assert_eq!(solved.decisions.target, TargetPreset::HarmanRoom);
+    assert_eq!(solved.decisions.room_free_from_hz, None);
+    assert_eq!(solved.speaker_plots.len(), 2);
+    assert!(solved.after_error_db < solved.before_error_db);
+    assert_eq!(h.state().spot_weights(), [1.0, 1.0]);
+    assert_eq!(h.state().measured_spots(), 2);
+    // Distinct peaks should survive reconstruction from the raw sweeps.
+    let level = |spot, speaker, hz| {
+        let curves = &h.state().spot_measurement(spot).unwrap().curves;
+        let c = &curves.iter().find(|c| c.label == speaker).unwrap().curve;
+        c.uncalibrated_db[c.freqs_hz.partition_point(|&f| f < hz)]
+    };
+    for i in 0..2 {
+        assert!(level(i, "Left", 900.0) - level(i, "Right", 900.0) > 3.0);
+    }
+    for label in ["Left", "Right"] {
+        assert!(level(0, label, 250.0) - level(1, label, 250.0) > 3.0);
+    }
+}
+
+fn assert_stereo_archive(path: &Path, kind: ScenarioKind, sub: bool) {
+    let session = Session::open(path).expect("open").session;
+    let m = &session.manifest;
+    assert_eq!(m.scenario, kind);
+    assert_eq!(m.channel_layout, ChannelLayout::stereo());
+    assert_eq!(m.has_subwoofer, Some(sub));
+    assert_eq!(m.spots.len(), 2);
+    for (i, spot) in m.spots.iter().enumerate() {
+        assert_eq!(spot.index, i + 1);
+        assert_eq!(spot.seat, Some(format!("Seat {}", i + 1)));
+        assert_eq!(spot.weight, 1.0);
+        assert!(
+            session.captures.iter().any(|c| {
+                c.entry.spot_index == Some(spot.index) && c.entry.channels_played == [0, 1]
+            }),
+            "both speakers play together at seat {}",
+            spot.index
+        );
+        for channel in 0..=1 {
+            assert!(session.captures.iter().any(|c| {
+                c.entry.spot_index == Some(spot.index)
+                    && c.entry.channels_played == [channel]
+                    && c.entry
+                        .played_through
+                        .as_ref()
+                        .is_some_and(|p| !p.filters.is_empty())
+            }));
+        }
+    }
+    let quietest = session
+        .captures
+        .iter()
+        .filter_map(|c| c.entry.played_through.as_ref())
+        .map(|p| p.gain_db)
+        .fold(f64::INFINITY, f64::min);
+    assert!(quietest < -6.0, "quietest played correction {quietest} dB");
+    let d: Decisions = serde_json::from_value(session.decisions).expect("saved decisions");
+    assert_eq!(d.target, TargetPreset::HarmanRoom);
+}
+
+fn assert_stereo_exports(h: &Harness<'_, FlatfieldApp>) {
+    for profile in flatfield_export::builtin_profiles() {
+        let result = h
+            .state()
+            .export_state()
+            .results()
+            .iter()
+            .find(|r| r.profile_id == profile.id)
+            .unwrap_or_else(|| panic!("missing {}", profile.id));
+        let saved = result.outcome.as_ref().expect("saved");
+        assert_eq!(saved.steps_curve, "Harman room");
+        let db = flatfield_export::read_back_response_db(
+            &profile,
+            &saved.written_files,
+            &["Left".into(), "Right".into()],
+            &[900.0, 3_200.0],
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", profile.id));
+        assert_eq!(db.len(), 2);
+        // The left peak needs a deeper cut. Both speakers need the 3.2 kHz dip filled.
+        assert!(db[1][0] - db[0][0] > 3.0, "{} {db:?}", profile.id);
+        assert!(
+            db.iter().all(|v| v[1] > v[0] + 1.0),
+            "{} {db:?}",
+            profile.id
+        );
+    }
+}
+
+#[test]
+fn stereo_measures_refines_saves_and_exports_two_seats() {
+    for (answer, corner) in [("Yes", WITH_SUB_HZ), ("No", WITHOUT_SUB_HZ)] {
+        let dir = temp(&format!("stereo-{answer}"));
+        let speakers = Speakers::new(corner);
+        let mut h = app(&speakers, &dir);
+        let sub = answer == "Yes";
+        press(&mut h, "New measurement");
+        assert_eq!(h.state().screen(), Screen::Scenario);
+        click(&mut h, "Stereo");
+        assert_eq!(h.state().decisions().target, TargetPreset::HarmanRoom);
+        click(&mut h, answer);
+        press(&mut h, "Add seat");
+        assert_eq!(h.state().spot_count(), 2);
+        assert_eq!(h.state().has_subwoofer(), sub);
+        advance_to_measure(&mut h);
+        assert_eq!(shows(&h, REMINDER), sub);
+        for seat in 1..=2 {
+            speakers.seat.store(seat, Ordering::SeqCst);
+            measure_with(&mut h, &format!("Measure spot {seat}"));
+            let view = h.state().loop_view_of(seat - 1).unwrap();
+            assert!(view.rounds >= 2);
+            for label in ["Left", "Right"] {
+                let c = view.charts.iter().find(|c| c.label == label).unwrap();
+                assert!(c.through.is_some() && !c.measured.is_empty());
+            }
+            if seat == 1 {
+                press(&mut h, "Next spot");
+            }
+        }
+        assert_eq!(h.state().missing_sub(), None);
+        press(&mut h, "Next: Review");
+        assert_eq!(h.state().screen(), Screen::Review);
+        assert_stereo_solve(&mut h);
+        let kind = h.state().scenario().to_session_kind();
+        let path = saved_path(h);
+        assert_stereo_archive(&path, kind, sub);
+
+        let mut h = app(&speakers, &dir);
+        h.state_mut().open_session(&path);
+        h.step();
+        assert_eq!(h.state().screen(), Screen::Review);
+        assert_eq!(h.state().has_subwoofer(), sub);
+        assert_eq!(h.state().scenario().to_session_kind(), kind);
+        assert_stereo_solve(&mut h);
+        let (apps, readme) = export_presets(&mut h, &dir, "Stereo");
+        assert!(readme.contains("Harman room"));
+        if sub {
+            assert!(apps.iter().all(|a| !a.has_high_pass));
+        }
+        assert_stereo_exports(&h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The presets' steep high-pass (owner 2026-12-05, 2026-12-07: only from clean evidence,
 /// in every format): never with a subwoofer, even on band-limited/straining speakers;
 /// none without one on clean full-range speakers; one in EVERY format on band-limited
@@ -787,10 +992,10 @@ fn the_subwoofer_words_fit_and_no_stray_dots_sit_by_next_export() {
         h.state_mut().start_new_measurement();
         h.step();
         advance_to_measure(&mut h);
-        // A desk, question unanswered.
+        // Stereo, question unanswered.
         h.state_mut().set_screen(Screen::Scenario);
         h.step();
-        click(&mut h, "Desktop speakers");
+        click(&mut h, "Stereo");
         h.state_mut().set_screen(Screen::Measure);
         h.step();
         h.step();
@@ -862,7 +1067,7 @@ fn sub_screenshots() {
     let dir = temp("shots");
     let speakers = Speakers::new(WITHOUT_SUB_HZ);
     let mut h = app_sized(&speakers, &dir, Vec2::new(420.0, 860.0), true);
-    new_setup(&mut h, "Desktop speakers", None);
+    new_setup(&mut h, "Stereo", None);
     h.run_steps(3);
     h.render()
         .expect("render")
