@@ -540,10 +540,19 @@ fn a_spot_without_deep_bass_is_pointed_out_and_can_be_measured_again() {
     measure_with(&mut h, "Measure spot 3");
     wait(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
 
+    // The two good spots have the same simulated speaker but different
+    // room noise. Either can measure deeper. Check the actual comparison.
+    let ends = h.state().spot_low_ends().to_vec();
+    let first = ends[0].expect("spot 1 low end");
+    let third = ends[2].expect("spot 3 low end");
+    assert!(first <= DEEP_BASS_HZ && third <= DEEP_BASS_HZ, "{ends:?}");
+    let reference = if third < first { 3 } else { 1 };
+    let warning = format!("Spot 2 has much less deep bass than spot {reference}");
+
     // Review and Export say it too, and lead back to the spot.
     for step in ["Review", "Export"] {
         click(&mut h, step);
-        assert!(shows(&h, "much less deep bass than spot 1"), "on {step}");
+        assert!(shows(&h, &warning), "on {step}: {warning}, {ends:?}");
         press(&mut h, "Go to spot 2");
         assert_eq!(h.state().screen(), Screen::Measure, "from {step}");
         assert_eq!(h.state().current_spot(), 1);
