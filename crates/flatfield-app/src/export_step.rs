@@ -250,11 +250,12 @@ impl ExportState {
     pub fn new(kind: ScenarioKind) -> Self {
         let profiles = flatfield_export::list_profiles()
             .unwrap_or_else(|_| flatfield_export::builtin_profiles());
+        let parent = default_parent_folder(cfg!(windows), |key| std::env::var_os(key));
         Self {
             profiles,
             name_text: default_name(kind.title()),
-            parent_text: default_parent_folder().to_string_lossy().into_owned(),
-            show_folder_edit: false,
+            show_folder_edit: parent.is_none(),
+            parent_text: parent.unwrap_or_default().to_string_lossy().into_owned(),
             kind,
             has_subwoofer: false,
             confirm_overwrite: false,
@@ -310,6 +311,11 @@ impl ExportState {
     /// Change the folder that holds the named folder.
     pub fn set_parent_folder(&mut self, path: impl AsRef<Path>) {
         self.parent_text = path.as_ref().to_string_lossy().into_owned();
+    }
+
+    // If Windows has no profile, ask for a folder instead of using the working directory.
+    fn has_parent(&self) -> bool {
+        !cfg!(windows) || !self.parent_text.trim().is_empty()
     }
 
     /// The full folder the files are saved into: `<parent>/<name>`.
@@ -521,7 +527,7 @@ impl ExportState {
     /// Ask to save: if the folder already has something in it, ask first.
     /// Returns true when saving started.
     pub fn request_save(&mut self, ctx: &egui::Context, solved: &SolvedReview) -> bool {
-        if self.is_saving() {
+        if self.is_saving() || !self.has_parent() {
             return false;
         }
         let dir = self.folder();
@@ -538,7 +544,7 @@ impl ExportState {
     /// app's realization is ready. Returns true when saving started.
     pub fn save_all(&mut self, ctx: &egui::Context, solved: &SolvedReview) -> bool {
         self.confirm_overwrite = false;
-        if self.is_saving() || !self.is_ready_for(solved) {
+        if self.is_saving() || !self.has_parent() || !self.is_ready_for(solved) {
             return false;
         }
         let job = self.save_job(solved);
@@ -861,7 +867,10 @@ impl ExportState {
                     self.confirm_overwrite = false;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_save = ready && !saving && !clean_name(&self.name_text).is_empty();
+                    let can_save = ready
+                        && !saving
+                        && self.has_parent()
+                        && !clean_name(&self.name_text).is_empty();
                     let save_btn = egui::Button::new(
                         RichText::new("Save all formats")
                             .color(tokens.accent_on)
@@ -1604,11 +1613,24 @@ fn default_name(title: &str) -> String {
     format!("{} {title}", today_ymd())
 }
 
-fn default_parent_folder() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    base.join("Documents").join("Flatfield")
+fn home_from(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let dir = |key| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if windows {
+        ["USERPROFILE", "HOME"]
+            .into_iter()
+            .filter_map(dir)
+            .find(|p| p.is_absolute())
+    } else {
+        dir("HOME")
+    }
+}
+
+fn default_parent_folder(
+    windows: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let base = home_from(windows, var).or_else(|| (!windows).then(|| PathBuf::from(".")))?;
+    Some(base.join("Documents").join("Flatfield"))
 }
 
 /// One block of the README as the Export screen shows it.
@@ -1869,9 +1891,9 @@ fn plain_verification_text(ver: &Result<VerificationReport, String>) -> String {
 fn expand_tilde(path_str: &str) -> PathBuf {
     let trimmed = path_str.trim();
     if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Some(home) = home_from(cfg!(windows), |key| std::env::var_os(key))
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     PathBuf::from(trimmed)
 }
@@ -2147,6 +2169,21 @@ mod tests {
     use flatfield_dsp::biquad::FilterSpec;
     use flatfield_dsp::correction::{ChannelCorrection, ChannelMode};
     use flatfield_dsp::target::ChannelMeasurements;
+
+    #[test]
+    fn explorer_exports_under_userprofile_without_home() {
+        let profile = std::env::temp_dir().join("A B");
+        let env = |k: &str| (k == "USERPROFILE").then(|| profile.clone().into());
+        assert_eq!(
+            default_parent_folder(true, env),
+            Some(profile.join("Documents/Flatfield"))
+        );
+        assert_eq!(default_parent_folder(true, |_| None), None);
+        assert_eq!(
+            default_parent_folder(false, env),
+            Some("./Documents/Flatfield".into())
+        );
+    }
 
     fn make_correction(right_gain_db: f64) -> Correction {
         Correction {

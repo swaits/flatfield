@@ -62,18 +62,23 @@ impl CalStore {
         Self { root: root.into() }
     }
 
-    /// The default location: `$XDG_DATA_HOME/flatfield/calibrations`, else
-    /// `~/.local/share/flatfield/calibrations`.
+    /// Under `%LOCALAPPDATA%` on Windows, otherwise `$XDG_DATA_HOME` or `~/.local/share`.
     #[must_use]
     pub fn default_location() -> Option<Self> {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".local/share"))
-            })?;
+        Self::from_env(cfg!(windows), |key| std::env::var_os(key))
+    }
+
+    fn from_env(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Self> {
+        let dir = |key| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let base = if windows {
+            dir("LOCALAPPDATA").filter(|p| p.is_absolute()).or_else(|| {
+                dir("USERPROFILE")
+                    .filter(|p| p.is_absolute())
+                    .map(|p| p.join("AppData").join("Local"))
+            })
+        } else {
+            dir("XDG_DATA_HOME").or_else(|| dir("HOME").map(|h| h.join(".local/share")))
+        }?;
         Some(Self::at(base.join("flatfield").join("calibrations")))
     }
 
@@ -196,6 +201,39 @@ mod tests {
     }
 
     const CAL: &str = "\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0.5\n20000 -1\n";
+
+    #[test]
+    fn explorer_store_survives_reopen_without_home() {
+        let local = tmp("Local AppData");
+        let env = |k: &str| (k == "LOCALAPPDATA").then(|| local.clone().into());
+        let open = || CalStore::from_env(true, env).unwrap();
+        let store = open();
+        assert_eq!(store.root(), local.join("flatfield/calibrations"));
+        let cal = Calibration::parse(CAL).unwrap();
+        let saved = store.save("UMIK-2", "8107550.txt", &cal).unwrap();
+        drop(store);
+        let reopened = open().find("UMIK-2");
+        assert_eq!(reopened, [saved]);
+        let file = reopened[0].file_for(false).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), CAL);
+        std::fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn data_directory_fallbacks_follow_the_platform() {
+        let home = std::env::temp_dir().join("profile");
+        let env = |k: &str| matches!(k, "USERPROFILE" | "HOME").then(|| home.clone().into());
+        let path = |windows| CalStore::from_env(windows, env).unwrap().root;
+        assert_eq!(
+            path(true),
+            home.join("AppData/Local/flatfield/calibrations")
+        );
+        assert_eq!(
+            path(false),
+            home.join(".local/share/flatfield/calibrations")
+        );
+        assert!(CalStore::from_env(true, |_| Some("relative".into())).is_none());
+    }
 
     #[test]
     fn save_find_and_orientation() {
