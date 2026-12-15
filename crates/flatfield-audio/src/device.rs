@@ -275,6 +275,7 @@ pub fn plain_name(name: &str, card_desc: Option<&str>, input: bool) -> String {
         return format!("{model} measurement microphone");
     }
     let built_in = card == "PCH"
+        || desc.eq_ignore_ascii_case("HD-Audio Generic")
         || both.contains("hda intel")
         || both.contains("hda-intel")
         || both.contains("sof-")
@@ -663,6 +664,20 @@ mod tests {
 
     #[test]
     fn plain_names_for_other_cards() {
+        // The analog codec and an HDMI controller can both identify as HD-Audio
+        // Generic. Only the analog route is the laptop's built-in pair.
+        assert_eq!(
+            plain_name(
+                "front:CARD=Generic_1,DEV=0",
+                Some("HD-Audio Generic"),
+                false
+            ),
+            "Built-in speakers"
+        );
+        assert_eq!(
+            plain_name("hdmi:CARD=Generic,DEV=0", Some("HD-Audio Generic"), false),
+            "HDMI / DisplayPort output 1"
+        );
         assert_eq!(
             plain_name("hw:CARD=U192k,DEV=0", Some("UMC204HD 192k"), false),
             "UMC204HD 192k"
