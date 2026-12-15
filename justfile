@@ -38,7 +38,7 @@ test jobs="4":
         done < "$out/programs"
     }
     # The side-by-side jobs, longest first (the order only affects the total time).
-    first="every_button measure_loop curves sub_measure three_spots measure_flow close_mic chart_screens"
+    first="close_mic every_button sub_measure measure_loop curves nav_ticks chart_screens three_spots measure_flow"
     names=$(cut -d' ' -f1 "$out/programs" | sort -u)
     rest=""
     for n in $names; do
