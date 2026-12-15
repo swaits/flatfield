@@ -539,6 +539,9 @@ pub const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1
 pub enum Server {
     /// No sound server at all: raw ALSA card devices are opened directly.
     None,
+    /// CoreAudio or WASAPI: devices open directly by name, and there is no
+    /// graph, so Flatfield never claims to have checked the route.
+    Native,
     /// A sound server is there but its graph could not be read (`pw-dump`
     /// missing, failed, timed out, unreadable or empty, or PulseAudio
     /// without PipeWire). Nothing is listed and nothing is measured.
@@ -706,7 +709,7 @@ pub fn detect_with(
 #[must_use]
 pub fn detect() -> Server {
     if !cfg!(target_os = "linux") {
-        return Server::None;
+        return Server::Native;
     }
     detect_with(
         socket_present(),
@@ -1613,6 +1616,10 @@ pub const CHECK_FAILED: &str = "Flatfield couldn't check where its sound went du
 pub const ROUTE_CHANGED: &str = "Another app moved Flatfield's sound during the measurement, \
      so the result was thrown away. Turn EasyEffects or other sound effects off, then press \
      Try again.";
+
+/// Plain message when a CoreAudio or WASAPI device left or changed rate.
+pub const DEVICE_CHANGED: &str = "The speakers or microphone changed during the measurement, \
+     so the result was thrown away. Check that both are still connected, then press Try again.";
 
 /// Plain message when our stream's volume or mute changed during a run.
 pub const VOLUME_CHANGED: &str = "Another app changed Flatfield's volume during the \
