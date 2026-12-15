@@ -78,3 +78,5 @@
 - Balance opposing symmetric speaker pairs (L/R, Surround L/R, Rear L/R) to their common weakest-link achievable envelope (1/3-octave smoothed + shared playable edges, not copying narrow position-dependent nulls) so paired speakers perform the same after filtering; leave solo channels (Center, Sub) untouched. [agent, attributed to owner 2026-12-08]
 - I want to focus on objective, not subjective. The psychoacoustic and perception side we just need to do the best we can for an average listener. [agent, attributed to owner 2026-12-15]
 - For headphone correction, use objectively verified targets for an average listener and leave out personal listening preference tests. [agent reading 2026-12-15]
+- If it's a single seat, multiple positions for that one seat. If it's multiple seats, one position per seat. [agent, attributed to owner 2026-12-15]
+- For stereo, guide the mic at left ear, right ear and center for one seat, or once at head center for each of several seats. [agent reading 2026-12-15]

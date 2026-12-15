@@ -242,9 +242,25 @@ pub fn level_request(
     output_channel: usize,
     cal: Option<&Calibration>,
 ) -> LevelRequest {
+    level_request_in_bands(
+        output_device,
+        input_device,
+        output_channel,
+        cal,
+        band_centers(50.0, 20_000.0),
+    )
+}
+
+fn level_request_in_bands(
+    output_device: String,
+    input_device: String,
+    output_channel: usize,
+    cal: Option<&Calibration>,
+    bands: Vec<f64>,
+) -> LevelRequest {
     let mut req = LevelRequest::new(output_device, input_device);
     req.output_channel = output_channel;
-    req.bands = band_centers(50.0, 20_000.0);
+    req.bands = bands;
     req.targets = LEVEL_TARGETS;
     req.sensitivity_dbfs_at_94 = cal
         .and_then(Calibration::sensitivity_dbfs_at_94)
@@ -1779,6 +1795,9 @@ impl FlatfieldApp {
         if self.devices_loading() && self.devices.is_empty() {
             return "Looking for your speakers and microphone…".to_string();
         }
+        if let Some(problem) = self.stereo_output_problem() {
+            return problem.to_string();
+        }
         let Some(input) = self.selected_input.as_deref() else {
             return "No microphone found. Plug in your UMIK — it will show up here by itself."
                 .to_string();
@@ -1973,6 +1992,22 @@ impl FlatfieldApp {
             .and_then(|name| self.devices.iter().find(|d| d.is_output && &d.name == name))
             .map(|d| d.max_channels.max(1) as usize)
             .unwrap_or(2)
+    }
+
+    fn stereo_output_problem(&self) -> Option<&'static str> {
+        (self.scenario() == Scenario::Desktop && self.selected_output_max_channels() < 2).then_some(
+            "Stereo needs two channels. Choose a left and right speaker output on Connect.",
+        )
+    }
+
+    fn level_bands(&self) -> Vec<f64> {
+        // A pair of full-range speakers can play deep bass without a separate sub.
+        let low = if self.scenario() == Scenario::Desktop {
+            20.0
+        } else {
+            50.0
+        };
+        band_centers(low, 20_000.0)
     }
 
     fn selected_input_is_umik(&self) -> bool {
@@ -2172,6 +2207,10 @@ impl FlatfieldApp {
         if self.is_playing() || self.needs_sub_answer() {
             return;
         }
+        if let Some(problem) = self.stereo_output_problem() {
+            self.show_error(problem.to_string(), None);
+            return;
+        }
         let Some(output_device) = self.selected_output.clone() else {
             self.show_error(
                 "No speakers are selected. Pick them on the Connect page.".to_string(),
@@ -2193,7 +2232,11 @@ impl FlatfieldApp {
         let mut base = MeasureRequest::new(output_device, input_device);
         base.level_dbfs = self.level_dbfs;
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        base.preset = SweepPreset::Laptop;
+        base.preset = if self.scenario() == Scenario::Desktop {
+            SweepPreset::Room
+        } else {
+            SweepPreset::Laptop
+        };
         base.stop = stop.clone();
         let mut record = None;
         // This run's captures, kept apart until it finishes: only a finished run
@@ -2719,6 +2762,10 @@ impl FlatfieldApp {
         if self.is_playing() {
             return;
         }
+        if let Some(problem) = self.stereo_output_problem() {
+            self.show_error(problem.to_string(), None);
+            return;
+        }
         let Some(output_device) = self.selected_output.clone() else {
             self.show_error(
                 "No speakers are selected. Pick them on the Connect page.".to_string(),
@@ -2738,15 +2785,15 @@ impl FlatfieldApp {
         self.level_note = None;
         self.level_view = None;
 
-        let mut req = level_request(
+        let mut req = level_request_in_bands(
             output_device,
             input_device,
             0,
             self.calibration.as_ref().map(|c| &c.cal),
+            self.level_bands(),
         );
-        // The noise plays on every channel of the device at the same level
-        // (both laptop speakers), so the level is the real listening level.
-        req.output_channels = (0..self.selected_output_max_channels().min(8)).collect();
+        // Match the measured pair even on interfaces with extra outputs.
+        req.output_channels = self.spot_channels().iter().map(|ch| ch.index).collect();
         let stop = req.stop.clone();
         let shared = Arc::new(Mutex::new(LevelShared::default()));
         let tx = Arc::clone(&shared);
@@ -2984,6 +3031,7 @@ impl FlatfieldApp {
             Screen::Connect => {
                 self.connect_confirmed
                     && self.selected_output.is_some()
+                    && self.stereo_output_problem().is_none()
                     && self.selected_input.is_some()
                     && (self.calibration.is_some() || !self.selected_input_is_umik())
             }
@@ -3008,7 +3056,9 @@ impl FlatfieldApp {
             )),
             Screen::Connect => Some((
                 next(Screen::Level),
-                self.selected_output.is_some() && self.selected_input.is_some(),
+                self.selected_output.is_some()
+                    && self.selected_input.is_some()
+                    && self.stereo_output_problem().is_none(),
                 Action::Advance(Screen::Level),
             )),
             Screen::Level => Some((next(Screen::Measure), true, Action::LevelNext)),
@@ -4890,7 +4940,7 @@ impl FlatfieldApp {
     }
 
     fn draw_band_tiles(&self, ui: &mut egui::Ui, tokens: &Tokens) {
-        let bands = band_centers(50.0, 20_000.0);
+        let bands = self.level_bands();
         let n = bands.len().max(1);
         let gap = SPACE_XS;
         let w = ui.available_width();
@@ -4924,7 +4974,7 @@ impl FlatfieldApp {
             let label = if fc >= 1_000.0 {
                 format!("{}k", fc / 1_000.0)
             } else {
-                format!("{fc:.0}")
+                fc.to_string()
             };
             painter.text(
                 r.left_top() + vec2(10.0, 8.0),
@@ -5438,6 +5488,40 @@ mod tests {
     use crate::review::TargetPreset;
     use flatfield_audio::level::{BandReading, LevelJudge};
     use flatfield_dsp::curves::HouseCurve;
+
+    #[test]
+    fn stereo_requires_a_pair_even_when_the_sub_plays_with_it() {
+        let mut h = egui_kittest::Harness::builder().build_eframe(|cc| {
+            FlatfieldApp::new(
+                cc,
+                Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+                true,
+            )
+        });
+        let app = h.state_mut();
+        app.start_new_measurement();
+        app.kind = ScenarioKind::StereoRoom;
+        app.sub_answer = Some(true);
+        app.screen = Screen::Connect;
+        app.devices = app.backend.devices().unwrap();
+        app.reconcile_selected_devices();
+        let output = app.devices.iter().position(|d| d.is_output).unwrap();
+        for channels in [2, 8, 1] {
+            app.devices[output].max_channels = channels;
+            assert_eq!(app.primary().unwrap().1, channels >= 2);
+            if channels >= 2 {
+                assert_eq!(
+                    app.spot_channels()
+                        .iter()
+                        .map(|c| c.index)
+                        .collect::<Vec<_>>(),
+                    [0, 1]
+                );
+            }
+        }
+        assert_eq!(app.level_bands().first(), Some(&31.5));
+        assert!(app.device_hint().contains("two channels"));
+    }
 
     /// Flat speaker reading `level` dB SPL in every band over a quiet room.
     fn judge_flat(level: f64) -> Instruction {

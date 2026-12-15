@@ -47,8 +47,7 @@ const WARMUP_S: f64 = 0.25;
 /// Exponential smoothing per update of the band powers: steady, but a knob
 /// turn is mostly visible within three updates.
 const SMOOTH: f64 = 0.45;
-/// The loop carries no energy outside this range (Hz): nothing below what a
-/// laptop can reproduce, nothing above what the mic reads.
+/// Default laptop level loop. Stereo also checks the octave centered at 31.5 Hz.
 const LOOP_BAND_HZ: (f64, f64) = (35.0, 20_000.0);
 /// Length of the test loop (samples): 2^19, about 11 s at 48 kHz. A short
 /// loop is heard as a rhythm (8192 samples pulsed at about 6 Hz).
@@ -156,8 +155,19 @@ fn band_bins(fs: f64, fc: f64, n: usize) -> (usize, usize) {
 /// any other step, so the loop has no click or gap.
 #[must_use]
 pub fn level_loop(fs: f64, digital_dbfs: f64) -> Vec<f64> {
+    level_loop_for_bands(fs, digital_dbfs, &[])
+}
+
+fn level_loop_for_bands(fs: f64, digital_dbfs: f64, bands: &[f64]) -> Vec<f64> {
+    // Include the entire bottom octave when requested so that the reading
+    // reflects the subwoofer, even with a crossover near the old cutoff.
+    let low = if bands.contains(&31.5) {
+        31.5 / std::f64::consts::SQRT_2
+    } else {
+        LOOP_BAND_HZ.0
+    };
     let bin = fs / LOOP_N as f64;
-    let k_lo = ((LOOP_BAND_HZ.0 / bin).ceil() as usize).max(1);
+    let k_lo = ((low / bin).ceil() as usize).max(1);
     let k_hi = ((LOOP_BAND_HZ.1 / bin).floor() as usize).min(LOOP_N / 2 - 1);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
@@ -362,7 +372,7 @@ pub fn run_level(
     }
 
     // 2. One continuous loop; analyse the capture as it arrives.
-    let signal = level_loop(fs, digital);
+    let signal = level_loop_for_bands(fs, digital, &req.bands);
     // Scale from "measured band power with this loop" to "band power of a
     // sine at the digital peak level".
     let sine_ms = dbfs_to_linear(digital - 3.010_299_956_639_812).powi(2);
@@ -489,6 +499,21 @@ mod tests {
             .iter()
             .fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
         assert!(hi - lo < 3.0, "octave bands spread {lo}..{hi}: {db:?}");
+    }
+
+    #[test]
+    fn stereo_level_checks_the_sub_octave_at_the_same_peak() {
+        let fs = 48_000.0;
+        let bands = band_centers(20.0, 20_000.0);
+        let signal = level_loop_for_bands(fs, -15.0, &bands);
+        let peak = signal.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!((linear_to_dbfs(peak) + 15.0).abs() < 0.01);
+        let powers = loop_band_ms(&signal, fs, &bands);
+        assert!((10.0 * (powers[0] / powers[1]).log10()).abs() < 0.1);
+        assert_eq!(
+            level_loop_for_bands(fs, -15.0, &bands[1..]),
+            level_loop(fs, -15.0)
+        );
     }
 
     /// The old 8192-sample loop repeated every 170 ms and was heard as a

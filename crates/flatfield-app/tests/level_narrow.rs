@@ -124,7 +124,7 @@ fn tiles(h: &Harness<'_, FlatfieldApp>) -> Vec<Rect> {
         .collect()
 }
 
-/// Nothing on the Level page runs past the window, and all nine band tiles show whole,
+/// Nothing on the Level page runs past the window, and all band tiles show whole,
 /// wrapped into rows that do not overlap.
 fn assert_level_fits(h: &Harness<'_, FlatfieldApp>, state: &str) {
     let page = h.state().page_content_rect().expect("page drawn");
@@ -140,7 +140,12 @@ fn assert_level_fits(h: &Harness<'_, FlatfieldApp>, state: &str) {
         assert!(!elided, "{state}: {text:?} is cut short");
     }
     let tiles = tiles(h);
-    assert_eq!(tiles.len(), 9, "{state}: {tiles:?}");
+    let expected = if h.state().scenario() == flatfield_app::Scenario::Laptop {
+        9
+    } else {
+        10
+    };
+    assert_eq!(tiles.len(), expected, "{state}: {tiles:?}");
     let mut rows: Vec<i32> = tiles.iter().map(|t| t.top().round() as i32).collect();
     rows.sort_unstable();
     rows.dedup();
