@@ -335,10 +335,11 @@ fn level_good_then_continue_uses_same_digital_level_for_measure() {
 struct Paced {
     inner: FakeBackend,
     hold: bool,
+    frame: Option<mpsc::SyncSender<()>>,
 }
 
 impl Paced {
-    fn new(hold: bool) -> Arc<Self> {
+    fn new(hold: bool, frame: Option<mpsc::SyncSender<()>>) -> Arc<Self> {
         Arc::new(Self {
             inner: FakeBackend::with_closure(|played| {
                 let mut sys = SimSystem::flat(48_000.0);
@@ -348,6 +349,7 @@ impl Paced {
                 sys.run(played, 48_000)
             }),
             hold,
+            frame,
         })
     }
 }
@@ -383,6 +385,13 @@ impl Backend for Paced {
             while pos < len {
                 pos = (pos + 2_400).min(len);
                 (p.0)(pos, 0.25);
+                // The status test plays 50 ms of audio per 2 ms. Give the harness
+                // a frame every eight reports so a busy host cannot skip a sweep.
+                if pos.is_multiple_of(8 * 2_400)
+                    && let Some(frame) = &self.frame
+                {
+                    let _ = frame.send(());
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -395,7 +404,10 @@ impl Backend for Paced {
 }
 
 fn paced_app(hold: bool, countdown_s: f64) -> Harness<'static, FlatfieldApp> {
-    let backend = Paced::new(hold);
+    paced_harness(Paced::new(hold, None), countdown_s)
+}
+
+fn paced_harness(backend: Arc<Paced>, countdown_s: f64) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| {
@@ -413,7 +425,8 @@ fn paced_app(hold: bool, countdown_s: f64) -> Harness<'static, FlatfieldApp> {
 /// measured; the facts line says how close the spot is.
 #[test]
 fn measure_status_follows_engine_events() {
-    let mut h = paced_app(false, 2.0);
+    let (frame, ready) = mpsc::sync_channel(0);
+    let mut h = paced_harness(Paced::new(false, Some(frame)), 2.0);
     click_button(&mut h, "Measure spot 1");
     let mut lines: Vec<String> = Vec::new();
     let mut countdowns: Vec<f64> = Vec::new();
@@ -422,6 +435,7 @@ fn measure_status_follows_engine_events() {
     let mut saw_steady_line = false;
     for _ in 0..FRAME_CAP {
         harness_step(&mut h);
+        let _ = ready.try_recv();
         let Some(s) = h.state().spot_status().cloned() else {
             continue;
         };
