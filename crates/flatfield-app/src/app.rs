@@ -1410,9 +1410,13 @@ impl FlatfieldApp {
         discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.close_mic = loaded.close_mic;
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
-        for (weight, spec) in self.spot_weights.iter_mut().zip(&session.manifest.spots) {
-            if spec.weight.is_finite() && spec.weight > 0.0 {
-                *weight = spec.weight;
+        // Older files use the recognized placement table, or equal weights for
+        // unknown layouts. Only Stereo records the active seat weights directly.
+        if self.kind == ScenarioKind::Stereo {
+            for (weight, spec) in self.spot_weights.iter_mut().zip(&session.manifest.spots) {
+                if spec.weight.is_finite() && spec.weight > 0.0 {
+                    *weight = spec.weight;
+                }
             }
         }
         // Restore the saved target curve and measured boost limits (legacy files with `{}`
