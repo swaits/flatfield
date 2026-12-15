@@ -19,17 +19,12 @@ pub const ASSUMED: &str = "Subwoofer: yes. Flatfield assumes a home theater has 
 pub const REMINDER: &str = "Leave your subwoofer on and at its usual volume. Measure everything \
                             together — never the sub alone or the speakers alone.";
 
-/// With a subwoofer playing, every spot's bass must reach at least this low, Hz. The
-/// low end is the solver's own rule (SPEC §7.2: where the smoothed response falls 6 dB
-/// below the mid band, skipping narrow dips). Subwoofers play to 40 Hz and below;
-/// speakers on a desk or in a car without one usually give up between 60 and 150 Hz.
-/// The sweep starts at 50 Hz, so a lower limit could not be told apart from full
-/// range; 60 Hz keeps a quarter octave clear of that edge. Speakers that reach 60 Hz
-/// on their own can't be told apart from a subwoofer this way.
+/// Warn if a declared subwoofer does not reach 60 Hz at a measured spot.
+/// The solver's low end is where the smoothed response drops 6 dB below
+/// the mid band. Room cancellations can move that point even with the sub on.
 pub const DEEP_BASS_HZ: f64 = 60.0;
-/// A spot whose low end is more than this factor (one octave) above the deepest
-/// spot's lost its deep bass: the subwoofer was switched off or changed part way. Less
-/// than an octave between spots is ordinary for bass in a room.
+/// A difference of more than one octave is worth checking, never a reason
+/// to discard a seat or exclude its measurement.
 pub const SPOT_SPREAD_RATIO: f64 = 2.0;
 
 /// One spot's low end, Hz: from the average power of its speakers' own sweeps (the
@@ -131,7 +126,7 @@ impl MissingSub {
         match self.deepest {
             Some((d, _)) => format!(
                 "Spot {n}{also} has much less deep bass than spot {} (it stops near {low:.0} Hz). \
-                 Was the subwoofer off? Measure it again with the sub on, or carry on.",
+                 Bass can vary by seat. If the subwoofer was on, continue. Otherwise turn it on and measure this spot again.",
                 d + 1
             ),
             None => format!(

@@ -203,7 +203,7 @@ pub struct ExportState {
     show_folder_edit: bool,
     /// The session's setup, which the default name and README name.
     kind: ScenarioKind,
-    /// The system has a subwoofer: its bass is never cut.
+    /// A subwoofer plays with this pair, so omit the protective high-pass.
     has_subwoofer: bool,
     /// Asked before saving over an existing folder.
     confirm_overwrite: bool,
@@ -695,9 +695,8 @@ impl ExportState {
         );
         let curves_md = format!("- **{}**: {}.\n", curve.name(), curve.sounds_like());
         let sub_md = if self.has_subwoofer {
-            "You have a subwoofer: keep it on, at the volume it was measured at. The \
-             exported presets have **no high-pass filter** here, so the \
-             subwoofer's bass is never cut.\n\n"
+            "Keep your subwoofer on with the same volume and crossover settings you used \
+             during measurement. The exported presets have **no high-pass filter** here.\n\n"
         } else {
             ""
         };
