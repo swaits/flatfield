@@ -34,7 +34,7 @@ impl CleanNamesBackend {
     }
 
     fn to_inner_input(name: &str) -> &str {
-        if name == "miniDSP UMIK-1" {
+        if name == "miniDSP UMIK-2" {
             "Fake UMIK-1"
         } else {
             name
@@ -49,7 +49,7 @@ impl Backend for CleanNamesBackend {
             if d.name == "Fake Output" {
                 d.name = "Built-in speakers".to_string();
             } else if d.name == "Fake UMIK-1" {
-                d.name = "miniDSP UMIK-1".to_string();
+                d.name = "miniDSP UMIK-2".to_string();
             }
         }
         Ok(devs)
@@ -139,6 +139,32 @@ fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
         .unwrap_or_else(|| panic!("no button {label:?}"))
         .click();
     h.run_steps(4);
+}
+
+#[test]
+#[ignore = "writes offscreen setup screenshots to FLATFIELD_SHOTS"]
+fn render_stereo_setup() {
+    let out = PathBuf::from(std::env::var_os("FLATFIELD_SHOTS").expect("set FLATFIELD_SHOTS"));
+    std::fs::create_dir_all(&out).unwrap();
+    let dir = temp_dir("stereo");
+    let mut h = build_app(&dir);
+    click_button(&mut h, "New measurement");
+    for label in ["Stereo", "Yes"] {
+        h.get_by_label(label).click();
+        h.run_steps(4);
+    }
+    assert!(h.state().has_subwoofer());
+    h.render().unwrap().save(out.join("stereo.png")).unwrap();
+    click_button(&mut h, "Add seat");
+    assert_eq!(h.state().spot_count(), 2);
+    h.set_size(Vec2::new(390.0, 844.0));
+    h.run_steps(5);
+    h.render()
+        .unwrap()
+        .save(out.join("stereo-phone.png"))
+        .unwrap();
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
