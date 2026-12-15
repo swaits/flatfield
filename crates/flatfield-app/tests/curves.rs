@@ -237,6 +237,7 @@ fn definition(curve: HouseCurve, freqs: &[f64]) -> Vec<f64> {
 fn scenario_defaults() {
     for (sc, want) in [
         (ScenarioKind::Laptop, HouseCurve::Laptop),
+        (ScenarioKind::Stereo, HouseCurve::HarmanRoom),
         (ScenarioKind::Desktop, HouseCurve::Laptop),
         (ScenarioKind::DesktopWorkstation, HouseCurve::Flat),
         (ScenarioKind::StereoRoom, HouseCurve::HarmanRoom),
@@ -277,13 +278,17 @@ fn scenario_preselects_recommended_curve_and_override_carries_into_measure_and_r
     );
 
     // Switching scenarios updates the selected target curve to each scenario's default.
+    click(&mut h, "Stereo", false);
+    assert_eq!(h.state().decisions().target, TargetPreset::HarmanRoom);
+    assert!(has_button(&h, "Harman room (recommended)"));
+    assert!(has_button(&h, "Flat"));
+    assert!(has_button(&h, "B&K"));
+    assert!(has_button(&h, "Gentle tilt"));
+    assert!(!has_button(&h, "Car"));
+
     click(&mut h, "Home theater", false);
     assert_eq!(h.state().decisions().target, TargetPreset::HarmanRoom);
     assert!(has_button(&h, "Harman room (recommended)"));
-
-    click(&mut h, "Car", false);
-    assert_eq!(h.state().decisions().target, TargetPreset::Car);
-    assert!(has_button(&h, "Car (recommended)"));
 
     click(&mut h, "Laptop", false);
     assert_eq!(h.state().decisions().target, TargetPreset::Laptop);

@@ -15,6 +15,7 @@ flatfield-session.workspace = true
 libc.workspace = true
 eframe.workspace = true
 egui.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -69,18 +69,24 @@ impl MeasuredCurve {
     /// only covers `f_lo..20 kHz`, where there is valid data.
     #[must_use]
     pub fn from_ir_band(ir: &Ir, cal: Option<&Calibration>, f_lo: f64) -> Self {
+        Self::from_ir_fdw(ir, cal, f_lo, &FdwParams::nearfield())
+    }
+
+    /// As [`Self::from_ir_band`], retaining the room with the 15-cycle room FDW
+    /// ([`FdwParams::rooms`]): non-laptop setups keep the room at every frequency
+    /// (SPEC §6, owner 2026-12-05).
+    #[must_use]
+    pub fn from_ir_room(ir: &Ir, cal: Option<&Calibration>, f_lo: f64) -> Self {
+        Self::from_ir_fdw(ir, cal, f_lo, &FdwParams::rooms())
+    }
+
+    fn from_ir_fdw(ir: &Ir, cal: Option<&Calibration>, f_lo: f64, fdw: &FdwParams) -> Self {
         let freqs_hz = log_grid(20.0, 20_000.0, 48);
-        let resp = fdw_response_with_params(
-            &ir.samples,
-            ir.fs,
-            ir.t0,
-            &freqs_hz,
-            &FdwParams::nearfield(),
-        );
+        let resp = fdw_response_with_params(&ir.samples, ir.fs, ir.t0, &freqs_hz, fdw);
         let power: Vec<f64> = resp.iter().map(|c| c.norm_sqr()).collect();
         // The noise the same windows read where the IR has decayed (flatfield_dsp::noise).
         let quiet = NoisePsd::of_ir_tail(ir).map_or_else(Vec::new, |psd| {
-            let n = psd.through_fdw(&freqs_hz, &FdwParams::nearfield());
+            let n = psd.through_fdw(&freqs_hz, fdw);
             noise::too_quiet(&freqs_hz, &power, &n)
         });
         let smoothed = smoothing::variable(&freqs_hz, &power);

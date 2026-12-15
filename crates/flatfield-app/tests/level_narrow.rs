@@ -211,7 +211,7 @@ fn start_and_settle(h: &mut Harness<'_, FlatfieldApp>) {
 /// the tallest one (a desk with a subwoofer, which adds the reminder card on top).
 #[test]
 fn level_leads_on_to_measure_at_phone_width() {
-    for card in [None, Some(("Desktop speakers", "Yes"))] {
+    for card in [None, Some(("Stereo", "Add subwoofer"))] {
         let mut h = app(Vec2::new(W, H), false);
         to_level(&mut h, card);
         assert_level_fits(&h, &format!("{card:?} before the sound"));
@@ -235,7 +235,7 @@ fn level_leads_on_to_measure_at_phone_width() {
 fn level_starts_without_scrolling_on_a_desktop_window() {
     for size in [Vec2::new(1280.0, 800.0), Vec2::new(1280.0, 720.0)] {
         let mut h = app(size, false);
-        to_level(&mut h, Some(("Desktop speakers", "Yes")));
+        to_level(&mut h, Some(("Stereo", "Add subwoofer")));
         click(&mut h, "Start test sound");
         assert!(h.state().is_level_running(), "{size:?}: started");
     }

@@ -397,10 +397,19 @@ pub fn played(base: &MeasureRequest, f: &SweepFilter) -> PlayedCorrection {
     }
 }
 
-/// Spot `n` of `spots`: 1/3-octave bands inside every speaker's correction range.
-fn bands_in_range(solved: &crate::review::SolvedReview) -> Vec<f64> {
-    let all = stopping::band_centres(50.0, 20_000.0);
-    all.into_iter()
+/// Check every shared playable band down to the sub bass for Stereo.
+/// Laptop keeps its 50 Hz stopping threshold.
+fn bands_in_range(solved: &crate::review::SolvedReview, room_free: bool) -> Vec<f64> {
+    if solved.regions.is_empty() {
+        return Vec::new();
+    }
+    let bands = if room_free {
+        stopping::band_centres(50.0, 20_000.0)
+    } else {
+        push::centres()
+    };
+    bands
+        .into_iter()
         .filter(|&c| {
             let i = solved.freqs.partition_point(|&f| f < c);
             solved
@@ -1718,7 +1727,7 @@ pub fn run_spot(
             }
         }
         let corr = s.primary.correction.clone();
-        bands = bands_in_range(&s);
+        bands = bands_in_range(&s, req.room_free);
         let filters =
             corr.shared.len() + corr.channels.iter().map(|c| c.filters.len()).sum::<usize>();
         // The charts show the next round's correction: the target from this solve and

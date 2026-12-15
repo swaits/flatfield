@@ -268,7 +268,7 @@ fn piece(ui: &mut Ui, r: Rect, t: &Tokens, kind: &str, title: &str, toggle: Opti
     let font = FontId::proportional(13.0);
     p.text(pos, Align2::CENTER_CENTER, title, font.clone(), t.text);
     let Some(on) = toggle else { return false };
-    let response = ui.interact(r, ui.id().with(kind), Sense::click());
+    let response = ui.interact(r, ui.scope_id().with(kind), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, title));
     let mark = r.right_top() + vec2(-15.0, 15.0);
     let lit = on || response.hovered() || response.has_focus();

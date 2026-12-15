@@ -78,6 +78,7 @@ impl SessionError {
 pub enum ScenarioKind {
     #[default]
     Laptop,
+    Stereo,
     Desktop,
     DesktopWorkstation,
     StereoRoom,
@@ -92,6 +93,7 @@ impl ScenarioKind {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Laptop => "Laptop",
+            Self::Stereo => "Stereo",
             Self::Desktop => "Desktop speakers",
             Self::DesktopWorkstation => "Desktop workstation",
             Self::StereoRoom => "Stereo room",
@@ -105,7 +107,7 @@ impl ScenarioKind {
 /// What setup does about a subwoofer for a [`ScenarioKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubwooferQuestion {
-    /// "Is there a subwoofer?" is asked (desk, stereo room, car, van).
+    /// "Is there a subwoofer?" is asked (stereo, legacy desk, stereo room, car, van).
     Ask,
     /// A subwoofer is assumed and stated, not asked (home theater).
     Assumed,
@@ -120,9 +122,12 @@ impl ScenarioKind {
         match self {
             Self::Laptop => SubwooferQuestion::Skip,
             Self::HomeTheater => SubwooferQuestion::Assumed,
-            Self::Desktop | Self::DesktopWorkstation | Self::StereoRoom | Self::Car | Self::Van => {
-                SubwooferQuestion::Ask
-            }
+            Self::Stereo
+            | Self::Desktop
+            | Self::DesktopWorkstation
+            | Self::StereoRoom
+            | Self::Car
+            | Self::Van => SubwooferQuestion::Ask,
         }
     }
 
@@ -842,6 +847,9 @@ pub struct Manifest {
     /// one). `None`: never asked (laptop, or a file saved before the question existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_subwoofer: Option<bool>,
+    /// Physical subs playing through the stereo pair. Older files only record presence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subwoofer_count: Option<usize>,
     pub channel_layout: ChannelLayout,
     #[serde(default)]
     pub devices: SessionDevices,
@@ -873,6 +881,7 @@ impl Manifest {
             updated_at: now,
             scenario,
             has_subwoofer: None,
+            subwoofer_count: None,
             channel_layout,
             devices: SessionDevices::default(),
             level: None,
@@ -1051,6 +1060,7 @@ mod tests {
         use SubwooferQuestion as Q;
         for (kind, q) in [
             (K::Laptop, Q::Skip),
+            (K::Stereo, Q::Ask),
             (K::Desktop, Q::Ask),
             (K::DesktopWorkstation, Q::Ask),
             (K::StereoRoom, Q::Ask),
@@ -1062,5 +1072,32 @@ mod tests {
         }
         assert!(K::HomeTheater.has_subwoofer(None));
         assert!(!K::Laptop.has_subwoofer(Some(true)));
+        assert!(K::Stereo.has_subwoofer(Some(true)));
+        assert!(!K::Stereo.has_subwoofer(Some(false)));
+        assert!(!K::Stereo.has_subwoofer(None));
+    }
+
+    #[test]
+    fn all_scenario_kinds_and_titles_round_trip() {
+        use ScenarioKind as K;
+        for (kind, wire, title) in [
+            (K::Laptop, "\"laptop\"", "Laptop"),
+            (K::Stereo, "\"stereo\"", "Stereo"),
+            (K::Desktop, "\"desktop\"", "Desktop speakers"),
+            (
+                K::DesktopWorkstation,
+                "\"desktop_workstation\"",
+                "Desktop workstation",
+            ),
+            (K::StereoRoom, "\"stereo_room\"", "Stereo room"),
+            (K::HomeTheater, "\"home_theater\"", "Home theater"),
+            (K::Car, "\"car\"", "Car"),
+            (K::Van, "\"van\"", "Van"),
+        ] {
+            assert_eq!(kind.title(), title);
+            assert_eq!(serde_json::to_string(&kind).expect("ser"), wire);
+            let back: K = serde_json::from_str(wire).expect("de");
+            assert_eq!(back, kind);
+        }
     }
 }

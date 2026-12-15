@@ -8,9 +8,11 @@ pub mod measure_loop;
 pub mod plot;
 pub mod review;
 pub mod safe_level;
+mod setup;
 pub mod spot_diagram;
 mod spots;
 pub mod sub;
+mod theater;
 pub mod theme;
 
 pub use app::{

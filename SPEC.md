@@ -37,8 +37,8 @@ The first wizard screen offers **Laptop**, **Stereo**, and **Home theater** for 
 | Setup | Example | Positions | Default target |
 |---|---|---|---|
 | **Laptop** | Built-in laptop speakers | 3 at the left ear, right ear, and centre of the head | Laptop curve |
-| **Stereo** | Desk monitors or room speakers in 2.0 or 2.1 | 1–8 seats, measured as described in §3.2 | Harman room |
-| **Home theater** | Multichannel systems such as 5.1, 7.1, and 5.1.4 | Planned | Harman room |
+| **Stereo** | Desk or room pair with optional subs | One or more seats (§3.2) | Harman room |
+| **Home theater** | Separate speakers or a soundbar | Setup preview | Harman room |
 
 ### 3.1 Laptop scenario (MVP)
 - Laptop speakers are tiny drivers in a fixed, known geometry: the speakers and the screen don't move relative to each other. Measure at the user's normal head position with the lid at its usual angle.
@@ -50,18 +50,18 @@ The first wizard screen offers **Laptop**, **Stereo**, and **Home theater** for 
 - **Laptop model profiles**: a correction is largely a property of the laptop model. Exports can include the model ID (e.g., DMI product name on Linux) so profiles can be shared later. Nice to have; not in MVP.
 
 ### 3.2 Stereo
-Stereo measures desk monitors or room speakers in place, with the room response retained. In a 2.1 system, the subwoofer plays with left and right through the existing crossover and stays on during measurement. Stereo measures the combined response through those outputs. Separate LFE and per-sub management belong to the Home theater milestone (§7.7).
+Stereo measures desk monitors or room speakers in place, with the room response retained. Subwoofers play through the existing left and right crossover and stay on during measurement. Stereo measures and corrects the combined response through those two outputs. Separate LFE and per-sub management belong to the Home theater milestone (§7.7).
 
-Choose 1–8 listening seats. For one seat, measure at three positions at ear height: left, centre, and right. For two or more seats, measure exactly one ear-height position per seat. All seats have equal weight.
+Choose the number of listening seats. For one seat, measure at the left ear, head centre and right ear. The relative weights are 1, 0.5 and 1. For multiple seats, measure once per seat at head centre, in any order. All seats have equal weight. Keep the mic at ear height throughout.
 
 ### 3.3 Home theater
-The setup choice is present. Multichannel capture, level and delay alignment, and separate bass management are planned for M6.
+The setup preview counts physical speakers, including separate speakers used with a soundbar. Multichannel capture, level and delay alignment, and separate bass management are planned for M6.
 
 ## 4. User flow (wizard)
 
 The app shows a **visible path**, not a classic wizard: the steps are listed in a left rail with checkmarks, one screen per step with one thing to do and one primary "Next: …" button. Back always works, finished steps can be reopened, and nothing is locked once done. Stop is visible whenever sound can play. Steps not built yet (today: Verify) are listed, marked "Not built yet", and cannot be entered.
 
-1. **Setup** — pick Laptop, Stereo, or Home theater (§3). For Stereo, choose the number of seats. Choose the target curve before measuring.
+1. **Setup** — pick Laptop, Stereo, or Home theater (§3). For Stereo, count seats and subwoofers. Choose the target curve before measuring.
 2. **Connect** — speakers and mic picked automatically (UMIK detected by name; plain device names); **calibration file supplied by the user** (drag-drop or file picker). No automatic download. Flatfield **remembers the calibration per mic**: the loaded file (0° and 90°) is copied into its own data store (`$XDG_DATA_HOME/flatfield/calibrations/<model>/<cal serial>/`), keyed by mic model + calibration serial (the file's `SERNO:`; the UMIK-2's USB serial is a shared "00000", so it is not used). When that mic model is plugged in again the stored calibration loads by itself and the screen says "Using calibration for UMIK-2 #8107550 · Change"; with several stored for one model, the last used loads. 0° vs 90° cal chosen automatically by scenario (90° when the mic points at the ceiling for room/HT; 0° for nearfield pointed at the speaker).
 3. **System check** — warn on detectable problems:
    - Output sample rate ≠ input sample rate, or OS resampling in the path

@@ -22,17 +22,26 @@ Flatfield automates the right steps in the right order and makes the expert choi
 
 ### 1. Pick your setup and target curve
 
-Choose **Laptop** for built-in laptop speakers or **Stereo** for desk monitors or room speakers. Stereo supports 2.0 and 2.1 with the subwoofer playing as part of the left/right system. Leave the subwoofer on during measurement. Separate LFE management is outside Stereo. **Home theater** is listed as a setup choice and multichannel calibration is still pending.
+Choose **Laptop** for built-in speakers or **Stereo** for a pair of speakers on a desk or in a room. Count the seats you want to tune and any subwoofers. The controls show how many mic positions you'll need. The layout of the room is up to you.
+
+Leave any subs on with your usual crossover settings. Flatfield measures the combined sound through the left and right outputs. Separate LFE and per-sub adjustment are outside Stereo. **Home theater** lets you preview a speaker or soundbar setup. Multichannel measurement is still in development.
 
 Pick the target curve independently of the setup. Stereo defaults to **Harman room**. Existing sessions still open.
 
-![Setup screen showing Laptop and Laptop target curve selected](docs/images/01-setup.png)
+![Stereo setup with one subwoofer, one seat and three mic positions](docs/images/stereo.png)
+
+<details>
+<summary>See Laptop setup</summary>
+
+![Laptop setup with the Laptop target selected](docs/images/01-setup.png)
+
+</details>
 
 ### 2. Measure across your listening spots
 
 Flatfield guides you through each listening spot (for a laptop: left ear, center of head, and right ear), plays sweeps in rounds, builds the correction live, and automatically stops once every band settles. For Laptop, if low bass is buried in room noise, Flatfield prompts for a quick 2 cm close-mic sweep per speaker and joins it seamlessly onto your ear-position curves.
 
-For Stereo, choose 1–8 seats. For one seat, measure at left, center, and right at ear height. For multiple seats, use exactly one mic position at ear height per seat, with equal weight for every seat. Stereo measurements retain the room response.
+Stereo keeps the room response. For one listener, place the mic at ear height at the left ear, center of the head, then right ear. For several seats, measure once at head center in each seat, in any order. Every seat gets equal weight.
 
 ![Measure screen showing the 3-spot laptop diagram and live Spotlight speaker chart](docs/images/02-measure.png)
 
@@ -61,7 +70,7 @@ Save a single folder containing ready-to-use files for EasyEffects, PipeWire, Ca
 ## Status
 
 - **Working today on Linux:** build and run from source with `cargo run --release`.
-- **Laptop calibration** is working end-to-end.
+- **Laptop and Stereo** support measurement through export. Stereo has been tested end to end with simulated rooms.
 - **Next up:** physical verification of Stereo setups, multichannel Home theater calibration, and Windows and macOS support.
 
 The full design and technical plan live in [SPEC.md](SPEC.md).

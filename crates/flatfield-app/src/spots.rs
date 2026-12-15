@@ -12,7 +12,7 @@ use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{
     self, ChannelMeasurement, RefParams, StimulusPlan, TimingConfig, TimingError,
 };
-use flatfield_session::{CaptureKind, SessionCapture};
+use flatfield_session::{CaptureKind, SessionCapture, SpotSpec};
 use std::sync::Arc;
 
 /// One take: its sweep's lowest frequency (Hz) and what the timing search made of it.
@@ -109,6 +109,34 @@ pub const LEGACY_LAPTOP_SPOTS: [Spot; 8] = [
     legacy_spot(Ear::Right, ", 10 cm back", 0.0, -10.0),
     legacy_spot(Ear::Right, ", 10 cm out to the side", 10.0, 0.0),
 ];
+
+/// Seats describe places to listen, never coordinates in an assumed room.
+/// A single listener gets the two ear readings and a lower-weight center guard.
+pub fn stereo_plan(seats: usize) -> Vec<SpotSpec> {
+    let count = if seats == 1 { 3 } else { seats };
+    (1..=count)
+        .map(|index| {
+            let seat = if seats == 1 { 1 } else { index };
+            let (label, weight) = if seats == 1 {
+                let spot = [
+                    ("Mic at your left ear", 1.0),
+                    ("Mic at head center", CENTRE_WEIGHT),
+                    ("Mic at your right ear", 1.0),
+                ][index - 1];
+                (spot.0.to_owned(), spot.1)
+            } else {
+                (format!("Seat {seat}, mic at head center"), 1.0)
+            };
+            SpotSpec {
+                index,
+                label,
+                seat: Some(format!("Seat {seat}")),
+                weight,
+                offset_cm: None,
+            }
+        })
+        .collect()
+}
 
 /// Match a saved session's manifest spot labels against the current 3-spot
 /// table and the legacy 8-spot table. Returns `None` when neither matches.
@@ -735,9 +763,9 @@ pub const CLOSE_MIC_MAX_HZ: f64 = 1_000.0;
 impl SpotMeasurement {
     /// This spot's curves for the setup: a laptop's room-free
     /// ([`MeasuredCurve::from_ir_room_free`]) with each speaker's close-mic bass joined
-    /// below ([`join_close_mic`]); every other setup keeps the room, unchanged (owner
-    /// 2026-12-05: "laptop room-free, other setups keep the room; their room bass is what
-    /// needs fixing").
+    /// below ([`join_close_mic`]); every other setup keeps the room with the 15-cycle
+    /// room FDW ([`MeasuredCurve::from_ir_room`], owner 2026-12-05: "laptop room-free,
+    /// other setups keep the room; their room bass is what needs fixing").
     #[must_use]
     pub fn for_setup(
         mut self,
@@ -745,9 +773,6 @@ impl SpotMeasurement {
         close: &[SpeakerCurve],
         cal: Option<&Calibration>,
     ) -> Self {
-        if !laptop {
-            return self;
-        }
         for sc in &mut self.curves {
             let Some(ir) = &sc.ir else { continue };
             // The Measure loop's adjustment stays with the curve through the re-read,
@@ -782,7 +807,7 @@ fn setup_curve_joined(
     cal: Option<&Calibration>,
 ) -> (MeasuredCurve, Option<f64>) {
     if !laptop {
-        return (MeasuredCurve::from_ir_band(ir, cal, f_lo), None);
+        return (MeasuredCurve::from_ir_room(ir, cal, f_lo), None);
     }
     let c = MeasuredCurve::from_ir_room_free(ir, cal, f_lo);
     match close
@@ -798,7 +823,7 @@ fn setup_curve_joined(
 /// The reading of speaker `label`'s IR that the setup corrects from, as Review, the
 /// export and the Measure loop all read it: a laptop's room-free
 /// ([`MeasuredCurve::from_ir_room_free`]) with the speaker's close-mic bass joined below
-/// ([`join_close_mic`]); any other setup's in-room ([`MeasuredCurve::from_ir_band`]).
+/// ([`join_close_mic`]); any other setup's in-room 15-cycle FDW ([`MeasuredCurve::from_ir_room`]).
 #[must_use]
 pub fn setup_curve(
     ir: &Ir,
@@ -811,20 +836,24 @@ pub fn setup_curve(
     setup_curve_joined(ir, label, f_lo, laptop, close, cal).0
 }
 
-/// Per-frequency mean (in dB) of curves on the same grid, with `cal` applied.
+/// Weighted per-frequency mean (in dB) of curves on the same grid, with `cal` applied.
 #[must_use]
 pub fn average_curve(
-    curves: &[&MeasuredCurve],
+    curves: &[(&MeasuredCurve, f64)],
     cal: Option<&Calibration>,
 ) -> Option<MeasuredCurve> {
-    let first = curves.first()?;
-    let mut out = (*first).clone();
+    let mut out = curves.first()?.0.clone();
+    let total: f64 = curves.iter().map(|(_, w)| w).sum();
     for (i, v) in out.uncalibrated_db.iter_mut().enumerate() {
-        *v = curves.iter().map(|c| c.uncalibrated_db[i]).sum::<f64>() / curves.len() as f64;
+        *v = curves
+            .iter()
+            .map(|(c, w)| c.uncalibrated_db[i] * w)
+            .sum::<f64>()
+            / total;
     }
     // Too quiet in any curve averaged: too quiet in the average.
     out.quiet = (0..out.freqs_hz.len())
-        .map(|i| curves.iter().any(|c| c.is_quiet(i)))
+        .map(|i| curves.iter().any(|(c, _)| c.is_quiet(i)))
         .collect();
     out.apply_calibration(cal);
     Some(out)

@@ -561,22 +561,19 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert!(h.query_by_label("Back").is_none(), "no Back on Home");
     click(&mut h, "New measurement", true);
 
-    // What you're tuning: Laptop picked; the others say what's not built.
+    // What you're tuning: Laptop, Stereo, Home theater (no Car or separate Desktop).
     assert_eq!(st(&h), Screen::Scenario);
     assert!(h.query_by_label("What are you tuning?").is_some());
-    click(&mut h, "Desktop speakers", false);
-    assert_eq!(h.state().scenario(), Scenario::Desktop);
+    assert!(h.query_by_label("Car").is_none(), "no Car card");
     assert!(
-        h.query_by_label_contains("aren't fully built yet")
-            .is_some()
+        h.query_by_label("Desktop speakers").is_none(),
+        "no separate Desktop card"
     );
+    click(&mut h, "Stereo", false);
+    assert_eq!(h.state().scenario(), Scenario::Stereo);
+    assert!(h.query_by_label_contains("isn't built yet").is_none());
     click(&mut h, "Home theater", false);
-    assert!(
-        h.query_by_label_contains("Home theater isn't built yet")
-            .is_some()
-    );
-    click(&mut h, "Car", false);
-    assert!(h.query_by_label_contains("Car isn't built yet").is_some());
+    assert!(h.query_by_label_contains("Home theater preview").is_some());
     click(&mut h, "Laptop", false);
     assert_eq!(h.state().scenario(), Scenario::Laptop);
     assert!(h.query_by_label_contains("isn't built yet").is_none());

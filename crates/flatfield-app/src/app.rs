@@ -123,21 +123,19 @@ impl Screen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     Laptop,
-    Desktop,
+    Stereo,
     HomeTheater,
-    Car,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 4] = [Self::Laptop, Self::Desktop, Self::HomeTheater, Self::Car];
+    pub const ALL: [Self; 3] = [Self::Laptop, Self::Stereo, Self::HomeTheater];
 
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
             Self::Laptop => "Laptop",
-            Self::Desktop => "Desktop speakers",
+            Self::Stereo => "Stereo",
             Self::HomeTheater => "Home theater",
-            Self::Car => "Car",
         }
     }
 
@@ -145,9 +143,8 @@ impl Scenario {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Laptop => "The speakers built into your laptop.",
-            Self::Desktop => "Speakers or monitors on your desk.",
-            Self::HomeTheater => "A TV or receiver with several speakers and a subwoofer.",
-            Self::Car => "Your car's sound system, at the seats you choose.",
+            Self::Stereo => "Two speakers on a desk or in a room.",
+            Self::HomeTheater => "Separate speakers or a soundbar.",
         }
     }
 
@@ -155,19 +152,10 @@ impl Scenario {
     #[must_use]
     pub const fn not_built(self) -> Option<&'static str> {
         match self {
-            Self::Laptop => None,
-            Self::Desktop => Some(
-                "Desktop speakers aren't fully built yet. You can go on: Flatfield measures \
-                 them like a laptop, at spots around each ear.",
-            ),
-            Self::HomeTheater => Some(
-                "Home theater isn't built yet. You can go on, but Flatfield measures only the \
-                 first two speakers, like a laptop, at spots around one seat.",
-            ),
-            Self::Car => Some(
-                "Car isn't built yet. You can go on, but Flatfield measures only the first two \
-                 speakers, like a laptop, at spots around the driver's head.",
-            ),
+            Self::Laptop | Self::Stereo => None,
+            Self::HomeTheater => {
+                Some("Home theater preview. Choose Stereo to measure a two-channel system.")
+            }
         }
     }
 
@@ -175,9 +163,8 @@ impl Scenario {
     pub const fn to_session_kind(self) -> ScenarioKind {
         match self {
             Self::Laptop => ScenarioKind::Laptop,
-            Self::Desktop => ScenarioKind::Desktop,
+            Self::Stereo => ScenarioKind::Stereo,
             Self::HomeTheater => ScenarioKind::HomeTheater,
-            Self::Car => ScenarioKind::Car,
         }
     }
 
@@ -185,11 +172,13 @@ impl Scenario {
     pub const fn from_session_kind(k: ScenarioKind) -> Self {
         match k {
             ScenarioKind::Laptop => Self::Laptop,
-            ScenarioKind::Desktop | ScenarioKind::DesktopWorkstation | ScenarioKind::StereoRoom => {
-                Self::Desktop
-            }
+            ScenarioKind::Stereo
+            | ScenarioKind::Desktop
+            | ScenarioKind::DesktopWorkstation
+            | ScenarioKind::StereoRoom
+            | ScenarioKind::Car
+            | ScenarioKind::Van => Self::Stereo,
             ScenarioKind::HomeTheater => Self::HomeTheater,
-            ScenarioKind::Car | ScenarioKind::Van => Self::Car,
         }
     }
 }
@@ -688,8 +677,11 @@ pub struct FlatfieldApp {
     screen: Screen,
     /// The session's setup, exactly as saved (several kinds share a picker card).
     kind: ScenarioKind,
-    /// The answer to "Is there a subwoofer?" (`None`: not answered).
-    sub_answer: Option<bool>,
+    /// Number of integrated subs. Only legacy files may leave this unknown.
+    sub_count: Option<usize>,
+    seats: usize,
+    target_chosen: bool,
+    theater: crate::theater::Theater,
     /// Each spot's measured low end, Hz, for the missing-subwoofer check
     /// (precomputed with `overall`).
     spot_low_ends: Vec<Option<f64>>,
@@ -839,7 +831,10 @@ impl FlatfieldApp {
             pending_file_pick: None,
             screen: Screen::Home,
             kind: ScenarioKind::Laptop,
-            sub_answer: None,
+            sub_count: Some(0),
+            seats: 1,
+            target_chosen: false,
+            theater: crate::theater::Theater::default(),
             spot_low_ends: Vec::new(),
             has_active_session: false,
             scenario_confirmed: false,
@@ -1045,14 +1040,14 @@ impl FlatfieldApp {
     /// Whether the system being measured has a subwoofer (unanswered counts as no).
     #[must_use]
     pub fn has_subwoofer(&self) -> bool {
-        self.kind.has_subwoofer(self.sub_answer)
+        self.kind.has_subwoofer(self.stored_sub_answer())
     }
 
     /// Whether this setup's subwoofer question is still unanswered. Nothing is
     /// measured until it is.
     #[must_use]
     pub fn needs_sub_answer(&self) -> bool {
-        self.kind.subwoofer_question() == SubwooferQuestion::Ask && self.sub_answer.is_none()
+        self.kind.subwoofer_question() == SubwooferQuestion::Ask && self.sub_count.is_none()
     }
 
     /// Measured spots where a declared subwoofer does not seem to have played.
@@ -1072,7 +1067,7 @@ impl FlatfieldApp {
     /// What a session file stores for the subwoofer.
     fn stored_sub_answer(&self) -> Option<bool> {
         match self.kind.subwoofer_question() {
-            SubwooferQuestion::Ask => self.sub_answer,
+            SubwooferQuestion::Ask => self.sub_count.map(|n| n > 0),
             SubwooferQuestion::Assumed => Some(true),
             SubwooferQuestion::Skip => None,
         }
@@ -1081,10 +1076,10 @@ impl FlatfieldApp {
     /// Note the answer to "Is there a subwoofer?" and save it with the measurement,
     /// if there is one on disk yet.
     fn set_sub_answer(&mut self, answer: bool) {
-        if self.sub_answer == Some(answer) {
+        if self.stored_sub_answer() == Some(answer) {
             return;
         }
-        self.sub_answer = Some(answer);
+        self.sub_count = Some(usize::from(answer));
         let stored = self.stored_sub_answer();
         if let Some(auto) = &self.autosave {
             if let Ok(mut g) = auto.lock() {
@@ -1179,6 +1174,45 @@ impl FlatfieldApp {
         self.set_screen(next);
     }
 
+    /// Establish the whole plan before Level, when no captures can be lost.
+    fn prepare_spots(&mut self) {
+        self.current_spot = 0;
+        if self.kind == ScenarioKind::Stereo {
+            let plan = crate::spots::stereo_plan(self.seats);
+            self.spot_table = &[];
+            self.spot_weights = plan.iter().map(|s| s.weight).collect();
+            self.spot_labels = plan.into_iter().map(|s| s.label).collect();
+        } else {
+            self.spot_table = &LAPTOP_SPOTS;
+            self.spot_labels.clear();
+            self.spot_weights = spot_weights(&LAPTOP_SPOTS, LAPTOP_SPOTS.len());
+        }
+        discard(std::mem::replace(
+            &mut self.spots,
+            vec![None; self.spot_weights.len()],
+        ));
+        self.close_mic.clear();
+        self.spot_status = None;
+        self.overall.clear();
+        self.spot_low_ends.clear();
+        self.loop_views.clear();
+        self.safe_ceiling = None;
+    }
+
+    #[must_use]
+    pub fn stereo_seats(&self) -> usize {
+        self.seats
+    }
+
+    #[must_use]
+    pub fn subwoofer_count(&self) -> usize {
+        if self.has_subwoofer() {
+            self.sub_count.unwrap_or(1)
+        } else {
+            0
+        }
+    }
+
     /// Start a clean new measurement session from Home.
     pub fn start_new_measurement(&mut self) {
         if self.is_measuring() || self.is_opening() {
@@ -1202,23 +1236,15 @@ impl FlatfieldApp {
         self.safe_ceiling = None;
         self.level_note = None;
         self.noise_capture = None;
-        self.current_spot = 0;
-        self.spot_table = &LAPTOP_SPOTS;
-        self.spot_labels.clear();
-        self.spot_weights = spot_weights(&LAPTOP_SPOTS, LAPTOP_SPOTS.len());
-        discard(std::mem::replace(
-            &mut self.spots,
-            vec![None; LAPTOP_SPOTS.len()],
-        ));
-        self.close_mic.clear();
-        self.spot_status = None;
-        self.overall.clear();
-        self.spot_low_ends.clear();
-        self.sub_answer = None;
+        self.seats = 1;
+        self.sub_count = Some(0);
+        self.target_chosen = false;
+        self.theater = crate::theater::Theater::default();
         self.review.notify_measurements_changed();
         self.loop_views.clear();
-        // A new measurement is the setup its card on the picker says.
+        // A new measurement uses the current picker kind.
         self.kind = self.scenario().to_session_kind();
+        self.prepare_spots();
         self.review.set_scenario(self.kind);
         self.review
             .set_decisions(Decisions::for_scenario(self.kind));
@@ -1237,7 +1263,14 @@ impl FlatfieldApp {
             return;
         }
         let prev_curve = self.review.decisions().target.curve();
+        let setup = (self.seats, self.subwoofer_count());
         self.start_new_measurement();
+        if self.kind == ScenarioKind::Stereo {
+            self.seats = setup.0;
+            self.sub_count = Some(setup.1);
+            self.prepare_spots();
+        }
+        self.target_chosen = true;
         if crate::review::curves_for(self.kind).contains(&prev_curve) {
             self.review.set_target_curve(prev_curve);
         }
@@ -1335,7 +1368,26 @@ impl FlatfieldApp {
         self.has_active_session = true;
         self.opened_from_disk = true;
         self.kind = session.manifest.scenario;
-        self.sub_answer = session.manifest.has_subwoofer;
+        self.sub_count = session.manifest.has_subwoofer.map(|on| {
+            if on {
+                session.manifest.subwoofer_count.unwrap_or(1).clamp(1, 999)
+            } else {
+                0
+            }
+        });
+        self.seats = if self.kind == ScenarioKind::Stereo {
+            session
+                .manifest
+                .spots
+                .iter()
+                .filter_map(|s| s.seat.as_deref())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                .max(1)
+        } else {
+            1
+        };
+        self.target_chosen = true;
         self.review.set_scenario(self.kind);
         self.review
             .set_decisions(Decisions::for_scenario(self.kind));
@@ -1358,6 +1410,11 @@ impl FlatfieldApp {
         discard(std::mem::replace(&mut self.spots, loaded.spots));
         self.close_mic = loaded.close_mic;
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
+        for (weight, spec) in self.spot_weights.iter_mut().zip(&session.manifest.spots) {
+            if spec.weight.is_finite() && spec.weight > 0.0 {
+                *weight = spec.weight;
+            }
+        }
         // Restore the saved target curve and measured boost limits (legacy files with `{}`
         // keep the scenario's default target curve).
         if let Ok(saved) = serde_json::from_value::<Decisions>(session.decisions.clone()) {
@@ -1551,17 +1608,22 @@ impl FlatfieldApp {
                 noise_floor_spl: lvl.noise_spl.clone(),
             });
         }
-        m.spots = LAPTOP_SPOTS
-            .iter()
-            .enumerate()
-            .map(|(i, s)| SpotSpec {
-                index: i + 1,
-                label: s.describe(),
-                seat: None,
-                weight: s.weight,
-                offset_cm: Some([s.out_cm, s.forward_cm, 0.0]),
-            })
-            .collect();
+        m.spots = if self.kind == ScenarioKind::Stereo {
+            m.subwoofer_count = self.sub_count.filter(|&n| n > 1);
+            crate::spots::stereo_plan(self.seats)
+        } else {
+            LAPTOP_SPOTS
+                .iter()
+                .enumerate()
+                .map(|(i, s)| SpotSpec {
+                    index: i + 1,
+                    label: s.describe(),
+                    seat: None,
+                    weight: s.weight,
+                    offset_cm: Some([s.out_cm, s.forward_cm, 0.0]),
+                })
+                .collect()
+        };
         m
     }
 
@@ -1995,14 +2057,14 @@ impl FlatfieldApp {
     }
 
     fn stereo_output_problem(&self) -> Option<&'static str> {
-        (self.scenario() == Scenario::Desktop && self.selected_output_max_channels() < 2).then_some(
+        (self.scenario() == Scenario::Stereo && self.selected_output_max_channels() < 2).then_some(
             "Stereo needs two channels. Choose a left and right speaker output on Connect.",
         )
     }
 
     fn level_bands(&self) -> Vec<f64> {
         // A pair of full-range speakers can play deep bass without a separate sub.
-        let low = if self.scenario() == Scenario::Desktop {
+        let low = if self.scenario() == Scenario::Stereo {
             20.0
         } else {
             50.0
@@ -2032,7 +2094,10 @@ impl FlatfieldApp {
     /// Whether the 90° calibration fits the scenario (mic pointing at the
     /// ceiling in rooms and cars; at the speaker for laptop and desk).
     fn wants_ninety_deg(&self) -> bool {
-        matches!(self.scenario(), Scenario::HomeTheater | Scenario::Car)
+        matches!(
+            self.kind,
+            ScenarioKind::HomeTheater | ScenarioKind::Car | ScenarioKind::Van
+        )
     }
 
     /// Keep the store and the loaded calibration in step with the connected
@@ -2153,9 +2218,14 @@ impl FlatfieldApp {
                 let curves: Vec<_> = self
                     .spots
                     .iter()
-                    .flatten()
-                    .flat_map(|m| m.curves.iter().filter(|c| c.label == label))
-                    .map(|c| &c.curve)
+                    .zip(&self.spot_weights)
+                    .filter_map(|(m, &weight)| {
+                        m.as_ref()?
+                            .curves
+                            .iter()
+                            .find(|c| c.label == label)
+                            .map(|c| (&c.curve, weight))
+                    })
                     .collect();
                 average_curve(&curves, cal).map(|curve| SpeakerCurve {
                     label,
@@ -2232,7 +2302,7 @@ impl FlatfieldApp {
         let mut base = MeasureRequest::new(output_device, input_device);
         base.level_dbfs = self.level_dbfs;
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        base.preset = if self.scenario() == Scenario::Desktop {
+        base.preset = if self.scenario() == Scenario::Stereo {
             SweepPreset::Room
         } else {
             SweepPreset::Laptop
@@ -3051,7 +3121,8 @@ impl FlatfieldApp {
             Screen::Scenario => Some((
                 next(Screen::Connect),
                 // A saved measurement is never made to answer just to look around.
-                !self.needs_sub_answer() || self.opened_from_disk,
+                self.opened_from_disk
+                    || (self.scenario() != Scenario::HomeTheater && !self.needs_sub_answer()),
                 Action::Advance(Screen::Connect),
             )),
             Screen::Connect => Some((
@@ -3485,11 +3556,10 @@ impl FlatfieldApp {
             _ => String::new(),
         };
         let status = device_status();
-        // On a narrow window the Measure screen's three buttons only fit with less
-        // padding, and "Measure this spot again" on two lines. The bar's height stays.
+        // Share the space that remains after the rail on narrow windows. Measure
+        // may have three buttons, so allow two lines inside the same bar height.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
-        let tight = self.screen == Screen::Measure && narrow;
-        let (back_w, primary_w) = if tight {
+        let (back_w, primary_w) = if narrow {
             (56.0, 0.0)
         } else {
             (120.0, PRIMARY_BTN_MIN_WIDTH)
@@ -3520,12 +3590,12 @@ impl FlatfieldApp {
             .frame(
                 Frame::new()
                     .fill(tokens.bg)
-                    .inner_margin(Margin::symmetric(if tight { 12 } else { 24 }, 14)),
+                    .inner_margin(Margin::symmetric(if narrow { 12 } else { 24 }, 14)),
             )
             .show(ui, |ui| {
                 let r = ui
                     .max_rect()
-                    .expand2(vec2(if tight { 12.0 } else { 24.0 }, 14.0));
+                    .expand2(vec2(if narrow { 12.0 } else { 24.0 }, 14.0));
                 ui.painter().line_segment(
                     [r.left_top(), r.right_top()],
                     Stroke::new(1.0, tokens.border),
@@ -3537,7 +3607,7 @@ impl FlatfieldApp {
                     let mut widths = (0.0, 0.0);
                     let mut again_label = again_label.as_str();
                     let mut primary = primary.clone();
-                    if tight {
+                    if narrow {
                         ui.spacing_mut().item_spacing.x = SPACE_XS;
                         ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
                         let labels = |again: &str, primary: &Option<(String, bool, Action)>| {
@@ -3575,7 +3645,7 @@ impl FlatfieldApp {
                             .fill(tokens.accent)
                             .corner_radius(CornerRadius::same(RADIUS_CARD))
                             .min_size(vec2(primary_w, PRIMARY_BTN_HEIGHT));
-                            let clicked = if tight {
+                            let clicked = if narrow {
                                 ui.add_enabled_ui(enabled, |ui| {
                                     ui.add_sized(vec2(widths.1, PRIMARY_BTN_HEIGHT), btn.wrap())
                                 })
@@ -3589,7 +3659,7 @@ impl FlatfieldApp {
                         }
                         if again_shown {
                             let again = egui::Button::new(again_label);
-                            let again = if tight {
+                            let again = if narrow {
                                 ui.add_enabled_ui(again_ready, |ui| {
                                     ui.add_sized(vec2(widths.0, PRIMARY_BTN_HEIGHT), again.wrap())
                                 })
@@ -3755,83 +3825,86 @@ impl FlatfieldApp {
     }
 
     fn draw_scenario_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {
-        let gap = if compact { 12.0 } else { CARD_GUTTER };
-        let w = ui.available_width();
-        let target_locked = self.measured_spots() > 0 || self.opened_from_disk;
-        // One column on a phone: two leave no room for the words.
-        let columns = if w < 480.0 { 1 } else { 2 };
-        let card_w = ((w - gap * (columns - 1) as f32) / columns as f32).floor();
-        let card_h = if compact { 112.0 } else { 128.0 };
-        for row in Scenario::ALL.chunks(columns) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &sc in row {
-                    let chosen = sc == self.scenario();
-                    if scenario_card(ui, tokens, sc, chosen, vec2(card_w, card_h)) {
-                        // Clicking the card already chosen keeps the session's own kind.
-                        if !chosen {
-                            // Spots already measured keep what was true of them;
-                            // with none, another system gets its own question.
-                            self.sub_answer = self
-                                .spots
-                                .iter()
-                                .any(Option::is_some)
-                                .then(|| self.stored_sub_answer())
-                                .flatten();
-                            self.kind = sc.to_session_kind();
-                            self.export.sync_scenario(self.kind);
-                            if target_locked {
-                                self.review.set_scenario_keep_target(self.kind);
-                            } else {
-                                self.review.set_scenario(self.kind);
-                            }
-                        }
-                        self.sync_cal_store();
+        let locked = self.opened_from_disk || self.is_measuring() || self.measured_spots() > 0;
+        let gap = if compact { 6. } else { 12. };
+        let w = (ui.available_width() - 2. * gap) / 3.;
+        let stacked = w < 148.;
+        let card = vec2(w.floor(), if stacked { 68. } else { 54. });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for sc in Scenario::ALL {
+                let active = self.scenario() == sc;
+                if scenario_card(ui, tokens, sc, active, !locked, stacked, card) && !active {
+                    self.kind = sc.to_session_kind();
+                    self.export.sync_scenario(self.kind);
+                    if self.target_chosen {
+                        self.review.set_scenario_keep_target(self.kind);
+                    } else {
+                        self.review.set_scenario(self.kind);
                     }
+                    self.prepare_spots();
+                    self.invalidate_setup();
+                    self.sync_cal_store();
+                    ui.ctx().request_discard("setup changed");
                 }
-            });
-            ui.add_space(gap);
-        }
-        // Target curve selector: chosen up front, locked through Measure and Review.
-        self.draw_target_curve_card(ui, tokens, compact, target_locked);
+            }
+        });
         ui.add_space(gap);
-        // The subwoofer: a fixed slot, empty for a laptop.
-        let w = ui.available_width();
-        let mut answer = None;
-        ui.allocate_ui_with_layout(vec2(w, 56.0), Layout::top_down(Align::LEFT), |ui| {
-            ui.set_min_size(vec2(w, 56.0));
-            match self.kind.subwoofer_question() {
-                SubwooferQuestion::Ask => {
-                    answer = sub::question(ui, tokens, self.sub_answer);
-                    if self.needs_sub_answer() && !self.opened_from_disk {
-                        ui.label(
-                            RichText::new("Choose Yes or No to go on.")
-                                .text_style(TextStyle::Small)
-                                .color(tokens.text_muted),
-                        );
-                    }
-                }
-                SubwooferQuestion::Assumed => {
-                    ui.add(egui::Label::new(RichText::new(sub::ASSUMED).color(tokens.text)).wrap());
-                }
-                SubwooferQuestion::Skip => {}
+        let laptop = self.scenario() == Scenario::Laptop;
+        if self.opened_from_disk && self.kind != ScenarioKind::Stereo && !laptop {
+            ui.label(format!("Saved setup · {}", self.kind.title()));
+        } else if self.scenario() == Scenario::HomeTheater {
+            let dark = Tokens::dark();
+            let mut frame = card_frame(&dark, if compact { 8 } else { 14 });
+            frame.fill = dark.surface_rail;
+            frame.show(ui, |ui| {
+                *ui.visuals_mut() = egui::Visuals::dark();
+                ui.set_width(ui.available_width());
+                self.theater.draw(ui, &dark);
+            });
+            ui.label(RichText::new(self.scenario().not_built().unwrap()).color(tokens.warn));
+        } else {
+            let mut count = self.sub_count.unwrap_or_default();
+            ui.add_enabled_ui(!locked, |ui| {
+                crate::setup::equipment(ui, laptop, &mut count)
+            });
+            if !locked && !laptop && Some(count) != self.sub_count {
+                self.sub_count = Some(count);
+                self.invalidate_setup();
+                ui.ctx().request_repaint();
             }
-        });
-        if let Some(yes) = answer {
-            self.set_sub_answer(yes);
-            ui.ctx().request_discard("subwoofer answered");
         }
-        // Fixed two-line slot: the page never changes height with the choice.
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(w, 44.0), Layout::top_down(Align::LEFT), |ui| {
-            ui.set_min_size(vec2(w, 44.0));
-            if let Some(note) = self.scenario().not_built() {
-                ui.horizontal(|ui| {
-                    paint_warn_glyph(ui, 16.0, tokens.warn);
-                    ui.add(egui::Label::new(RichText::new(note).color(tokens.text)).wrap());
-                });
+        if self.needs_sub_answer()
+            && let Some(answer) = sub::question(ui, tokens, None)
+        {
+            self.set_sub_answer(answer);
+        }
+        if !self.opened_from_disk
+            || matches!(self.kind, ScenarioKind::Stereo | ScenarioKind::Laptop)
+        {
+            let changed = ui
+                .add_enabled_ui(!locked, |ui| {
+                    crate::setup::listening(ui, tokens, &mut self.seats, laptop)
+                })
+                .inner;
+            if changed && !locked {
+                self.prepare_spots();
+                ui.ctx().request_repaint();
             }
-        });
+        }
+        ui.add_space(gap);
+        self.draw_target_curve_card(ui, tokens, compact, locked);
+    }
+
+    /// Changing what plays invalidates an earlier connection/level check.
+    fn invalidate_setup(&mut self) {
+        self.scenario_confirmed = false;
+        self.connect_confirmed = false;
+        self.level_confirmed = false;
+        self.level_setting = None;
+        self.level_view = None;
+        self.noise_capture = None;
+        self.safe_ceiling = None;
     }
 
     fn draw_target_curve_card(
@@ -3878,6 +3951,11 @@ impl FlatfieldApp {
                     } else {
                         curve.name().to_string()
                     };
+                    let text = if active == curve {
+                        RichText::new(text).color(tokens.accent_on)
+                    } else {
+                        RichText::new(text)
+                    };
                     let btn = egui::Button::selectable(active == curve, text)
                         .min_size(vec2(0.0, MIN_HIT_TARGET));
                     let resp = ui
@@ -3922,6 +4000,7 @@ impl FlatfieldApp {
         });
         if let Some(curve) = picked {
             self.review.set_target_curve(curve);
+            self.target_chosen = true;
             ui.ctx().request_repaint();
         }
     }
@@ -4490,7 +4569,7 @@ impl FlatfieldApp {
             "pointing at the middle between the two speakers (usually the front edge or \
              keyboard)"
         } else {
-            "pointing at the screen"
+            "pointing between the speakers"
         };
         // The loop's real stop rule (measure_loop.rs): every band steady and none able to
         // come closer to the curve, at least 2 rounds, at most push::MAX_ROUNDS.
@@ -4534,6 +4613,9 @@ impl FlatfieldApp {
         let done = match (self.spots[cur].is_some(), narrow) {
             (true, false) => "This spot is measured. Press Next spot, or measure it again.",
             (true, true) => "Measured. Go on, or measure it again.",
+            (false, _) if self.kind == ScenarioKind::Stereo && self.seats > 1 => {
+                "Choose any seat. Use the same seat for retakes."
+            }
             (false, false) => {
                 "The picture is you seen from above. Click a dot to pick another spot."
             }
@@ -4559,7 +4641,7 @@ impl FlatfieldApp {
         if self.needs_sub_answer() {
             ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::LEFT), |ui| {
                 ui.set_min_size(vec2(w, h));
-                clicked = sub::question(ui, tokens, self.sub_answer).map(SubClick::Answer);
+                clicked = sub::question(ui, tokens, self.stored_sub_answer()).map(SubClick::Answer);
             });
         } else {
             let (slot, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -4624,6 +4706,19 @@ impl FlatfieldApp {
             return None;
         }
         let done: Vec<bool> = self.spots.iter().map(Option::is_some).collect();
+        if self.kind == ScenarioKind::Stereo {
+            return spot_diagram::stereo(
+                ui,
+                tokens,
+                width,
+                self.seats,
+                &spot_diagram::Marks {
+                    current: self.current_spot,
+                    done: &done,
+                    clickable: !self.is_measuring(),
+                },
+            );
+        }
         let n = self.spots.len().min(self.spot_table.len());
         spot_diagram::draw(
             ui,
@@ -4792,7 +4887,7 @@ impl FlatfieldApp {
             card_frame(tokens, 12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.needs_sub_answer() {
-                    answer = sub::question(ui, tokens, self.sub_answer);
+                    answer = sub::question(ui, tokens, self.stored_sub_answer());
                 } else {
                     ui.add(
                         egui::Label::new(RichText::new(sub::REMINDER).color(tokens.text)).wrap(),
@@ -5224,23 +5319,39 @@ fn small_label_row(
     .inner
 }
 
-/// One scenario card: line icon, title, one-line description; selected =
-/// amber border, amber tint and a check badge. Returns true when clicked.
+/// One scenario card: line icon + title; selected = amber border and amber tint.
+/// Returns true when clicked while `enabled`.
 fn scenario_card(
     ui: &mut egui::Ui,
     tokens: &Tokens,
     sc: Scenario,
     selected: bool,
+    enabled: bool,
+    stacked: bool,
     size: Vec2,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, sc.title())
+        egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, sc.title())
     });
+    let hovered = enabled && resp.hovered();
+    let clicked = enabled && resp.clicked();
+    let resp = resp.on_hover_text(sc.description());
+    if !enabled {
+        let _ = resp.on_disabled_hover_text(
+            "Setup is locked once measurement has started. Start a new measurement from Home to switch setups.",
+        );
+    }
+
     let p = ui.painter_at(rect.expand(1.0));
     let (fill, stroke) = if selected {
         (tokens.accent_tint, Stroke::new(2.0, tokens.accent))
-    } else if resp.hovered() {
+    } else if hovered {
         (tokens.surface_card, Stroke::new(1.0, tokens.text_muted))
     } else {
         (tokens.surface_card, Stroke::new(1.0, tokens.border))
@@ -5252,110 +5363,121 @@ fn scenario_card(
         stroke,
         egui::StrokeKind::Inside,
     );
-    let icon = egui::Rect::from_min_size(rect.min + vec2(20.0, 20.0), vec2(36.0, 28.0));
-    paint_scenario_icon(
-        &p,
-        icon,
-        sc,
-        if selected {
-            tokens.accent_text
-        } else {
-            tokens.text_muted
-        },
-    );
-    let x = icon.right() + 16.0;
-    p.text(
-        pos2(x, rect.top() + 22.0),
-        egui::Align2::LEFT_TOP,
-        sc.title(),
-        egui::FontId::new(18.0, egui::FontFamily::Name("semibold".into())),
-        tokens.text,
-    );
-    let desc_w = rect.right() - x - 20.0;
-    let galley = p.layout(
-        sc.description().to_string(),
-        egui::FontId::proportional(14.0),
-        tokens.text_muted,
-        desc_w,
-    );
-    p.galley(pos2(x, rect.top() + 50.0), galley, tokens.text_muted);
-    if sc.not_built().is_some() {
-        p.text(
-            pos2(x, rect.bottom() - 18.0),
-            egui::Align2::LEFT_CENTER,
-            "Not built yet — uses the laptop steps",
-            egui::FontId::proportional(12.0),
-            tokens.text_muted,
-        );
-    }
-    if selected {
-        let c = pos2(rect.right() - 22.0, rect.top() + 22.0);
-        p.circle_filled(c, 10.0, tokens.accent);
-        p.line(
-            vec![
-                pos2(c.x - 4.5, c.y + 0.5),
-                pos2(c.x - 1.0, c.y + 4.0),
-                pos2(c.x + 5.0, c.y - 3.5),
-            ],
-            Stroke::new(1.8, tokens.accent_on),
-        );
-    }
-    resp.clicked()
-}
 
-/// Simple line icons for the scenario cards.
-fn paint_scenario_icon(p: &egui::Painter, r: egui::Rect, sc: Scenario, color: Color32) {
-    let s = Stroke::new(1.5, color);
-    match sc {
-        Scenario::Laptop => {
-            let screen = egui::Rect::from_min_max(
-                r.min + vec2(5.0, 0.0),
-                pos2(r.right() - 5.0, r.bottom() - 6.0),
-            );
-            p.rect_stroke(screen, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-            p.line_segment(
-                [
-                    pos2(r.left(), r.bottom() - 2.0),
-                    pos2(r.right(), r.bottom() - 2.0),
+    let icon_color = if selected {
+        tokens.accent_text
+    } else if enabled {
+        tokens.text_muted
+    } else {
+        tokens.text_muted.gamma_multiply(0.55)
+    };
+    let title_color = if selected || enabled {
+        tokens.text
+    } else {
+        tokens.text_muted
+    };
+
+    if stacked {
+        let icon = egui::Rect::from_center_size(
+            pos2(rect.center().x, rect.top() + 20.0),
+            vec2(24.0, 22.0),
+        );
+        paint_scenario_icon(&p, icon, sc, icon_color);
+        let galley = p.layout(
+            sc.title().to_string(),
+            egui::FontId::new(12.0, egui::FontFamily::Name("semibold".into())),
+            title_color,
+            rect.width() - 8.0,
+        );
+        let top = icon.bottom() + 4.0;
+        let gx = rect.center().x - galley.size().x * 0.5;
+        let gy = top + ((rect.bottom() - 4.0 - top) - galley.size().y).max(0.0) * 0.5;
+        p.galley(pos2(gx, gy), galley, title_color);
+    } else {
+        let icon_size = vec2(26.0, 24.0);
+        let font = egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into()));
+        let galley = p.layout_no_wrap(sc.title().to_string(), font, title_color);
+        let gap = 10.0;
+        let group_w = icon_size.x + gap + galley.size().x;
+        let start_x = rect.center().x - group_w * 0.5;
+        let icon = egui::Rect::from_min_size(
+            pos2(start_x, rect.center().y - icon_size.y * 0.5),
+            icon_size,
+        );
+        paint_scenario_icon(&p, icon, sc, icon_color);
+        p.galley(
+            pos2(icon.right() + gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            title_color,
+        );
+        if selected && rect.width() >= 190.0 {
+            let c = pos2(rect.right() - 18.0, rect.center().y);
+            p.circle_filled(c, 8.5, tokens.accent);
+            p.line(
+                vec![
+                    pos2(c.x - 3.8, c.y + 0.4),
+                    pos2(c.x - 0.8, c.y + 3.2),
+                    pos2(c.x + 4.2, c.y - 2.8),
                 ],
-                s,
+                Stroke::new(1.7, tokens.accent_on),
             );
         }
-        Scenario::Desktop => {
-            for x in [r.left(), r.right() - 11.0] {
-                let b = egui::Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(11.0, 22.0));
-                p.rect_stroke(b, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-                p.circle_stroke(pos2(b.center().x, b.bottom() - 7.0), 3.0, s);
+    }
+    clicked
+}
+
+/// Simple line icons for the three scenario cards (matching Stereo-setup.html).
+fn paint_scenario_icon(p: &egui::Painter, r: egui::Rect, sc: Scenario, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let sx = r.width() / 26.0;
+    let sy = r.height() / 26.0;
+    let pt = |x: f32, y: f32| pos2(r.left() + x * sx, r.top() + y * sy);
+    let box_r =
+        |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(pt(x, y), vec2(w * sx, h * sy));
+    match sc {
+        Scenario::Laptop => {
+            p.rect_stroke(
+                box_r(4.0, 4.0, 18.0, 14.0),
+                CornerRadius::same(2),
+                s,
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment([pt(1.0, 21.5), pt(25.0, 21.5)], s);
+            p.line_segment([pt(10.0, 18.5), pt(16.0, 18.5)], s);
+        }
+        Scenario::Stereo => {
+            for (x, cx) in [(2.0_f32, 6.25_f32), (15.5, 19.75)] {
+                p.rect_stroke(
+                    box_r(x, 3.5, 8.5, 19.0),
+                    CornerRadius::same(2),
+                    s,
+                    egui::StrokeKind::Inside,
+                );
+                p.circle_filled(pt(cx, 8.0), (1.3 * sx).max(1.0), color);
+                p.circle_stroke(pt(cx, 16.0), 2.7 * sx.min(sy), s);
             }
         }
         Scenario::HomeTheater => {
-            let tv = egui::Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 7.0));
-            p.rect_stroke(tv, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-            p.line_segment(
-                [
-                    pos2(r.center().x - 8.0, r.bottom() - 1.0),
-                    pos2(r.center().x + 8.0, r.bottom() - 1.0),
-                ],
+            p.rect_stroke(
+                box_r(4.0, 4.0, 18.0, 12.0),
+                CornerRadius::same(2),
+                s,
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment([pt(10.0, 19.0), pt(16.0, 19.0)], s);
+            p.line(
+                vec![pt(1.0, 16.0), pt(1.0, 22.0), pt(5.0, 22.0), pt(5.0, 19.0)],
                 s,
             );
-        }
-        Scenario::Car => {
-            let body = egui::Rect::from_min_max(
-                pos2(r.left(), r.top() + 11.0),
-                pos2(r.right(), r.bottom() - 6.0),
-            );
-            p.rect_stroke(body, CornerRadius::same(4), s, egui::StrokeKind::Inside);
             p.line(
                 vec![
-                    pos2(r.left() + 7.0, body.top()),
-                    pos2(r.left() + 12.0, r.top() + 3.0),
-                    pos2(r.right() - 12.0, r.top() + 3.0),
-                    pos2(r.right() - 7.0, body.top()),
+                    pt(21.0, 19.0),
+                    pt(21.0, 22.0),
+                    pt(25.0, 22.0),
+                    pt(25.0, 16.0),
                 ],
                 s,
             );
-            p.circle_stroke(pos2(r.left() + 9.0, r.bottom() - 5.0), 4.0, s);
-            p.circle_stroke(pos2(r.right() - 9.0, r.bottom() - 5.0), 4.0, s);
         }
     }
 }
@@ -5501,7 +5623,7 @@ mod tests {
         let app = h.state_mut();
         app.start_new_measurement();
         app.kind = ScenarioKind::StereoRoom;
-        app.sub_answer = Some(true);
+        app.sub_count = Some(1);
         app.screen = Screen::Connect;
         app.devices = app.backend.devices().unwrap();
         app.reconcile_selected_devices();
@@ -5567,6 +5689,10 @@ mod tests {
         for (kind, title) in [
             (ScenarioKind::StereoRoom, "Stereo room"),
             (ScenarioKind::Desktop, "Desktop speakers"),
+            (ScenarioKind::DesktopWorkstation, "Desktop workstation"),
+            (ScenarioKind::Stereo, "Stereo"),
+            (ScenarioKind::Car, "Car"),
+            (ScenarioKind::Van, "Van"),
         ] {
             let first = dir.join(format!("{kind:?}-1.flatfield"));
             Session::new(Manifest::new(kind, ChannelLayout::stereo()))
@@ -5579,7 +5705,7 @@ mod tests {
                 let mut d = app.decisions().clone();
                 d.target = TargetPreset::from_curve(HouseCurve::HarmanRoom);
                 app.set_decisions(d);
-                assert_eq!(app.scenario(), Scenario::Desktop);
+                assert_eq!(app.scenario(), Scenario::Stereo);
                 let name = app.export_state().name().to_string();
                 assert!(name.ends_with(title), "{kind:?}: export named {name:?}");
                 // Saved again as a new file, from what the app holds.
@@ -5601,14 +5727,9 @@ mod tests {
             h.state_mut().start_new_measurement();
             assert_eq!(
                 h.state().build_session_manifest().scenario,
-                ScenarioKind::Desktop
+                ScenarioKind::Stereo
             );
-            assert!(
-                h.state()
-                    .export_state()
-                    .name()
-                    .ends_with("Desktop speakers")
-            );
+            assert!(h.state().export_state().name().ends_with("Stereo"));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

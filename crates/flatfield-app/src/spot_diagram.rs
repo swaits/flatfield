@@ -443,6 +443,86 @@ fn paint_mic(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
     p.line_segment([at(-0.36, 0.70), at(0.36, 0.70)], s);
 }
 
+/// The head is the only coordinate system needed. A seat index selects a recording,
+/// without suggesting the physical arrangement of a sofa or room.
+pub(crate) fn stereo(
+    ui: &mut Ui,
+    t: &Tokens,
+    width: f32,
+    seats: usize,
+    marks: &Marks<'_>,
+) -> Option<usize> {
+    let mut picked = None;
+    let h = if width < 150. { 78. } else { 105. };
+    let (area, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    let p = ui.painter_at(area);
+    let mut c = area.center();
+    if seats > 1 {
+        c.y -= 18.;
+    }
+    let radius = if seats == 1 {
+        (width * 0.26).min(42.)
+    } else {
+        (h - 45.) * 0.45
+    };
+    crate::setup::draw_head(&p, c, radius, t);
+    if seats == 1 {
+        for (i, x) in [-1., 0., 1.].iter().enumerate() {
+            let pos = c + vec2(x * (radius + 3.), 0.);
+            let button = Rect::from_center_size(pos, vec2(28., 28.));
+            let active = marks.current == i;
+            let done = marks.done.get(i).copied().unwrap_or(false);
+            let color = if active {
+                t.accent
+            } else if done {
+                t.ok
+            } else {
+                t.surface_input
+            };
+            p.circle(pos, 13., color, Stroke::new(1., t.text_muted));
+            p.text(
+                pos,
+                Align2::CENTER_CENTER,
+                i + 1,
+                FontId::proportional(14.),
+                if active || done {
+                    t.accent_on
+                } else {
+                    t.text
+                },
+            );
+            if marks.clickable {
+                let r = ui.interact(button, ui.make_persistent_id(("ear", i)), Sense::click());
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Spot {}", i + 1))
+                });
+                if r.clicked() {
+                    picked = Some(i);
+                }
+            }
+        }
+    } else {
+        p.circle_filled(c, 5., t.accent);
+        let field = Rect::from_min_size(pos2(area.left(), area.bottom() - 32.), vec2(width, 32.));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
+        if !marks.clickable {
+            child.disable();
+        }
+        egui::ComboBox::from_id_salt("seat-selector")
+            .width(width)
+            .selected_text(format!("Seat {} of {seats}", marks.current + 1))
+            .show_ui(&mut child, |ui| {
+                for (i, &done) in marks.done.iter().enumerate() {
+                    let label = format!("Seat {}{}", i + 1, if done { " ✓" } else { "" });
+                    if ui.selectable_label(i == marks.current, label).clicked() {
+                        picked = Some(i);
+                    }
+                }
+            });
+    }
+    picked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

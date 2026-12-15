@@ -93,14 +93,17 @@ fn one_laptop_in_two_rooms_reads_the_same() {
     let a = spot(measure(&room_a, 0.5, 1), "Left");
     let b = spot(measure(&room_b, 0.5, 2), "Left");
 
-    // Every other setup keeps the room: the curves are untouched.
-    let kept = a.clone().for_setup(false, &close, None);
+    // Every other setup keeps the room with the 15-cycle room FDW (never time-gated).
+    let kept_a = a.clone().for_setup(false, &close, None);
+    let kept_b = b.clone().for_setup(false, &close, None);
+    let want_room_a = MeasuredCurve::from_ir_room(a.curves[0].ir.as_ref().unwrap(), None, 20.0);
     assert_eq!(
-        kept.curves[0].curve.uncalibrated_db,
-        a.curves[0].curve.uncalibrated_db
+        kept_a.curves[0].curve.uncalibrated_db,
+        want_room_a.uncalibrated_db
     );
+    assert!(kept_a.curves[0].curve.room_free_from_hz.is_none());
 
-    let in_room = apart(&a.curves[0].curve, &b.curves[0].curve, 200.0);
+    let in_room = apart(&kept_a.curves[0].curve, &kept_b.curves[0].curve, 200.0);
     let fa = a.clone().for_setup(true, &close, None);
     let fb = b.clone().for_setup(true, &close, None);
     let gated_a = MeasuredCurve::from_ir_room_free(a.curves[0].ir.as_ref().unwrap(), None, 20.0);

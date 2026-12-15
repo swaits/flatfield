@@ -19,9 +19,9 @@
 //!
 //! Rationale and sources: docs/dsp-rationale.md, "Safe ceiling".
 
-use crate::plot::MeasuredCurve;
+use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ};
 use flatfield_audio::level::LevelUpdate;
-use flatfield_audio::{MeasureError, MeasureRequest, MeasureResult, SweepFilter};
+use flatfield_audio::{MeasureError, MeasureRequest, MeasureResult, SweepFilter, SweepPreset};
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::level::LevelTargets;
 use flatfield_dsp::push::{self, Limits};
@@ -237,8 +237,11 @@ pub type PlaySweep<'a> =
     dyn FnMut(&MeasureRequest, Option<&SweepFilter>) -> Result<MeasureResult, MeasureError> + 'a;
 
 /// Band levels of an IR at `centres`, dB.
-fn levels(ir: &flatfield_dsp::deconv::Ir, centres: &[f64]) -> Vec<f64> {
-    let c = MeasuredCurve::from_ir(ir, None);
+fn levels(ir: &flatfield_dsp::deconv::Ir, centres: &[f64], preset: SweepPreset) -> Vec<f64> {
+    let c = match preset {
+        SweepPreset::Room => MeasuredCurve::from_ir_room(ir, None, NEARFIELD_F1_HZ),
+        _ => MeasuredCurve::from_ir(ir, None),
+    };
     // Too quiet to measure: the band's level is unknown (NaN), so nothing is learned there.
     let db: Vec<f64> = (0..c.freqs_hz.len())
         .map(|i| {
@@ -274,7 +277,7 @@ pub fn probe(
     let n = centres.len();
     let thd_sweep = Sweep::new(base.preset.params(fs, 0.5));
     let m0 = play(base, None)?;
-    let l0 = levels(&m0.ir, &centres);
+    let l0 = levels(&m0.ir, &centres, base.preset);
     // Harmonics too faint to measure with the plain sweep: any measurable distortion
     // over the limit later is new.
     let thd0: Vec<f64> = push::band_thd(&m0.ir, &m0.full, &thd_sweep, &centres)
@@ -306,7 +309,7 @@ pub fn probe(
         let mut r = base.clone();
         r.level_dbfs = level + lift;
         let m = play(&r, Some(&f))?;
-        let l = levels(&remove(&m.ir, &f.filters, f.gain_db), &centres);
+        let l = levels(&remove(&m.ir, &f.filters, f.gain_db), &centres, base.preset);
         // A level change either way is the speaker not following what it was given:
         // compressing (a driver at its limit) or rattling (louder than played).
         let short: Vec<f64> = l0.iter().zip(&l).map(|(a, b)| (a - b).abs()).collect();

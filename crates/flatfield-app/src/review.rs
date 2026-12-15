@@ -126,10 +126,10 @@ impl TargetPreset {
 }
 
 /// The house curves offered for a scenario, its default first (SPEC "house curves", §3):
-/// Laptop and Desktop start from the Laptop curve, Desktop workstation from Flat,
-/// Stereo room and Home theater from Harman room, Car and Van from Car. Flat is always
-/// offered; each scenario leaves out the other scenarios' special curve (no Car curve
-/// for a laptop, and so on).
+/// Laptop and legacy Desktop start from the Laptop curve, legacy Desktop workstation from
+/// Flat, Stereo, legacy Stereo room and Home theater from Harman room, legacy Car and Van
+/// from Car. Flat is always offered; each scenario leaves out the other scenarios' special
+/// curve (no Car curve for Laptop or Stereo, and so on).
 #[must_use]
 pub fn curves_for(scenario: ScenarioKind) -> Vec<HouseCurve> {
     use HouseCurve::{Bk1974, Car, Flat, GentleTilt, HarmanRoom, Laptop};
@@ -140,7 +140,10 @@ pub fn curves_for(scenario: ScenarioKind) -> Vec<HouseCurve> {
         ScenarioKind::DesktopWorkstation => {
             vec![Flat, Laptop, HarmanRoom, Bk1974, GentleTilt]
         }
-        ScenarioKind::StereoRoom | ScenarioKind::HomeTheater => {
+        ScenarioKind::Stereo | ScenarioKind::HomeTheater => {
+            vec![HarmanRoom, Flat, Bk1974, GentleTilt, Laptop]
+        }
+        ScenarioKind::StereoRoom => {
             vec![HarmanRoom, Flat, Bk1974, GentleTilt]
         }
         ScenarioKind::Car | ScenarioKind::Van => vec![Car, Flat, HarmanRoom, Bk1974, GentleTilt],
@@ -269,6 +272,10 @@ impl ChannelModeChoice {
 /// selected house curve (`target`), both starting at `0.0`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Decisions {
+    /// The setup determines the filter spacing independently of the chosen curve
+    /// and any available room-free readings. Stored in the session manifest.
+    #[serde(skip)]
+    pub scenario: ScenarioKind,
     /// House curve (Laptop scenario default: `Laptop`).
     pub target: TargetPreset,
     /// Bass level shelf below 120 Hz on top of the curve, dB (`-6.0..=+6.0`, default 0).
@@ -443,6 +450,7 @@ impl<'de> Deserialize<'de> for Decisions {
             RawTarget::Room => (TargetPreset::HarmanRoom, true),
         };
         Ok(Self {
+            scenario: ScenarioKind::Laptop,
             target,
             bass_db: if legacy { 0.0 } else { raw.bass_db },
             treble_tilt_db_per_oct: if legacy {
@@ -485,6 +493,7 @@ impl Decisions {
     #[must_use]
     pub fn for_scenario(scenario: ScenarioKind) -> Self {
         Self {
+            scenario,
             target: TargetPreset::from_curve(default_curve(scenario)),
             bass_db: 0.0,
             treble_tilt_db_per_oct: 0.0,
@@ -523,7 +532,11 @@ impl Decisions {
             upper_limit_hz: Some(self.correct_up_to_hz),
             broad_above_limit: false,
             room_free_from_hz: self.room_free_from_hz,
-            ..Rules::nearfield()
+            ..if self.scenario == ScenarioKind::Laptop {
+                Rules::nearfield()
+            } else {
+                Rules::room()
+            }
         }
     }
 
@@ -727,8 +740,6 @@ pub struct ReviewState {
     landed: Option<(u64, HouseCurve)>,
     /// Increases every time a different solve lands on screen (a new set or a switch).
     generation: u64,
-    /// The scenario whose curves are offered on What you're tuning.
-    scenario: ScenarioKind,
     /// Background solves started (one per change of measurements, target, or knobs).
     solves_started: usize,
     /// Fingerprint of the measured spots + calibration + decisions last queued or solved.
@@ -750,7 +761,6 @@ pub struct ReviewState {
 #[derive(Clone, Debug, PartialEq)]
 struct SolveKey {
     decisions: Decisions,
-    scenario: ScenarioKind,
     spot_count: usize,
     cal_present: bool,
     /// Hash of every channel's name, spot presence, weights and full curves,
@@ -775,7 +785,6 @@ impl ReviewState {
             next_set_id: 1,
             landed: None,
             generation: 0,
-            scenario: ScenarioKind::Laptop,
             solves_started: 0,
             last_key: None,
             measurements_dirty: false,
@@ -790,7 +799,8 @@ impl ReviewState {
         &self.decisions
     }
 
-    pub fn set_decisions(&mut self, decisions: Decisions) {
+    pub fn set_decisions(&mut self, mut decisions: Decisions) {
+        decisions.scenario = self.decisions.scenario;
         self.decisions = decisions;
         self.debounce_until = None;
     }
@@ -822,7 +832,7 @@ impl ReviewState {
     /// The curves offered, the scenario default first.
     #[must_use]
     pub fn curves(&self) -> Vec<HouseCurve> {
-        curves_for(self.scenario)
+        curves_for(self.decisions.scenario)
     }
 
     /// Whether `curve`'s solve is ready to show.
@@ -834,22 +844,21 @@ impl ReviewState {
     /// The scenario whose curves Review offers.
     #[must_use]
     pub fn scenario(&self) -> ScenarioKind {
-        self.scenario
+        self.decisions.scenario
     }
 
     /// Set the scenario: offers its curves and, when it changes, selects its default.
     pub fn set_scenario(&mut self, scenario: ScenarioKind) {
-        if scenario != self.scenario {
-            self.scenario = scenario;
+        if scenario != self.decisions.scenario {
+            self.set_scenario_keep_target(scenario);
             self.decisions.target = TargetPreset::from_curve(default_curve(scenario));
-            self.debounce_until = None;
         }
     }
 
     /// Update the scenario without altering the already-locked measured target curve.
     pub fn set_scenario_keep_target(&mut self, scenario: ScenarioKind) {
-        if scenario != self.scenario {
-            self.scenario = scenario;
+        if scenario != self.decisions.scenario {
+            self.decisions.scenario = scenario;
             self.debounce_until = None;
         }
     }
@@ -928,7 +937,7 @@ impl ReviewState {
             || self
                 .last_key
                 .as_ref()
-                .is_none_or(|k| k.scenario != self.scenario || k.decisions != self.decisions);
+                .is_none_or(|k| k.decisions != self.decisions);
         if filling && !selected_ready && self.debounce_until.is_none() && !state_changed {
             // The shown curve is on its way and nothing in Review's inputs changed:
             // rebuilding the inputs every frame would cost allocations for nothing;
@@ -956,17 +965,11 @@ impl ReviewState {
             self.debounce_until = None;
         }
 
-        let key = self.solve_key(&channels, cal);
+        let key = make_solve_key(&self.decisions, &channels, cal);
         if curve_missing || self.last_key.as_ref() != Some(&key) {
             self.cancel_set();
             self.start_solve(ctx, key, channels);
         }
-    }
-
-    fn solve_key(&self, channels: &[ChannelMeasurements], cal: Option<&Calibration>) -> SolveKey {
-        let mut key = make_solve_key(&self.decisions, channels, cal);
-        key.scenario = self.scenario;
-        key
     }
 
     /// Stop the set being filled.
@@ -1132,7 +1135,7 @@ impl ReviewState {
             ui.add_space(gutter);
             self.draw_advanced_card(ui, ctx, tokens, pad);
             ui.add_space(SPACE_SM);
-            let mut defaults = Decisions::for_scenario(self.scenario);
+            let mut defaults = Decisions::for_scenario(self.decisions.scenario);
             // The measured target curve and where the sweep started belong to the
             // measurement, not to Review's Advanced knob overrides.
             defaults.target = self.decisions.target;
@@ -1709,7 +1712,6 @@ fn make_solve_key(
     }
     SolveKey {
         decisions: decisions.clone(),
-        scenario: ScenarioKind::Laptop,
         spot_count,
         cal_present: cal.is_some(),
         inputs,

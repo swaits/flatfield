@@ -8,7 +8,7 @@
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::measure_loop::{LoopView, status_line};
-use flatfield_app::sub::{ASSUMED, DEEP_BASS_HZ, QUESTION, REMINDER};
+use flatfield_app::sub::{DEEP_BASS_HZ, QUESTION, REMINDER};
 use flatfield_app::theme::BOTTOM_BAR_HEIGHT;
 use flatfield_app::{Decisions, FlatfieldApp, RecentSessions, Screen, TargetPreset};
 use flatfield_audio::{
@@ -264,8 +264,8 @@ fn new_setup(h: &mut Harness<'_, FlatfieldApp>, card: &str, answer: Option<&str>
     h.step();
     h.step();
     click(h, card);
-    if let Some(a) = answer {
-        click(h, a);
+    if answer == Some("Yes") {
+        press(h, "Add subwoofer");
     }
 }
 
@@ -300,6 +300,20 @@ fn measured_file(dir: &Path, corner_hz: f64, answer: &str) -> PathBuf {
     saved_path(h)
 }
 
+fn set_level_and_advance(h: &mut Harness<'_, FlatfieldApp>) {
+    advance_to_level(h);
+    press(h, "Start test sound");
+    wait(h, |s| {
+        s.level_view()
+            .and_then(|v| v.assessment.as_ref())
+            .is_some_and(|a| a.instruction.is_settled())
+    });
+    press(h, "Next: Measure");
+    wait(h, |s| {
+        s.screen() == Screen::Measure && !s.is_level_running()
+    });
+}
+
 /// As [`measured_file`] with a subwoofer, after setting the level (which gives Measure
 /// the headroom to try the speakers louder), on speakers whose bass stops at `corner_hz`
 /// and, if `strains`, clips above that level.
@@ -307,17 +321,7 @@ fn measured_after_level(dir: &Path, corner_hz: f64, strains: bool) -> PathBuf {
     let speakers = Speakers::new(corner_hz);
     let mut h = app(&speakers, dir);
     new_setup(&mut h, "Stereo", Some("Yes"));
-    advance_to_level(&mut h);
-    press(&mut h, "Start test sound");
-    wait(&mut h, |s| {
-        s.level_view()
-            .and_then(|v| v.assessment.as_ref())
-            .is_some_and(|a| a.instruction.is_settled())
-    });
-    press(&mut h, "Next: Measure");
-    wait(&mut h, |s| {
-        s.screen() == Screen::Measure && !s.is_level_running()
-    });
+    set_level_and_advance(&mut h);
     if strains {
         speakers.strain_above(h.state().level_dbfs());
     }
@@ -369,21 +373,33 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
         assert!(h.query_by_label(removed).is_none(), "{removed}");
     }
     click(&mut h, "Stereo");
-    assert!(shows(&h, QUESTION));
-    assert!(!enabled(&h, "Next: Connect"), "answer first");
-    assert!(shows(&h, "Choose Yes or No"));
-    click(&mut h, "Yes");
-    assert!(h.state().has_subwoofer());
+    assert!(!shows(&h, QUESTION));
+    assert_eq!(h.state().subwoofer_count(), 0);
     assert!(enabled(&h, "Next: Connect"));
-    click(&mut h, "No");
+    assert!(!enabled(&h, "Remove subwoofer"));
+    press(&mut h, "Add subwoofer");
+    press(&mut h, "Add subwoofer");
+    assert_eq!(h.state().subwoofer_count(), 2);
+    assert!(h.state().has_subwoofer());
+    press(&mut h, "Remove subwoofer");
+    press(&mut h, "Remove subwoofer");
     assert!(!h.state().has_subwoofer() && !h.state().needs_sub_answer());
-    assert!(enabled(&h, "Next: Connect"));
-
     click(&mut h, "Home theater");
-    assert!(!shows(&h, QUESTION), "home theater is not asked");
-    assert!(shows(&h, ASSUMED), "and says so");
-    assert!(h.state().has_subwoofer());
-    assert!(enabled(&h, "Next: Connect"));
+    assert!(!enabled(&h, "Next: Connect"));
+    assert!(shows(&h, "Home theater preview"));
+    assert!(shows(&h, "5.1"));
+    press(&mut h, "Soundbar");
+    assert!(shows(&h, "Count only speakers outside"));
+    press(&mut h, "Add extra speaker");
+    press(&mut h, "Add subwoofer");
+    press(&mut h, "Customize");
+    assert!(shows(&h, "Extras 1 · Subs 1"));
+    press(&mut h, "Done");
+    press(&mut h, "Speakers");
+    assert!(shows(&h, "5.1"));
+    press(&mut h, "Center");
+    assert!(shows(&h, "4.1"));
+    assert!(!enabled(&h, "Next: Connect"));
 
     // A saved file without an answer is asked on the setup page, never forced.
     for kind in [
@@ -408,25 +424,58 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
 }
 
 #[test]
-fn stereo_seats_range_from_one_to_eight_with_three_spots_for_a_single_listener() {
+fn stereo_seats_allow_large_groups_and_three_spots_for_a_single_listener() {
     let dir = temp("seat-count");
     let speakers = Speakers::new(WITHOUT_SUB_HZ);
     let mut h = app(&speakers, &dir);
     new_setup(&mut h, "Stereo", Some("No"));
     assert_eq!(h.state().spot_weights(), [1.0, 0.5, 1.0]);
     assert!(!enabled(&h, "Remove seat"));
-    for seats in 2..=8 {
+    click(&mut h, "Flat");
+    for setup in ["Laptop", "Home theater", "Stereo"] {
+        click(&mut h, setup);
+        assert_eq!(h.state().decisions().target, TargetPreset::Flat);
+    }
+    for seats in 2..=12 {
         press(&mut h, "Add seat");
         assert_eq!(h.state().spot_count(), seats);
         assert_eq!(h.state().spot_weights(), vec![1.0; seats]);
     }
-    assert!(!enabled(&h, "Add seat"));
-    for _ in 1..8 {
+    for _ in 1..12 {
         press(&mut h, "Remove seat");
     }
     assert_eq!(h.state().spot_count(), 3);
     assert_eq!(h.state().spot_weights(), [1.0, 0.5, 1.0]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three seats have the same number of recordings as one seat. Record the last
+/// one first, so a count alone cannot reconstruct either the plan or progress.
+#[test]
+fn stereo_resumes_three_seats_and_the_chosen_curve_in_any_order() {
+    let dir = temp("three-seats");
+    let speakers = Speakers::new(WITH_SUB_HZ);
+    let mut h = app(&speakers, &dir);
+    new_setup(&mut h, "Stereo", Some("Yes"));
+    press(&mut h, "Add seat");
+    press(&mut h, "Add seat");
+    click(&mut h, "Flat");
+    set_level_and_advance(&mut h);
+    h.state_mut().select_spot(2);
+    h.step();
+    measure_with(&mut h, "Measure spot 3");
+    let path = saved_path(h);
+    let mut h = app(&speakers, &dir);
+    h.state_mut().open_session(&path);
+    h.step();
+    assert_eq!(h.state().decisions().target, TargetPreset::Flat);
+    assert_eq!(h.state().stereo_seats(), 3);
+    assert_eq!(h.state().spot_weights(), [1.0; 3]);
+    assert_eq!(h.state().measured_spots(), 1);
+    assert!(h.state().spot_measurement(2).is_some());
+    assert_eq!(h.state().current_spot(), 0);
+    assert_eq!(h.state().subwoofer_count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -438,7 +487,6 @@ fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
         ("Laptop", None, false),
         ("Stereo", Some("Yes"), true),
         ("Stereo", Some("No"), false),
-        ("Home theater", None, true),
     ] {
         new_setup(&mut h, card, answer);
         advance_to_level(&mut h);
@@ -450,18 +498,14 @@ fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
         assert!(!shows(&h, QUESTION), "{card}: answered");
     }
 
-    // Changing to Stereo after reaching Measure leaves the question unanswered:
-    // returning to Level/Measure asks it again and disables measuring until answered.
+    // A changed system needs a fresh level check even when the old setup had reached Measure.
     new_setup(&mut h, "Laptop", None);
     advance_to_measure(&mut h);
     click(&mut h, "What you're tuning");
     click(&mut h, "Stereo");
-    for step in ["Level", "Measure"] {
-        click(&mut h, step);
-        assert!(shows(&h, QUESTION), "asked on {step}");
-    }
-    assert!(!enabled(&h, "Measure spot 1"));
-    click(&mut h, "Yes");
+    assert!(!h.state().step_unlocked(Screen::Measure));
+    press(&mut h, "Add subwoofer");
+    advance_to_measure(&mut h);
     assert!(shows(&h, REMINDER) && enabled(&h, "Measure spot 1"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -539,6 +583,8 @@ fn an_old_session_opens_unchanged_and_asks_only_to_measure_again() {
     h.step();
     assert_eq!(h.state().error_message(), None);
     assert_eq!(h.state().screen(), Screen::Review);
+    assert_eq!(h.state().stereo_seats(), 1);
+    assert_eq!(h.state().spot_weights(), [1.0, 0.5, 1.0]);
     assert!(!h.state().has_subwoofer(), "unknown counts as none");
     for step in ["Review", "Export", "Home"] {
         click(&mut h, step);
@@ -752,6 +798,7 @@ fn assert_stereo_solve(h: &mut Harness<'_, FlatfieldApp>) -> [f64; 2] {
     assert_eq!(solved.spot_count, 2);
     assert_eq!(solved.decisions.target, TargetPreset::HarmanRoom);
     assert_eq!(solved.decisions.room_free_from_hz, None);
+    assert!(solved.decisions.to_rules().bank_density.is_empty());
     assert_eq!(solved.speaker_plots.len(), 2);
     assert!(solved.after_error_db < solved.before_error_db);
     assert_eq!(h.state().spot_weights(), [1.0, 1.0]);
@@ -777,6 +824,7 @@ fn assert_stereo_archive(path: &Path, kind: ScenarioKind, sub: bool) {
     assert_eq!(m.scenario, kind);
     assert_eq!(m.channel_layout, ChannelLayout::stereo());
     assert_eq!(m.has_subwoofer, Some(sub));
+    assert_eq!(m.subwoofer_count, sub.then_some(2));
     assert_eq!(m.spots.len(), 2);
     for (i, spot) in m.spots.iter().enumerate() {
         assert_eq!(spot.index, i + 1);
@@ -842,7 +890,8 @@ fn assert_stereo_exports(h: &Harness<'_, FlatfieldApp>) {
 
 #[test]
 fn stereo_measures_refines_saves_and_exports_two_seats() {
-    for (answer, corner) in [("Yes", WITH_SUB_HZ), ("No", WITHOUT_SUB_HZ)] {
+    // A capable sub extends below the 31.5 Hz band used to stop refinement.
+    for (answer, corner) in [("Yes", 20.0), ("No", WITHOUT_SUB_HZ)] {
         let dir = temp(&format!("stereo-{answer}"));
         let speakers = Speakers::new(corner);
         let mut h = app(&speakers, &dir);
@@ -851,7 +900,10 @@ fn stereo_measures_refines_saves_and_exports_two_seats() {
         assert_eq!(h.state().screen(), Screen::Scenario);
         click(&mut h, "Stereo");
         assert_eq!(h.state().decisions().target, TargetPreset::HarmanRoom);
-        click(&mut h, answer);
+        if sub {
+            press(&mut h, "Add subwoofer");
+            press(&mut h, "Add subwoofer");
+        }
         press(&mut h, "Add seat");
         assert_eq!(h.state().spot_count(), 2);
         assert_eq!(h.state().has_subwoofer(), sub);
@@ -862,6 +914,13 @@ fn stereo_measures_refines_saves_and_exports_two_seats() {
             measure_with(&mut h, &format!("Measure spot {seat}"));
             let view = h.state().loop_view_of(seat - 1).unwrap();
             assert!(view.rounds >= 2);
+            if sub {
+                assert!(
+                    view.bands.iter().any(|f| (31.0..32.0).contains(f)),
+                    "{:?}",
+                    view.bands
+                );
+            }
             for label in ["Left", "Right"] {
                 let c = view.charts.iter().find(|c| c.label == label).unwrap();
                 assert!(c.through.is_some() && !c.measured.is_empty());
@@ -885,6 +944,8 @@ fn stereo_measures_refines_saves_and_exports_two_seats() {
         assert_eq!(h.state().screen(), Screen::Review);
         assert_eq!(h.state().has_subwoofer(), sub);
         assert_eq!(h.state().scenario().to_session_kind(), kind);
+        assert_eq!(h.state().stereo_seats(), 2);
+        assert_eq!(h.state().subwoofer_count(), if sub { 2 } else { 0 });
         let restored = assert_stereo_solve(&mut h);
         for (live, reopened) in errors.into_iter().zip(restored) {
             assert!(
@@ -898,6 +959,10 @@ fn stereo_measures_refines_saves_and_exports_two_seats() {
             assert!(apps.iter().all(|a| !a.has_high_pass));
         }
         assert_stereo_exports(&h);
+        h.state_mut().change_target_and_remeasure();
+        assert_eq!(h.state().spot_count(), 2);
+        assert_eq!(h.state().subwoofer_count(), if sub { 2 } else { 0 });
+        assert_eq!(h.state().measured_spots(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1000,15 +1065,11 @@ fn the_subwoofer_words_fit_and_no_stray_dots_sit_by_next_export() {
         h.state_mut().start_new_measurement();
         h.step();
         advance_to_measure(&mut h);
-        // Stereo, question unanswered.
         h.state_mut().set_screen(Screen::Scenario);
         h.step();
         click(&mut h, "Stereo");
-        h.state_mut().set_screen(Screen::Measure);
-        h.step();
-        h.step();
-        assert_measure_fits(&h, size, "unanswered");
-        click(&mut h, "Yes");
+        press(&mut h, "Add subwoofer");
+        advance_to_measure(&mut h);
         assert_measure_fits(&h, size, "reminder");
         measure_with(&mut h, "Measure spot 1");
         // The together sweep played uncorrected (no part of the correction is shared):
@@ -1081,7 +1142,7 @@ fn sub_screenshots() {
         .expect("render")
         .save(out.join("sub-setup-420.png"))
         .unwrap();
-    click(&mut h, "Yes");
+    press(&mut h, "Add subwoofer");
     advance_to_measure(&mut h);
     measure_with(&mut h, "Measure spot 1");
     h.run_steps(5);

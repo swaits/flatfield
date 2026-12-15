@@ -2350,6 +2350,7 @@ mod tests {
         let _pool_guard = crate::review::pool_test_read();
         let ctx = egui::Context::default();
         for (kind, want, never) in [
+            (ScenarioKind::Stereo, "Stereo", "Desktop"),
             (ScenarioKind::StereoRoom, "Stereo room", "Desktop"),
             (ScenarioKind::Desktop, "Desktop speakers", "Stereo room"),
             (

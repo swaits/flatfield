@@ -1301,6 +1301,7 @@ dependencies = [
  "flatfield-dsp",
  "flatfield-export",
  "flatfield-session",
+ "image",
  "libc",
  "rfd",
  "serde",

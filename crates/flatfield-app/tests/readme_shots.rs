@@ -149,7 +149,7 @@ fn render_stereo_setup() {
     let dir = temp_dir("stereo");
     let mut h = build_app(&dir);
     click_button(&mut h, "New measurement");
-    for label in ["Stereo", "Yes"] {
+    for label in ["Stereo", "Add subwoofer"] {
         h.get_by_label(label).click();
         h.run_steps(4);
     }
@@ -162,6 +162,12 @@ fn render_stereo_setup() {
     h.render()
         .unwrap()
         .save(out.join("stereo-phone.png"))
+        .unwrap();
+    h.get_by_label("Home theater").click();
+    h.run_steps(4);
+    h.render()
+        .unwrap()
+        .save(out.join("theater-phone.png"))
         .unwrap();
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
