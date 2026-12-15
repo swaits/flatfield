@@ -604,8 +604,13 @@ pub(crate) fn pick_config(
             std::cmp::Reverse(r.channels()),
         )
     });
-    let own = default_config(dev, input).map(|c| c.sample_rate().0);
-    if NATIVE && would_resample(input, own?, requested) {
+    if NATIVE
+        && would_resample(
+            input,
+            default_config(dev, input)?.sample_rate().0,
+            requested,
+        )
+    {
         ranges.clear();
     }
     for r in &ranges {

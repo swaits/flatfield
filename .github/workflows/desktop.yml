@@ -1,0 +1,49 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            package: Flatfield-macOS-Apple-Silicon
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            package: Flatfield-macOS-Intel
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            package: Flatfield-Windows-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare native toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Check microphone selection and Stereo through export
+        run: cargo test --locked --release -p flatfield-app --test mic_hotplug --test sub_measure -- stereo_ umik --test-threads=1
+      - name: Check native audio routing
+        run: cargo test --locked --release -p flatfield-audio --lib -- native_ direction_and_rate_come_from_real_configs
+      - name: Build, package and launch the extracted executable in version mode
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} packaging/desktop.py ${{ matrix.package }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ matrix.package }}.zip
+          if-no-files-found: error
+          compression-level: 0

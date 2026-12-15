@@ -17,11 +17,15 @@ eframe.workspace = true
 egui.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd.workspace = true
+url = "2"
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot", "eframe"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [lints]
 workspace = true

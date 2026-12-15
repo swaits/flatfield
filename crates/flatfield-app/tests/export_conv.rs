@@ -868,6 +868,7 @@ impl Private {
         ] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ =

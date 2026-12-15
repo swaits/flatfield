@@ -49,6 +49,19 @@ pub use signal::{
 /// Crate name, used as a trivial smoke value.
 pub const NAME: &str = "flatfield-audio";
 
+/// Watch for USB changes without opening streams or probing formats on every poll.
+#[cfg(not(target_os = "linux"))]
+pub fn endpoint_names() -> Option<Vec<String>> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let mut names: Vec<_> = cpal::default_host()
+        .devices()
+        .ok()?
+        .filter_map(|device| device.name().ok())
+        .collect();
+    names.sort_unstable();
+    Some(names)
+}
+
 /// Errors from audio device access and measurement runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioError {

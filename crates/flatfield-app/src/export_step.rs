@@ -1128,11 +1128,13 @@ impl ExportState {
                     card(&mut hidden);
                 }
             }
-            if open_clicked {
-                // The OS file manager (eframe handles the URL natively; the offscreen
-                // test harness discards it, so tests never pop up a window).
-                ui.ctx()
-                    .open_url(egui::OpenUrl::new_tab(format!("file://{}", dir.display())));
+            if open_clicked
+                && let Ok(path) = std::path::absolute(&dir)
+                && let Ok(url) = url::Url::from_directory_path(path)
+            {
+                // Encode drive letters, spaces and # in the native folder path.
+                // The offscreen harness discards this event.
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url.as_str()));
             }
         }
     }
@@ -1923,14 +1925,18 @@ pub fn local_timestamp_hm(unix_secs: i64) -> String {
 }
 
 fn local_datetime(unix_secs: i64) -> (i32, u32, u32, u32, u32) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let time = unix_secs as libc::time_t;
         // SAFETY: `tm` is a plain C struct for which all-zero bytes are valid, and both
         // pointers are valid for the duration of the call.
         let tm = unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
-            (!libc::localtime_r(&raw const time, &raw mut tm).is_null()).then_some(tm)
+            #[cfg(unix)]
+            let ok = !libc::localtime_r(&raw const time, &raw mut tm).is_null();
+            #[cfg(windows)]
+            let ok = time >= 0 && libc::localtime_s(&raw mut tm, &raw const time) == 0;
+            ok.then_some(tm)
         };
         if let Some(tm) = tm {
             return (

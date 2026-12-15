@@ -1,5 +1,7 @@
 //! Flatfield binary entry point (`flatfield`).
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use flatfield_app::{FlatfieldApp, synthetic_laptop_backend};
 use flatfield_audio::{Backend, CpalBackend};
 use std::sync::Arc;
@@ -12,6 +14,13 @@ fn use_fake_audio() -> bool {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("Flatfield {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let fake = use_fake_audio();
     let backend: Arc<dyn Backend> = if fake {
         synthetic_laptop_backend()
@@ -19,8 +28,11 @@ fn main() -> eframe::Result {
         Arc::new(CpalBackend::new())
     };
 
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Flatfield.png"))
+        .expect("embedded app icon");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 600.0])
             .with_title("Flatfield"),

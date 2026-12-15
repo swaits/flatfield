@@ -776,20 +776,20 @@ enum Retry {
     CloseMic,
 }
 
-/// Watch `/proc/asound/cards` about once a second and flag device changes
-/// for the update loop. Exits quietly if the file cannot be read.
+/// Watch sound cards on Linux and native endpoints on macOS and Windows.
 fn spawn_device_watcher(changed: Arc<AtomicBool>, ctx: egui::Context) {
     std::thread::spawn(move || {
-        let Ok(mut seen) = std::fs::read_to_string("/proc/asound/cards") else {
-            return;
-        };
+        #[cfg(target_os = "linux")]
+        let snapshot = || std::fs::read_to_string("/proc/asound/cards").ok();
+        #[cfg(not(target_os = "linux"))]
+        let snapshot = flatfield_audio::endpoint_names;
+        let mut seen = snapshot();
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            let Ok(now) = std::fs::read_to_string("/proc/asound/cards") else {
-                return;
-            };
-            if now != seen {
-                seen = now;
+            if let Some(now) = snapshot()
+                && seen.as_ref() != Some(&now)
+            {
+                seen = Some(now);
                 changed.store(true, Ordering::SeqCst);
                 ctx.request_repaint();
             }
@@ -1903,6 +1903,17 @@ impl FlatfieldApp {
                 }
             }
             // Already plain, with what to do; never measured.
+            #[cfg(any(windows, target_os = "macos"))]
+            MeasureError::Audio(AudioError::SampleRateMismatch { requested, .. }) => {
+                let settings = if cfg!(windows) {
+                    "Windows Sound settings"
+                } else {
+                    "Audio MIDI Setup"
+                };
+                format!(
+                    "In {settings}, set both your speakers and microphone to {requested} Hz, then press Try again."
+                )
+            }
             MeasureError::Audio(AudioError::NotDirect(msg)) => msg.clone(),
             MeasureError::Audio(AudioError::Backend(msg)) => format!(
                 "The sound device stopped working ({msg}). Press Try again. If it happens \

@@ -152,10 +152,13 @@ impl CpalBackend {
             Server::None if names.iter().any(|(n, _)| pipewire::node_of(n).is_some()) => Err(
                 AudioError::Backend("the PipeWire sound server is not running".into()),
             ),
-            Server::Native => names
-                .iter()
-                .try_for_each(|&(n, input)| self.native_device(n, input).map(drop))
-                .map(|()| None),
+            Server::Native => {
+                let devices = (self.raw_devices)()?;
+                for &(name, input) in names {
+                    Self::native_device(&devices, name, input)?;
+                }
+                Ok(None)
+            }
             Server::None if names.iter().all(|(n, _)| crate::device::is_card_pcm(n)) => Ok(None),
             Server::None => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
         }
@@ -164,21 +167,31 @@ impl CpalBackend {
 
 impl CpalBackend {
     /// The one CoreAudio or WASAPI device called `name` with this direction.
-    fn native_device(&self, name: &str, input: bool) -> Result<DeviceInfo> {
-        let mut devs = (self.raw_devices)()?;
-        devs.retain(|d| d.name == name && d.has(input));
-        only_one(devs, name, input)
+    fn native_device<'a>(
+        devices: &'a [DeviceInfo],
+        name: &str,
+        input: bool,
+    ) -> Result<&'a DeviceInfo> {
+        let hits = devices
+            .iter()
+            .filter(|d| d.name == name && d.has(input))
+            .collect();
+        only_one(hits, name, input)
     }
 
     /// After a CoreAudio or WASAPI run: each `(name, is_capture, rate)` must
     /// still be there at the rate it was opened at, else the result is
     /// thrown away. Says nothing about the route, which neither reports.
     fn native_unchanged(&self, used: &[(&str, bool, u32)]) -> Result<()> {
+        if self.source.snapshot() != Server::Native {
+            return Ok(());
+        }
+        let devices = (self.raw_devices)()?;
         let same = |&(name, input, rate): &(&str, bool, u32)| {
-            let now = self.native_device(name, input);
+            let now = Self::native_device(&devices, name, input);
             now.is_ok_and(|d| d.default_config(input).map(|c| c.sample_rate) == Some(rate))
         };
-        if self.source.snapshot() != Server::Native || used.iter().all(same) {
+        if used.iter().all(same) {
             return Ok(());
         }
         Err(AudioError::NotDirect(pipewire::DEVICE_CHANGED.into()))
@@ -855,9 +868,14 @@ impl CpalBackend {
     /// After a run, while the streams are still open: the route and our
     /// full volume must not have changed (a router can move a stream
     /// mid-run).
-    fn recheck(&self, expect: &[(u64, bool)], routes: &pipewire::CardRoutes) -> Result<()> {
+    fn recheck(
+        &self,
+        expect: &[(u64, bool)],
+        routes: &pipewire::CardRoutes,
+        used: &[(&str, bool, u32)],
+    ) -> Result<()> {
         if expect.is_empty() {
-            return Ok(());
+            return self.native_unchanged(used);
         }
         pipewire::recheck_streams(&*self.source, expect, routes)
             .map(|_| ())
@@ -1071,9 +1089,8 @@ impl Backend for CpalBackend {
         // count; the sound has finished, so waiting for it is silent.
         let result = result.and_then(|()| watch.finish().map_or(Ok(()), Err));
         drop(watch);
-        let result = result.and_then(|()| self.recheck(&expect, &routes));
         let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.native_unchanged(&used));
+        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1197,9 +1214,8 @@ impl Backend for CpalBackend {
             std::thread::sleep(CONTROLLER_POLL);
         };
         drop(watch);
-        let result = result.and_then(|()| self.recheck(&expect, &routes));
         let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.native_unchanged(&used));
+        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1260,9 +1276,8 @@ impl Backend for CpalBackend {
             std::thread::sleep(CONTROLLER_POLL);
         };
         drop(watch);
-        let result = result.and_then(|()| self.recheck(&expect, &routes));
         let used = [(input_name, true, in_rate)];
-        let result = result.and_then(|()| self.native_unchanged(&used));
+        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
         in_stream.stop();
         result?;
         flags.check_overflow()?;

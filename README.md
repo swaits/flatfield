@@ -8,7 +8,14 @@ It writes ready-to-load correction files for the EQ you already use (EasyEffects
 
 Flatfield records with **any microphone** you have. A calibrated USB measurement mic such as [miniDSP's UMIK-1 / UMIK-2](https://www.minidsp.com/products/acoustic-measurement) gives the best accuracy, but any microphone is better than none.
 
-Native Rust + egui.
+## Get Flatfield
+
+[Download the desktop preview](https://github.com/swaits/flatfield/releases) for **macOS** or **Windows**, or run `cargo run --release` from source on **Linux**.
+
+- **macOS 13 or later** — Choose Apple Silicon or Intel, unzip and move Flatfield to Applications. Allow microphone access when prompted. These builds are ad hoc signed and [Apple has not notarized them](https://support.apple.com/en-us/102445).
+- **Windows x64** — Extract the ZIP and open `Flatfield.exe`. The preview is unsigned, so Windows may show a publisher warning.
+
+Before measuring on Mac or Windows, set both your mic and speakers to **48 kHz** and turn off existing EQ and audio enhancements. Flatfield can't automatically check the full audio path on these platforms.
 
 ## Why Flatfield?
 
@@ -69,9 +76,8 @@ Save a single folder containing ready-to-use files for EasyEffects, PipeWire, Ca
 
 ## Status
 
-- **Working today on Linux:** build and run from source with `cargo run --release`.
 - **Laptop and Stereo** support measurement through export. Stereo has been tested end to end with simulated rooms.
-- **Next up:** physical verification of Stereo setups, multichannel Home theater calibration, and Windows and macOS support.
+- The Mac and Windows previews still need testing with real audio devices. Multichannel Home theater calibration is in development.
 
 The full design and technical plan live in [SPEC.md](SPEC.md).
 

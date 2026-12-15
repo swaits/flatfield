@@ -346,7 +346,6 @@ pub fn measure(args: &[String]) -> ExitCode {
         .collect();
 
     let stop = StopHandle::new();
-    let raw = arm_stop_keys(stop.clone());
     let mut base = MeasureRequest::new(&output, &input);
     base.level_dbfs = level;
     base.ceiling_dbfs = m.ceiling_dbfs;
@@ -376,10 +375,12 @@ pub fn measure(args: &[String]) -> ExitCode {
             print_event(&e);
         }
     });
-    let res = measure_spot(&backend, &req, &tx);
+    let res = {
+        let _raw = arm_stop_keys(req.base.stop.clone());
+        measure_spot(&backend, &req, &tx)
+    };
     drop(tx);
     let _ = printer.join();
-    drop(raw);
     let res = match res {
         Ok(r) => r,
         Err(MeasureError::Stopped) => {
