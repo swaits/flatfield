@@ -485,11 +485,7 @@ pub(crate) fn stereo(
                 Align2::CENTER_CENTER,
                 i + 1,
                 FontId::proportional(14.),
-                if active || done {
-                    t.accent_on
-                } else {
-                    t.text
-                },
+                if active || done { t.accent_on } else { t.text },
             );
             if marks.clickable {
                 let r = ui.interact(button, ui.make_persistent_id(("ear", i)), Sense::click());
