@@ -20,7 +20,9 @@ use num_complex::Complex64;
 use crate::biquad::Biquad;
 
 const TEN_LOG10_2: f64 = 10.0 * LOG10_2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const TEN_LOG10_2_HI: f64 = f64::from_bits(0x4008_1518_24c7_5000);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const TEN_LOG10_2_LO: f64 = 9.657_549_718_401_459e-13;
 const TWENTY_LOG10_E: f64 = 20.0 * LOG10_E;
 

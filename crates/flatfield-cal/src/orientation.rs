@@ -30,15 +30,18 @@ impl Orientation {
 
 /// Guesses the orientation from a calibration file name or path.
 ///
-/// A name containing `90` (as in `UMIK-1-90deg.txt`) is 90°, a name containing `0`
-/// (as in `cal-0deg.txt`) is 0°, anything else is [`Orientation::Unknown`]. Only the
-/// last path component is inspected, so a `90` in a directory name cannot decide it.
+/// A name with the whole number `90` (as in `7103946_90deg.txt`) is 90°, one with the
+/// whole number `0` (as in `cal-0deg.txt`) is 0°, anything else is
+/// [`Orientation::Unknown`]. Digits inside a longer number, such as a serial, never
+/// count. Only the last path component is inspected, so a `90` in a directory name
+/// cannot decide it.
 #[must_use]
 pub fn orientation_hint(filename: &str) -> Orientation {
     let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
-    if name.contains("90") {
+    let has_number = |n: &str| name.split(|c: char| !c.is_ascii_digit()).any(|d| d == n);
+    if has_number("90") {
         Orientation::NinetyDeg
-    } else if name.contains('0') {
+    } else if has_number("0") {
         Orientation::ZeroDeg
     } else {
         Orientation::Unknown
@@ -56,7 +59,10 @@ mod tests {
             orientation_hint("cal_90_7103946.txt"),
             Orientation::NinetyDeg
         );
-        assert_eq!(orientation_hint("7000900.txt"), Orientation::NinetyDeg);
+        assert_eq!(
+            orientation_hint("7000900_90deg.txt"),
+            Orientation::NinetyDeg
+        );
         assert_eq!(Orientation::NinetyDeg.degrees(), Some(90));
     }
 
@@ -65,6 +71,12 @@ mod tests {
         assert_eq!(orientation_hint("UMIK-1-0deg.txt"), Orientation::ZeroDeg);
         assert_eq!(orientation_hint("cal-0-deg.txt"), Orientation::ZeroDeg);
         assert_eq!(Orientation::ZeroDeg.degrees(), Some(0));
+    }
+
+    #[test]
+    fn digits_inside_a_serial_never_decide_it() {
+        assert_eq!(orientation_hint("7000900.txt"), Orientation::Unknown);
+        assert_eq!(orientation_hint("7000900_0deg.txt"), Orientation::ZeroDeg);
     }
 
     #[test]

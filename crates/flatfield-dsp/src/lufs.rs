@@ -136,12 +136,12 @@ pub(crate) fn channel_block_powers_4(
     fs: f64,
 ) -> Option<[Vec<f64>; 4]> {
     let block = (0.4 * fs).round() as usize;
-    let step = block / 4;
     if n < block {
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        let step = block / 4;
         if block == 4 * step && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime feature check verified AVX2.
             return Some(unsafe { channel_block_powers_4_avx2(chs, n, stages, block, step) });
@@ -164,12 +164,12 @@ pub(crate) fn channel_block_powers_2(
     fs: f64,
 ) -> Option<[Vec<f64>; 2]> {
     let block = (0.4 * fs).round() as usize;
-    let step = block / 4;
     if n < block {
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        let step = block / 4;
         if block == 4 * step && std::arch::is_x86_feature_detected!("sse2") {
             // SAFETY: runtime feature check verified SSE2.
             return Some(unsafe { channel_block_powers_2_sse2(chs, n, stages, block, step) });

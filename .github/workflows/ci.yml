@@ -14,11 +14,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Install ALSA headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The phone app builds these on ARM, where unguarded x86 code warns.
+      - run: cargo clippy -p flatfield-dsp -p flatfield-cal --target aarch64-linux-android -- -D warnings
       - run: cargo test --workspace
 
   deny:
