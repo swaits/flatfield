@@ -80,3 +80,4 @@
 - For headphone correction, use objectively verified targets for an average listener and leave out personal listening preference tests. [agent reading 2026-12-15]
 - If it's a single seat, multiple positions for that one seat. If it's multiple seats, one position per seat. [agent, attributed to owner 2026-12-15]
 - For stereo, guide the mic at left ear, right ear and center for one seat, or once at head center for each of several seats. [agent reading 2026-12-15]
+- Run the project's full check before starting parallel workers that build in the same machine's CPU, and take any count reported to the person from a command's output. [retro 2026-12-21 p142]
