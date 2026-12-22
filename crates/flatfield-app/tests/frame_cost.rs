@@ -382,12 +382,7 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
             calibrated: false,
         });
     h.step();
-    one(
-        &mut h,
-        "Next: Measure",
-        true,
-        "Spot 1 of 3 — Mic at your left ear",
-    );
+    one(&mut h, "Next: Measure", true, "Spot 1 of 3 · your left ear");
     one(&mut h, "Back", true, "Set the volume");
     one(&mut h, "What you're tuning", false, "What are you tuning?");
     one(&mut h, "Home", false, "Measure your speakers");

@@ -86,11 +86,13 @@ impl FlatfieldApp {
                 "your listening seat".to_string()
             };
         }
-        match self.spot_table.get(i).map(|s| s.ear) {
-            Some(Ear::Left) => "your left ear".to_string(),
-            Some(Ear::Right) => "your right ear".to_string(),
-            Some(Ear::Centre) => "the middle of your head".to_string(),
-            None => crate::spots::spot_label(self.spot_table, &self.spot_labels, i),
+        match self.spot_table.get(i) {
+            Some(s) if s.ear == Ear::Centre => "the middle of your head".to_string(),
+            Some(s) => s.describe().trim_start_matches("mic at ").to_string(),
+            None => crate::spots::spot_label(self.spot_table, &self.spot_labels, i)
+                .trim_start_matches("Mic at ")
+                .trim_start_matches("mic at ")
+                .to_string(),
         }
     }
 

@@ -527,7 +527,7 @@ fn measure_status_follows_engine_events() {
     assert!((2..=6).contains(&view.rounds), "{} rounds", view.rounds);
     assert!(h.query_by_label("Spot 1 measured").is_some());
     assert!(
-        h.query_by_label_contains(&format!("{} rounds done", view.rounds))
+        h.query_by_label_contains(&format!("{} passes done", view.rounds))
             .is_some()
     );
 }
