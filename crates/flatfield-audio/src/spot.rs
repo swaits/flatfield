@@ -269,6 +269,7 @@ fn beep_request(base: &MeasureRequest) -> PlayRecordRequest {
     r.input_channel = base.input_channel;
     r.ceiling_dbfs = base.ceiling_dbfs;
     r.allow_rate_mismatch = base.allow_rate_mismatch;
+    r.needs_full_mic_volume = base.needs_full_mic_volume;
     r.stop = base.stop.clone();
     r.pre_roll_samples = 0;
     r.tail_samples = 0;
@@ -297,6 +298,7 @@ fn level_check_request(
     r.input_channel = base.input_channel;
     r.ceiling_dbfs = base.ceiling_dbfs;
     r.allow_rate_mismatch = base.allow_rate_mismatch;
+    r.needs_full_mic_volume = base.needs_full_mic_volume;
     r.stop = base.stop.clone();
     let mut whole = base.clone();
     whole.tail_latency_s = None;

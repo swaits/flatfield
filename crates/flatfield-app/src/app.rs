@@ -251,6 +251,7 @@ fn level_request_in_bands(
     req.output_channel = output_channel;
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
+    req.needs_full_mic_volume = crate::safe_level::needs_full_mic_volume(cal);
     req.sensitivity_dbfs_at_94 = cal
         .and_then(crate::safe_level::trusted_sensitivity)
         .unwrap_or(NOMINAL_SENSITIVITY_DBFS);
@@ -2315,6 +2316,8 @@ impl FlatfieldApp {
         let stop = StopHandle::new();
         self.level_dbfs = self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
         let mut base = MeasureRequest::new(output_device, input_device);
+        base.needs_full_mic_volume =
+            crate::safe_level::needs_full_mic_volume(self.calibration.as_ref().map(|c| &c.cal));
         base.level_dbfs = self.level_dbfs;
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
         base.preset = if self.kind == ScenarioKind::Stereo {
@@ -2451,9 +2454,9 @@ impl FlatfieldApp {
                 .map(|u| {
                     crate::safe_level::LevelReading::from_update(
                         u,
-                        self.calibration.as_ref().is_some_and(|c| {
-                            crate::safe_level::trusted_sensitivity(&c.cal).is_some()
-                        }),
+                        crate::safe_level::needs_full_mic_volume(
+                            self.calibration.as_ref().map(|c| &c.cal),
+                        ),
                     )
                 })
                 .or_else(|| self.assumed_reading.clone()),
@@ -2590,6 +2593,8 @@ impl FlatfieldApp {
         let mut base = MeasureRequest::new(output_device, input_device);
         base.level_dbfs = (self.level_dbfs - CLOSE_MIC_QUIETER_DB).max(MIN_LEVEL_DBFS);
         base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
+        base.needs_full_mic_volume =
+            crate::safe_level::needs_full_mic_volume(self.calibration.as_ref().map(|c| &c.cal));
         base.preset = SweepPreset::CloseMic;
         base.stop = stop.clone();
         let cal = self.calibration.as_ref().map(|c| c.cal.clone());
@@ -4831,10 +4836,9 @@ impl FlatfieldApp {
             .as_ref()
             .filter(|v| v.assessment.is_some())
             .map(|v| {
-                let calibrated = self
-                    .calibration
-                    .as_ref()
-                    .is_some_and(|c| crate::safe_level::trusted_sensitivity(&c.cal).is_some());
+                let calibrated = crate::safe_level::needs_full_mic_volume(
+                    self.calibration.as_ref().map(|c| &c.cal),
+                );
                 let reading = crate::safe_level::LevelReading::from_update(v, calibrated);
                 let mut base = MeasureRequest::new("", "");
                 base.level_dbfs = v.digital_dbfs;

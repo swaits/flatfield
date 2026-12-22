@@ -49,6 +49,14 @@ pub fn trusted_sensitivity(cal: &Calibration) -> Option<f64> {
         .filter(|_| cfg!(target_os = "linux"))
 }
 
+/// Whether the microphone's system volume must be at 100 % for the run: the app is
+/// about to rely on its calibrated loudness. Any other microphone may sit at any
+/// volume, since it already takes the stricter uncalibrated path.
+#[must_use]
+pub fn needs_full_mic_volume(cal: Option<&Calibration>) -> bool {
+    cal.is_some_and(|c| trusted_sensitivity(c).is_some())
+}
+
 /// The probe's step, dB.
 pub const PROBE_STEP_DB: f64 = push::STEP_DB;
 /// A held band's filter width (about two thirds of an octave, so the whole band is cut).
@@ -417,6 +425,23 @@ mod tests {
             assert!((u2 - 5.0).abs() < 1e-9, "UMIK-2: {u2}");
             assert!(*u1 < 1e-9, "UMIK-1: {u1}");
         }
+    }
+
+    /// Only a calibrated UMIK-2 needs its volume at 100 %; the request the Level step
+    /// sends says so, and no other microphone does.
+    #[test]
+    fn only_a_calibrated_umik2_needs_its_volume_at_full() {
+        let parse = |h: &str| Calibration::parse(&format!("\"{h}\"\n20 0\n20000 0\n")).unwrap();
+        let umik2 = parse("Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550");
+        let umik1 = parse("Sens Factor =-0.141dB, AGain =18dB, SERNO: 7076138");
+        let plain = Calibration::parse("20 0\n20000 0\n").unwrap();
+        let ask = |c: Option<&Calibration>| {
+            crate::level_request("o".into(), "i".into(), 0, c).needs_full_mic_volume
+        };
+        assert!(ask(Some(&umik2)));
+        assert!(!ask(Some(&umik1)));
+        assert!(!ask(Some(&plain)));
+        assert!(!ask(None));
     }
 
     #[test]

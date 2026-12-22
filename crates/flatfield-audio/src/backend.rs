@@ -26,6 +26,10 @@ pub struct PlayRecordRequest {
     /// If false (default), error when either device's negotiated rate
     /// differs from `sample_rate` (or the two differ from each other).
     pub allow_rate_mismatch: bool,
+    /// The calibrated loudness of this microphone will be relied on, so its system
+    /// volume must be at 100 %: refuse it otherwise. A muted microphone is always
+    /// refused, and a volume that moves during a run always spoils the take.
+    pub needs_full_mic_volume: bool,
     /// Panic stop: silences playback within one callback period.
     pub stop: StopHandle,
     /// Further output channels that play the same stimulus at the same time
@@ -59,6 +63,7 @@ impl PlayRecordRequest {
             tail_samples: sample_rate as usize,
             ceiling_dbfs: DEFAULT_CEILING_DBFS,
             allow_rate_mismatch: false,
+            needs_full_mic_volume: false,
             stop: StopHandle::new(),
             also_output_channels: Vec::new(),
             progress: None,
@@ -89,6 +94,10 @@ pub struct RecordRequest {
     /// Number of samples to capture.
     pub samples: usize,
     pub allow_rate_mismatch: bool,
+    /// The calibrated loudness of this microphone will be relied on, so its system
+    /// volume must be at 100 %: refuse it otherwise. A muted microphone is always
+    /// refused, and a volume that moves during a run always spoils the take.
+    pub needs_full_mic_volume: bool,
     pub stop: StopHandle,
 }
 
@@ -99,6 +108,7 @@ impl RecordRequest {
             sample_rate,
             samples: (seconds * sample_rate as f64) as usize,
             allow_rate_mismatch: false,
+            needs_full_mic_volume: false,
             stop: StopHandle::new(),
         }
     }
@@ -122,6 +132,10 @@ pub struct LoopStreamRequest {
     /// Hard output peak ceiling, dBFS (SPEC §11).
     pub ceiling_dbfs: f64,
     pub allow_rate_mismatch: bool,
+    /// The calibrated loudness of this microphone will be relied on, so its system
+    /// volume must be at 100 %: refuse it otherwise. A muted microphone is always
+    /// refused, and a volume that moves during a run always spoils the take.
+    pub needs_full_mic_volume: bool,
     /// Ends the stream (after the safety fade-out).
     pub stop: StopHandle,
 }
@@ -147,6 +161,7 @@ impl LoopStreamRequest {
             sample_rate,
             ceiling_dbfs: DEFAULT_CEILING_DBFS,
             allow_rate_mismatch: false,
+            needs_full_mic_volume: false,
             stop: StopHandle::new(),
         }
     }
