@@ -612,9 +612,10 @@ fn reopened_session_retake_cannot_play_without_level_check() {
     h.run_steps(2);
     assert_eq!(h.state().screen(), Screen::Measure);
     assert!(
-        !button_enabled(&h, "Measure spot 3"),
-        "measuring unmeasured spot disabled on reopened session without Level"
+        h.query_by_label("Measure spot 3").is_none(),
+        "measuring an unmeasured spot is not offered on a reopened session without Level"
     );
+    assert!(h.get_all_by_label_contains("Go to ").next().is_some());
     h.state_mut().select_spot(0);
     h.run_steps(2);
     assert!(

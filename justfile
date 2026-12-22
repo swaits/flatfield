@@ -17,6 +17,9 @@ test jobs="4":
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
     cargo test --locked --workspace --no-run --message-format=json-render-diagnostics > "$out/build.json"
+    # Every folder a test makes goes with this one, also when a test fails or is killed.
+    mkdir "$out/t"
+    export TMPDIR="$out/t"
     # One line per test program: name, package folder, program.
     jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
         | [.target.name, (.manifest_path | rtrimstr("/Cargo.toml")), .executable] | @tsv' \
