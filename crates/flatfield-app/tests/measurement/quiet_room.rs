@@ -6,8 +6,8 @@ use flatfield_app::level_request;
 use flatfield_audio::{FakeBackend, run_level};
 use flatfield_cal::Calibration;
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
-const ROOM_WAV: &[u8] = include_bytes!("fixtures/quiet_room_umik2_48k.wav");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const ROOM_WAV: &[u8] = include_bytes!("../fixtures/quiet_room_umik2_48k.wav");
 
 /// Samples of a mono 32-bit float WAV (the fixture's own format).
 fn wav_f32(bytes: &[u8]) -> Vec<f64> {

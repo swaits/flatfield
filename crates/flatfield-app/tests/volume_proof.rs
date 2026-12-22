@@ -26,6 +26,9 @@
 //! 6. golden limiter settings: deterministic golden check on exported
 //!    EasyEffects limiter, high-pass, and output gain parameters.
 
+#[path = "support/engine.rs"]
+mod engine;
+
 use flatfield_app::export_step::{high_pass_low_end, low_end_drive_db, measured_speaker};
 use flatfield_app::review::{compute_solve, realize_profiles};
 use flatfield_app::{ChannelModeChoice, Decisions, SolvedReview};
@@ -99,7 +102,7 @@ fn host() -> Option<&'static Path> {
             .args(["--cflags", "--libs", "lilv-0"])
             .output();
         let Some(flags) = flags.ok().filter(|o| o.status.success()) else {
-            println!("SKIP volume proof: lilv-0 development files not found (pkg-config lilv-0)");
+            engine::skip("volume proof: lilv-0 development files not found (pkg-config lilv-0)");
             return None;
         };
         let dir = tmp_dir();
@@ -121,7 +124,7 @@ fn host() -> Option<&'static Path> {
             .output()
             .expect("run lsp_host");
         if !probe.status.success() {
-            println!("SKIP volume proof: LSP LV2 plugins not installed (lsp-plugins-lv2)");
+            engine::skip("volume proof: LSP LV2 plugins not installed (lsp-plugins-lv2)");
             return None;
         }
         Some(bin)

@@ -2,16 +2,17 @@
 
 *Make your speakers tell the truth.*
 
-Flatfield handles the entire speaker measurement-to-EQ workflow and makes the expert acoustic decisions for you: multi-spot averaging, close-mic bass extension when room noise hides the low end, no boosting into unfixable dips, opposing-speaker L/R balancing, a clip-safe preamp with True Peak limiting, and a steep high-pass below what your speakers can physically play.
+Flatfield measures your speakers at your listening positions, balances the left and right speakers, and tunes their sound toward a target curve. It avoids boosting narrow dips that change with mic position. On a laptop, it can also measure bass up close when room noise hides it at ear height.
 
 It writes ready-to-load correction files for the EQ you already use (EasyEffects, PipeWire, CamillaDSP, Convolver, Equalizer APO, Generic PEQ, and Graphic EQ for Wavelet/Poweramp) along with step-by-step install notes — and never changes your system audio settings itself.
 
-Flatfield records with **any microphone** you have. A calibrated USB measurement mic such as [miniDSP's UMIK-1 / UMIK-2](https://www.minidsp.com/products/acoustic-measurement) gives the best accuracy, but any microphone is better than none.
+Use a **microphone you can move** to each listening position. A calibrated USB measurement mic such as [miniDSP's UMIK-1 / UMIK-2](https://www.minidsp.com/products/acoustic-measurement) gives the best accuracy. Other external mics give a rough estimate. A laptop's built-in mic stays beside its speakers, so it can't measure what reaches your ears.
 
 ## Get Flatfield
 
-[Download the desktop preview](https://github.com/swaits/flatfield/releases) for **macOS** or **Windows**, or run `cargo run --release` from source on **Linux**.
+[Download the desktop preview](https://github.com/swaits/flatfield/releases) for **macOS** or **Windows**, or build from source on **Linux**.
 
+- **Linux** — Install Rust with Cargo, a C compiler, pkg-config and the ALSA development headers (`libasound2-dev` on Ubuntu). Run `cargo run --release --bin flatfield` from the repository root. For measurement, use PipeWire with its ALSA plugin and command-line tools (`pw-dump`, `pw-cli` and `pw-top`).
 - **macOS 13 or later** — Choose Apple Silicon or Intel, unzip and move Flatfield to Applications. Allow microphone access when prompted. These builds are ad hoc signed and [Apple has not notarized them](https://support.apple.com/en-us/102445).
 - **Windows x64** — Extract the ZIP and open `Flatfield.exe`. The preview is unsigned, so Windows may show a publisher warning.
 
@@ -19,11 +20,7 @@ Before measuring on Mac or Windows, set both your mic and speakers to **48 kHz**
 
 ## Why Flatfield?
 
-[REW (Room EQ Wizard)](https://www.roomeqwizard.com/) is an incredible, deeply capable acoustic toolkit that does far more than speaker calibration. If you want deep manual room acoustics research, REW is the gold standard.
-
-For speaker calibration specifically, though, the workflow is a known sequence of steps that is very manual in REW: capturing sweeps across listening positions, windowing and averaging, avoiding unfixable acoustic dips, verifying speaker compression and distortion, tuning filter banks, dialing in a clip-safe preamp, limiter, and high-pass filter, and exporting formats per app.
-
-Flatfield automates the right steps in the right order and makes the expert choices for you. If what you want is an accurate speaker calibration without becoming an acoustic engineer first, it's a huge simplification — and most people will end up with a better calibration than doing all of those steps by hand in REW.
+[REW (Room EQ Wizard)](https://www.roomeqwizard.com/) offers detailed tools for exploring room acoustics. Flatfield focuses on one guided task. Choose a target, move the mic when prompted, then save the correction for your EQ. Flatfield combines the measurements, tests the correction through your speakers, and prepares the files for each app.
 
 ## Walkthrough
 
@@ -46,7 +43,7 @@ Pick the target curve independently of the setup. Stereo defaults to **Harman ro
 
 ### 2. Measure across your listening spots
 
-Flatfield guides you through each listening spot (for a laptop: left ear, center of head, and right ear), plays sweeps in rounds, builds the correction live, and automatically stops once every band settles. For Laptop, if low bass is buried in room noise, Flatfield prompts for a quick 2 cm close-mic sweep per speaker and joins it seamlessly onto your ear-position curves.
+Flatfield guides you through each listening spot, plays sweeps in rounds, and updates the correction as it goes. Each spot stops when the result settles or after eight rounds, even if some bands are still changing. For Laptop, measure at the left ear, right ear and then the center of the head. If low bass is buried in room noise, Flatfield asks for one more sweep about 2 cm from each speaker and combines it with the ear-position measurements.
 
 Stereo keeps the room response. For one listener, place the mic at ear height at the left ear, center of the head, then right ear. For several seats, measure once at head center in each seat, in any order. Every seat gets equal weight.
 
@@ -54,7 +51,7 @@ Stereo keeps the room response. For one listener, place the mic at ear height at
 
 ### 3. Review the solved result
 
-See Before, Target, and After curves on one shared playable-range chart alongside the exact filter correction strip, with non-playable extremes dimmed and excluded from scoring.
+Compare the measured Before curve, the Target and the predicted After curve on one chart. The strip below shows the correction. Frequencies outside the playable range are dimmed and excluded from scoring.
 
 ![Review screen showing the measured target curve and Left speaker Spotlight chart](docs/images/03-review.png)
 
@@ -66,13 +63,13 @@ Save a single folder containing ready-to-use files for EasyEffects, PipeWire, Ca
 
 ## What's under the hood
 
-- **Closed-loop empirical tuning:** iteratively plays your actual correction through the speakers and re-measures across listening positions until each band converges to its measured repeatability floor — catching real speaker compression and distortion instead of guessing.
-- **Automatic close-mic bass extension:** when room noise hides the low end, Flatfield guides a quick 2 cm close-mic bass sweep per speaker and joins it cleanly onto your ear-position measurements.
-- **Room-free laptop measurement & position-dependent dip protection:** strips room reflections on portable setups, averages across spots, and never wastes headroom boosting into narrow acoustic nulls that EQ can't fix.
-- **Opposing-speaker pair balancing:** matches symmetric pairs (L/R, Surround L/R, Rear L/R) to their common 1/3-octave achievable envelope and shared playable edges so the stereo image stays centered without copying narrow single-ear dips.
-- **Multi-start optimization + per-engine filter math:** fits to the ideal achievable curve (greedy placement + bounded Levenberg–Marquardt + seeded CMA-ES), then realizes filters for each target engine's actual arithmetic (including `f32` IIR stability limits below 40 Hz for EasyEffects and PipeWire).
-- **Clip-safe volume & steep sub-bass protection:** optimizes output gain per correction with a True Peak (`< 0 dBTP`) limiter (`< 1%` activity, `<= 3 dB` max reduction) and BS.1770 loudness tracking, plus a 24 dB/oct Butterworth high-pass below what band-limited speakers can physically play (never cutting subwoofers or full-range speakers).
-- **One-click export for every EQ you already use:** exports only the single empirically measured curve to EasyEffects, PipeWire, CamillaDSP, Convolver (`.wav`/`.irs`), Equalizer APO, Generic PEQ, and Wavelet/Poweramp Graphic EQ — with a self-contained `index.html` / `README.md` install guide.
+- **Repeated measurements** — Flatfield plays the correction through your speakers and measures again, checking for compression and distortion at the levels it tests. Speakers can still distort at higher listening volumes. Turn the volume down if you hear distortion.
+- **Close-mic bass measurement for Laptop** — A short sweep near each speaker fills in bass that room noise hides at your ears.
+- **Room reflections** — Laptop reduces the influence of room reflections so the correction travels with the computer. Stereo keeps the room response. Both use multiple measurements to avoid boosting narrow dips that move with the mic.
+- **Left/right balancing** — Flatfield matches the two speakers over the range both can play, using 1/3-octave smoothing to keep narrow dips at one ear from affecting both speakers.
+- **Filter fitting** — Flatfield uses greedy placement, bounded Levenberg–Marquardt optimization and seeded CMA-ES to fit the filters. It accounts for each EQ's arithmetic, including `f32` IIR stability limits below 40 Hz for EasyEffects and PipeWire.
+- **Volume and bass protection** — A preamp leaves room for boosts. Flatfield uses BS.1770 loudness estimates to set gain for EasyEffects presets, which also include a true-peak limiter. For speakers with limited bass, a 24 dB/octave Butterworth high-pass filter reduces energy below their measured range.
+- **One export** — One Save writes every format for the target you measured, along with installation instructions in `index.html` and `README.md`.
 
 ## Status
 

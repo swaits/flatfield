@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 /// The fake speakers' low end with the subwoofer playing, and without it, Hz.
 const WITH_SUB_HZ: f64 = 35.0;
 const WITHOUT_SUB_HZ: f64 = 120.0;

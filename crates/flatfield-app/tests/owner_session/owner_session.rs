@@ -12,7 +12,7 @@
 //!
 //! The recording is the owner's and is never committed:
 //! `FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> cargo test -p flatfield-app
-//! --test owner_session -- --ignored --nocapture`.
+//! --test owner_session owner_session:: -- --ignored --nocapture`.
 //!
 //! `owner_session_export` saves it through the Export screen's "Save all formats" and
 //! reads every file back, the one-EQ files too. With `FLATFIELD_OWNER_EXPORT=<a folder that does not exist>`

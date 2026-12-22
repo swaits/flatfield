@@ -12,7 +12,7 @@ use flatfield_audio::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 
 /// This laptop's speakers and the owner's UMIK-2 (fake audio).
 struct WithUmik2(FakeBackend);

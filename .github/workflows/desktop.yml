@@ -36,7 +36,7 @@ jobs:
       - name: Prepare native toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Check microphone selection and Stereo through export
-        run: cargo test --locked --release -p flatfield-app --test mic_hotplug --test sub_measure -- stereo_ umik --test-threads=1
+        run: cargo test --locked --release -p flatfield-app --test workflow -- stereo_ umik --test-threads=1
       - name: Check native audio routing
         run: cargo test --locked --release -p flatfield-audio --lib -- native_ direction_and_rate_come_from_real_configs
       - name: Build, package and launch the extracted executable in version mode

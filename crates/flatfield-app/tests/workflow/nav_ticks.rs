@@ -12,7 +12,7 @@ use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::{FlatfieldApp, Screen, synthetic_laptop_backend};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 
 const CALIBRATION_STEPS: [Screen; 6] = [
     Screen::Scenario,
