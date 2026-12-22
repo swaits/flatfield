@@ -242,11 +242,11 @@ impl FlatfieldApp {
             };
         }
         let estimate = self.spot_estimate_s();
+        let stopped = self
+            .spot_status
+            .as_ref()
+            .is_some_and(|s| s.headline == "Stopped");
         if self.spots[cur].is_none() {
-            let stopped = self
-                .spot_status
-                .as_ref()
-                .is_some_and(|s| s.headline == "Stopped");
             return Guide {
                 step: format!(
                     "{}Put the mic at {place}, then press Measure spot {}",
@@ -256,6 +256,12 @@ impl FlatfieldApp {
                 time: about_roughly(estimate, "at this spot"),
             };
         }
+        // Stopping a repeat keeps the spot's earlier result: say so.
+        let state = if stopped {
+            format!("Stopped. Spot {} kept.", cur + 1)
+        } else {
+            format!("Spot {} done.", cur + 1)
+        };
         match self.next_unmeasured() {
             Some(i) => {
                 let left: usize = self
@@ -267,8 +273,7 @@ impl FlatfieldApp {
                     .sum();
                 Guide {
                     step: format!(
-                        "Spot {} done. Next: move the mic to {} (spot {}), then press Next spot",
-                        cur + 1,
+                        "{state} Next: move the mic to {} (spot {}), then press Next spot",
                         self.spot_place(i),
                         i + 1
                     ),
@@ -277,6 +282,7 @@ impl FlatfieldApp {
             }
             None => Guide {
                 step: match self.spots.len() {
+                    _ if stopped => format!("{state} Press Next: Review"),
                     1 => "Spot measured. Press Next: Review".to_string(),
                     n => format!("All {n} spots done. Press Next: Review"),
                 },
@@ -288,8 +294,7 @@ impl FlatfieldApp {
 
 /// The longest Measure instruction: its slot holds this many lines at any width, so
 /// nothing below moves as the words change.
-pub const LONGEST_MEASURE: &str =
-    "Spot 2 done. Next: move the mic to the middle of your head (spot 3), then press Next spot";
+pub const LONGEST_MEASURE: &str = "Stopped. Spot 2 kept. Next: move the mic to the middle of your head (spot 3), then press Next spot";
 
 /// The longest time either page shows (see [`LONGEST_MEASURE`]).
 const LONGEST_TIME: &str = "Test sound stops by itself in 1 min 59 s";

@@ -606,7 +606,12 @@ fn stop_in_round_two(h: &mut Harness<'_, FlatfieldApp>, spot: usize) {
     h.get_by_label("Stop sound").click();
     step_until(h, |s| !s.is_measuring());
     h.step();
-    assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+    assert_eq!(
+        h.state().error_message(),
+        None,
+        "stopping by hand is no error"
+    );
+    assert!(h.query_by_label_contains("Stopped. ").is_some());
 }
 
 /// B4: a spot measured again replaces its captures as a whole. Spot 1 takes every

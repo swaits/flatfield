@@ -545,7 +545,8 @@ impl FlatfieldApp {
             let status = status.filter(|_| heard == 0.0);
             let value = match (assessment.and_then(|a| a.bands.get(i)), shown) {
                 (Some(b), _) if b.signal_spl.is_none() => "—".to_string(),
-                (_, Some(v)) => format!("{v:.0}"),
+                // Under the quietest audible sound there is no reading, only its absence.
+                (_, Some(v)) if v >= 0.0 => format!("{v:.0}"),
                 _ => "—".to_string(),
             };
             painter.text(

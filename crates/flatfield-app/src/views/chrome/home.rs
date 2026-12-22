@@ -32,7 +32,7 @@ impl FlatfieldApp {
                 egui::Label::new(
                     RichText::new(
                         "Flatfield listens to your speakers where you sit and builds a \
-                         correction for them. A measurement takes about ten minutes.",
+                         correction for them. A measurement takes about 12 minutes.",
                     )
                     .color(tokens.text_muted),
                 )
