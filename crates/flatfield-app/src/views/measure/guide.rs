@@ -276,7 +276,13 @@ pub(crate) fn draw_guide(ui: &mut egui::Ui, tokens: &Tokens, g: &Guide, longest:
         job.wrap.max_rows = rows;
         ui.painter().layout_job(job)
     };
-    let rows = lay(longest, usize::MAX).rows.len().max(1);
+    // The longest wording's lines, or more for a longer one (an error's next step):
+    // never cut short.
+    let rows = lay(longest, usize::MAX)
+        .rows
+        .len()
+        .max(lay(&g.step, usize::MAX).rows.len())
+        .max(1);
     let galley = lay(&g.step, rows);
     let h = rows as f32 * ui.text_style_height(&style);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());

@@ -570,7 +570,10 @@ fn stop_halts_within_100_ms() {
         h.step();
         // A stop is no error: the instruction says to measure the spot again.
         assert_eq!(h.state().error_message(), None);
-        assert!(h.query_by_label_contains("Stopped. Put the mic at").is_some());
+        assert!(
+            h.query_by_label_contains("Stopped. Put the mic at")
+                .is_some()
+        );
         assert!(h.state().spot_measurement(0).is_none());
         assert!(h.query_by_label("Stop sound").is_none());
         ms
@@ -605,7 +608,10 @@ fn stop_halts_within_100_ms() {
         h.step();
         // A stop is no error: the instruction says to measure the spot again.
         assert_eq!(h.state().error_message(), None);
-        assert!(h.query_by_label_contains("Stopped. Put the mic at").is_some());
+        assert!(
+            h.query_by_label_contains("Stopped. Put the mic at")
+                .is_some()
+        );
         assert!(h.state().spot_measurement(0).is_none());
         ms
     });
@@ -816,8 +822,7 @@ fn rail_and_screen_spot_wording_match_at_every_spot() {
         // Rail row (exact label) and the screen heading (starts with it).
         assert!(h.query_by_label(&words).is_some(), "rail lacks {words}");
         assert!(
-            h.query_by_label_contains(&format!("{words} · "))
-                .is_some(),
+            h.query_by_label_contains(&format!("{words} · ")).is_some(),
             "screen lacks {words}"
         );
     }
@@ -916,12 +921,8 @@ fn sweep_progress_time_left_and_mic_level_show_and_update() {
         shown.len() >= 10,
         "progress words on screen and moving: {shown:?}"
     );
-    assert!(
-        shown
-            .iter()
-            .any(|s| s.starts_with("Sweep ") && s.contains(" s left in this sweep")),
-        "{shown:?}"
-    );
+    // The one time on the page is the instruction's: the sweep row carries none.
+    assert!(shown.iter().all(|s| !s.contains(" left")), "{shown:?}");
     assert!(fracs.len() >= 10, "bar moves: {fracs:?}");
     assert!(mic_seen, "mic level shown in plain words");
     assert!(

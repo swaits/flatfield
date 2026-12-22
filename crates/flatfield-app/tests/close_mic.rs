@@ -459,7 +459,7 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
         "the card asks for the left speaker up close"
     );
     assert!(
-        h.query_by_label_contains("If the speaker is underneath, hold the mic at the front edge")
+        h.query_by_label_contains("If the speaker is underneath, hold it at the front edge")
             .is_some(),
         "the card says what to do with a speaker underneath"
     );
@@ -905,10 +905,7 @@ fn each_speaker_up_close_is_one_check_and_one_sweep_that_is_kept() {
             at_close_mic_probed(Vec2::new(1280.0, 800.0), false, &dir, probe.clone());
         h.run_steps(2);
         assert!(
-            h.query_by_label_contains(
-                "Takes about 15 s"
-            )
-            .is_some(),
+            h.query_by_label_contains("Takes about 15 s").is_some(),
             "the card says how long it takes"
         );
         probe.take();

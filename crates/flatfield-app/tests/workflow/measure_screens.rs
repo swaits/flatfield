@@ -72,7 +72,14 @@ impl Backend for Rig {
         req: LoopStreamRequest,
         on_chunk: &mut dyn FnMut(&[f64]),
     ) -> Result<()> {
-        self.inner.play_loop(o, i, req, on_chunk)
+        let deaf = self.deaf.load(Ordering::SeqCst);
+        self.inner.play_loop(o, i, req, &mut |c: &[f64]| {
+            if deaf {
+                on_chunk(&vec![0.0; c.len()]);
+            } else {
+                on_chunk(c);
+            }
+        })
     }
 }
 
