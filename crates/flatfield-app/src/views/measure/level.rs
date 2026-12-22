@@ -567,7 +567,7 @@ pub(crate) fn level_request_in_bands(
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
     let trusted = cal
-        .filter(|c| crate::safe_level::mic_match(c, &req.input_device) != Some(false))
+        .filter(|c| crate::safe_level::mic_match(c, &req.input_device) == Some(true))
         .and_then(crate::safe_level::trusted_sensitivity)
         .filter(|_| mic_volume_checked);
     req.needs_full_mic_volume = trusted.is_some();
