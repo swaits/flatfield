@@ -23,7 +23,8 @@ test jobs="4":
         "$out/build.json" > "$out/programs"
     test -s "$out/programs" || { echo "no test programs found"; exit 1; }
     alone=" flatfield_app flatfield flatfield_audio pipewire_real pw_orphan rtkit_limit spot_timing frame_cost pipewire_devices real_device "
-    engines=" export_qc export_conv "
+    # The 100 ms Stop check and live recordings also need their own test thread.
+    serial=" measure_flow export_qc export_conv "
     # Run the named programs one after another, each as cargo would (in its package folder).
     run() {
         local name dir exe began log
@@ -42,18 +43,21 @@ test jobs="4":
         done < "$out/programs"
     }
     # The side-by-side jobs, longest first (the order only affects the total time).
-    first=(close_mic workflow measurement chart_screens owner_session volume_proof)
+    first=(close_mic volume_proof workflow measurement chart_screens owner_session)
     rest=()
     while read -r n; do
-        [[ "$alone $engines ${first[*]} " == *" $n "* ]] || rest+=("$n")
+        [[ "$alone $serial ${first[*]} " == *" $n "* ]] || rest+=("$n")
     done < <(cut -f1 "$out/programs" | sort -u)
     export out
     export -f run
+    # Each harness defaults to all CPUs. Share them among simultaneous programs.
+    jobs={{jobs}}
+    cpus=$(getconf _NPROCESSORS_ONLN)
+    threads=$((jobs > 0 ? (cpus + jobs - 1) / jobs : 1))
     printf '%s\0' "${first[@]}" "${rest[@]}" \
-        | xargs -0 -P {{jobs}} -n1 bash -c 'run "$1"' _
+        | RUST_TEST_THREADS="${RUST_TEST_THREADS:-$threads}" xargs -0 -P "$jobs" -n1 bash -c 'run "$1"' _
     run "$alone"
-    # Keep each live recording clear of the other engines in the same program.
-    RUST_TEST_THREADS=1 run "$engines"
+    RUST_TEST_THREADS=1 run "$serial"
     if [ -e "$out/failed" ]; then
         grep '^FAILED:' "$out/failed"
         exit 1
