@@ -174,6 +174,7 @@ impl FlatfieldApp {
             return;
         }
         if self.screen == Screen::Review {
+            self.listen.stop();
             self.start_packing();
         }
         if self.screen == Screen::Export {
