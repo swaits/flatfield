@@ -23,7 +23,7 @@ out_dir=$source_dir/target/dist
 mkdir -p "$work_dir" "$out_dir"
 
 if [[ $action != smoke ]]; then
-    podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 0 \
+    podman run --rm --user 0 \
         -v "$source_dir:/src:ro" -v "$work_dir:/work" -v "$out_dir:/out" \
         -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" "$build_image" \
         bash /src/packaging/container-build.sh "$distro"

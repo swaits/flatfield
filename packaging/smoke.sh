@@ -36,11 +36,43 @@ test -s "$association"
 grep -q 'wgpu' "$notice"
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
 export XDG_CONFIG_HOME=$scratch/config XDG_DATA_HOME=$scratch/data
 export XDG_STATE_HOME=$scratch/state XDG_RUNTIME_DIR=$scratch/runtime
-export FLATFIELD_FAKE_AUDIO=1 WINIT_UNIX_BACKEND=x11
+export PIPEWIRE_REMOTE=flatfield-smoke
 mkdir -m 700 "$XDG_RUNTIME_DIR"
+mkdir -p "$XDG_CONFIG_HOME/pipewire"
+cat > "$XDG_CONFIG_HOME/pipewire/smoke.conf" <<'EOF'
+context.properties = { core.daemon = true core.name = flatfield-smoke support.dbus = false }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+    { name = libpipewire-module-profiler }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-access }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-adapter }
+]
+context.objects = [
+    { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
+    { factory = adapter args = {
+        factory.name = support.null-audio-sink node.name = smoke-null-sink
+        media.class = Audio/Sink audio.position = [ FL FR ]
+    } }
+]
+EOF
+prlimit --core=1:1 -- pipewire -c smoke.conf > "$scratch/pipewire.log" 2>&1 &
+server=$!
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -rf "$scratch"' EXIT
+for _ in {1..100}; do
+    [[ -S "$XDG_RUNTIME_DIR/$PIPEWIRE_REMOTE" ]] && break
+    sleep 0.1
+done
+if ! timeout 5 pw-cli info 0 >/dev/null; then
+    cat "$scratch/pipewire.log" >&2
+    exit 1
+fi
+pw-top --help | grep -F -- --batch-mode
 session="$scratch/Packaging smoke test.flatfield"
 cp /src/crates/flatfield-app/tests/fixtures/old_session_2spot.flatfield "$session"
 gio info -a standard::content-type "$session" | grep -F "standard::content-type: $mime"
@@ -50,8 +82,9 @@ gio mime "$mime" "$app_id.desktop"
 prlimit --core=1:1 -- xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- \
     bash -euc '
     timeout 45 gio open "$1"
-    trap "pkill -x flatfield || true" EXIT
-    timeout 45 xdotool search --sync --onlyvisible --name "^Flatfield$" >/dev/null
+    window=$(timeout 45 xdotool search --limit 1 --sync --onlyvisible --name "^Flatfield$")
+    pid=$(xdotool getwindowpid "$window")
+    trap "kill $pid 2>/dev/null || true" EXIT
     echo "$2 install to first visible window: $(( $(date +%s%3N) - $3 )) ms"
     recent="$XDG_DATA_HOME/flatfield/recent.json"
     for _ in {1..450}; do

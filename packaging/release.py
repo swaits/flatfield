@@ -1,6 +1,7 @@
 """Prepare a local release or explicitly publish its verified tag to GitHub."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import platform
@@ -44,9 +45,7 @@ def package_commands():
     system = platform.system()
     if system == "Linux":
         return [["bash", "packaging/containers.sh", distro, "both"] for distro in ("arch", "deb")]
-    if system == "Darwin":
-        return [["bash", "packaging/native.sh"]]
-    if system == "Windows":
+    if system in ("Darwin", "Windows"):
         return [["bash", "packaging/native.sh"]]
     raise ValueError(f"Flatfield does not package on {system}.")
 
@@ -79,8 +78,12 @@ def prepare(version, dry_run):
         stage = Path(scratch) / "tree"
         run("git", "worktree", "add", "--detach", str(stage), before)
         try:
+            version_entries = (
+                r'(?m)^(version = "|flatfield-[\w-]+ = \{ path = "crates/[^"]+", version = ")'
+                rf'{re.escape(current)}"'
+            )
             (stage / "Cargo.toml").write_text(
-                manifest.replace(f'version = "{current}"', f'version = "{version}"'),
+                re.sub(version_entries, lambda match: f'{match[1]}{version}"', manifest),
                 encoding="utf-8",
             )
             pkgbuild = stage / "packaging/PKGBUILD"
@@ -93,8 +96,8 @@ def prepare(version, dry_run):
             changelog.write_text(f"# Changelog\n\n{entry}\n{notes}", encoding="utf-8")
             run("cargo", "update", "--workspace", cwd=stage)
             run("just", "check", cwd=stage)
-            for command in commands:
-                run(*command, cwd=stage)
+            with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+                list(pool.map(lambda command: run(*command, cwd=stage), commands))
             run("git", "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", "packaging/PKGBUILD", cwd=stage)
             run("git", "commit", "-m", f"Release Flatfield {version}", cwd=stage)
             release = output("git", "rev-parse", "HEAD", cwd=stage)
