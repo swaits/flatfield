@@ -37,6 +37,8 @@ const INPUT_RING: usize = 1 << 18;
 const OUTPUT_RING: usize = 1 << 17;
 const SCRATCH: usize = 4096;
 const CONTROLLER_POLL: Duration = Duration::from_millis(2);
+/// How long after a stream error the route watch may take to see a device go.
+const UNPLUG_SEEN: Duration = Duration::from_secs(1);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(10);
 
 /// The longest ring a PipeWire stream may have (frames).
@@ -566,8 +568,12 @@ struct OutputState {
     /// Set once the capture loop finishes so teardown drain doesn't count.
     done: Arc<AtomicBool>,
     stop: crate::StopHandle,
-    /// Live linear gain (f64 bits) for a loop; `None` plays as given.
-    gain: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Live linear gain (f64 bits) for a loop and the loop samples played so far;
+    /// `None` plays as given.
+    gain: Option<(
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
 }
 
 fn output_cb<T>(
@@ -582,15 +588,17 @@ where
         let frames = data.len() / channels.max(1);
         let mut done = 0usize;
         let mut missed = false;
-        let gain = state.gain.as_ref().map_or(1.0, |g| {
+        let gain = state.gain.as_ref().map_or(1.0, |(g, _)| {
             f64::from_bits(g.load(Ordering::Relaxed)).clamp(0.0, 1.0) as f32
         });
+        let mut popped = 0u64;
         while done < frames {
             let n = (frames - done).min(state.scratch.len());
             for slot in state.scratch[..n].iter_mut() {
                 *slot = match state.consumer.pop() {
                     Ok(v) => {
                         state.primed = true;
+                        popped += 1;
                         v
                     }
                     Err(_) => {
@@ -618,6 +626,9 @@ where
             done += n;
         }
         state.rendered.fetch_add(frames, Ordering::Relaxed);
+        if let Some((_, played)) = &state.gain {
+            played.fetch_add(popped, Ordering::Relaxed);
+        }
         if missed && state.primed && !state.stop.is_stopped() && !state.done.load(Ordering::Relaxed)
         {
             state.underruns.fetch_add(1, Ordering::Relaxed);
@@ -938,7 +949,10 @@ impl Flags {
         ceiling_dbfs: f64,
         stop: crate::StopHandle,
         underruns: Arc<std::sync::atomic::AtomicU64>,
-        gain: Option<Arc<std::sync::atomic::AtomicU64>>,
+        gain: Option<(
+            Arc<std::sync::atomic::AtomicU64>,
+            Arc<std::sync::atomic::AtomicU64>,
+        )>,
     ) -> OutputState {
         OutputState {
             gain,
@@ -1001,6 +1015,20 @@ impl CpalBackend {
     }
 
     /// Recheck the route every few seconds while a run plays.
+    /// The first of `names` that is no longer the node `expect` found for it.
+    fn gone(&self, expect: &[(u64, bool)], names: &[(&str, bool)]) -> Option<String> {
+        let g = self.source.snapshot().graph()?;
+        names
+            .iter()
+            .zip(expect)
+            .find(|((n, _), (id, _))| {
+                pipewire::node_of(n)
+                    .and_then(|node| pw_node(&g, n, node).ok())
+                    .is_none_or(|hw| hw.id != *id)
+            })
+            .map(|((n, _), _)| (*n).to_string())
+    }
+
     fn watch(
         &self,
         expect: &[(u64, bool)],
@@ -1091,14 +1119,20 @@ impl Backend for CpalBackend {
     /// PipeWire lists from its graph, opening nothing (so no effects probe
     /// either). Raw sound cards skip a busy device, so those wait.
     fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {
+        // Whatever the server answers, the answer comes now: an error ends the
+        // sound (N4). CoreAudio, WASAPI and raw cards wait for the lock; there a
+        // device that goes away fails its stream, which ends the sound.
         let server = self.source.snapshot();
-        if self.source.startup_problem(&server).is_some() {
-            return None;
+        if let Some(problem) = self.source.startup_problem(&server) {
+            return Some(Err(AudioError::NotDirect(problem)));
         }
         self.note_checked_mics(&server);
         match server {
             Server::Graph(g) => Some(Ok(g.devices())),
-            _ => None,
+            Server::Unverifiable => {
+                Some(Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())))
+            }
+            Server::Native | Server::None => None,
         }
     }
 
@@ -1204,6 +1238,19 @@ impl Backend for CpalBackend {
                 break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
+                // An unplugged device fails the stream a moment before the route
+                // watch sees it go: a device that went is not a dropout to measure
+                // again (N5).
+                let until = Instant::now() + UNPLUG_SEEN;
+                while watch.failed().is_none() && Instant::now() < until {
+                    std::thread::sleep(CONTROLLER_POLL);
+                }
+                if let Some(m) = watch.failed() {
+                    let names = [(input_name, true), (output_name, false)];
+                    break Err(self
+                        .gone(&expect, &names)
+                        .map_or(AudioError::NotDirect(m), AudioError::DeviceNotFound));
+                }
                 // Samples lost or late in our own stream: this sweep is
                 // spoiled.
                 break Err(AudioError::Backend(format!(
@@ -1342,7 +1389,7 @@ impl Backend for CpalBackend {
                 req.ceiling_dbfs,
                 req.stop.clone(),
                 req.underruns.clone(),
-                Some(req.gain.clone()),
+                Some((req.gain.clone(), req.played.clone())),
             ),
             flags.errored.clone(),
         )?;
@@ -2006,6 +2053,10 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert_eq!(refusal(err), pipewire::CANNOT_VERIFY, "{i}");
         }
+        // N4: while sound plays the answer comes at once, and it is the refusal
+        // (it waited for the sound to end).
+        let beside = be.devices_beside_sound().map(|r| r.map_err(refusal).err());
+        assert_eq!(beside, Some(Some(pipewire::CANNOT_VERIFY.to_string())));
     }
 
     #[test]
