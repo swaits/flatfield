@@ -81,3 +81,5 @@
 - If it's a single seat, multiple positions for that one seat. If it's multiple seats, one position per seat. [agent, attributed to owner 2026-12-15]
 - For stereo, guide the mic at left ear, right ear and center for one seat, or once at head center for each of several seats. [agent reading 2026-12-15]
 - Run the project's full check before starting parallel workers that build in the same machine's CPU, and take any count reported to the person from a command's output. [retro 2026-12-21 p142]
+- No that defeats the purpose of the app. And how can you know what a completely external system can or cannot do??? You'd be "compensating" in some case where you shouldn't and then the curve would be fucked, preventing the user from actually getting what they want. [owner 2026-12-22]
+- Never move, tilt or bend the chosen target curve (level included) to make a result look closer. The target is what the person chose; report the miss honestly instead. Do not propose a floating target again, and do not build compensation on a guess about what the speakers or the rest of the system can do. [agent reading 2026-12-22]
