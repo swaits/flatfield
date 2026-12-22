@@ -203,7 +203,7 @@ impl Guard {
             change_db: rise,
         };
         // A level that is not a number is never a safe one.
-        if !(at_ear <= self.ear_limit) || !played_dbfs.is_finite() {
+        if at_ear.is_nan() || at_ear > self.ear_limit || !played_dbfs.is_finite() {
             return Err((VolumeChange::TooLoud, seen));
         }
         let last = rises.last().copied();

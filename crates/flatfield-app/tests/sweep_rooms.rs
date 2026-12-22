@@ -212,8 +212,8 @@ fn sweep(
 const LABELS: [(usize, &str); 3] = [(0, "Left"), (1, "Right"), (0, TOGETHER_LABEL)];
 
 fn one_room(seed: u64) -> Outcome {
-    let stereo = seed % 2 == 0;
-    let calibrated = (seed - 1) / 2 % 2 == 0;
+    let stereo = seed.is_multiple_of(2);
+    let calibrated = ((seed - 1) / 2).is_multiple_of(2);
     let sens = if calibrated { -11.0 } else { -18.0 };
     let (room, spots) = Room::new(seed, stereo, sens);
     let cal = calibrated.then(|| {
