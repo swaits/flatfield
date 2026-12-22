@@ -7,12 +7,12 @@ format = "pipewire"
 # PipeWire docs do not specify a hard node count limit; 32 biquads per channel is a safe upper bound.
 max_filters = 32
 shelves = true
-# Builtin bq_* controls accept arbitrary positive floats; 0.1..20.0 avoids degenerate Q values.
+# PipeWire 1.6 silently clamps a bq_* filter's Q to at most 10 and its gain to at most
+# +20 dB (measured on a real filter-chain), so nothing past those is written.
 q_min = 0.1
-q_max = 20.0
-# Safe gain bounds for speaker/room correction; docs impose no hard limit.
+q_max = 10.0
 gain_min_db = -24.0
-gain_max_db = 24.0
+gain_max_db = 20.0
 # Strictly below Nyquist at 48 kHz.
 freq_min_hz = 10.0
 freq_max_hz = 22000.0

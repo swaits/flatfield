@@ -271,9 +271,16 @@ pub fn with_output_gain(
     let gain_db = if has_limiter(profile.format) {
         gain.limited_db
     } else {
-        // The whole band the file plays, under 10 Hz included ([`largest_boost_db`]).
+        // The filters as written, over the whole band they play ([`largest_boost_db`]):
+        // a filter list's host computes them at its own rate; a convolver or GraphicEQ
+        // file holds them computed at the profile's.
+        let rates = match profile.format {
+            FormatId::Convolver | FormatId::GraphicEq => &[profile.constraints.sample_rate][..],
+            _ => &flatfield_dsp::optimize::PLAYBACK_RATES[..],
+        };
+        let written = quantize_correction(correction, &profile.constraints);
         gain.unlimited_db
-            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(correction))
+            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(&written, rates))
     };
     // Rounded down to what the format can write, so that the file plays at exactly
     // this gain and never above it.
