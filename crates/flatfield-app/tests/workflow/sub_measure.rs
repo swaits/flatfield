@@ -108,6 +108,10 @@ fn strain(played: &[f64], limit: f64) -> Vec<f64> {
 }
 
 impl Backend for Speakers {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         Ok(vec![
             dev("front:CARD=PCH,DEV=0", "HDA Intel PCH", false, true),
@@ -157,8 +161,10 @@ impl Backend for Speakers {
             };
             let mut y = sys.run(&driven, 48_000);
             let mut room = Rng::new(seed);
+            // 0.3: as loud at the mic as the Level fake (0.092), so the sweeps
+            // agree with the level that was checked.
             for v in &mut y {
-                *v += 3e-5 * room.gaussian();
+                *v = (*v + 3e-5 * room.gaussian()) * 0.3;
             }
             y
         })

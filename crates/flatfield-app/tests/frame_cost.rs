@@ -22,6 +22,10 @@ struct CountingBackend {
 }
 
 impl Backend for CountingBackend {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.enumerations.fetch_add(1, Ordering::SeqCst);
         self.inner.devices()
@@ -37,7 +41,11 @@ impl Backend for CountingBackend {
 fn harness() -> (Harness<'static, FlatfieldApp>, Arc<AtomicUsize>) {
     let enumerations = Arc::new(AtomicUsize::new(0));
     let backend = Arc::new(CountingBackend {
-        inner: FakeBackend::with_closure(|played| SimSystem::laptop(48_000.0).run(played, 48_000)),
+        // As loud at the mic as its Level reading, like the app's own synthetic laptop.
+        inner: FakeBackend::with_closure(|played| {
+            let y = SimSystem::laptop(48_000.0).run(played, 48_000);
+            y.iter().map(|v| v * flatfield_app::SYNTH_GAIN).collect()
+        }),
         enumerations: Arc::clone(&enumerations),
     });
     let mut h = Harness::builder()

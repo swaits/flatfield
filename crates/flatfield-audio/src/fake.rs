@@ -36,6 +36,9 @@ pub struct FakeBackend {
     /// run instead of all at the end (default 1 ms, about 50x real time; use
     /// `Duration::from_millis(50)` for real time, zero for none).
     pub progress_pace: std::time::Duration,
+    /// The answer to [`Backend::checks_mic_volume`]: true models PipeWire, which
+    /// checks the microphone's volume; false models raw ALSA, which cannot.
+    pub checks_mic_volume: bool,
 }
 
 impl FakeBackend {
@@ -67,6 +70,7 @@ impl FakeBackend {
             loop_speedup: 10.0,
             loop_peaks: std::sync::Mutex::new(Vec::new()),
             progress_pace: std::time::Duration::from_millis(1),
+            checks_mic_volume: true,
         }
     }
 
@@ -79,6 +83,10 @@ impl FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    fn checks_mic_volume(&self, _input_name: &str) -> bool {
+        self.checks_mic_volume
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         Ok(vec![
             DeviceInfo {
@@ -245,7 +253,7 @@ impl Backend for FakeBackend {
                 req.stop.stop();
             }
             let mut chunk: Vec<f32> = (0..LOOP_BLOCK)
-                .map(|k| req.loop_samples[(pos + k) % req.loop_samples.len()] as f32)
+                .map(|k| (req.loop_samples[(pos + k) % req.loop_samples.len()] * req.gain()) as f32)
                 .collect();
             pos = (pos + LOOP_BLOCK) % req.loop_samples.len();
             safety.process(&mut chunk);

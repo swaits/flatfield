@@ -78,7 +78,8 @@ impl Laptop {
                         *v += 0.15 * rng.gaussian();
                     }
                 }
-                y
+                // As loud at the mic as the Level fake above, like the app's own laptop.
+                y.iter().map(|v| v * flatfield_app::SYNTH_GAIN).collect()
             }),
             fail_first: AtomicUsize::new(fail_first),
             played,
@@ -102,6 +103,10 @@ impl Laptop {
 }
 
 impl Backend for Laptop {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let mut d = vec![
             dev("default", "", true, true),

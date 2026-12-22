@@ -22,6 +22,10 @@ const CAL: &str = include_str!("fixtures/umik2_8199999.txt");
 struct CaptureOnly(CpalBackend);
 
 impl Backend for CaptureOnly {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.0.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.0.devices()
     }

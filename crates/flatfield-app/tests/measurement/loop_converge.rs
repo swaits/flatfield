@@ -176,8 +176,10 @@ fn speaker_seeded(stuck_hz: Option<f64>, seed_base: u64) -> FakeBackend {
             (y[..m].iter().map(|v| v * v).sum::<f64>() / m as f64).sqrt() * 1e-3
         });
         let mut floor = Rng::new(9_000 + k as u64);
+        // 0.1 (−20 dB): about the 60 dB its Level reading says, so the sweeps agree
+        // with the volume checked (unscaled they read 22 dB over it).
         for v in &mut y {
-            *v += sigma * floor.gaussian();
+            *v = (*v + sigma * floor.gaussian()) * 0.1;
         }
         y
     })

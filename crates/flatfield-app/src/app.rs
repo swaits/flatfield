@@ -266,6 +266,7 @@ pub fn level_request(
         output_channel,
         cal,
         band_centers(50.0, 20_000.0),
+        true,
     )
 }
 
@@ -275,15 +276,23 @@ pub(crate) fn level_request_in_bands(
     output_channel: usize,
     cal: Option<&Calibration>,
     bands: Vec<f64>,
+    mic_volume_checked: bool,
 ) -> LevelRequest {
     let mut req = LevelRequest::new(output_device, input_device);
     req.output_channel = output_channel;
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
-    req.needs_full_mic_volume = crate::safe_level::needs_full_mic_volume(cal);
-    req.sensitivity_dbfs_at_94 = cal
+    let trusted = cal
         .and_then(crate::safe_level::trusted_sensitivity)
-        .unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+        .filter(|_| mic_volume_checked);
+    req.needs_full_mic_volume = trusted.is_some();
+    req.sensitivity_dbfs_at_94 = trusted.unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+    req.ear_limit_spl = crate::safe_level::EAR_LIMIT_SPL
+        - if trusted.is_some() {
+            0.0
+        } else {
+            crate::safe_level::UNCALIBRATED_MARGIN_DB
+        };
     req.cal_db = req
         .bands
         .iter()
@@ -2860,6 +2869,18 @@ impl FlatfieldApp {
                     s.countdown_s = None;
                 }
             }
+            Err(err @ MeasureError::VolumeChanged(_)) => {
+                // The volume changed since Level: its check no longer holds.
+                self.show_kept(spot);
+                self.connected.clear_level();
+                self.level_confirmed = false;
+                self.level_view = None;
+                self.level_note = None;
+                self.safe_ceiling = None;
+                self.spot_status = None;
+                self.screen = Screen::Level;
+                self.show_error(err.plain_message(), None);
+            }
             Err(err) => {
                 self.show_kept(spot);
                 let msg = if not_heard(&err) {
@@ -2929,6 +2950,10 @@ impl FlatfieldApp {
         if let Some(problem) = self.stereo_output_problem() {
             self.show_error(problem.to_string(), None);
             return;
+        }
+        if let Some(mic) = self.connected.input_name().map(str::to_owned) {
+            let checked = self.backend.checks_mic_volume(&mic);
+            self.connected.set_mic_volume_checked(checked);
         }
         let ready = match self.connected.ready_for_level() {
             Ok(r) => r,
@@ -3032,10 +3057,13 @@ impl FlatfieldApp {
                 // room-silence recording (SPEC §5.5).
                 self.noise_capture = Some(out.noise_capture);
                 self.level_view = Some(out.last.clone());
+                let ended = out.last.ended;
                 if continue_after && self.connected.record_level(out.last).is_ok() {
                     self.safe_ceiling = None;
                     self.level_confirmed = true;
                     self.screen = Screen::Measure;
+                } else if let Some(why) = ended {
+                    self.level_note = Some(level_end_text(why));
                 } else if out.stopped {
                     self.level_note = Some("Test sound stopped.".to_string());
                 }
@@ -5024,8 +5052,7 @@ impl FlatfieldApp {
             .as_ref()
             .filter(|v| v.assessment.is_some())
             .map(|v| {
-                let calibrated =
-                    crate::safe_level::needs_full_mic_volume(self.connected.calibration());
+                let calibrated = self.connected.trusted();
                 let reading = crate::safe_level::LevelReading::from_update(v, calibrated);
                 let mut base = MeasureRequest::new("", "");
                 base.level_dbfs = v.digital_dbfs;
@@ -5053,11 +5080,9 @@ impl FlatfieldApp {
             return note.clone();
         }
         match &view.assessment {
+            None if view.quieter_db > 0.0 => "Starting quietly…".to_string(),
             None => "Listening to the test sound…".to_string(),
             Some(a) => match &a.instruction {
-                Instruction::TurnUp { .. } if a.reading_spl.is_none() => {
-                    "Turn it up — the mic can't hear the speaker yet".to_string()
-                }
                 Instruction::RoomTooLoud => format!(
                     "{}. Turn off fans or wait for quiet, then press Start again.",
                     room_noise_text(view)
@@ -5692,6 +5717,28 @@ fn paint_scenario_icon(p: &egui::Painter, r: egui::Rect, sc: Scenario, color: Co
     }
 }
 
+/// Why the Level sound ended by itself, and what to do (AUDIO-1, AUDIO-14).
+fn level_end_text(why: flatfield_audio::level::LevelEnd) -> String {
+    use flatfield_audio::level::LevelEnd;
+    match why {
+        LevelEnd::NotHeard => "I can't hear the speakers. Check that:\n\
+             • the speakers are on, and picked on Connect\n\
+             • the microphone isn't muted, and this app may use it\n\
+             • the right microphone input is picked\n\
+             Then press Start again."
+            .to_string(),
+        LevelEnd::TooLoud => "Too loud, so the test sound stopped. Turn your volume well down, \
+             then press Start again."
+            .to_string(),
+        LevelEnd::TimeLimit => {
+            "The test sound stopped after 2 minutes. Press Start again when you're ready.".into()
+        }
+        LevelEnd::Paused => {
+            "The test sound stopped because the computer paused. Press Start again.".into()
+        }
+    }
+}
+
 fn room_noise_text(view: &LevelUpdate) -> String {
     let (noise, limit) = room_noise(view);
     if !noise.is_finite() {
@@ -5818,6 +5865,42 @@ mod tests {
 
     use super::*;
     use crate::review::TargetPreset;
+
+    /// 2.3's gap: a UMIK-2 whose volume nothing checks (raw ALSA) reads as uncalibrated
+    /// with its margin; where it is checked (PipeWire) the request is exactly main's.
+    #[test]
+    fn umik2_is_trusted_only_where_its_volume_is_checked() {
+        let cal = Calibration::parse_bytes(include_bytes!("../tests/fixtures/umik2_8199999.txt"))
+            .unwrap();
+        let bands = band_centers(50.0, 20_000.0);
+        let req = |checked| {
+            level_request_in_bands(
+                "o".into(),
+                "i".into(),
+                0,
+                Some(&cal),
+                bands.clone(),
+                checked,
+            )
+        };
+        let raw = req(false);
+        assert_eq!(raw.sensitivity_dbfs_at_94, NOMINAL_SENSITIVITY_DBFS);
+        assert!(!raw.needs_full_mic_volume);
+        assert_eq!(raw.ear_limit_spl, 79.0);
+        let pw = req(true);
+        // main (3183701): these two lines, unchanged.
+        let main_sens =
+            crate::safe_level::trusted_sensitivity(&cal).unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+        let main_full = crate::safe_level::needs_full_mic_volume(Some(&cal));
+        assert_eq!(pw.sensitivity_dbfs_at_94.to_bits(), main_sens.to_bits());
+        assert_eq!(pw.needs_full_mic_volume, main_full);
+        assert!(main_full, "a UMIK-2 is trusted on Linux");
+        assert_eq!(
+            pw.cal_db, raw.cal_db,
+            "per-band corrections apply either way"
+        );
+        assert_eq!(pw.ear_limit_spl, 85.0);
+    }
     use flatfield_audio::level::{BandReading, LevelJudge};
     use flatfield_dsp::curves::HouseCurve;
 
@@ -5901,6 +5984,8 @@ mod tests {
                         usable: true,
                     }),
                     digital_dbfs,
+                    quieter_db: 0.0,
+                    ended: None,
                 })
                 .unwrap();
             app.ensure_autosave().unwrap();
@@ -5982,9 +6067,10 @@ mod tests {
         let count = AtomicUsize::new(0);
         let fake = flatfield_audio::FakeBackend::with_closure(move |played| {
             let k = count.fetch_add(1, Ordering::SeqCst);
-            // A delayed loopback. Make the extra Left sweep 6 dB quieter so
-            // including it in the saved curve would be easy to detect.
-            let gain = if k == 3 { 0.05 } else { 0.1 };
+            // A delayed loopback. Make the extra Left sweep 3 dB quieter so
+            // including it in the saved curve would be easy to detect (6 dB is a
+            // volume change: the sweep guard ends the run there).
+            let gain = if k == 3 { 0.0708 } else { 0.1 };
             let mut y = vec![0.0; 240];
             y.extend(played.iter().map(|s| gain * s));
             if k >= 4 {

@@ -270,12 +270,25 @@ pub enum MeasureError {
         ref_channel: usize,
         output_channel: usize,
     },
+    /// The volume changed since the Level step checked it, so measuring stopped.
+    VolumeChanged(VolumeChange),
     /// One or more captured samples hit full scale (>= 0.999).
     Clipped,
     /// Close-mic measurement disagrees with the listening-spot curves (wrong speaker).
     WrongSpeaker {
         expected: String,
     },
+}
+
+/// How a sweep showed the volume had changed since the Level step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeChange {
+    /// Louder than the sweep before it, or than Level heard.
+    Louder,
+    /// Much quieter than the sweep before it: takes either side are not mixed.
+    Quieter,
+    /// The sweep itself was over the ear limit.
+    TooLoud,
 }
 
 impl MeasureError {
@@ -335,6 +348,21 @@ impl MeasureError {
             Self::WrongSpeaker { expected } => format!(
                 "This recording doesn't match the {expected} speaker. Make sure the microphone is close to the {expected} speaker."
             ),
+            Self::VolumeChanged(VolumeChange::Louder) => {
+                "The sound got louder since the volume was checked, so measuring stopped. \
+                 Check the volume again here."
+                    .to_string()
+            }
+            Self::VolumeChanged(VolumeChange::Quieter) => {
+                "The sound got quieter since the volume was checked, so measuring stopped. \
+                 Check the volume again here."
+                    .to_string()
+            }
+            Self::VolumeChanged(VolumeChange::TooLoud) => {
+                "That sweep was too loud for your ears, so measuring stopped. Turn the \
+                 volume down, then check it again here."
+                    .to_string()
+            }
         }
     }
 }
@@ -346,6 +374,7 @@ impl std::fmt::Display for MeasureError {
             Self::Timing(e) => write!(f, "{e}"),
             Self::Stopped => write!(f, "measurement stopped by user"),
             Self::SolveFailed => write!(f, "the correction could not be calculated"),
+            Self::VolumeChanged(c) => write!(f, "the volume changed since Level: {c:?}"),
             Self::UnsupportedRefChannel {
                 ref_channel,
                 output_channel,

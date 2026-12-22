@@ -65,13 +65,19 @@ impl Laptop {
                 let k = n.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut sys = SimSystem::laptop(48_000.0);
                 sys.seed = k as u64;
-                sys.run(played, 48_000)
+                // As loud at the mic as the Level fake above, like the app's own laptop.
+                let y = sys.run(played, 48_000);
+                y.iter().map(|v| v * flatfield_app::SYNTH_GAIN).collect()
             }),
         })
     }
 }
 
 impl Backend for Laptop {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let mut d = vec![
             dev("default", "", true, true),

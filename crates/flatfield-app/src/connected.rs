@@ -27,12 +27,18 @@ pub struct DeviceId(pub String);
 /// missing readings.
 #[must_use]
 pub fn level_reading_valid(update: &LevelUpdate) -> bool {
+    // Only a reading at the measuring level from a sound still playing as asked.
+    if update.quieter_db != 0.0 || update.ended.is_some() {
+        return false;
+    }
     update.assessment.as_ref().is_some_and(|a| {
         a.reading_spl.is_some_and(f64::is_finite)
             && match a.instruction {
                 Instruction::Good | Instruction::BandTooWeak { .. } => true,
                 Instruction::TurnUp { .. } => a.usable,
-                Instruction::TurnDown { .. } | Instruction::RoomTooLoud => false,
+                Instruction::TurnDown { .. } | Instruction::RoomTooLoud | Instruction::NotHeard => {
+                    false
+                }
             }
     })
 }
@@ -273,6 +279,7 @@ pub struct ReadyForLevel {
     output: DeviceId,
     input: DeviceId,
     cal: Option<Calibration>,
+    trusted: bool,
 }
 
 impl ReadyForLevel {
@@ -284,6 +291,7 @@ impl ReadyForLevel {
             0,
             self.cal.as_ref(),
             bands,
+            self.trusted,
         );
         req.output_channels = output_channels;
         req
@@ -321,7 +329,7 @@ impl ReadyToMeasure {
             .digital_dbfs
             .clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
         req.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        req.needs_full_mic_volume = crate::safe_level::needs_full_mic_volume(self.cal.as_ref());
+        req.needs_full_mic_volume = self.reading.calibrated;
         req.preset = preset;
         req.stop = stop;
         req
@@ -353,9 +361,21 @@ pub struct Connected {
     calibration: Option<MicCalibration>,
     cal_owner: Option<DeviceId>,
     checked_level: Option<CheckedLevel>,
+    /// The sound system checks this microphone's volume, so its calibrated
+    /// loudness can be trusted ([`flatfield_audio::Backend::checks_mic_volume`]).
+    mic_volume_checked: bool,
 }
 
 impl Connected {
+    /// Note whether the sound system checks the current microphone's volume.
+    pub fn set_mic_volume_checked(&mut self, checked: bool) {
+        self.mic_volume_checked = checked;
+    }
+    /// The calibration whose loudness is trusted: only where the mic's volume is checked.
+    #[must_use]
+    pub fn trusted(&self) -> bool {
+        self.mic_volume_checked && crate::safe_level::needs_full_mic_volume(self.calibration())
+    }
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -445,6 +465,7 @@ impl Connected {
             output,
             input,
             cal: self.calibration().cloned(),
+            trusted: self.trusted(),
         })
     }
     pub fn ready_to_measure(&self) -> Result<ReadyToMeasure, NotReady> {
@@ -468,8 +489,7 @@ impl Connected {
         if !level_reading_valid(&update) {
             return Err(NotReady::LevelNotChecked);
         }
-        let calibrated = crate::safe_level::needs_full_mic_volume(self.calibration());
-        let reading = LevelReading::from_update(&update, calibrated);
+        let reading = LevelReading::from_update(&update, self.trusted());
         let digital_dbfs = update
             .digital_dbfs
             .clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
@@ -818,6 +838,8 @@ mod tests {
                 usable: true,
             }),
             digital_dbfs: -11.0,
+            quieter_db: 0.0,
+            ended: None,
         }
     }
 
