@@ -40,6 +40,10 @@ impl CleanNamesBackend {
 }
 
 impl Backend for CleanNamesBackend {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> AudioResult<Vec<DeviceInfo>> {
         let mut devs = self.inner.devices()?;
         for d in &mut devs {

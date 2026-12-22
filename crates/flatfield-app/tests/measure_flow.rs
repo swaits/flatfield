@@ -22,8 +22,13 @@ struct GatedFakeBackend {
 impl GatedFakeBackend {
     fn for_stop() -> (Arc<Self>, mpsc::Receiver<()>) {
         let (started_tx, started_rx) = mpsc::channel();
+        // A live mic hears faint room hiss: digital silence would end Level unplayed.
+        let mut inner = FakeBackend::delay_gain(480, 0.5);
+        inner.ambient = (0..48_000)
+            .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
+            .collect();
         let backend = Arc::new(Self {
-            inner: FakeBackend::delay_gain(480, 0.5),
+            inner,
             started_tx: Mutex::new(Some(started_tx)),
             release_rx: Mutex::new(None),
             wait_for_stop: true,
@@ -33,6 +38,10 @@ impl GatedFakeBackend {
 }
 
 impl Backend for GatedFakeBackend {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.inner.devices()
     }
@@ -349,7 +358,9 @@ impl Paced {
         Arc::new(Self {
             inner: FakeBackend::with_closure(|played| {
                 let mut sys = SimSystem::flat(48_000.0);
-                sys.gain = 0.5;
+                // About the 70 dB the assumed Level reading says (0.5 read 92 dB at
+                // the ear: the sweep guard rightly stops that).
+                sys.gain = 0.05;
                 sys.latency_s = 0.004;
                 sys.snr_db = Some(50.0);
                 sys.run(played, 48_000)
@@ -361,6 +372,10 @@ impl Paced {
 }
 
 impl Backend for Paced {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.inner.devices()
     }
@@ -922,4 +937,121 @@ fn sweep_progress_time_left_and_mic_level_show_and_update() {
         h.query_by_label_contains("No sweep playing").is_some(),
         "idle again"
     );
+}
+
+/// Level for Level's fake, a laptop 20 dB louder for Measure's sweeps: the amplifier
+/// turned up between Level and Measure.
+struct TurnedUp {
+    level: FakeBackend,
+    measure: FakeBackend,
+}
+
+impl Backend for TurnedUp {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.level.devices()
+    }
+    fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+        self.measure.play_record(o, i, req)
+    }
+    fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+        self.level.record(i, req)
+    }
+    fn play_loop(
+        &self,
+        o: &str,
+        i: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        self.level.play_loop(o, i, req, on_chunk)
+    }
+}
+
+/// Offscreen wgpu screenshots of Level's new words at 1280x720 and phone width
+/// (390x844): starting quietly, not heard (a muted mic), too loud, and a volume
+/// change noticed by Measure. `FLATFIELD_SHOTS` picks the folder.
+#[test]
+#[ignore = "writes screenshots to FLATFIELD_SHOTS"]
+fn render_level_message_screenshots() {
+    let out_dir = std::env::var_os("FLATFIELD_SHOTS").map_or_else(
+        || PathBuf::from("/tmp/claude-1000/level-shots"),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for (w, hgt) in [(1280.0f32, 720.0f32), (390.0, 844.0)] {
+        let shot = |h: &mut Harness<'_, FlatfieldApp>, name: &str| {
+            h.run_steps(3);
+            let file = out_dir.join(format!("level-{name}-{w}x{hgt}.png"));
+            h.render().expect("render").save(&file).unwrap();
+            println!("saved {}", file.display());
+        };
+        let build = |backend: Arc<dyn Backend>| {
+            let mut h = Harness::builder()
+                .with_size(Vec2::new(w, hgt))
+                .with_render_cursor(false)
+                .wgpu()
+                .build_eframe(move |cc| {
+                    let mut a = FlatfieldApp::new(cc, backend, true);
+                    a.set_countdown_s(0.0);
+                    a
+                });
+            settle(&mut h);
+            go_to_level(&mut h);
+            h
+        };
+
+        // Starting quietly, then stopped by hand.
+        let mut h = build(level_backend(0.04));
+        click_button(&mut h, "Start test sound");
+        step_until(&mut h, |s| s.is_level_running());
+        for _ in 0..FRAME_CAP {
+            h.step();
+            if h.query_by_label_contains("Starting quietly").is_some() {
+                break;
+            }
+            std::thread::sleep(WAIT_PAUSE);
+        }
+        shot(&mut h, "starting-quietly");
+        h.get_by_label("Stop sound").click();
+        step_until(&mut h, |s| !s.is_level_running());
+
+        // A muted mic: digital silence, nothing plays.
+        let mut h = build(Arc::new(FakeBackend::delay_gain(240, 0.04)));
+        click_button(&mut h, "Start test sound");
+        step_until(&mut h, |s| !s.is_level_running());
+        shot(&mut h, "not-heard");
+
+        // Far too loud even at the quiet start.
+        let mut h = build(level_backend(30.0));
+        click_button(&mut h, "Start test sound");
+        step_until(&mut h, |s| !s.is_level_running());
+        shot(&mut h, "too-loud");
+
+        // Level checks out; the amplifier is turned up before Measure.
+        let mut level = FakeBackend::delay_gain(240, 0.04);
+        level.ambient = ambience(1e-4);
+        let measure = FakeBackend::with_closure(|played| {
+            let mut sys = SimSystem::flat(48_000.0);
+            sys.gain = 0.4;
+            sys.run(played, 48_000)
+        });
+        let mut h = build(Arc::new(TurnedUp { level, measure }));
+        click_button(&mut h, "Start test sound");
+        step_until(&mut h, |s| {
+            s.level_view()
+                .and_then(|v| v.assessment.as_ref())
+                .is_some_and(|a| a.instruction == Instruction::Good)
+        });
+        h.get_by_label("Stop sound").click();
+        step_until(&mut h, |s| !s.is_level_running());
+        click_button(&mut h, "Next: Measure");
+        h.step();
+        click_button(&mut h, "Measure spot 1");
+        step_until(&mut h, |s| !s.is_measuring());
+        assert_eq!(h.state().screen(), Screen::Level);
+        shot(&mut h, "volume-stop");
+    }
 }

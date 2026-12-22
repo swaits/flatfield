@@ -37,7 +37,14 @@ struct Spy {
     /// The device's own guard: per push band, the most any sweep may drive it over the
     /// plain sweep at the default level, dB. Every sweep played is checked against it.
     limit: Vec<f64>,
+    /// Every capture's level at the mic, linear: each fake is turned down to about
+    /// what the quiet Level reading heard, so the sweeps agree with the volume checked.
+    at_mic: f64,
 }
+
+/// The Spy laptop's level at the mic (−20 dB): about the 60 dB its Level reading
+/// says (unscaled it played ~79 dB at the ears, 17 dB over what Level heard).
+const AT_MIC: f64 = 0.1;
 
 /// The hard ceiling everywhere (no Level reading needed to reach it in these fakes).
 fn hard_limit() -> Vec<f64> {
@@ -154,11 +161,16 @@ impl Spy {
             calls: Mutex::new(Vec::new()),
             hook,
             limit: hard_limit(),
+            at_mic: AT_MIC,
         })
     }
 }
 
 impl Backend for Spy {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.inner.devices()
     }
@@ -182,6 +194,9 @@ impl Backend for Spy {
         if let Some(h) = &self.hook {
             let ps = cap.playback_start.min(cap.samples.len());
             h(k, primary, &also, &mut cap.samples[ps..]);
+        }
+        for v in &mut cap.samples {
+            *v *= self.at_mic;
         }
         Ok(cap)
     }
@@ -1045,6 +1060,8 @@ fn rattling_laptop(rattles: Vec<(Option<f64>, f64)>, limit: Vec<f64>) -> Arc<Spy
         calls: Mutex::new(Vec::new()),
         hook: None,
         limit,
+        // It plays 26 dB over its reading, 9 dB over the plain laptop.
+        at_mic: AT_MIC / 2.0,
     })
 }
 
@@ -1478,6 +1495,7 @@ fn desk_null_laptop(null_hz: f64) -> Arc<Spy> {
         calls: Mutex::new(Vec::new()),
         hook: None,
         limit: hard_limit(),
+        at_mic: AT_MIC,
     })
 }
 
@@ -1726,6 +1744,7 @@ fn owner_ir_loop_replay() {
         calls: Mutex::new(Vec::new()),
         hook: None,
         limit: hard_limit(),
+        at_mic: AT_MIC,
     });
     let bands = flatfield_dsp::push::centres().len();
     let hard = ["Left", "Right"]

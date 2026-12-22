@@ -948,6 +948,23 @@ pub fn run_spot(
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
     let centres = push::centres();
+    // Every sweep is checked against the last of its speaker and what Level heard.
+    let level_dbfs = req.base.level_dbfs.min(req.base.ceiling_dbfs);
+    let guard = Mutex::new(crate::sweep_guard::Guard::new(
+        req.reading.as_ref(),
+        cal,
+        level_dbfs,
+        req.channels.len(),
+    ));
+    let guarded = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
+        // As played: the level, less the clip-safety scale a boosting correction takes.
+        let at =
+            r.level_dbfs.min(r.ceiling_dbfs) + f.map_or(0.0, |f| 20.0 * clip_scale(r, f).log10());
+        let mut g = guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.check(label, &m, f, at).map(|()| m)
+    };
     // The safe ceiling: probed before the first spot's rounds, or the session's.
     let mut play_level = req.base.level_dbfs;
     let mut spot_base_level: Vec<Option<f64>> = vec![None; labels.len()];
@@ -983,7 +1000,7 @@ pub fn run_spot(
                 if f.is_none() {
                     play_level = play_level.min(m.effective_level_dbfs);
                 }
-                Ok(m)
+                guarded(&ch.label, m, f, &r_try)
             };
             out.push(safe_level::probe(
                 &ch.label, &base_p, &pre, &pre_by, &mut play,
@@ -1105,6 +1122,7 @@ pub fn run_spot(
                         let delay = if first { req.countdown_s } else { 0.0 };
                         play_channel(backend, req_try, ch, f, delay, first, extra, events)
                     })?;
+                let m = guarded(&ch.label, m, f, &played_base)?;
                 if m.effective_level_dbfs - before_play < -1e-6 {
                     play_level = play_level.min(m.effective_level_dbfs);
                     if f.is_none() {
@@ -1153,6 +1171,7 @@ pub fn run_spot(
                 let m = with_spoiled_retakes(req, &sh, &mut base, true, |req_try, _| {
                     play_together(backend, req, req_try, together.as_ref(), round, events)
                 })?;
+                let m = guarded(TOGETHER_LABEL, m, together.as_ref(), &base)?;
                 if m.effective_level_dbfs - before_play < -1e-6 {
                     play_level = play_level.min(m.effective_level_dbfs);
                     if together.is_none() {

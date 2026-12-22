@@ -138,9 +138,23 @@ pub struct LoopStreamRequest {
     pub needs_full_mic_volume: bool,
     /// Ends the stream (after the safety fade-out).
     pub stop: StopHandle,
+    /// Live linear gain on the loop (f64 bits, 0..=1), read by every output
+    /// callback, so the level can change while the loop plays.
+    pub gain: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LoopStreamRequest {
+    /// Play the loop `db` dB under its own level from the next output callback.
+    pub fn set_quieter_db(&self, db: f64) {
+        let g = 10f64.powf(-db.max(0.0) / 20.0);
+        self.gain
+            .store(g.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The live linear gain (at most 1).
+    #[must_use]
+    pub fn gain(&self) -> f64 {
+        f64::from_bits(self.gain.load(std::sync::atomic::Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
     /// The channels to play on: `output_channels`, else `output_channel`.
     #[must_use]
     pub fn channels(&self) -> Vec<usize> {
@@ -163,6 +177,7 @@ impl LoopStreamRequest {
             allow_rate_mismatch: false,
             needs_full_mic_volume: false,
             stop: StopHandle::new(),
+            gain: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1f64.to_bits())),
         }
     }
 }
@@ -230,6 +245,13 @@ pub trait Backend: Send + Sync {
     /// [`Backend::devices`] call. Never blocks.
     fn effects_note(&self) -> Option<String> {
         None
+    }
+    /// Whether every run on `input_name` checks the microphone's system volume
+    /// (unmuted and at 100 %) when asked to ([`RecordRequest::needs_full_mic_volume`]).
+    /// Where it cannot, a calibrated loudness must not be trusted.
+    fn checks_mic_volume(&self, input_name: &str) -> bool {
+        let _ = input_name;
+        false
     }
 
     /// Play `req.loop_samples` as a gapless loop (through the safety
@@ -300,6 +322,9 @@ impl Backend for Exclusive {
     fn effects_note(&self) -> Option<String> {
         // Reads a cached value: no device lock, so a frame never waits.
         self.inner.effects_note()
+    }
+    fn checks_mic_volume(&self, input_name: &str) -> bool {
+        self.inner.checks_mic_volume(input_name)
     }
 
     fn play_record(

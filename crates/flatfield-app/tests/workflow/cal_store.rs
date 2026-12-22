@@ -18,6 +18,10 @@ const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 struct WithUmik2(FakeBackend);
 
 impl Backend for WithUmik2 {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.0.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let mut d = self.0.devices()?;
         d.retain(|x| x.is_output);
