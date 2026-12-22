@@ -82,6 +82,23 @@ impl FlatfieldApp {
         }
     }
 
+    /// Measure's next sweep has to wait (a saved session opened again has no checked
+    /// volume, maybe no microphone): what to do first, and the page to do it on.
+    pub(crate) fn before_sweep(&self) -> Option<(String, Screen)> {
+        let wants_sweep = self.spots[self.current_spot].is_none()
+            || (self.next_unmeasured().is_none() && self.close_mic_next().is_some());
+        if self.is_measuring() || self.error_message.is_some() || !wants_sweep {
+            return None;
+        }
+        match self.connected.ready_to_measure().err()? {
+            NotReady::LevelNotChecked => Some((
+                "Set the volume before measuring. Press Go to Level".to_string(),
+                Screen::Level,
+            )),
+            other => Some((other.plain_message(), Screen::Connect)),
+        }
+    }
+
     /// The bottom bar's primary button: label, enabled, action.
     pub(crate) fn primary(&self, narrow: bool) -> Option<(String, bool, Action)> {
         let next = |s: Screen| format!("Next: {}", s.label());
@@ -109,6 +126,9 @@ impl FlatfieldApp {
             Screen::Measure => {
                 if self.is_measuring() {
                     return Some(("Measuring…".to_string(), false, Action::MeasureSpot));
+                }
+                if let Some((_, page)) = self.before_sweep() {
+                    return Some((format!("Go to {}", page.label()), true, Action::Go(page)));
                 }
                 let can_sweep = self.connected.ready_to_measure().is_ok()
                     && self.stereo_output_problem().is_none();

@@ -214,6 +214,7 @@ fn render_readme_walkthrough() {
 
     // 2. Measure
     h.state_mut().set_screen(Screen::Measure);
+    h.state_mut().select_spot(1);
     h.run_steps(4);
     let p2 = out.join("02-measure.png");
     h.render().expect("render 02-measure").save(&p2).unwrap();

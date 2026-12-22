@@ -212,6 +212,12 @@ impl FlatfieldApp {
                 time: String::new(),
             };
         }
+        if let Some((step, _)) = self.before_sweep() {
+            return Guide {
+                step,
+                time: String::new(),
+            };
+        }
         if let Some(label) = self.close_mic_label() {
             let who = speaker_word(&label).to_lowercase();
             return if self.is_measuring() {
