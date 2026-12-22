@@ -352,7 +352,8 @@ pub fn draw_close_mic(ui: &mut Ui, tokens: &Tokens, width: f32, left: bool) {
 /// One row saying what the three kinds of spot in the drawing look like.
 pub fn draw_legend(ui: &mut Ui, tokens: &Tokens) {
     let small = FontId::proportional(12.0);
-    let (row, _) = ui.allocate_exact_size(vec2(300.0, 20.0), Sense::hover());
+    let (row, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().min(300.0), 20.0), Sense::hover());
     let p = ui.painter_at(row);
     let mut x = row.min.x;
     for (kind, label, gap) in [
@@ -506,6 +507,7 @@ pub(crate) fn stereo(
         }
         egui::ComboBox::from_id_salt("seat-selector")
             .width(width)
+            .truncate()
             .selected_text(format!("Seat {} of {seats}", marks.current + 1))
             .show_ui(&mut child, |ui| {
                 for (i, &done) in marks.done.iter().enumerate() {
@@ -514,6 +516,10 @@ pub(crate) fn stereo(
                         picked = Some(i);
                     }
                 }
+            })
+            .response
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, marks.clickable, "Listening seat")
             });
     }
     picked

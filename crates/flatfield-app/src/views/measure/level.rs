@@ -271,7 +271,8 @@ impl FlatfieldApp {
                 return "Listening to the room — keep it quiet for a moment…".to_string();
             }
             return self.level_note.clone().unwrap_or_else(|| {
-                "Press Start test sound, then turn your volume control while it plays.".to_string()
+                "Press Start test sound, then turn your volume control while it plays. Esc stops the sound anytime."
+                    .to_string()
             });
         };
         if !running && let Some(note) = &self.level_note {
@@ -335,17 +336,19 @@ impl FlatfieldApp {
             // Fixed-height row: a bottom-aligned row would otherwise take all
             // the height it is offered.
             let row_w = ui.available_width();
+            let txt = reading.map_or_else(|| "--.-".to_string(), |r| format!("{r:.1}"));
+            let mut xl_font = readout_xl_style().resolve(ui.style());
+            let max_xl = (row_w / 3.4).max(36.0);
+            if xl_font.size > max_xl {
+                xl_font.size = max_xl;
+            }
+            let xl_h = (xl_font.size * 1.2).max(48.0);
             ui.allocate_ui_with_layout(
-                vec2(row_w, 116.0),
+                vec2(row_w, xl_h),
                 Layout::left_to_right(Align::Max),
                 |ui| {
-                    ui.set_min_size(vec2(row_w, 116.0));
-                    let txt = reading.map_or_else(|| "--.-".to_string(), |r| format!("{r:.1}"));
-                    ui.label(
-                        RichText::new(txt)
-                            .text_style(readout_xl_style())
-                            .color(tokens.text),
-                    );
+                    ui.set_min_size(vec2(row_w, xl_h));
+                    ui.label(RichText::new(txt).font(xl_font).color(tokens.text));
                     // On a narrow window the unit and its note go under the
                     // number: beside it they would run past the window's edge.
                     if !compact {
@@ -366,7 +369,7 @@ impl FlatfieldApp {
                 },
             );
             if compact {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("dB SPL")
                             .text_style(heading_style())
@@ -384,8 +387,9 @@ impl FlatfieldApp {
             ui.add_space(SPACE_SM);
             // Fixed two-line slot so the card height never changes with the text.
             let w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::top_down(Align::LEFT), |ui| {
-                ui.set_min_size(vec2(w, 52.0));
+            let slot_h = 52.0_f32.max(ui.text_style_height(&heading_style()) * 2.5);
+            ui.allocate_ui_with_layout(vec2(w, slot_h), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_size(vec2(w, slot_h));
                 ui.add(
                     egui::Label::new(
                         RichText::new(&instruction)
@@ -403,13 +407,16 @@ impl FlatfieldApp {
         // tiles it started out of sight (on a phone, and on a desktop window with
         // the subwoofer card), with only "Next: Measure" to see. Moving on is that
         // bottom bar button, which notes the setting.
-        let info = match &self.level_view {
+        let mut info = match &self.level_view {
             Some(v) => format!(
                 "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
                 room_noise_text(v)
             ),
             None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
         };
+        if running {
+            info.push_str(" · Esc stops sound anytime");
+        }
         let info = RichText::new(info)
             .text_style(TextStyle::Small)
             .color(tokens.text_muted);
@@ -418,9 +425,11 @@ impl FlatfieldApp {
         } else {
             "Start test sound"
         };
-        let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
+        let btn_h = PRIMARY_BTN_HEIGHT.max(ui.text_style_height(&TextStyle::Button) + 12.0);
+        let btn = egui::Button::new(label).min_size(vec2(160.0, btn_h));
         let start = if compact {
-            ui.add_enabled(!running, btn).clicked()
+            ui.horizontal(|ui| ui.add_enabled(!running, btn).clicked())
+                .inner
         } else {
             ui.horizontal(|ui| {
                 ui.label(info.clone());
@@ -467,13 +476,29 @@ impl FlatfieldApp {
         let n = bands.len().max(1);
         let gap = SPACE_XS;
         let w = ui.available_width();
+        let small = TextStyle::Small.resolve(ui.style());
+        let mono = TextStyle::Monospace.resolve(ui.style());
+        let min_tile_w = LEVEL_TILE_MIN_W.max(
+            ui.painter()
+                .layout_no_wrap("out of range".to_string(), small.clone(), tokens.text)
+                .size()
+                .x
+                + 20.0,
+        );
         // Every band shows, whole: one row where the tiles fit at their narrowest (room
         // for "out of range"), else balanced rows (nine tiles at phone width: 3 × 3).
-        let fit = (((w + gap) / (LEVEL_TILE_MIN_W + gap)).floor() as usize).clamp(1, n);
+        let fit = (((w + gap) / (min_tile_w + gap)).floor() as usize).clamp(1, n);
         let rows = n.div_ceil(fit);
         let cols = n.div_ceil(rows);
         let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let tile_h = if rows == 1 { 76.0 } else { 64.0 };
+        let small_h = ui.text_style_height(&TextStyle::Small);
+        let mono_h = ui.text_style_height(&TextStyle::Monospace);
+        let min_tile_h = (small_h * 2.0 + mono_h + 18.0).ceil();
+        let tile_h = if rows == 1 {
+            76.0_f32.max(min_tile_h)
+        } else {
+            64.0_f32.max(min_tile_h)
+        };
         let (rect, _) = ui.allocate_exact_size(
             vec2(w, rows as f32 * tile_h + (rows - 1) as f32 * gap),
             egui::Sense::hover(),
@@ -481,8 +506,6 @@ impl FlatfieldApp {
         let painter = ui.painter_at(rect);
         let view = self.level_view.as_ref();
         let assessment = view.and_then(|v| v.assessment.as_ref());
-        let mono = egui::FontId::new(18.0, egui::FontFamily::Monospace);
-        let small = egui::FontId::proportional(12.0);
         for (i, &fc) in bands.iter().enumerate() {
             let x = rect.left() + (i % cols) as f32 * (tile_w + gap);
             let y = rect.top() + (i / cols) as f32 * (tile_h + gap);
@@ -502,7 +525,7 @@ impl FlatfieldApp {
             painter.text(
                 r.left_top() + vec2(10.0, 8.0),
                 egui::Align2::LEFT_TOP,
-                label,
+                label.clone(),
                 small.clone(),
                 tokens.text_muted,
             );
@@ -517,7 +540,7 @@ impl FlatfieldApp {
             painter.text(
                 r.left_center() + vec2(10.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                value,
+                value.clone(),
                 mono.clone(),
                 tokens.text,
             );
@@ -534,7 +557,7 @@ impl FlatfieldApp {
                 }
                 Some(_) => (Some(tokens.ok), "ok"),
             };
-            let mut tx = r.left_bottom() + vec2(10.0, -14.0);
+            let mut tx = r.left_bottom() + vec2(10.0, -(small_h * 0.6 + 4.0));
             if let Some(c) = dot {
                 painter.circle_filled(tx + vec2(3.0, 0.0), 3.0, c);
                 tx.x += 10.0;
@@ -546,6 +569,19 @@ impl FlatfieldApp {
                 small.clone(),
                 tokens.text_muted,
             );
+            let tile_summary = if text.is_empty() {
+                format!("{label} Hz: {value}")
+            } else {
+                format!("{label} Hz: {value} dB, {text}")
+            };
+            ui.interact(
+                r,
+                ui.make_persistent_id(("band_tile", i)),
+                egui::Sense::hover(),
+            )
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Label, true, tile_summary.clone())
+            });
         }
     }
 }
@@ -685,15 +721,30 @@ pub(crate) fn draw_level_meter(
 ) {
     let w = ui.available_width();
     let bar_h = if compact { 24.0 } else { 32.0 };
-    let label_h = 16.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, label_h + bar_h + 20.0), egui::Sense::hover());
+    let small = TextStyle::Small.resolve(ui.style());
+    let label_h = ui.text_style_height(&TextStyle::Small).max(16.0);
+    let (rect, meter_resp) = ui.allocate_exact_size(
+        vec2(w, label_h + bar_h + label_h + 8.0),
+        egui::Sense::hover(),
+    );
+    let meter_label = match reading {
+        Some(r) => format!(
+            "Level meter: {r:.1} dB SPL, target {:.0} to {:.0} dB",
+            window.0, window.1
+        ),
+        None => format!(
+            "Level meter: waiting for reading, target {:.0} to {:.0} dB",
+            window.0, window.1
+        ),
+    };
+    meter_resp
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, meter_label.clone()));
     let painter = ui.painter_at(rect);
     let bar = egui::Rect::from_min_size(rect.left_top() + vec2(0.0, label_h + 4.0), vec2(w, bar_h));
     let segs = (METER_MAX - METER_MIN) as usize;
     let gap = 2.0;
     let seg_w = (w - gap * (segs as f32 - 1.0)) / segs as f32;
     let x_of = |db: f64| bar.left() + ((db - METER_MIN) / (METER_MAX - METER_MIN)) as f32 * w;
-    let small = egui::FontId::proportional(12.0);
     for k in 0..segs {
         let lo = METER_MIN + k as f64;
         let in_window = lo >= window.0 && lo < window.1;

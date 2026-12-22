@@ -333,10 +333,12 @@ impl ReviewState {
             let at_defaults = self.decisions == defaults;
             let reset_btn =
                 egui::Button::new("Reset to defaults").min_size(vec2(140.0, MIN_HIT_TARGET));
-            if ui.add_enabled(!at_defaults, reset_btn).clicked() {
-                self.set_decisions(defaults);
-                ctx.request_repaint();
-            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!at_defaults, reset_btn).clicked() {
+                    self.set_decisions(defaults);
+                    ctx.request_repaint();
+                }
+            });
         }
         change_target
     }
@@ -676,30 +678,50 @@ impl ReviewState {
             );
             ui.add_space(SPACE_XS);
 
-            ui.columns(corr.channels.len().max(1), |cols| {
-                for (ci, ch) in corr.channels.iter().enumerate() {
-                    let col = &mut cols[ci];
-                    col.label(
-                        RichText::new(format!(
-                            "{} speaker ({} filters, trim {:+.1} dB)",
-                            ch.name,
-                            corr.filters_for(ci).len(),
-                            ch.gain_db
-                        ))
-                        .strong()
-                        .color(tokens.text),
+            let draw_channel =
+                |col: &mut egui::Ui,
+                 ci: usize,
+                 ch: &flatfield_dsp::correction::ChannelCorrection| {
+                    col.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} speaker ({} filters, trim {:+.1} dB)",
+                                ch.name,
+                                corr.filters_for(ci).len(),
+                                ch.gain_db
+                            ))
+                            .strong()
+                            .color(tokens.text),
+                        )
+                        .wrap(),
                     );
                     col.add_space(4.0);
                     for (fi, spec) in corr.filters_for(ci).iter().enumerate() {
-                        col.label(
-                            RichText::new(format_filter_line(fi + 1, *spec))
-                                .text_style(TextStyle::Small)
-                                .monospace()
-                                .color(tokens.text_muted),
+                        col.add(
+                            egui::Label::new(
+                                RichText::new(format_filter_line(fi + 1, *spec))
+                                    .text_style(TextStyle::Small)
+                                    .monospace()
+                                    .color(tokens.text_muted),
+                            )
+                            .wrap(),
                         );
                     }
+                };
+            if ui.available_width() < 520.0 || corr.channels.len() <= 1 {
+                for (ci, ch) in corr.channels.iter().enumerate() {
+                    if ci > 0 {
+                        ui.add_space(SPACE_SM);
+                    }
+                    draw_channel(ui, ci, ch);
                 }
-            });
+            } else {
+                ui.columns(corr.channels.len().max(1), |cols| {
+                    for (ci, ch) in corr.channels.iter().enumerate() {
+                        draw_channel(&mut cols[ci], ci, ch);
+                    }
+                });
+            }
         });
     }
 }
