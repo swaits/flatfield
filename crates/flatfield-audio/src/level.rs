@@ -621,7 +621,9 @@ pub fn run_level(
                     let asleep = quiet.db < START_QUIETER_DB && (end as f64) < WAKE_S * fs;
                     (!asleep).then(|| (quiet.db - RISE_DB).max(0.0))
                 } else {
-                    let from = *quiet.unheard_from.get_or_insert(end);
+                    // Unheard from the step's first reading: from the step's start.
+                    let start = if quiet.seen == 1 { quiet.from } else { end };
+                    let from = *quiet.unheard_from.get_or_insert(start);
                     if snr < MEASURABLE_DB && (end - from) as f64 / fs >= UNHEARD_S {
                         ended(&mut update, LevelEnd::NotHeard, &stop);
                     } else if snr >= MEASURABLE_DB {
@@ -1070,7 +1072,7 @@ mod tests {
         be.ambient = white(48_000, 1e-4);
         be.loop_speedup = 0.0;
         let mut req = LevelRequest::new("o", "i");
-        req.max_updates = Some(12);
+        req.max_updates = Some(24);
         let out = run_level(&be, req, &mut |_| {}).unwrap();
         let a = out.last.assessment.unwrap();
         assert!(
@@ -1218,7 +1220,8 @@ mod tests {
                 s.out.last.t_s
             );
             assert_eq!(ended(&s), Some(LevelEnd::NotHeard), "{name}");
-            assert!(s.out.last.t_s < 6.0, "{name}: {}", s.out.last.t_s);
+            // 6.0 s before each step waited for a late speaker and amplifier (2.2-F1, F2).
+            assert!(s.out.last.t_s < 6.5, "{name}: {}", s.out.last.t_s);
             assert!(
                 !s.turn_up_on_silence,
                 "{name} asked for more volume on silence"
