@@ -33,9 +33,9 @@ use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::spot::{LevelCheck, SpotChannel, SpotEvent, TOGETHER_LABEL};
 use flatfield_audio::{
-    AudioError, Backend, Capture, DEFAULT_LEVEL_DBFS, DeviceInfo, Exclusive, Instruction,
-    LevelOutcome, LevelRequest, LevelTargets, LevelUpdate, MeasureError, MeasureRequest,
-    MeasureResult, NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, dbfs_to_linear, run_level,
+    AudioError, Backend, Capture, DeviceInfo, Exclusive, Instruction, LevelOutcome, LevelRequest,
+    LevelTargets, LevelUpdate, MeasureError, MeasureRequest, MeasureResult,
+    NOMINAL_SENSITIVITY_DBFS, StopHandle, SweepPreset, dbfs_to_linear, run_level,
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
 use flatfield_dsp::repeats::{TakeReport, Verdict};
@@ -56,18 +56,48 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const MIN_LEVEL_DBFS: f64 = -80.0;
+#[path = "connected.rs"]
+pub mod connected;
+
+pub use connected::{
+    Connected, DeviceId, MicCalibration, NotReady, ReadyForLevel, ReadyToMeasure,
+    level_reading_valid,
+};
+
+pub(crate) const MIN_LEVEL_DBFS: f64 = -80.0;
 /// Countdown before the first sound at each spot (SPEC §4 step 5).
 pub const DEFAULT_COUNTDOWN_S: f64 = 3.0;
 
-/// Below this height per chart, the Measure charts sit side by side instead of stacked.
-
+/// Calibration state of a session opened from disk (strictly separate from the
+/// connected microphone's calibration and `CalStore`).
 #[derive(Clone, Debug)]
-struct LoadedCalibration {
-    file_name: String,
-    cal: Calibration,
-    /// Flatfield's own stored copy, once there is one.
-    stored: Option<StoredCal>,
+enum SessionCalibration {
+    Calibrated(Calibration),
+    Uncalibrated,
+    Damaged(String),
+}
+
+impl SessionCalibration {
+    fn cal(&self) -> Option<&Calibration> {
+        match self {
+            Self::Calibrated(c) => Some(c),
+            Self::Uncalibrated | Self::Damaged(_) => None,
+        }
+    }
+
+    fn notice(&self) -> Option<String> {
+        match self {
+            Self::Calibrated(_) => None,
+            Self::Uncalibrated => Some(
+                "This session has no microphone calibration file — showing uncalibrated curves."
+                    .to_string(),
+            ),
+            Self::Damaged(err) => Some(format!(
+                "This session's saved microphone calibration couldn't be read ({err}) — \
+                 showing uncalibrated curves."
+            )),
+        }
+    }
 }
 
 /// One screen of the path, in order.
@@ -197,6 +227,8 @@ struct SpotRun {
     spot: usize,
     /// A close-mic bass sweep of this speaker, not a spot.
     close: Option<String>,
+    /// The calibration active when this run started.
+    cal: Option<Calibration>,
     stop: StopHandle,
     events: Receiver<SpotEvent>,
     outcome: Worker<Result<SpotMeasurement, MeasureError>>,
@@ -237,7 +269,7 @@ pub fn level_request(
     )
 }
 
-fn level_request_in_bands(
+pub(crate) fn level_request_in_bands(
     output_device: String,
     input_device: String,
     output_channel: usize,
@@ -369,8 +401,8 @@ struct LoadedSession {
     recovery_notice: Option<String>,
     /// Set when the measurement was unfinished and goes on being autosaved.
     autosave: Option<AutosaveSession>,
-    /// The session's own calibration, when it kept one.
-    calibration: Option<LoadedCalibration>,
+    /// The session's own calibration state (strictly isolated from connected mic).
+    calibration: SessionCalibration,
     spots: Vec<Option<SpotMeasurement>>,
     /// Each speaker's close-mic bass curve.
     close_mic: Vec<SpeakerCurve>,
@@ -423,8 +455,9 @@ fn discard<T: Send + 'static>(old: T) {
 
 /// Read the session at `path` (resuming its autosave if unfinished) and rebuild
 /// every spot's curves from the raw recordings. Slow; the app calls it on a
-/// background thread.
-fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<LoadedSession, String> {
+/// background thread. Uses strictly the session's own calibration, never the
+/// connected microphone's.
+fn read_session(path: PathBuf) -> Result<LoadedSession, String> {
     let (opened, autosave) = if work_dir_for(&path).is_dir() {
         let (auto, opened) = AutosaveSession::resume(&path).map_err(|e| e.plain_message())?;
         (opened, Some(auto))
@@ -436,23 +469,15 @@ fn read_session(path: PathBuf, current_cal: Option<Calibration>) -> Result<Loade
         serde_json::from_value::<Decisions>(opened.session.decisions.clone())
             .map_err(|_| "The saved measurement settings are damaged.")?;
     }
-    let calibration = opened.session.calibration.as_ref().and_then(|copy| {
-        let cal = copy.active_calibration().ok().flatten()?;
-        let file_name = copy
-            .zero_deg
-            .as_ref()
-            .or(copy.ninety_deg.as_ref())
-            .map_or_else(|| "cal.txt".to_string(), |f| f.original_name.clone());
-        Some(LoadedCalibration {
-            file_name,
-            cal,
-            stored: None,
-        })
-    });
-    let cal = calibration
-        .as_ref()
-        .map(|c| &c.cal)
-        .or(current_cal.as_ref());
+    let calibration = match opened.session.calibration.as_ref() {
+        None => SessionCalibration::Uncalibrated,
+        Some(copy) => match copy.active_calibration() {
+            Ok(Some(cal)) => SessionCalibration::Calibrated(cal),
+            Ok(None) => SessionCalibration::Uncalibrated,
+            Err(err) => SessionCalibration::Damaged(err.to_string()),
+        },
+    };
+    let cal = calibration.cal();
     let max_cap_spot = opened
         .session
         .captures
@@ -672,10 +697,12 @@ pub struct FlatfieldApp {
     is_fake_audio: bool,
     theme_mode: ThemeMode,
     devices: Vec<DeviceInfo>,
-    selected_output: Option<String>,
-    selected_input: Option<String>,
-    level_dbfs: f64,
-    calibration: Option<LoadedCalibration>,
+    /// Chosen output, microphone, that microphone's calibration, and checked level.
+    connected: Connected,
+    /// Calibration belonging strictly to an opened session (never the connected mic).
+    session_calibration: Option<SessionCalibration>,
+    /// True when `error_message` is a disconnected-device banner cleared on reconnect.
+    disconnect_error: bool,
     cal_store: Option<CalStore>,
     /// Stored calibrations for the connected mic model, last used first.
     stored_cals: Vec<StoredCal>,
@@ -700,12 +727,9 @@ pub struct FlatfieldApp {
     export_unlocked: bool,
     active_level: Option<ActiveLevel>,
     level_view: Option<LevelUpdate>,
-    level_setting: Option<LevelUpdate>,
     /// Each speaker's safe ceiling, probed at the first spot measured after the Level
     /// step ([`crate::safe_level`]); a new level setting probes again.
     safe_ceiling: Option<Vec<crate::safe_level::Ceiling>>,
-    /// The reading used when the Level step was not run ([`Self::assume_level_reading`]).
-    assumed_reading: Option<crate::safe_level::LevelReading>,
     level_note: Option<String>,
     /// Latest room-noise silence capture from Level, written into the autosave session.
     noise_capture: Option<Capture>,
@@ -826,10 +850,9 @@ impl FlatfieldApp {
             is_fake_audio,
             theme_mode: ThemeMode::Auto,
             devices: Vec::new(),
-            selected_output: None,
-            selected_input: None,
-            level_dbfs: DEFAULT_LEVEL_DBFS,
-            calibration: None,
+            connected: Connected::new(),
+            session_calibration: None,
+            disconnect_error: false,
             cal_store: if is_fake_audio {
                 None
             } else {
@@ -852,9 +875,7 @@ impl FlatfieldApp {
             export_unlocked: false,
             active_level: None,
             level_view: None,
-            level_setting: None,
             safe_ceiling: None,
-            assumed_reading: None,
             level_note: None,
             noise_capture: None,
             pending_devices: None,
@@ -1024,9 +1045,41 @@ impl FlatfieldApp {
         self.countdown_s = s.max(0.0);
     }
 
-    /// The measuring level, as the Level step would set it (tests).
+    /// The measuring level, as the Level step would set it (tests; updates an existing
+    /// checked level only, never creating one without a valid Level check).
     pub fn set_level_dbfs(&mut self, dbfs: f64) {
-        self.level_dbfs = dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
+        self.connected.set_checked_level_dbfs(dbfs);
+    }
+
+    /// Connected devices, microphone calibration, and checked level as one value.
+    #[must_use]
+    pub fn connected(&self) -> &Connected {
+        &self.connected
+    }
+
+    /// Notice shown on Review when an opened session has no (or a damaged) calibration.
+    #[must_use]
+    pub fn session_calibration_notice(&self) -> Option<String> {
+        self.opened_from_disk
+            .then(|| {
+                self.session_calibration
+                    .as_ref()
+                    .and_then(SessionCalibration::notice)
+            })
+            .flatten()
+    }
+
+    /// Calibration used to interpret and solve the active session's curves: for an
+    /// opened session strictly that session's own calibration (`None` if uncalibrated);
+    /// for a live session, the connected microphone's calibration.
+    fn active_session_calibration(&self) -> Option<&Calibration> {
+        if self.opened_from_disk {
+            self.session_calibration
+                .as_ref()
+                .and_then(SessionCalibration::cal)
+        } else {
+            self.connected.calibration()
+        }
     }
 
     /// Force dark or light theme (used by tests/screenshots and manual toggle).
@@ -1254,8 +1307,9 @@ impl FlatfieldApp {
         self.connect_confirmed = false;
         self.level_confirmed = false;
         self.export_unlocked = false;
+        self.connected.clear_level();
+        self.session_calibration = None;
         self.level_view = None;
-        self.level_setting = None;
         self.safe_ceiling = None;
         self.level_note = None;
         self.noise_capture = None;
@@ -1309,8 +1363,7 @@ impl FlatfieldApp {
             return;
         };
         self.wait_for_packing();
-        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
-        let loaded = read_session(path, cal);
+        let loaded = read_session(path);
         self.show_session(loaded);
     }
 
@@ -1324,12 +1377,11 @@ impl FlatfieldApp {
         self.start_packing();
         // The file being opened may be the one still being written.
         let packing = self.packing.take();
-        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
         let ctx = self.repaint_ctx.clone();
         let target = path.clone();
         let job = std::thread::spawn(move || {
             let packed = packing.and_then(|h| h.join().ok().flatten());
-            let loaded = read_session(target, cal);
+            let loaded = read_session(target);
             ctx.request_repaint();
             (packed, loaded)
         });
@@ -1417,11 +1469,14 @@ impl FlatfieldApp {
         self.export.sync_scenario(self.kind);
         self.scenario_confirmed = true;
         self.connect_confirmed = true;
-        self.level_confirmed = true;
+        self.level_confirmed = false;
         self.export_unlocked = self.autosave.is_none();
-        if let Some(cal) = loaded.calibration {
-            self.calibration = Some(cal);
-        }
+        self.connected.clear_level();
+        self.level_view = None;
+        self.level_note = None;
+        self.noise_capture = None;
+        self.safe_ceiling = None;
+        self.session_calibration = Some(loaded.calibration);
         let labels: Vec<String> = session
             .manifest
             .spots
@@ -1555,22 +1610,11 @@ impl FlatfieldApp {
     }
 
     fn build_calibration_copy(&self) -> Option<CalibrationCopy> {
-        let loaded = self.calibration.as_ref()?;
-        let active_ninety = self.wants_ninety_deg();
-        if let Some(stored) = &loaded.stored
-            && let Ok(copy) = CalibrationCopy::from_stored(stored, active_ninety)
-        {
-            return Some(copy);
-        }
+        let loaded = self.connected.mic_calibration()?;
         let model = self
             .mic_model()
             .unwrap_or_else(|| "Measurement microphone".to_string());
-        Some(CalibrationCopy::from_single(
-            model,
-            &loaded.file_name,
-            &loaded.cal,
-            active_ninety,
-        ))
+        Some(loaded.build_copy(model, self.wants_ninety_deg()))
     }
 
     fn build_session_manifest(&self) -> Manifest {
@@ -1592,21 +1636,21 @@ impl FlatfieldApp {
         };
         let mut m = Manifest::new(self.kind, layout);
         m.has_subwoofer = self.stored_sub_answer();
-        let out_dev = self.selected_output.as_ref().map(|name| {
-            let dev = self.devices.iter().find(|d| d.is_output && &d.name == name);
+        let out_dev = self.connected.output_name().map(|name| {
+            let dev = self.devices.iter().find(|d| d.is_output && d.name == name);
             let rate = dev
                 .and_then(|d| d.default_output_config.as_ref().map(|c| c.sample_rate))
                 .unwrap_or(48_000);
             let channels = dev.map(|d| d.max_channels.max(1));
             DeviceRecord {
                 plain_name: Some(self.label_of(name, false)),
-                technical_id: Some(name.clone()),
+                technical_id: Some(name.to_string()),
                 actual_sample_rate_hz: rate,
                 channels,
             }
         });
-        let in_dev = self.selected_input.as_ref().map(|name| {
-            let dev = self.devices.iter().find(|d| d.is_input && &d.name == name);
+        let in_dev = self.connected.input_name().map(|name| {
+            let dev = self.devices.iter().find(|d| d.is_input && d.name == name);
             let rate = dev
                 .and_then(|d| d.default_input_config.as_ref().map(|c| c.sample_rate))
                 .unwrap_or(48_000);
@@ -1615,7 +1659,7 @@ impl FlatfieldApp {
                 .or(Some(1));
             DeviceRecord {
                 plain_name: Some(self.label_of(name, true)),
-                technical_id: Some(name.clone()),
+                technical_id: Some(name.to_string()),
                 actual_sample_rate_hz: rate,
                 channels,
             }
@@ -1625,7 +1669,7 @@ impl FlatfieldApp {
             input: in_dev,
             host_model_id: None,
         };
-        if let Some(lvl) = self.level_setting.as_ref().or(self.level_view.as_ref()) {
+        if let Some(lvl) = self.connected.level_setting().or(self.level_view.as_ref()) {
             m.level = Some(LevelRecord {
                 digital_dbfs: lvl.digital_dbfs,
                 target_spl: LEVEL_TARGETS.target_spl,
@@ -1729,13 +1773,13 @@ impl FlatfieldApp {
     /// The level setting noted when the person pressed Next (for Verify).
     #[must_use]
     pub fn level_setting(&self) -> Option<&LevelUpdate> {
-        self.level_setting.as_ref()
+        self.connected.level_setting()
     }
 
     /// Digital playback level Measure will use (dBFS).
     #[must_use]
     pub fn level_dbfs(&self) -> f64 {
-        self.level_dbfs
+        self.connected.level_dbfs()
     }
 
     /// Current plain-language error banner text, if any.
@@ -1828,16 +1872,13 @@ impl FlatfieldApp {
     /// The calibration line on the Connect screen, if a calibration is in use.
     #[must_use]
     pub fn calibration_line(&self) -> Option<String> {
-        let loaded = self.calibration.as_ref()?;
-        Some(match &loaded.stored {
-            Some(s) => format!("Using calibration for {} #{}", s.model, s.serial),
-            None => format!("Using calibration file {}", loaded.file_name),
-        })
+        self.connected.calibration_line()
     }
 
     fn show_error(&mut self, msg: String, retry: Option<Retry>) {
         self.error_message = Some(msg);
         self.retry = retry;
+        self.disconnect_error = false;
     }
 
     /// Repeat what failed (the error banner's "Try again").
@@ -1858,11 +1899,15 @@ impl FlatfieldApp {
                 self.start_level(ctx);
             }
             Retry::Measure => {
-                self.screen = Screen::Measure;
+                if self.connected.ready_to_measure().is_ok() {
+                    self.screen = Screen::Measure;
+                }
                 self.start_spot(ctx);
             }
             Retry::CloseMic => {
-                self.screen = Screen::Measure;
+                if self.connected.ready_to_measure().is_ok() {
+                    self.screen = Screen::Measure;
+                }
                 self.start_close_mic(ctx);
             }
         }
@@ -1884,7 +1929,7 @@ impl FlatfieldApp {
         if !self.selected_input_is_umik() {
             return None;
         }
-        let name = self.label_of(self.selected_input.as_deref()?, true);
+        let name = self.label_of(self.connected.input_name()?, true);
         Some(name.trim_end_matches(" measurement microphone").to_string())
     }
 
@@ -1894,10 +1939,16 @@ impl FlatfieldApp {
         if self.devices_loading() && self.devices.is_empty() {
             return "Looking for your speakers and microphone…".to_string();
         }
+        if let Some(msg) = self.connected.vanished_message() {
+            return msg;
+        }
         if let Some(problem) = self.stereo_output_problem() {
             return problem.to_string();
         }
-        let Some(input) = self.selected_input.as_deref() else {
+        if self.connected.output_name().is_none() {
+            return "Pick which speakers you're measuring.".to_string();
+        }
+        let Some(input) = self.connected.input_name() else {
             return "No microphone found. Plug in your UMIK — it will show up here by itself."
                 .to_string();
         };
@@ -1909,7 +1960,7 @@ impl FlatfieldApp {
             );
         }
         let model = mic.trim_end_matches(" measurement microphone");
-        if self.calibration.is_some() {
+        if self.connected.calibration().is_some() {
             format!("Found your {model} — calibration loaded. Next: Level.")
         } else {
             format!("Found your {model} — load its calibration file below.")
@@ -1921,7 +1972,7 @@ impl FlatfieldApp {
     fn plain_error(&self, err: &MeasureError) -> String {
         match err {
             MeasureError::Audio(AudioError::DeviceNotFound(name)) => {
-                let is_mic = self.selected_input.as_deref() == Some(name.as_str());
+                let is_mic = self.connected.input_name() == Some(name.as_str());
                 let what = self.label_of(name, is_mic);
                 if is_mic {
                     format!(
@@ -1997,17 +2048,51 @@ impl FlatfieldApp {
                     .collect();
                 self.devices = devs;
                 self.effects_note = self.backend.effects_note();
-                self.reconcile_selected_devices();
-                self.select_newly_plugged_umik(&old_inputs);
+                let outcome = self.connected.reconcile(
+                    &self.devices,
+                    &old_inputs,
+                    self.scenario(),
+                    self.is_playing(),
+                );
+                if outcome.just_vanished {
+                    if let Some(active) = &self.active_level {
+                        active.stop.stop();
+                    }
+                    self.level_view = None;
+                    self.safe_ceiling = None;
+                    if let Some(msg) = outcome.vanished_message {
+                        self.error_message = Some(msg);
+                        self.retry = None;
+                        self.disconnect_error = true;
+                    }
+                    if !self.opened_from_disk
+                        && matches!(self.screen, Screen::Level | Screen::Measure)
+                    {
+                        self.screen = Screen::Connect;
+                    }
+                } else if outcome.reconnected && !outcome.any_vanished {
+                    if self.disconnect_error {
+                        self.error_message = None;
+                        self.retry = None;
+                        self.disconnect_error = false;
+                    }
+                } else if outcome.any_vanished && self.disconnect_error {
+                    self.error_message = outcome.vanished_message;
+                }
+                if outcome.level_invalidated && !outcome.any_vanished {
+                    self.clear_level_ui();
+                }
                 self.sync_cal_store();
+                if outcome.input_changed && !self.opened_from_disk {
+                    self.recalibrate_curves();
+                }
             }
             // The sound server is there but its routes can't be checked:
             // nothing is listed or selected, so nothing can be measured.
             // The message is already plain, with what to do.
             Err(AudioError::NotDirect(msg)) => {
                 self.devices.clear();
-                self.selected_output = None;
-                self.selected_input = None;
+                self.connected.clear_all_devices();
                 self.effects_note = None;
                 self.show_error(msg, Some(Retry::Devices));
             }
@@ -2049,57 +2134,18 @@ impl FlatfieldApp {
         }
     }
 
-    /// A UMIK that just appeared replaces a non-UMIK input selection (its
-    /// stored calibration loads via `sync_cal_store`, as when picked by
-    /// hand). Never while Level or Measure is using the current devices.
-    fn select_newly_plugged_umik(&mut self, old_inputs: &[String]) {
-        if self.is_playing() || self.selected_input_is_umik() {
-            return;
-        }
-        if let Some(umik) = self.devices.iter().find(|d| {
-            d.is_input && d.is_measurement_mic && !old_inputs.iter().any(|n| n == &d.name)
-        }) {
-            self.selected_input = Some(umik.name.clone());
-        }
-    }
-
-    fn reconcile_selected_devices(&mut self) {
-        let outputs: Vec<&DeviceInfo> = self.devices.iter().filter(|d| d.is_output).collect();
-        let inputs: Vec<&DeviceInfo> = self.devices.iter().filter(|d| d.is_input).collect();
-
-        let keep_out = self
-            .selected_output
-            .as_ref()
-            .is_some_and(|name| outputs.iter().any(|d| &d.name == name));
-        if !keep_out {
-            // The laptop's own speakers are the obvious first choice.
-            self.selected_output = outputs
-                .iter()
-                .find(|d| d.plain_name(false) == "Built-in speakers")
-                .or_else(|| outputs.iter().find(|d| d.is_default_output))
-                .or_else(|| outputs.first())
-                .map(|d| d.name.clone());
-        }
-
-        let keep_in = self
-            .selected_input
-            .as_ref()
-            .is_some_and(|name| inputs.iter().any(|d| &d.name == name));
-        if !keep_in {
-            // Prefer UMIK measurement mic (SPEC §4 step 2).
-            self.selected_input = inputs
-                .iter()
-                .find(|d| d.is_measurement_mic)
-                .or_else(|| inputs.iter().find(|d| d.is_default_input))
-                .or_else(|| inputs.first())
-                .map(|d| d.name.clone());
-        }
+    /// Clear transient Level UI state after a device/calibration change or invalidation.
+    fn clear_level_ui(&mut self) {
+        self.level_confirmed = false;
+        self.level_view = None;
+        self.safe_ceiling = None;
+        self.noise_capture = None;
     }
 
     fn selected_output_max_channels(&self) -> usize {
-        self.selected_output
-            .as_ref()
-            .and_then(|name| self.devices.iter().find(|d| d.is_output && &d.name == name))
+        self.connected
+            .output_name()
+            .and_then(|name| self.devices.iter().find(|d| d.is_output && d.name == name))
             .map(|d| d.max_channels.max(1) as usize)
             .unwrap_or(2)
     }
@@ -2121,14 +2167,14 @@ impl FlatfieldApp {
     }
 
     fn selected_input_is_umik(&self) -> bool {
-        self.selected_input
-            .as_ref()
-            .and_then(|name| self.devices.iter().find(|d| d.is_input && &d.name == name))
+        self.connected
+            .input_name()
+            .and_then(|name| self.devices.iter().find(|d| d.is_input && d.name == name))
             .is_some_and(|d| d.is_measurement_mic)
     }
 
     fn selected_input_rate_text(&self) -> Option<String> {
-        let name = self.selected_input.as_deref()?;
+        let name = self.connected.input_name()?;
         let dev = self.devices.iter().find(|d| d.is_input && d.name == name)?;
         dev.default_input_config.as_ref().map(|c| {
             format!(
@@ -2148,100 +2194,82 @@ impl FlatfieldApp {
         )
     }
 
-    /// Keep the store and the loaded calibration in step with the connected
-    /// mic: store a loaded file not stored yet, or load the stored one when
-    /// none (or another model's) is loaded.
+    /// Load a stored calibration for the connected mic model when none is loaded yet.
+    /// Never writes to `cal_store` — the store changes only when the person loads a
+    /// file for the connected microphone.
     fn sync_cal_store(&mut self) {
-        let (Some(store), Some(model)) = (self.cal_store.clone(), self.mic_model()) else {
-            self.stored_cals.clear();
-            return;
-        };
-        let loaded_model = self
-            .calibration
-            .as_ref()
-            .and_then(|c| c.stored.as_ref())
-            .map(|s| s.model.clone());
-        match (&mut self.calibration, loaded_model) {
-            (Some(loaded), None) => match store.save(&model, &loaded.file_name, &loaded.cal) {
-                Ok(entry) => loaded.stored = Some(entry),
-                Err(err) => {
-                    self.error_message = Some(format!(
-                        "Couldn't keep a copy of the calibration file ({err}). It is in use \
-                         for now; load it again next time."
-                    ));
-                }
-            },
-            (Some(_), Some(m)) if m == model => {}
-            _ => {
-                if let Some(entry) = store.find(&model).into_iter().next() {
-                    self.use_stored(&entry);
-                }
-            }
+        let model = self.mic_model();
+        let (entries, err) = self.connected.load_stored_for_connected_mic(
+            self.cal_store.as_ref(),
+            model.as_deref(),
+            self.wants_ninety_deg(),
+        );
+        self.stored_cals = entries;
+        if let Some(msg) = err {
+            self.error_message = Some(msg);
         }
-        self.stored_cals = store.find(&model);
     }
 
     /// Load a stored calibration and mark it used.
     fn use_stored(&mut self, entry: &StoredCal) {
-        let Some(path) = entry.file_for(self.wants_ninety_deg()) else {
-            return;
-        };
-        match std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| Calibration::parse_bytes(&b).map_err(|e| e.to_string()))
+        match self
+            .connected
+            .use_stored(entry, self.cal_store.as_ref(), self.wants_ninety_deg())
         {
-            Ok(cal) => {
-                if let Some(store) = &self.cal_store {
-                    let _ = store.touch(entry);
+            Ok(()) => {
+                if !self.connected.has_valid_level() {
+                    self.clear_level_ui();
                 }
-                self.calibration = Some(LoadedCalibration {
-                    file_name: path
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    cal,
-                    stored: Some(entry.clone()),
-                });
-                self.recalibrate_curves();
+                if let (Some(store), Some(model)) = (&self.cal_store, self.mic_model()) {
+                    self.stored_cals = store.find(&model);
+                }
+                if !self.opened_from_disk {
+                    self.recalibrate_curves();
+                }
             }
-            Err(err) => {
-                self.error_message = Some(format!(
-                    "Couldn't read the stored calibration for {} #{} ({err}). Load the file \
-                     again.",
-                    entry.model, entry.serial
-                ));
+            Err(msg) => {
+                self.error_message = Some(msg);
             }
         }
     }
 
     /// Load and parse a calibration file from raw bytes (used by drag-drop, picker, and tests).
     pub fn load_cal_bytes(&mut self, file_name: &str, bytes: &[u8]) {
-        match Calibration::parse_bytes(bytes) {
-            Ok(cal) => {
-                self.error_message = None;
-                self.calibration = Some(LoadedCalibration {
-                    file_name: file_name.to_string(),
-                    cal,
-                    stored: None,
-                });
-                self.recalibrate_curves();
-                self.sync_cal_store();
+        let model = self.mic_model();
+        match self.connected.load_calibration(
+            file_name,
+            bytes,
+            self.cal_store.as_ref(),
+            model.as_deref(),
+            self.wants_ninety_deg(),
+        ) {
+            Ok(warning) => {
+                self.error_message = warning;
+                self.clear_level_ui();
+                if let (Some(store), Some(model)) = (&self.cal_store, model) {
+                    self.stored_cals = store.find(&model);
+                }
+                if !self.opened_from_disk {
+                    self.recalibrate_curves();
+                }
             }
-            Err(err) => {
-                self.error_message = Some(format!(
-                    "Couldn't load calibration file ({file_name}): {err}"
-                ));
+            Err(msg) => {
+                self.error_message = Some(msg);
             }
         }
     }
 
     fn clear_calibration(&mut self) {
-        self.calibration = None;
-        self.recalibrate_curves();
+        self.connected.clear_calibration();
+        self.clear_level_ui();
+        if !self.opened_from_disk {
+            self.recalibrate_curves();
+        }
     }
 
     /// Re-apply the calibration to every kept curve and rebuild the overall view.
     fn recalibrate_curves(&mut self) {
-        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
+        let cal = self.active_session_calibration().cloned();
         for m in self.spots.iter_mut().flatten() {
             for c in &mut m.curves {
                 c.curve.apply_calibration(cal.as_ref());
@@ -2251,7 +2279,7 @@ impl FlatfieldApp {
     }
 
     fn rebuild_overall(&mut self) {
-        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        let cal = self.active_session_calibration();
         let mut labels: Vec<String> = Vec::new();
         for m in self.spots.iter().flatten() {
             for c in &m.curves {
@@ -2321,6 +2349,7 @@ impl FlatfieldApp {
     }
 
     /// Measure the current spot: countdown, each speaker ×3, all together.
+    /// Requires a [`ReadyToMeasure`] proof from [`Connected::ready_to_measure`].
     fn start_spot(&mut self, ctx: &egui::Context) {
         if self.is_playing() || self.needs_sub_answer() {
             return;
@@ -2329,35 +2358,24 @@ impl FlatfieldApp {
             self.show_error(problem.to_string(), None);
             return;
         }
-        let Some(output_device) = self.selected_output.clone() else {
-            self.show_error(
-                "No speakers are selected. Pick them on the Connect page.".to_string(),
-                None,
-            );
-            return;
-        };
-        let Some(input_device) = self.selected_input.clone() else {
-            self.show_error(
-                "No microphone found. Plug in the UMIK, then press Try again.".to_string(),
-                Some(Retry::Devices),
-            );
-            return;
+        let ready = match self.connected.ready_to_measure() {
+            Ok(r) => r,
+            Err(why) => {
+                let retry = matches!(why, NotReady::NoInput).then_some(Retry::Devices);
+                self.show_error(why.plain_message(), retry);
+                return;
+            }
         };
         self.error_message = None;
         self.retry = None;
+        self.disconnect_error = false;
         let stop = StopHandle::new();
-        self.level_dbfs = self.level_dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
-        let mut base = MeasureRequest::new(output_device, input_device);
-        base.needs_full_mic_volume =
-            crate::safe_level::needs_full_mic_volume(self.calibration.as_ref().map(|c| &c.cal));
-        base.level_dbfs = self.level_dbfs;
-        base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        base.preset = if self.kind == ScenarioKind::Stereo {
+        let preset = if self.kind == ScenarioKind::Stereo {
             SweepPreset::Room
         } else {
             SweepPreset::Laptop
         };
-        base.stop = stop.clone();
+        let base = ready.measure_request(preset, stop.clone());
         let mut record = None;
         // This run's captures, kept apart until it finishes: only a finished run
         // replaces the spot's captures in the session, as a whole.
@@ -2455,6 +2473,7 @@ impl FlatfieldApp {
         }
 
         self.spot_status = Some(SpotStatus::new(&self.spot_labels(), 1, self.countdown_s));
+        let run_cal = ready.calibration().cloned();
         let req = LoopRequest {
             base,
             channels: self.spot_channels(),
@@ -2463,20 +2482,9 @@ impl FlatfieldApp {
             spots: self.spots.clone(),
             weights: self.spot_weights.clone(),
             decisions: self.review.decisions().clone(),
-            cal: self.calibration.as_ref().map(|c| c.cal.clone()),
+            cal: run_cal.clone(),
             record,
-            reading: self
-                .level_setting
-                .as_ref()
-                .map(|u| {
-                    crate::safe_level::LevelReading::from_update(
-                        u,
-                        crate::safe_level::needs_full_mic_volume(
-                            self.calibration.as_ref().map(|c| &c.cal),
-                        ),
-                    )
-                })
-                .or_else(|| self.assumed_reading.clone()),
+            reading: Some(ready.reading().clone()),
             ceiling: self.safe_ceiling.clone(),
             room_free: self.kind == ScenarioKind::Laptop,
             close_mic: self.close_mic.clone(),
@@ -2560,6 +2568,7 @@ impl FlatfieldApp {
         self.spot_run = Some(SpotRun {
             spot: self.current_spot,
             close: None,
+            cal: run_cal,
             stop,
             events: rx,
             outcome,
@@ -2603,29 +2612,27 @@ impl FlatfieldApp {
         let Some(label) = self.close_mic_next() else {
             return;
         };
-        let (Some(output_device), Some(input_device)) =
-            (self.selected_output.clone(), self.selected_input.clone())
-        else {
-            self.show_error(
-                "Pick the speakers and the microphone on the Connect page.".to_string(),
-                None,
-            );
+        if let Some(problem) = self.stereo_output_problem() {
+            self.show_error(problem.to_string(), None);
             return;
+        }
+        let ready = match self.connected.ready_to_measure() {
+            Ok(r) => r,
+            Err(why) => {
+                self.show_error(why.plain_message(), None);
+                return;
+            }
         };
         let Some(ch) = self.spot_channels().into_iter().find(|c| c.label == label) else {
             return;
         };
         self.error_message = None;
         self.retry = None;
+        self.disconnect_error = false;
         let stop = StopHandle::new();
-        let mut base = MeasureRequest::new(output_device, input_device);
-        base.level_dbfs = (self.level_dbfs - CLOSE_MIC_QUIETER_DB).max(MIN_LEVEL_DBFS);
-        base.ceiling_dbfs = DEFAULT_CEILING_DBFS;
-        base.needs_full_mic_volume =
-            crate::safe_level::needs_full_mic_volume(self.calibration.as_ref().map(|c| &c.cal));
-        base.preset = SweepPreset::CloseMic;
-        base.stop = stop.clone();
-        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
+        let base = ready.close_mic_request(CLOSE_MIC_QUIETER_DB, stop.clone());
+        let cal = ready.calibration().cloned();
+        let run_cal = cal.clone();
         if let Err(e) = self.ensure_autosave() {
             return self.show_error(save_error(&e), Some(Retry::CloseMic));
         }
@@ -2633,7 +2640,7 @@ impl FlatfieldApp {
         let failure = Arc::new(OnceLock::new());
         let failed = failure.clone();
         let countdown = self.countdown_s;
-        let plain = self.level_dbfs;
+        let plain = ready.digital_dbfs();
         self.spot_status = Some(SpotStatus::new(std::slice::from_ref(&label), 1, countdown));
         let backend = Arc::clone(&self.backend);
         let (tx, rx) = channel();
@@ -2664,6 +2671,7 @@ impl FlatfieldApp {
         self.spot_run = Some(SpotRun {
             spot: self.current_spot,
             close: Some(label),
+            cal: run_cal,
             stop,
             events: rx,
             outcome,
@@ -2730,6 +2738,7 @@ impl FlatfieldApp {
         };
         let spot = run.spot;
         let close = run.close.clone();
+        let cal = run.cal.clone();
         if let Some(e) = run.save_error.get() {
             let message = save_error(e);
             self.spot_run = None;
@@ -2742,10 +2751,9 @@ impl FlatfieldApp {
             && close.is_none()
             && let Some(level) = run.louder.lock().ok().and_then(|l| *l)
         {
-            self.level_dbfs = level;
+            self.connected.set_checked_level_dbfs(level);
         }
         self.spot_run = None;
-        let cal = self.calibration.as_ref().map(|c| c.cal.clone());
         if let (Some(label), Ok(m)) = (&close, &res) {
             // A close-mic sweep: that speaker's bass, joined onto every spot's curves.
             self.error_message = None;
@@ -2773,6 +2781,12 @@ impl FlatfieldApp {
                     s.targets.clone_from(&m.targets);
                 }
                 self.spots[spot] = Some(m.for_scenario(self.kind, &self.close_mic, cal.as_ref()));
+                if self.opened_from_disk {
+                    self.session_calibration = Some(match cal {
+                        Some(c) => SessionCalibration::Calibrated(c),
+                        None => SessionCalibration::Uncalibrated,
+                    });
+                }
                 // The safe ceiling the first spot probed holds for every later spot.
                 if let Ok(v) = self.loop_view(spot).lock()
                     && !v.ceiling.is_empty()
@@ -2875,34 +2889,28 @@ impl FlatfieldApp {
             self.show_error(problem.to_string(), None);
             return;
         }
-        let Some(output_device) = self.selected_output.clone() else {
-            self.show_error(
-                "No speakers are selected. Pick them on the Connect page.".to_string(),
-                None,
-            );
-            return;
-        };
-        let Some(input_device) = self.selected_input.clone() else {
-            self.show_error(
-                "No microphone found. Plug in the UMIK, then press Try again.".to_string(),
-                Some(Retry::Devices),
-            );
-            return;
+        let ready = match self.connected.ready_for_level() {
+            Ok(r) => r,
+            Err(why) => {
+                let retry = matches!(why, NotReady::NoInput).then_some(Retry::Devices);
+                self.show_error(why.plain_message(), retry);
+                return;
+            }
         };
         self.error_message = None;
         self.retry = None;
+        self.disconnect_error = false;
         self.level_note = None;
         self.level_view = None;
+        self.connected.clear_level();
+        self.level_confirmed = false;
+        self.safe_ceiling = None;
 
-        let mut req = level_request_in_bands(
-            output_device,
-            input_device,
-            0,
-            self.calibration.as_ref().map(|c| &c.cal),
-            self.level_bands(),
-        );
         // Match the measured pair even on interfaces with extra outputs.
-        req.output_channels = self.spot_channels().iter().map(|ch| ch.index).collect();
+        let req = ready.level_request(
+            self.level_bands(),
+            self.spot_channels().iter().map(|ch| ch.index).collect(),
+        );
         let stop = req.stop.clone();
         let latest = Arc::new(Mutex::new(None));
         let tx = Arc::clone(&latest);
@@ -2925,23 +2933,41 @@ impl FlatfieldApp {
         ctx.request_repaint();
     }
 
-    /// Note the current setting and move on to Measure at the same digital
-    /// level (the noted setting is what Verify returns to).
+    /// Whether the Level step has a valid reading (or existing checked level) to
+    /// move on to Measure.
+    fn can_continue_from_level(&self) -> bool {
+        self.stereo_output_problem().is_none()
+            && self.connected.ready_for_level().is_ok()
+            && (self.level_view.as_ref().is_some_and(level_reading_valid)
+                || self.connected.has_valid_level())
+    }
+
+    /// Note the validated level setting and move on to Measure at the same digital
+    /// level. Refuses unless the live reading (or an existing checked level for the
+    /// same devices) is valid.
     fn continue_to_measure(&mut self) {
+        if !self.can_continue_from_level() {
+            return;
+        }
         if let Some(active) = &mut self.active_level {
-            active.continue_after = true;
-            active.stop.stop();
+            if self.level_view.as_ref().is_some_and(level_reading_valid) {
+                active.continue_after = true;
+                active.stop.stop();
+            }
             return;
         }
         if let Some(view) = self.level_view.clone()
-            && view.assessment.is_some()
+            && level_reading_valid(&view)
         {
-            self.level_dbfs = view.digital_dbfs;
-            self.level_setting = Some(view);
-            self.safe_ceiling = None;
+            if self.connected.record_level(view).is_ok() {
+                self.safe_ceiling = None;
+                self.level_confirmed = true;
+                self.screen = Screen::Measure;
+            }
+        } else if self.connected.has_valid_level() {
+            self.level_confirmed = true;
+            self.screen = Screen::Measure;
         }
-        self.level_confirmed = true;
-        self.screen = Screen::Measure;
     }
 
     fn poll_level(&mut self, ctx: &egui::Context) {
@@ -2965,9 +2991,7 @@ impl FlatfieldApp {
                 // room-silence recording (SPEC §5.5).
                 self.noise_capture = Some(out.noise_capture);
                 self.level_view = Some(out.last.clone());
-                if continue_after {
-                    self.level_dbfs = out.last.digital_dbfs;
-                    self.level_setting = Some(out.last);
+                if continue_after && self.connected.record_level(out.last).is_ok() {
                     self.safe_ceiling = None;
                     self.level_confirmed = true;
                     self.screen = Screen::Measure;
@@ -3011,7 +3035,13 @@ impl FlatfieldApp {
         self.poll_devices();
         self.poll_level(ctx);
         self.poll_spot(ctx);
-        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        let cal = if self.opened_from_disk {
+            self.session_calibration
+                .as_ref()
+                .and_then(SessionCalibration::cal)
+        } else {
+            self.connected.calibration()
+        };
         self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
         self.note_error_db();
         self.export.poll_save(ctx);
@@ -3099,8 +3129,18 @@ impl FlatfieldApp {
             Screen::Home => true,
             Screen::Scenario => true,
             Screen::Connect => self.opened_from_disk || self.scenario_confirmed,
-            Screen::Level => self.opened_from_disk || self.connect_confirmed,
-            Screen::Measure => self.opened_from_disk || self.level_confirmed,
+            Screen::Level => {
+                self.opened_from_disk
+                    || (self.connect_confirmed
+                        && self.connected.ready_for_level().is_ok()
+                        && self.stereo_output_problem().is_none())
+            }
+            Screen::Measure => {
+                self.opened_from_disk
+                    || (self.level_confirmed
+                        && self.connected.ready_to_measure().is_ok()
+                        && self.stereo_output_problem().is_none())
+            }
             Screen::Review => self.opened_from_disk || self.is_measured(),
             Screen::Export => {
                 self.export_unlocked
@@ -3135,12 +3175,11 @@ impl FlatfieldApp {
             Screen::Scenario => self.scenario_confirmed,
             Screen::Connect => {
                 self.connect_confirmed
-                    && self.selected_output.is_some()
+                    && self.connected.ready_for_level().is_ok()
                     && self.stereo_output_problem().is_none()
-                    && self.selected_input.is_some()
-                    && (self.calibration.is_some() || !self.selected_input_is_umik())
+                    && (self.connected.calibration().is_some() || !self.selected_input_is_umik())
             }
-            Screen::Level => self.level_confirmed && self.level_setting.is_some(),
+            Screen::Level => self.level_confirmed && self.connected.has_valid_level(),
             Screen::Measure => measured,
             Screen::Review => measured && self.review.solved().is_some(),
             Screen::Export => self.export.has_saved(),
@@ -3162,20 +3201,22 @@ impl FlatfieldApp {
             )),
             Screen::Connect => Some((
                 next(Screen::Level),
-                self.selected_output.is_some()
-                    && self.selected_input.is_some()
-                    && self.stereo_output_problem().is_none(),
+                self.connected.ready_for_level().is_ok() && self.stereo_output_problem().is_none(),
                 Action::Advance(Screen::Level),
             )),
-            Screen::Level => Some((next(Screen::Measure), true, Action::LevelNext)),
+            Screen::Level => Some((
+                next(Screen::Measure),
+                self.can_continue_from_level(),
+                Action::LevelNext,
+            )),
             Screen::Measure => {
                 if self.is_measuring() {
                     return Some(("Measuring…".to_string(), false, Action::MeasureSpot));
                 }
+                let can_sweep = self.connected.ready_to_measure().is_ok()
+                    && self.stereo_output_problem().is_none();
                 if self.spots[self.current_spot].is_none() {
-                    let ok = self.selected_output.is_some()
-                        && self.selected_input.is_some()
-                        && !self.needs_sub_answer();
+                    let ok = can_sweep && !self.needs_sub_answer();
                     return Some((
                         format!("Measure spot {}", self.current_spot + 1),
                         ok,
@@ -3189,7 +3230,7 @@ impl FlatfieldApp {
                             "Measure {} speaker up close",
                             speaker_word(&label).to_lowercase()
                         ),
-                        true,
+                        can_sweep,
                         Action::CloseMic,
                     ),
                     (None, None) => (next(Screen::Review), true, Action::Go(Screen::Review)),
@@ -3581,7 +3622,7 @@ impl FlatfieldApp {
     /// "Next: …" on the right (plus "Measure this spot again" after a spot).
     fn draw_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tokens: &Tokens) {
         let mut action: Option<Action> = None;
-        let device_status = || match (&self.selected_output, &self.selected_input) {
+        let device_status = || match (self.connected.output_name(), self.connected.input_name()) {
             (Some(o), Some(i)) => {
                 let mic = self
                     .selected_input_rate_text()
@@ -3607,7 +3648,9 @@ impl FlatfieldApp {
             && !self.is_measuring()
             && !close_mic_failed
             && self.spots[self.current_spot].is_some();
-        let again_ready = !self.needs_sub_answer();
+        let again_ready = self.connected.ready_to_measure().is_ok()
+            && self.stereo_output_problem().is_none()
+            && !self.needs_sub_answer();
         // Under a close-mic card there is no "this spot" on screen: name it.
         let (again_label, again_short) = if self.close_mic_label().is_some() {
             let n = self.current_spot + 1;
@@ -3878,6 +3921,14 @@ impl FlatfieldApp {
                         self.review.set_scenario(self.kind);
                     }
                     self.prepare_spots();
+                    let (_, cal_err) = self.connected.on_scenario_changed(
+                        self.scenario(),
+                        &self.devices,
+                        self.wants_ninety_deg(),
+                    );
+                    if let Some(err) = cal_err {
+                        self.error_message = Some(err);
+                    }
                     self.invalidate_setup();
                     self.sync_cal_store();
                     ui.ctx().request_discard("setup changed");
@@ -3935,11 +3986,8 @@ impl FlatfieldApp {
     fn invalidate_setup(&mut self) {
         self.scenario_confirmed = false;
         self.connect_confirmed = false;
-        self.level_confirmed = false;
-        self.level_setting = None;
-        self.level_view = None;
-        self.noise_capture = None;
-        self.safe_ceiling = None;
+        self.connected.clear_level();
+        self.clear_level_ui();
     }
 
     fn draw_target_curve_card(
@@ -4061,6 +4109,7 @@ impl FlatfieldApp {
             .cloned()
             .collect();
         let input_is_umik = self.selected_input_is_umik();
+        let mut output_changed = false;
         let mut input_changed = false;
 
         card_frame(tokens, pad).show(ui, |ui| {
@@ -4087,8 +4136,14 @@ impl FlatfieldApp {
                                 .color(tokens.text_muted),
                         )
                     });
-                    let out_label = self.selected_output.as_deref().map_or_else(
-                        || "No speakers found".to_string(),
+                    let out_label = self.connected.output_name().map_or_else(
+                        || {
+                            if outputs.is_empty() {
+                                "No speakers found".to_string()
+                            } else {
+                                "Pick speakers…".to_string()
+                            }
+                        },
                         |n| self.label_of(n, false),
                     );
                     ComboBox::from_id_salt("output_device_combo")
@@ -4097,13 +4152,13 @@ impl FlatfieldApp {
                         .show_ui(ui, |ui| {
                             for dev in &outputs {
                                 let selected =
-                                    self.selected_output.as_deref() == Some(dev.name.as_str());
+                                    self.connected.output_name() == Some(dev.name.as_str());
                                 if ui
                                     .selectable_label(selected, dev.plain_name(false))
                                     .on_hover_text(format!("Details: {}", dev.name))
                                     .clicked()
                                 {
-                                    self.selected_output = Some(dev.name.clone());
+                                    output_changed = self.connected.select_output(dev);
                                 }
                             }
                         })
@@ -4135,8 +4190,14 @@ impl FlatfieldApp {
                         }
                         lbl
                     });
-                    let in_label = self.selected_input.as_deref().map_or_else(
-                        || "No microphone found".to_string(),
+                    let in_label = self.connected.input_name().map_or_else(
+                        || {
+                            if inputs.is_empty() {
+                                "No microphone found".to_string()
+                            } else {
+                                "Pick a microphone…".to_string()
+                            }
+                        },
                         |n| self.label_of(n, true),
                     );
                     ComboBox::from_id_salt("input_device_combo")
@@ -4145,14 +4206,13 @@ impl FlatfieldApp {
                         .show_ui(ui, |ui| {
                             for dev in &inputs {
                                 let selected =
-                                    self.selected_input.as_deref() == Some(dev.name.as_str());
+                                    self.connected.input_name() == Some(dev.name.as_str());
                                 if ui
                                     .selectable_label(selected, dev.plain_name(true))
                                     .on_hover_text(format!("Details: {}", dev.name))
                                     .clicked()
                                 {
-                                    self.selected_input = Some(dev.name.clone());
-                                    input_changed = true;
+                                    input_changed = self.connected.select_input(dev);
                                 }
                             }
                         })
@@ -4175,8 +4235,18 @@ impl FlatfieldApp {
                 );
             }
         });
+        if output_changed || input_changed {
+            self.clear_level_ui();
+            if self.disconnect_error {
+                self.error_message = self.connected.vanished_message();
+                self.disconnect_error = self.error_message.is_some();
+            }
+        }
         if input_changed {
             self.sync_cal_store();
+            if !self.opened_from_disk {
+                self.recalibrate_curves();
+            }
         }
 
         ui.add_space(if compact { 8.0 } else { CARD_GUTTER });
@@ -4201,8 +4271,8 @@ impl FlatfieldApp {
                     ui.label(RichText::new("·").color(tokens.text_muted));
                     ui.menu_button("Change", |ui| {
                         let current = self
-                            .calibration
-                            .as_ref()
+                            .connected
+                            .mic_calibration()
                             .and_then(|c| c.stored.as_ref())
                             .map(|s| s.serial.clone());
                         for s in &self.stored_cals {
@@ -4236,7 +4306,7 @@ impl FlatfieldApp {
                 }
             });
             ui.add_space(SPACE_XS);
-            let detail = match (&self.calibration, &self.cal_store) {
+            let detail = match (self.connected.mic_calibration(), &self.cal_store) {
                 (Some(c), _) if c.stored.is_some() => {
                     "Flatfield keeps its own copy, so it loads by itself whenever this mic is \
                      plugged in."
@@ -4259,9 +4329,6 @@ impl FlatfieldApp {
         }
         if let Some(e) = use_entry {
             self.use_stored(&e);
-            if let (Some(store), Some(model)) = (&self.cal_store, self.mic_model()) {
-                self.stored_cals = store.find(&model);
-            }
         }
         if clear {
             self.clear_calibration();
@@ -4694,10 +4761,10 @@ impl FlatfieldApp {
             match &found {
                 Some(m) => {
                     let label = format!("Measure spot {} again", m.spot() + 1);
-                    if ui
-                        .add_enabled(!self.is_playing(), egui::Button::new(label))
-                        .clicked()
-                    {
+                    let ready = !self.is_playing()
+                        && self.connected.ready_to_measure().is_ok()
+                        && self.stereo_output_problem().is_none();
+                    if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
                         clicked = Some(SubClick::Remeasure(m.spot()));
                     }
                 }
@@ -4779,8 +4846,18 @@ impl FlatfieldApp {
             ui.add(egui::Label::new(RichText::new(notice).color(tokens.text)).wrap());
             ui.add_space(SPACE_SM);
         }
+        if let Some(notice) = self.session_calibration_notice() {
+            ui.add(egui::Label::new(RichText::new(notice).color(tokens.warn)).wrap());
+            ui.add_space(SPACE_SM);
+        }
         self.draw_missing_sub(ui, tokens);
-        let cal = self.calibration.as_ref().map(|c| &c.cal);
+        let cal = if self.opened_from_disk {
+            self.session_calibration
+                .as_ref()
+                .and_then(SessionCalibration::cal)
+        } else {
+            self.connected.calibration()
+        };
         if self.review.draw(ui, ctx, tokens, &self.spots, cal, compact) {
             self.change_target_and_remeasure();
             ctx.request_discard("change target and re-measure");
@@ -4832,7 +4909,7 @@ impl FlatfieldApp {
     /// Measure as if the Level step had read `r` at the listening spot, when it was not
     /// run (a scripted session on a fake device); a real Level reading wins.
     pub fn assume_level_reading(&mut self, r: crate::safe_level::LevelReading) {
-        self.assumed_reading = Some(r);
+        let _ = self.connected.accept_assumed_reading(r);
         self.safe_ceiling = None;
     }
 
@@ -4852,9 +4929,8 @@ impl FlatfieldApp {
             .as_ref()
             .filter(|v| v.assessment.is_some())
             .map(|v| {
-                let calibrated = crate::safe_level::needs_full_mic_volume(
-                    self.calibration.as_ref().map(|c| &c.cal),
-                );
+                let calibrated =
+                    crate::safe_level::needs_full_mic_volume(self.connected.calibration());
                 let reading = crate::safe_level::LevelReading::from_update(v, calibrated);
                 let mut base = MeasureRequest::new("", "");
                 base.level_dbfs = v.digital_dbfs;
@@ -5658,7 +5734,13 @@ mod tests {
         let app = h.state_mut();
         app.start_new_measurement();
         app.devices = app.backend.devices().unwrap();
-        app.reconcile_selected_devices();
+        let _ = app
+            .connected
+            .reconcile(&app.devices, &[], app.scenario(), false);
+        app.assume_level_reading(crate::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: false,
+        });
         app.set_countdown_s(0.0);
         app.set_session_store(Some(root.to_path_buf()), None);
         app.screen = Screen::Measure;
@@ -5708,14 +5790,21 @@ mod tests {
         choices.correct_up_to_hz = 12_500.0;
         app.review.set_decisions(choices);
         for digital_dbfs in [-28., -25., -25., -22.] {
-            app.level_setting = Some(LevelUpdate {
-                bands: vec![1_000.],
-                noise_spl: vec![30.],
-                level_spl: vec![Some(65.)],
-                t_s: 3.,
-                assessment: None,
-                digital_dbfs,
-            });
+            app.connected
+                .record_level(LevelUpdate {
+                    bands: vec![1_000.],
+                    noise_spl: vec![30.],
+                    level_spl: vec![Some(65.)],
+                    t_s: 3.,
+                    assessment: Some(flatfield_dsp::level::LevelAssessment {
+                        instruction: Instruction::Good,
+                        reading_spl: Some(65.0),
+                        bands: vec![],
+                        usable: true,
+                    }),
+                    digital_dbfs,
+                })
+                .unwrap();
             app.ensure_autosave().unwrap();
         }
         let path = app.active_session_path.clone().unwrap();
@@ -5755,7 +5844,7 @@ mod tests {
             Session::new(Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo()));
         session.decisions = serde_json::json!({"channel_mode":"unreadable"});
         session.save(&path).unwrap();
-        let Err(message) = read_session(path, None) else {
+        let Err(message) = read_session(path) else {
             panic!("opened damaged settings")
         };
         assert!(message.contains("settings"));
@@ -5880,7 +5969,13 @@ mod tests {
         let app = h.state_mut();
         app.start_new_measurement();
         app.devices = app.backend.devices().unwrap();
-        app.reconcile_selected_devices();
+        let _ = app
+            .connected
+            .reconcile(&app.devices, &[], app.scenario(), false);
+        app.assume_level_reading(crate::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: false,
+        });
         app.set_session_store(Some(root.clone()), None);
         app.start_spot(&app.repaint_ctx.clone());
         std::fs::remove_file(&root).unwrap();
@@ -5938,7 +6033,8 @@ mod tests {
         app.sub_count = Some(1);
         app.screen = Screen::Connect;
         app.devices = app.backend.devices().unwrap();
-        app.reconcile_selected_devices();
+        let sc = app.scenario();
+        app.connected.reconcile(&app.devices, &[], sc, false);
         let output = app.devices.iter().position(|d| d.is_output).unwrap();
         for channels in [2, 8, 1] {
             app.devices[output].max_channels = channels;
