@@ -35,8 +35,8 @@ if [[ $distro == deb ]]; then
 else
     # Simulate the upstream tag locally so makepkg exercises the public recipe's
     # source checkout, including when testing changes before a tag is pushed.
-    stage=$(mktemp -d)
-    chown builder "$stage"
+    stage=/tmp/flatfield-package
+    install -d -o builder "$stage"
     build_as_user mkdir "$stage/source" "$stage/package"
     tar --exclude=.git --exclude=target -cf - . \
         | build_as_user tar -xf - -C "$stage/source"
