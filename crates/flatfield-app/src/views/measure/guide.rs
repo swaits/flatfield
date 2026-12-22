@@ -84,6 +84,12 @@ fn passes_in_all(view: &crate::measure_loop::LoopView, spot: usize) -> usize {
 }
 
 impl FlatfieldApp {
+    // With Back and Measure again beside it, the full close-mic label needs
+    // a 400-point window at the standard text size.
+    pub(crate) fn compact_close_action(&self, ui: &egui::Ui) -> bool {
+        ui.ctx().input(|i| i.viewport_rect().width()) < 400.0 * self.text_scale
+    }
+
     /// Where spot `i` is, by the name the picture uses: "your left ear", "seat 2".
     #[must_use]
     pub fn spot_place(&self, i: usize) -> String {

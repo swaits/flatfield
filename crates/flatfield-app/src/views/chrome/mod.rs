@@ -433,7 +433,8 @@ impl FlatfieldApp {
             (120.0_f32.max(back_text_w + 24.0), PRIMARY_BTN_MIN_WIDTH)
         };
         let btn_h = PRIMARY_BTN_HEIGHT.max(2.0 * ui.text_style_height(&TextStyle::Button) + 10.0);
-        let primary = self.primary(narrow);
+        let compact = self.compact_close_action(ui);
+        let primary = self.primary(compact);
         // Not beside a close-mic sweep that just failed: the one thing to press there
         // is that sweep again, never the whole spot.
         let close_mic_failed = self.error_message.is_some() && self.retry == Some(Retry::CloseMic);
@@ -477,7 +478,11 @@ impl FlatfieldApp {
                         // to two lines (inside `btn_h`) and share the width left
                         // after Back, so all three show whole.
                         let mut widths = (0.0, 0.0);
-                        let mut again_label = again_label.as_str();
+                        let mut again_label = if compact && self.close_mic_label().is_some() {
+                            again_short.as_str()
+                        } else {
+                            again_label.as_str()
+                        };
                         let primary = primary.clone();
                         if narrow {
                             ui.spacing_mut().item_spacing.x = SPACE_XS;
