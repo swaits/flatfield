@@ -17,14 +17,14 @@ use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
+pub(super) const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's devices (after collapsing aliases), with fake audio behind
 /// them. The first `fail_first` mic opens fail as "not found"; play call
 /// number `bark_on` (1-based, counted over the whole run; one call is one
 /// speaker's stream of 3 sweeps, or a single re-take) gets a loud noise in its
 /// second sweep.
-struct Laptop {
+pub(super) struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
     fail_first: AtomicUsize,
@@ -55,7 +55,7 @@ fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
 }
 
 impl Laptop {
-    fn new(fail_first: usize, bark_on: Option<usize>) -> Arc<Self> {
+    pub(super) fn new(fail_first: usize, bark_on: Option<usize>) -> Arc<Self> {
         let mut level = FakeBackend::delay_gain(240, 0.092); // ~70 dB per band with the UMIK-2 cal
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
@@ -153,7 +153,7 @@ const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// Draw frames until `cond` holds. For states that stay once reached: a state
 /// that only passes through needs its own frame-by-frame loop.
-fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
+pub(super) fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
     for _ in 0..FRAME_CAP {
         h.step();
         if cond(h.state()) {
@@ -164,7 +164,7 @@ fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) ->
     panic!("condition never held");
 }
 
-fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
+pub(super) fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
     h.get_all_by_label(label)
         .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
         .unwrap_or_else(|| panic!("no {label}"))
@@ -192,7 +192,7 @@ fn click_scrolled(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) 
 }
 
 /// Wait until Export has worked out every app's numbers for the current correction.
-fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
+pub(super) fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
     step_until(h, |s| {
         s.solved_review()
             .is_some_and(|r| s.export_state().is_ready_for(r))
@@ -200,7 +200,7 @@ fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
     h.step();
 }
 
-fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
+pub(super) fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
     step_until(h, |s| !s.export_state().is_saving());
     // The README card appears once its layout is measured, a few frames later.
     step_until(h, |s| {
@@ -210,7 +210,7 @@ fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
 }
 
 /// Navigate via the guided flow from Home to Measure (loading the UMIK-2 calibration on Connect).
-fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
+pub(super) fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
     click(h, "New measurement", true);
     click(h, "Next: Connect", true);
     if load_cal {
@@ -229,7 +229,7 @@ fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
 }
 
 /// Finish all measurement spots (and any close-mic sweeps) on Measure.
-fn finish_all_spots(h: &mut Harness<'_, FlatfieldApp>) {
+pub(super) fn finish_all_spots(h: &mut Harness<'_, FlatfieldApp>) {
     let total = h.state().spot_count();
     for spot in 1..=total {
         if spot > 1 {
@@ -272,7 +272,11 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
 const WORKING: &str = "Working out your correction…";
 
 /// A fresh temp folder for one test, with the Export screen pointed at `<it>/<name>`.
-fn save_into(h: &mut Harness<'_, FlatfieldApp>, tag: &str, name: &str) -> std::path::PathBuf {
+pub(super) fn save_into(
+    h: &mut Harness<'_, FlatfieldApp>,
+    tag: &str,
+    name: &str,
+) -> std::path::PathBuf {
     let tmp = std::env::temp_dir().join(format!("flatfield-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     h.state_mut().export_state_mut().set_parent_folder(&tmp);
@@ -306,7 +310,7 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
 /// The same app in a window of a chosen size. Ordinary tests use the laptop
 /// 1280×800; the pointer-drag test needs a window tall enough to show Review's
 /// whole Advanced section, because a pointer drag only reaches a visible widget.
-fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp> {
+pub(super) fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder().with_size(size).build_eframe(move |cc| {
         let mut a = FlatfieldApp::new(cc, backend, true);
         a.set_countdown_s(0.2);

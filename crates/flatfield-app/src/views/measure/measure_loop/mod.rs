@@ -568,6 +568,7 @@ fn play_channel(
     sr.start_delay_s = delay_s;
     sr.countdown_beeps = beeps;
     sr.sweep_filters = filter.map(|f| vec![f.clone()]);
+    sr.keep_clipped = true;
     let (tx, rx) = mpsc::channel::<SpotEvent>();
     let out = events.clone();
     let res = std::thread::scope(|sc| {
@@ -592,15 +593,13 @@ fn play_channel(
 }
 
 /// Play one sweep (either all speakers together or a temporary probe push step) with
-/// dropout retakes. Probe push steps never keep takes so they allow inspecting clipped
-/// probe output to record the distortion/clip ceiling.
+/// dropout retakes. A sweep the microphone clipped comes back with `clipping` set.
 fn play_one(
     backend: &dyn Backend,
     r: &MeasureRequest,
     also: &[usize],
     target_label: &str,
     round: usize,
-    refuse_clipping: bool,
     events: &Sender<SpotEvent>,
 ) -> Result<MeasureResult, MeasureError> {
     let fs = f64::from(r.sample_rate);
@@ -652,9 +651,6 @@ fn play_one(
                     .into_iter()
                     .next()
                     .unwrap_or(Err(MeasureError::Stopped))?;
-                if refuse_clipping && res.clipping {
-                    return Err(MeasureError::Clipped);
-                }
                 return Ok(res);
             }
             Err(MeasureError::Audio(AudioError::Backend(m)))
@@ -683,7 +679,7 @@ fn play_together(
     r.ref_channel = primary;
     r.sweep_filter = filter.cloned();
     let also: Vec<usize> = req.channels[1..].iter().map(|c| c.index).collect();
-    play_one(backend, &r, &also, TOGETHER_LABEL, round, true, events)
+    play_one(backend, &r, &also, TOGETHER_LABEL, round, events)
 }
 
 /// Run `take` again while it fails on a timing error (up to [`MAX_TIMING_RETAKES`] times)

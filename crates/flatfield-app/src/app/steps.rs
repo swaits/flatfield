@@ -139,7 +139,10 @@ impl FlatfieldApp {
                 self.measured_spots() > 0 && self.step_unlocked(Screen::Export),
                 Action::Advance(Screen::Export),
             )),
-            Screen::Export => None,
+            Screen::Export => self
+                .export
+                .has_saved()
+                .then(|| ("Done".to_string(), true, Action::Go(Screen::Home))),
         }
     }
 

@@ -61,21 +61,34 @@ pub fn run_spot(
     let mut session_captures: Vec<SessionCapture> = Vec::new();
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
-    // Every sweep is checked against the last of its speaker and what Level heard.
+    // Every sweep is checked against the first and last of its speaker and what Level
+    // heard; Level read the room where the first spot (the one probed) is measured.
     let guard = Mutex::new(crate::sweep_guard::Guard::new(
         req.reading.as_ref(),
         cal,
         level_dbfs,
         req.channels.len(),
     ));
-    let guarded = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
-        // As played: the level, less the clip-safety scale a boosting correction takes.
-        let at =
-            r.level_dbfs.min(r.ceiling_dbfs) + f.map_or(0.0, |f| 20.0 * clip_scale(r, f).log10());
-        let mut g = guard
+    // As played: the level, less the clip-safety scale a boosting correction takes.
+    let at = |r: &MeasureRequest, f: Option<&SweepFilter>| {
+        r.level_dbfs.min(r.ceiling_dbfs) + f.map_or(0.0, |f| 20.0 * clip_scale(r, f).log10())
+    };
+    let lock = || {
+        guard
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.check(label, &m, f, at).map(|()| m)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let guarded = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
+        lock().check(label, &m, f, at(r, f)).map(|()| m)
+    };
+    // A sweep the microphone clipped is judged, so a volume jump stops before it is
+    // taken again, but not kept: it reads too low.
+    let unclipped = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
+        if !m.clipping {
+            return Ok(m);
+        }
+        lock().clone().check(label, &m, f, at(r, f))?;
+        Err(MeasureError::Clipped)
     };
     // The safe ceiling: probed before the first spot's rounds, or the session's.
     let mut play_level = req.base.level_dbfs;
@@ -105,9 +118,10 @@ pub fn run_spot(
                             rp.output_channel = ch.index;
                             rp.ref_channel = ch.index;
                             rp.sweep_filter = Some(sf.clone());
-                            return play_one(backend, &rp, &[], &ch.label, 1, false, events);
+                            return play_one(backend, &rp, &[], &ch.label, 1, events);
                         }
-                        play_channel(backend, req_try, ch, f, delay, lead, 0.0, events)
+                        let m = play_channel(backend, req_try, ch, f, delay, lead, 0.0, events)?;
+                        unclipped(&ch.label, m, f, req_try)
                     })?;
                 if f.is_none() {
                     play_level = play_level.min(m.effective_level_dbfs);
@@ -232,7 +246,8 @@ pub fn run_spot(
                     with_spoiled_retakes(req, &sh, &mut played_base, true, |req_try, attempt| {
                         let first = !probed && round == 1 && i == 0 && attempt == 0;
                         let delay = if first { req.countdown_s } else { 0.0 };
-                        play_channel(backend, req_try, ch, f, delay, first, extra, events)
+                        let m = play_channel(backend, req_try, ch, f, delay, first, extra, events)?;
+                        unclipped(&ch.label, m, f, req_try)
                     })?;
                 let m = guarded(&ch.label, m, f, &played_base)?;
                 if m.effective_level_dbfs - before_play < -1e-6 {
@@ -281,7 +296,8 @@ pub fn run_spot(
                 };
                 let before_play = base.level_dbfs.min(base.ceiling_dbfs);
                 let m = with_spoiled_retakes(req, &sh, &mut base, true, |req_try, _| {
-                    play_together(backend, req, req_try, together.as_ref(), round, events)
+                    let m = play_together(backend, req, req_try, together.as_ref(), round, events)?;
+                    unclipped(TOGETHER_LABEL, m, together.as_ref(), req_try)
                 })?;
                 let m = guarded(TOGETHER_LABEL, m, together.as_ref(), &base)?;
                 if m.effective_level_dbfs - before_play < -1e-6 {

@@ -36,7 +36,13 @@ impl Room {
     fn fake(&self, outputs: &[usize], knob_db: f64) -> FakeBackend {
         let g = self.gains.lock().unwrap();
         let sum: f64 = outputs.iter().map(|&c| g[c]).sum();
-        let mut be = FakeBackend::delay_gain(240, sum * 10f64.powf(knob_db / 20.0));
+        // The microphone clips at full scale.
+        let gain = sum * 10f64.powf(knob_db / 20.0);
+        let mut be = FakeBackend::with_closure(move |played| {
+            let mut out = vec![0.0; 240];
+            out.extend(played.iter().map(|s| (s * gain).clamp(-1.0, 1.0)));
+            out
+        });
         be.ambient = (0..48_000)
             .map(|i| 1e-5 * ((i as f64 * 0.731).sin() + (i as f64 * 1.913).sin()))
             .collect();
@@ -171,6 +177,16 @@ fn amplifier_up_between_speakers_stops_at_once() {
 fn amplifier_up_between_rounds_of_one_speaker_stops_at_once() {
     for db in [12.0, 20.0] {
         // Sweep 3 is Left again, in round 2, compared with Left in round 1.
+        assert_eq!(jump_case([0.02, 0.02], 3, db), (true, 4), "+{db}");
+    }
+}
+
+/// 2.4-F1: a jump big enough to clip the microphone stops on the clipped sweep; it is
+/// never played again.
+#[test]
+fn a_clipping_jump_stops_on_its_first_sweep() {
+    for db in [46.0, 60.0] {
+        assert_eq!(jump_case([0.02, 0.02], 0, db), (true, 1), "+{db}");
         assert_eq!(jump_case([0.02, 0.02], 3, db), (true, 4), "+{db}");
     }
 }
