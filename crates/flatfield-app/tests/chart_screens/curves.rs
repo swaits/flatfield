@@ -573,15 +573,17 @@ fn export_writes_only_single_measured_curve_and_cleans_up_on_resave() {
     }
 
     // Re-save cleanup check: plant a stale Flatfield-tracked file from a previous curve
-    // plus an unrelated user file; saving over the folder removes the stale Flatfield
-    // file and preserves the user's file.
+    // (with matching SHA-256 of "{}") plus an unrelated user file; saving over the folder
+    // removes the stale Flatfield file and preserves the user's file.
     let stale_rel = "EasyEffects/Studio – Laptop sound.json";
     std::fs::write(root.join(stale_rel), "{}").unwrap();
     let user_note = root.join("EasyEffects").join("my-notes.txt");
     std::fs::write(&user_note, "keep me").unwrap();
     let mut list = std::fs::read_to_string(root.join(".flatfield-files")).unwrap();
-    list.push_str(stale_rel);
-    list.push('\n');
+    list.push_str(&format!(
+        "{}\t{stale_rel}\n",
+        flatfield_app::export_step::content_hash(b"{}")
+    ));
     std::fs::write(root.join(".flatfield-files"), list).unwrap();
 
     click(&mut h, "Save all formats", true);

@@ -287,6 +287,8 @@ pub struct LevelOutcome {
     pub room_too_loud: bool,
     /// Raw room-silence recording captured before playback (for session autosave).
     pub noise_capture: crate::Capture,
+    /// Output sink volume when Level finished, if reported by the sound server.
+    pub output_volume: Option<crate::listen::SinkGain>,
 }
 
 /// First and last FFT bin of the octave band around `fc` (inclusive).
@@ -516,6 +518,7 @@ pub fn run_level(
             stopped: false,
             room_too_loud: false,
             noise_capture: silence,
+            output_volume: None,
         });
     }
     let noise_pairs: Vec<(f64, f64)> = req.bands.iter().copied().zip(noise_spl.clone()).collect();
@@ -532,6 +535,7 @@ pub fn run_level(
             stopped: false,
             room_too_loud: true,
             noise_capture: silence,
+            output_volume: None,
         });
     }
     on_update(&update);
@@ -541,6 +545,7 @@ pub fn run_level(
             stopped: req.stop.is_stopped(),
             room_too_loud: false,
             noise_capture: silence,
+            output_volume: None,
         });
     }
 
@@ -776,6 +781,7 @@ pub fn run_level(
         last: update,
         room_too_loud: false,
         noise_capture: silence,
+        output_volume: backend.output_volume(&req.output_device),
     })
 }
 

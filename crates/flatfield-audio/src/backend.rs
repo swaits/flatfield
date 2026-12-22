@@ -291,6 +291,10 @@ pub trait Backend: Send + Sync {
     fn play_listen(&self, _: &str, _: ListenStreamRequest) -> Result<()> {
         Err(crate::AudioError::Backend("listen unsupported".into()))
     }
+    fn output_volume(&self, output_name: &str) -> Option<crate::listen::SinkGain> {
+        let _ = output_name;
+        None
+    }
     fn listen_effects_warning(&self) -> Option<String> {
         self.effects_note()
     }
@@ -386,6 +390,9 @@ impl Backend for Exclusive {
     fn play_listen(&self, o: &str, r: ListenStreamRequest) -> Result<()> {
         let _g = self.guard();
         self.inner.play_listen(o, r)
+    }
+    fn output_volume(&self, output_name: &str) -> Option<crate::listen::SinkGain> {
+        self.inner.output_volume(output_name)
     }
     fn listen_effects_warning(&self) -> Option<String> {
         self.inner.listen_effects_warning()

@@ -54,9 +54,18 @@ impl FlatfieldApp {
     pub(crate) fn clear_level_ui(&mut self) {
         self.level_confirmed = false;
         self.level_view = None;
+        self.level_output_volume = None;
         self.level_heard = None;
         self.safe_ceiling = None;
         self.noise_capture = None;
+    }
+
+    /// Clear the proven Level check after a volume or device change.
+    pub(crate) fn invalidate_level_check(&mut self) {
+        self.connected.clear_level();
+        self.clear_level_ui();
+        self.level_note = None;
+        self.listen.cached = None;
     }
 
     /// Whether what the last level sound was started on is still what is chosen.
@@ -106,6 +115,8 @@ impl FlatfieldApp {
         self.disconnect_error = false;
         self.level_note = None;
         self.level_view = None;
+        self.level_output_volume = None;
+        self.listen.error = None;
         self.connected.clear_level();
         self.level_confirmed = false;
         self.safe_ceiling = None;
@@ -163,6 +174,8 @@ impl FlatfieldApp {
         }
         if usable && let Some(view) = self.level_view.clone() {
             if self.connected.record_level(view).is_ok() {
+                self.connected
+                    .set_checked_output_volume(self.level_output_volume.clone());
                 self.safe_ceiling = None;
                 self.level_confirmed = true;
                 self.screen = Screen::Measure;
@@ -211,8 +224,10 @@ impl FlatfieldApp {
                 // room-silence recording (SPEC §5.5).
                 self.noise_capture = Some(out.noise_capture);
                 self.level_view = Some(out.last.clone());
+                self.level_output_volume = out.output_volume.clone();
                 let ended = out.last.ended;
                 if continue_after && self.connected.record_level(out.last).is_ok() {
+                    self.connected.set_checked_output_volume(out.output_volume);
                     self.safe_ceiling = None;
                     self.level_confirmed = true;
                     self.screen = Screen::Measure;
@@ -232,7 +247,14 @@ impl FlatfieldApp {
     /// Measure as if the Level step had read `r` at the listening spot, when it was not
     /// run (a scripted session on a fake device); a real Level reading wins.
     pub fn assume_level_reading(&mut self, r: crate::safe_level::LevelReading) {
-        let _ = self.connected.accept_assumed_reading(r);
+        if self.connected.accept_assumed_reading(r).is_ok() {
+            let vol = self
+                .connected
+                .output_name()
+                .and_then(|o| self.backend.output_volume(o));
+            self.connected.set_checked_output_volume(vol);
+        }
+        self.listen.error = None;
         self.safe_ceiling = None;
     }
 

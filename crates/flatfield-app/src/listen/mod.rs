@@ -226,7 +226,7 @@ pub fn prepare_program(
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     generation: u64,
     source: ListenSource,
     sample_rate: u32,
@@ -253,10 +253,10 @@ enum Mode {
 pub struct ListenState {
     source: ListenSource,
     corrected: bool,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
     note: Option<String>,
     mode: Mode,
-    cached: Option<(CacheKey, PreparedListen)>,
+    pub(crate) cached: Option<(CacheKey, PreparedListen)>,
     pending_pick: Option<Pin<Box<dyn Future<Output = Option<PathBuf>>>>>,
     want_play: bool,
 }

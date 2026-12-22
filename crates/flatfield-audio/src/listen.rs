@@ -17,6 +17,11 @@ pub struct ListenControls {
     pub corrected: AtomicBool,
     pub pos_frames: AtomicUsize,
     pub seek_to: AtomicUsize,
+    pub expected_volume: Option<SinkGain>,
+    pub buffer_frames: AtomicUsize,
+    pub min_fill_frames: AtomicUsize,
+    pub xruns: AtomicUsize,
+    pub frames_written: AtomicUsize,
 }
 impl ListenControls {
     #[must_use]
@@ -25,7 +30,17 @@ impl ListenControls {
             corrected: AtomicBool::new(on),
             pos_frames: AtomicUsize::new(0),
             seek_to: AtomicUsize::new(usize::MAX),
+            expected_volume: None,
+            buffer_frames: AtomicUsize::new(0),
+            min_fill_frames: AtomicUsize::new(usize::MAX),
+            xruns: AtomicUsize::new(0),
+            frames_written: AtomicUsize::new(0),
         }
+    }
+    #[must_use]
+    pub fn with_expected_volume(mut self, vol: Option<SinkGain>) -> Self {
+        self.expected_volume = vol;
+        self
     }
 }
 
@@ -145,6 +160,40 @@ pub(crate) fn play_output(s: &dyn GraphSource, out: &str, r: ListenStreamRequest
     play_cpal(out, r)
 }
 
+pub(crate) fn check_expected_volume(
+    current: Option<&SinkGain>,
+    expected: Option<&SinkGain>,
+) -> Result<()> {
+    if let (Some(cur), Some(base)) = (current, expected)
+        && cur.moved_from(base)
+    {
+        return Err(AudioError::Backend(
+            "The volume changed since Level, so check it on the Level page before listening."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct SinkWatch(Option<(std::process::Child, std::thread::JoinHandle<Option<String>>)>);
+#[cfg(target_os = "linux")]
+impl SinkWatch {
+    fn finish(mut self) -> Option<String> {
+        let (mut c, th) = self.0.take()?;
+        let _ = (c.kill(), c.wait());
+        th.join().ok().flatten()
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for SinkWatch {
+    fn drop(&mut self) {
+        if let Some((mut c, th)) = self.0.take() {
+            let _ = (c.kill(), c.wait(), th.join());
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn play_pipewire(
     src: &dyn GraphSource,
@@ -169,14 +218,23 @@ fn play_pipewire(
             output: rate,
         });
     }
+    let cur_gain = SinkGain::from_node(hw);
+    check_expected_volume(Some(&cur_gain), r.controls.expected_volume.as_ref())?;
+    let baseline = r.controls.expected_volume.clone().unwrap_or(cur_gain);
+    let watch = SinkWatch(spawn_sink_watch(hw.id, baseline, r.stop.clone()));
+    if r.stop.is_stopped() {
+        return watch
+            .finish()
+            .map_or(Ok(()), |m| Err(AudioError::Backend(m)));
+    }
     pipewire::prepare_env_once();
-    let open = || -> std::result::Result<(PCM, u32, usize, usize), alsa::Error> {
+    let open = || -> std::result::Result<(PCM, u32, usize, usize, usize), alsa::Error> {
         let pcm = PCM::new(
             &format!("{}{node}", pipewire::NODE_PREFIX),
             Direction::Playback,
             true,
         )?;
-        let (got, ch, per) = {
+        let (got, ch, per, bsz) = {
             let h = HwParams::any(&pcm)?;
             h.set_access(Access::RWInterleaved)?;
             h.set_format(Format::float())?;
@@ -190,11 +248,12 @@ fn play_pipewire(
                 c.get_rate()?,
                 c.get_channels()? as usize,
                 c.get_period_size()?.max(1) as usize,
+                c.get_buffer_size()?.max(1) as usize,
             )
         };
-        Ok((pcm, got, ch, per))
+        Ok((pcm, got, ch, per, bsz))
     };
-    let (pcm, got, ch, per) = open().map_err(|e| AudioError::Backend(e.to_string()))?;
+    let (pcm, got, ch, per, bsz) = open().map_err(|e| AudioError::Backend(e.to_string()))?;
     if got != rate {
         return Err(AudioError::SampleRateMismatch {
             requested: rate,
@@ -202,63 +261,66 @@ fn play_pipewire(
             output: got,
         });
     }
-    let watch = spawn_sink_watch(
-        hw.id,
-        SinkGain {
-            volume: hw.volume,
-            mute: hw.mute,
-            channel_volumes: hw.channel_volumes.clone(),
-        },
-        r.stop.clone(),
-    );
+    r.controls.buffer_frames.store(bsz, Ordering::Relaxed);
     let io = pcm
         .io_f32()
         .map_err(|e| AudioError::Backend(e.to_string()))?;
-    let (mut mx, mut buf, mut lost, mut last_w) = (
+    let (mut mx, mut buf, mut lost, mut last_w, mut primed) = (
         ListenMixer::new(&r),
         vec![0.0f32; per * ch],
         false,
         Instant::now(),
+        false,
     );
-    let stall_limit = if watch.is_some() {
+    let stall_limit = if watch.0.is_some() {
         Duration::from_secs(5)
     } else {
         Duration::from_millis(120)
     };
-    let write_period = |pcm: &PCM,
-                        io: &alsa::pcm::IO<'_, f32>,
-                        mx: &mut ListenMixer,
-                        buf: &mut [f32],
-                        last_w: &mut Instant,
-                        lost: &mut bool| {
-        mx.render_interleaved(buf, ch);
-        let mut w = 0;
-        while w < per && !r.stop.is_stopped() && !*lost {
-            match io.writei(&buf[w * ch..]) {
-                Ok(n) if n > 0 => {
-                    w += n;
-                    *last_w = Instant::now();
-                }
-                Ok(_) => break,
-                Err(e)
-                    if std::io::Error::from_raw_os_error(e.errno()).kind()
-                        == std::io::ErrorKind::WouldBlock =>
-                {
-                    let _ = pcm.wait(Some(2));
-                }
-                Err(e) if pcm.try_recover(e, true).is_ok() => {}
-                Err(_) => *lost = true,
-            }
+    let note_err = |pcm: &PCM, e: alsa::Error| -> bool {
+        if e.errno() == 32 || matches!(pcm.state(), alsa::pcm::State::XRun) {
+            r.controls.xruns.fetch_add(1, Ordering::Relaxed);
+            r.controls.min_fill_frames.store(0, Ordering::Relaxed);
         }
+        pcm.try_recover(e, true).is_ok()
     };
     while !r.stop.is_stopped() && !lost {
         match pcm.avail_update() {
-            Ok(avail) if (avail as usize) >= per => {
-                write_period(&pcm, &io, &mut mx, &mut buf, &mut last_w, &mut lost);
-                continue;
+            Ok(avail) => {
+                let avail = avail.max(0) as usize;
+                if primed || avail < per {
+                    primed = true;
+                    r.controls
+                        .min_fill_frames
+                        .fetch_min(bsz.saturating_sub(avail), Ordering::Relaxed);
+                }
+                if avail >= per {
+                    mx.render_interleaved(&mut buf, ch);
+                    let mut w = 0;
+                    while w < per && !r.stop.is_stopped() && !lost {
+                        match io.writei(&buf[w * ch..]) {
+                            Ok(n) if n > 0 => {
+                                w += n;
+                                r.controls.frames_written.fetch_add(n, Ordering::Relaxed);
+                                last_w = Instant::now();
+                            }
+                            Ok(_) => {
+                                let _ = pcm.wait(Some(2));
+                            }
+                            Err(e)
+                                if std::io::Error::from_raw_os_error(e.errno()).kind()
+                                    == std::io::ErrorKind::WouldBlock =>
+                            {
+                                let _ = pcm.wait(Some(2));
+                            }
+                            Err(e) if note_err(&pcm, e) => {}
+                            Err(_) => lost = true,
+                        }
+                    }
+                    continue;
+                }
             }
-            Ok(_) => {}
-            Err(e) if pcm.try_recover(e, true).is_ok() => continue,
+            Err(e) if note_err(&pcm, e) => continue,
             Err(_) => {
                 lost = true;
                 break;
@@ -266,20 +328,16 @@ fn play_pipewire(
         }
         match pcm.wait(Some(2)) {
             Ok(false) if last_w.elapsed() > stall_limit => lost = true,
-            Ok(false) => {}
-            Ok(true) => write_period(&pcm, &io, &mut mx, &mut buf, &mut last_w, &mut lost),
-            Err(e) if pcm.try_recover(e, true).is_ok() => {}
+            Ok(false) | Ok(true) => {}
+            Err(e) if note_err(&pcm, e) => {}
             Err(_) => lost = true,
         }
     }
     let _ = pcm.drop();
     drop(io);
     drop(pcm);
-    if let Some((mut child, th)) = watch {
-        let _ = (child.kill(), child.wait());
-        if let Ok(Some(msg)) = th.join() {
-            return Err(AudioError::Backend(msg));
-        }
+    if let Some(msg) = watch.finish() {
+        return Err(AudioError::Backend(msg));
     }
     if lost {
         return Err(AudioError::Backend(
@@ -289,66 +347,61 @@ fn play_pipewire(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct SinkGain {
-    volume: Option<f64>,
-    mute: Option<bool>,
-    channel_volumes: Vec<f64>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SinkGain {
+    pub volume: Option<f64>,
+    pub mute: Option<bool>,
+    pub channel_volumes: Vec<f64>,
 }
 
-#[cfg(target_os = "linux")]
 impl SinkGain {
+    #[must_use]
+    pub fn from_node(n: &pipewire::PwNode) -> Self {
+        Self {
+            volume: n.volume,
+            mute: n.mute,
+            channel_volumes: n.channel_volumes.clone(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn from_props(props: &serde_json::Value) -> Option<Self> {
-        let mut out = Self {
-            volume: None,
-            mute: None,
-            channel_volumes: Vec::new(),
-        };
-        let mut any = false;
-        for entry in props.as_array()? {
-            if let Some(v) = entry.get("volume").and_then(serde_json::Value::as_f64) {
-                out.volume = Some(v);
-                any = true;
+        let (mut out, mut any) = (Self::default(), false);
+        for e in props.as_array()? {
+            if let Some(v) = e.get("volume").and_then(serde_json::Value::as_f64) {
+                (out.volume, any) = (Some(v), true);
             }
-            if let Some(m) = entry.get("mute").and_then(serde_json::Value::as_bool) {
-                out.mute = Some(m);
-                any = true;
+            if let Some(m) = e.get("mute").and_then(serde_json::Value::as_bool) {
+                (out.mute, any) = (Some(m || out.mute == Some(true)), true);
             }
-            if let Some(cv) = entry
+            if e.get("softMute") == Some(&serde_json::Value::Bool(true)) {
+                (out.mute, any) = (Some(true), true);
+            }
+            if let Some(cv) = e
                 .get("channelVolumes")
                 .and_then(serde_json::Value::as_array)
             {
-                out.channel_volumes = cv.iter().filter_map(serde_json::Value::as_f64).collect();
-                any = true;
+                (out.channel_volumes, any) = (
+                    cv.iter().filter_map(serde_json::Value::as_f64).collect(),
+                    true,
+                );
             }
         }
         any.then_some(out)
     }
 
-    fn moved_from(&self, base: &Self) -> bool {
-        if self.mute.is_some() && base.mute.is_some() && self.mute != base.mute {
-            return true;
-        }
-        if let (Some(a), Some(b)) = (self.volume, base.volume)
-            && (a - b).abs() > 1e-3
-        {
-            return true;
-        }
-        if !self.channel_volumes.is_empty() && !base.channel_volumes.is_empty() {
-            if self.channel_volumes.len() != base.channel_volumes.len() {
-                return true;
-            }
-            if self
-                .channel_volumes
-                .iter()
-                .zip(&base.channel_volumes)
-                .any(|(a, b)| (a - b).abs() > 1e-3)
-            {
-                return true;
-            }
-        }
-        false
+    #[must_use]
+    pub fn moved_from(&self, base: &Self) -> bool {
+        (self.mute.is_some() && base.mute.is_some() && self.mute != base.mute)
+            || matches!((self.volume, base.volume), (Some(a), Some(b)) if (a - b).abs() > 1e-3)
+            || (!self.channel_volumes.is_empty()
+                && !base.channel_volumes.is_empty()
+                && (self.channel_volumes.len() != base.channel_volumes.len()
+                    || self
+                        .channel_volumes
+                        .iter()
+                        .zip(&base.channel_volumes)
+                        .any(|(x, y)| (x - y).abs() > 1e-3)))
     }
 }
 
@@ -496,4 +549,40 @@ fn play_cpal(out: &str, req: ListenStreamRequest) -> Result<()> {
     };
     let _ = stream.pause();
     res
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    struct StaticGraph(PwGraph);
+    impl GraphSource for StaticGraph {
+        fn snapshot(&self) -> Server {
+            Server::Graph(self.0.clone())
+        }
+        fn set_unity(&self, _: &pipewire::PwNode) {}
+    }
+
+    #[test]
+    fn volume_changed_before_first_play_refuses_without_opening_stream() {
+        let g = pipewire::parse_dump(r#"[{"id":7,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"spk","media.class":"Audio/Sink","device.api":"alsa","factory.name":"api.alsa.pcm.sink"},"params":{"Format":[{"channels":2,"rate":48000}],"Props":[{"volume":1.0,"mute":false,"channelVolumes":[0.5,0.5]}]}}}]"#).unwrap();
+        let controls = Arc::new(
+            ListenControls::new(true).with_expected_volume(Some(SinkGain {
+                volume: Some(1.0),
+                mute: Some(false),
+                channel_volumes: vec![1.0, 1.0],
+            })),
+        );
+        let buf = Arc::new([vec![0.1f32; 480], vec![0.1f32; 480]]);
+        let req = ListenStreamRequest {
+            dry: Arc::clone(&buf),
+            wet: buf,
+            sample_rate: 48_000,
+            ceiling_dbfs: -10.0,
+            stop: StopHandle::new(),
+            controls: Arc::clone(&controls),
+        };
+        let err = play_output(&StaticGraph(g), &pipewire::device_id("spk"), req).unwrap_err();
+        assert!(matches!(&err, AudioError::Backend(m) if m.to_lowercase().contains("volume")));
+        assert_eq!(controls.frames_written.load(Ordering::Relaxed), 0);
+    }
 }

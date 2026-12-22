@@ -563,11 +563,7 @@ impl FlatfieldApp {
             Err(err @ MeasureError::VolumeChanged(_)) => {
                 // The volume changed since Level: its check no longer holds.
                 self.show_kept(spot);
-                self.connected.clear_level();
-                self.level_confirmed = false;
-                self.level_view = None;
-                self.level_note = None;
-                self.safe_ceiling = None;
+                self.invalidate_level_check();
                 self.spot_status = None;
                 self.screen = Screen::Level;
                 self.show_error(err.plain_message(), None);

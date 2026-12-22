@@ -11,7 +11,7 @@ use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, MicTrust, UNCALIBRATED_MARG
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
     DEFAULT_LEVEL_DBFS, DeviceInfo, Instruction, LevelRequest, LevelUpdate, MeasureRequest,
-    StopHandle, SweepPreset,
+    SinkGain, StopHandle, SweepPreset,
 };
 use flatfield_cal::{CalStore, Calibration, Orientation, StoredCal, orientation_hint};
 use flatfield_session::{CalibrationCopy, CalibrationFile, CalibrationOrientation};
@@ -277,6 +277,7 @@ struct CheckedLevel {
     digital_dbfs: f64,
     setting: Option<LevelUpdate>,
     reading: LevelReading,
+    output_volume: Option<SinkGain>,
 }
 
 /// Proof that speakers and microphone are connected so the Level test sound may play.
@@ -314,6 +315,7 @@ pub struct ReadyToMeasure {
     cal: Option<Calibration>,
     digital_dbfs: f64,
     reading: LevelReading,
+    output_volume: Option<SinkGain>,
 }
 
 impl ReadyToMeasure {
@@ -332,6 +334,10 @@ impl ReadyToMeasure {
     #[must_use]
     pub fn reading(&self) -> &LevelReading {
         &self.reading
+    }
+    #[must_use]
+    pub fn output_volume(&self) -> Option<&SinkGain> {
+        self.output_volume.as_ref()
     }
     #[must_use]
     pub fn measure_request(&self, preset: SweepPreset, stop: StopHandle) -> MeasureRequest {
@@ -542,6 +548,7 @@ impl Connected {
             cal: self.calibration().cloned(),
             digital_dbfs: checked.digital_dbfs,
             reading: checked.reading.clone(),
+            output_volume: checked.output_volume.clone(),
         })
     }
     pub fn clear_level(&mut self) {
@@ -563,6 +570,7 @@ impl Connected {
             digital_dbfs,
             setting: Some(update),
             reading,
+            output_volume: None,
         });
         Ok(())
     }
@@ -592,8 +600,16 @@ impl Connected {
             digital_dbfs,
             setting: None,
             reading,
+            output_volume: None,
         });
         Ok(())
+    }
+    pub fn set_checked_output_volume(&mut self, output_volume: Option<SinkGain>) {
+        if self.active_checked_level().is_some()
+            && let Some(c) = &mut self.checked_level
+        {
+            c.output_volume = output_volume;
+        }
     }
     pub fn set_checked_level_dbfs(&mut self, dbfs: f64) {
         if !dbfs.is_finite() {

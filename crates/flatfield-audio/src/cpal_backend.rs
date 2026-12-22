@@ -1156,6 +1156,15 @@ impl Backend for CpalBackend {
         crate::listen::play_output(&*self.source, out, req)
     }
 
+    fn output_volume(&self, output_name: &str) -> Option<crate::listen::SinkGain> {
+        let node = pipewire::node_of(output_name)?;
+        let Server::Graph(g) = self.source.snapshot() else {
+            return None;
+        };
+        g.hardware_node(node)
+            .map(crate::listen::SinkGain::from_node)
+    }
+
     fn play_record(
         &self,
         output_name: &str,
