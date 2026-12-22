@@ -48,6 +48,20 @@ impl Args {
         }
     }
 
+    fn levels(&self) -> Result<(f64, f64), String> {
+        let ceiling = self.parse("--ceiling-dbfs", DEFAULT_CEILING_DBFS)?;
+        if !ceiling.is_finite() || ceiling > DEFAULT_CEILING_DBFS {
+            return Err(format!(
+                "--ceiling-dbfs must be {DEFAULT_CEILING_DBFS} or lower"
+            ));
+        }
+        let level = self.parse("--level-dbfs", -30.0_f64)?;
+        if !level.is_finite() {
+            return Err("--level-dbfs must be a finite number".into());
+        }
+        Ok((level, ceiling))
+    }
+
     fn require(&self, flag: &str) -> Result<String, String> {
         self.get(flag)
             .map(str::to_string)
@@ -282,6 +296,7 @@ pub fn measure(args: &[String]) -> ExitCode {
         if repeats == 0 {
             return Err("--repeats must be at least 1".into());
         }
+        let (level_dbfs, ceiling_dbfs) = a.levels()?;
         Ok(MeasureArgs {
             output: a.require("--output")?,
             input: a.require("--input")?,
@@ -292,10 +307,10 @@ pub fn measure(args: &[String]) -> ExitCode {
             repeats,
             start_delay_s: a.parse("--start-delay", 0.0)?,
             together: !a.has("--no-together"),
-            level_dbfs: a.parse("--level-dbfs", -30.0)?,
+            level_dbfs,
             out: a.get("--out").map(str::to_string),
             sample_rate: a.parse("--sample-rate", 48_000)?,
-            ceiling_dbfs: a.parse("--ceiling-dbfs", DEFAULT_CEILING_DBFS)?,
+            ceiling_dbfs,
             allow_rate_mismatch: a.has("--allow-rate-mismatch"),
         })
     })();
@@ -507,6 +522,21 @@ fn write_wav(path: &str, samples: &[f64], sample_rate: u32) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measure_cannot_raise_the_app_ceiling() {
+        let parse = |value: &str| Args(vec!["--ceiling-dbfs".into(), value.into()]).levels();
+        for value in ["0", "-9.99", "NaN", "inf", "-inf"] {
+            assert!(parse(value).is_err(), "{value}");
+        }
+        assert!(
+            Args(vec!["--level-dbfs".into(), "NaN".into()])
+                .levels()
+                .is_err()
+        );
+        assert_eq!(parse("-10").unwrap(), (-30.0, -10.0));
+        assert_eq!(parse("-30").unwrap(), (-30.0, -30.0));
+    }
 
     #[test]
     fn args_parser() {
