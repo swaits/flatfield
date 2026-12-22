@@ -285,6 +285,12 @@ fn advance_to_level(h: &mut Harness<'_, FlatfieldApp>) {
 
 fn advance_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
     advance_to_level(h);
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
+    h.step();
     press(h, "Next: Measure");
     assert_eq!(h.state().screen(), Screen::Measure);
 }
@@ -492,6 +498,12 @@ fn the_reminder_shows_on_level_and_measure_only_with_a_subwoofer() {
         advance_to_level(&mut h);
         assert_eq!(shows(&h, REMINDER), sub, "{card} {answer:?} on Level");
         assert!(!shows(&h, QUESTION), "{card}: answered");
+        h.state_mut()
+            .assume_level_reading(flatfield_app::safe_level::LevelReading {
+                bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+                calibrated: true,
+            });
+        h.step();
         press(&mut h, "Next: Measure");
         assert_eq!(h.state().screen(), Screen::Measure);
         assert_eq!(shows(&h, REMINDER), sub, "{card} {answer:?} on Measure");
@@ -618,6 +630,13 @@ fn an_old_session_opens_unchanged_and_asks_only_to_measure_again() {
     click(&mut h, "Yes");
     // That spot was measured without the sub: said at once.
     assert!(shows(&h, "Spot 1 has no deep bass"));
+    // Reopened sessions require a fresh Level check before retaking a spot.
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
+    h.step();
     // The sub is on now: this spot is re-measured with it, and saved with the answer.
     measure_with(&mut h, "Measure this spot again");
     h.state_mut().finish_autosave();

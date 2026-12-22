@@ -362,7 +362,12 @@ fn at_close_mic_probed(
     let (mut h, close) = at_measure_probed(size, wgpu, dir, probe);
     h.state_mut().open_session(&path);
     assert_eq!(h.state().error_message(), None);
-    // A fresh Level step has no probe history. Keep the same ceiling on spot retries.
+    // Reopening a session clears Level; restore the checked level and ceiling for retries.
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
     h.state_mut().set_level_dbfs(ears.level_dbfs);
     h.state_mut().set_safe_ceiling(ears.ceiling.clone());
     h.state_mut().select_spot(2);

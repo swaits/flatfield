@@ -1,9 +1,15 @@
 //! A PipeWire stream opened through the ALSA `pipewire` PCM with an explicit
 //! target node (`pipewire:NODE=<node>`). cpal can only open the PCMs it
-//! enumerates, so these streams run on their own thread: blocking
+//! enumerates, so these streams run on their own thread: nonblocking
 //! `readi`/`writei` of interleaved `f32`, calling the same callbacks the
 //! cpal streams use. Any xrun (dropped or late samples) is reported as a
 //! stream error, never hidden.
+//!
+//! Playback queues half a second to ride out a busy computer. Stop drops
+//! that queue at once: the thread waits for room at most 4 ms at a time, so
+//! it sees Stop without finishing a whole transfer. The cut is not
+//! faded; the sound server reads ahead, and no fade written after a drop
+//! lines up with what was last heard (measured 2026-12-21).
 
 use crate::{AudioError, Result};
 use alsa::pcm::{Access, Format, HwParams, PCM};
@@ -11,6 +17,7 @@ use alsa::{Direction, ValueOr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Period (frames per transfer). Measurement needs no low latency; a long
 /// period also asks the sound server for a long cycle (`node.latency`).
@@ -18,8 +25,8 @@ const PERIOD_FRAMES: i64 = 2048;
 /// Periods in the ring: 24576 frames, 512 ms at 48 kHz. A busy computer
 /// (load ~10 from parallel builds) starved the old 85 ms ring and dropped
 /// audio mid-sweep; half a second rides that out. The extra latency costs
-/// nothing: the timing-reference chirps cancel it, and a run waits
-/// [`MAX_BUFFER_FRAMES`] longer so the tail is never cut.
+/// nothing: the timing-reference chirps cancel it, Stop drops it, and a
+/// run waits [`MAX_BUFFER_FRAMES`] longer so the tail is never cut.
 const BUFFER_PERIODS: i64 = 12;
 /// The largest ring we accept (a larger grant would outlast the extra wait
 /// a run allows for it).
@@ -51,7 +58,7 @@ pub(crate) fn open(node: &str, input: bool, rate: u32, channels: u16) -> Result<
     let pcm = PCM::new(
         &format!("{}{node}", crate::pipewire::NODE_PREFIX),
         dir,
-        false,
+        true,
     )
     .map_err(err)?;
     let got_ch = {
@@ -117,16 +124,33 @@ impl AlsaStream {
                     errored.store(true, Ordering::Relaxed);
                     return;
                 };
+                if matches!(cb, Cb::Input(_)) && pcm.start().is_err() {
+                    errored.store(true, Ordering::Relaxed);
+                    return;
+                }
                 while run.load(Ordering::Relaxed) {
-                    let res = match &mut cb {
-                        Cb::Input(f) => io.readi(&mut buf).map(|n| f(&buf[..n * channels])),
-                        Cb::Output(f) => {
-                            f(&mut buf);
-                            io.writei(&buf).map(|_| ())
-                        }
+                    if matches!(&cb, Cb::Output(_, stop) if stop.is_stopped()) {
+                        // Leave now; the drop below discards what is queued.
+                        break;
+                    }
+                    let res = match pcm.wait(Some(4)) {
+                        Ok(false) => continue,
+                        Err(e) => Err(e),
+                        Ok(true) => match &mut cb {
+                            Cb::Input(f) => io.readi(&mut buf).map(|n| f(&buf[..n * channels])),
+                            Cb::Output(f, _) => {
+                                f(&mut buf);
+                                io.writei(&buf).map(|n| {
+                                    if n * channels != buf.len() {
+                                        errored.store(true, Ordering::Relaxed);
+                                    }
+                                })
+                            }
+                        },
                     };
                     if let Err(e) = res {
-                        // Samples were lost or late: never hide that.
+                        // Samples were lost or late: never hide that, and
+                        // keep the stream (and its node) alive as before.
                         errored.store(true, Ordering::Relaxed);
                         if pcm.try_recover(e, true).is_err() {
                             break;
@@ -145,6 +169,15 @@ impl Drop for AlsaStream {
     fn drop(&mut self) {
         self.run.store(false, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
+            // A frozen server must not hold the caller: give up after a second.
+            let end = Instant::now() + Duration::from_secs(1);
+            while !t.is_finished() {
+                if Instant::now() >= end {
+                    self.errored.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let _ = t.join();
         }
     }
