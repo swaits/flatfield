@@ -940,8 +940,8 @@ context.modules = [
         let dir = self.dir.clone();
         let log = |n: &str| std::fs::File::create(dir.join(n)).unwrap();
         let pw = self
-            .cmd("pipewire")
-            .args(["-c", "pipewire.conf"])
+            .cmd("setpriv")
+            .args(["--pdeathsig", "KILL", "pipewire", "-c", "pipewire.conf"])
             .stdout(log("pipewire.log"))
             .stderr(log("pipewire.err"))
             .spawn()
@@ -956,8 +956,8 @@ context.modules = [
             std::thread::sleep(Duration::from_millis(50));
         }
         let wp = self
-            .cmd("wireplumber")
-            .args(["-p", "qc-headless"])
+            .cmd("setpriv")
+            .args(["--pdeathsig", "KILL", "wireplumber", "-p", "qc-headless"])
             .stdout(log("wireplumber.log"))
             .stderr(log("wireplumber.err"))
             .spawn()
@@ -1121,10 +1121,14 @@ fn easyeffects_convolver_engine() {
     )
     .unwrap();
     let ee = pw
-        .cmd("dbus-run-session")
+        .cmd("setpriv")
+        .args(["--pdeathsig", "KILL", "dbus-run-session"])
         .arg(format!("--config-file={}", bus.display()))
         .args([
             "--",
+            "setpriv",
+            "--pdeathsig",
+            "KILL",
             "easyeffects",
             "--service-mode",
             "--hide-window",
@@ -1186,7 +1190,8 @@ fn easyeffects_convolver_engine() {
         .filter(|l| l.to_lowercase().contains("kernel") || l.to_lowercase().contains("irs"))
         .take(12)
         .collect();
-    let _ = pw.cmd("easyeffects").arg("-q").output();
+    let quit = pw.cmd("easyeffects");
+    support::stop_easyeffects(pw.procs.last_mut().unwrap(), quit);
     drop(pw);
     println!(
         "EasyEffects log on the impulse:\n{}",

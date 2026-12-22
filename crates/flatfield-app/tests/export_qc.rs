@@ -1965,8 +1965,8 @@ context.modules = [
         };
         let log = |n: &str| std::fs::File::create(dir.join(n)).unwrap();
         let pw = me
-            .cmd("pipewire")
-            .args(["-c", "pipewire.conf"])
+            .cmd("setpriv")
+            .args(["--pdeathsig", "KILL", "pipewire", "-c", "pipewire.conf"])
             .stdout(log("pipewire.log"))
             .stderr(log("pipewire.err"))
             .spawn()
@@ -1982,8 +1982,8 @@ context.modules = [
         }
         // WirePlumber configures the nodes' ports and links them.
         let wp = me
-            .cmd("wireplumber")
-            .args(["-p", "qc-headless"])
+            .cmd("setpriv")
+            .args(["--pdeathsig", "KILL", "wireplumber", "-p", "qc-headless"])
             .stdout(log("wireplumber.log"))
             .stderr(log("wireplumber.err"))
             .spawn()
@@ -2207,10 +2207,14 @@ impl PrivateEe {
         )
         .unwrap();
         let ee = pw
-            .cmd("dbus-run-session")
+            .cmd("setpriv")
+            .args(["--pdeathsig", "KILL", "dbus-run-session"])
             .arg(format!("--config-file={}", bus.display()))
             .args([
                 "--",
+                "setpriv",
+                "--pdeathsig",
+                "KILL",
                 "easyeffects",
                 "--service-mode",
                 "--hide-window",
@@ -2270,13 +2274,7 @@ impl PrivateEe {
     /// them: (group, key) → value from its settings database in the private config dir.
     /// A key at the engine's default is not in the database.
     fn quit_and_read_settings(mut self) -> Settings {
-        let _ = self.pw.cmd("easyeffects").arg("-q").output();
-        let ee = self.pw.procs.0.last_mut().unwrap();
-        let t = Instant::now();
-        while ee.try_wait().unwrap().is_none() {
-            assert!(t.elapsed().as_secs() < 20, "EasyEffects never quit");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        assert!(self.stop(), "EasyEffects never quit");
         let mut all = Settings::new();
         for file in ["equalizerrc", "filterrc", "limiterrc"] {
             let path = self.pw.dir.join("config/easyeffects/db").join(file);
@@ -2290,7 +2288,18 @@ impl PrivateEe {
                 }
             }
         }
+        // It writes its settings only when it quits itself: a kill leaves none.
+        assert!(
+            !all.is_empty(),
+            "EasyEffects quit without saving its settings"
+        );
         all
+    }
+
+    /// Quit the engine (once: see `support::stop_easyeffects`); `false` if it never went.
+    fn stop(&mut self) -> bool {
+        let quit = self.pw.cmd("easyeffects");
+        support::stop_easyeffects(self.pw.procs.0.last_mut().unwrap(), quit)
     }
 
     /// Load `preset` (an output preset file) and wait until it plays.
@@ -2348,8 +2357,43 @@ impl PrivateEe {
 
 impl Drop for PrivateEe {
     fn drop(&mut self) {
-        let _ = self.pw.cmd("easyeffects").arg("-q").output();
+        self.stop();
     }
+}
+
+/// `support::stop_easyeffects` sends `-q` only while the instance runs: a second stop
+/// (`quit_and_read_settings`, then `Drop`) must not send one to nothing, which would start
+/// a new EasyEffects that crashes. A fake instance and a fake `-q` that ends it.
+#[test]
+fn stopping_easyeffects_twice_sends_one_quit() {
+    let dir = engine_dir("stop-twice");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("quits");
+    let quit = dir.join("quit.sh");
+    std::fs::write(
+        &quit,
+        "#!/bin/sh\necho \"$@\" >> \"$LOG\"\nkill \"$HOST\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&quit, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut host = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = host.id().to_string();
+    let quit_cmd = || {
+        let mut c = Command::new(&quit);
+        c.env("LOG", &log).env("HOST", &pid);
+        c
+    };
+    let first = quit_cmd();
+    assert!(support::stop_easyeffects(&mut host, first));
+    let second = quit_cmd();
+    assert!(support::stop_easyeffects(&mut host, second));
+    let quits = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(quits, "-q\n", "one -q for two stops");
 }
 
 #[test]

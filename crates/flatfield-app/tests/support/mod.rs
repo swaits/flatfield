@@ -3,6 +3,8 @@
 mod engine;
 
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 fn which(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -39,6 +41,27 @@ pub fn easyeffects(test: &str) -> bool {
             "{test}: LSP plugins (lsp-plugins-lv2) not installed"
         ));
         return false;
+    }
+    true
+}
+
+/// Quit a private EasyEffects through its process handle (`host` is the
+/// `dbus-run-session` child that holds it) and wait up to 20 s for it to go, so it saves
+/// its settings on the way out. `quit` is its `-q` command in the private environment.
+/// `-q` is sent only while `host` still runs: with no instance to talk to, `-q` starts a
+/// new one, and that one crashes in EasyEffects 8.3.3 (`GlobalShortcuts`, QDBusObjectPath
+/// from a null reply). So calling this again after the instance is gone does nothing.
+/// `false` when it was still running after 20 s (the caller's cleanup then kills it).
+pub fn stop_easyeffects(host: &mut Child, mut quit: Command) -> bool {
+    if host.try_wait().is_ok_and(|s| s.is_none()) {
+        let _ = quit.arg("-q").output();
+    }
+    let t = Instant::now();
+    while host.try_wait().is_ok_and(|s| s.is_none()) {
+        if t.elapsed() > Duration::from_secs(20) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     true
 }
