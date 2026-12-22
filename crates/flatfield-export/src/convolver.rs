@@ -327,11 +327,11 @@ fn camilladsp_text(name: Option<&str>, speakers: usize) -> String {
     out.push_str("devices:\n  samplerate: 48000\n  chunksize: 1024\n");
     let _ = writeln!(
         out,
-        "  capture:\n    type: Alsa\n    channels: {speakers}\n    device: \"hw:Loopback,1,0\"\n    format: S32_LE"
+        "  capture:\n    type: Alsa\n    channels: {speakers}\n    device: \"hw:Loopback,1,0\""
     );
     let _ = writeln!(
         out,
-        "  playback:\n    type: Alsa\n    channels: {speakers}\n    device: \"hw:0,0\"\n    format: S32_LE"
+        "  playback:\n    type: Alsa\n    channels: {speakers}\n    device: \"hw:0,0\""
     );
     out.push_str("\nfilters:\n");
     for ch in 0..speakers {

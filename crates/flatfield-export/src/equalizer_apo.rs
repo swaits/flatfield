@@ -23,8 +23,8 @@ fn apo_channel_id(name: &str, index: usize) -> String {
         "right" | "front right" | "fr" | "r" => "R".into(),
         "center" | "front center" | "fc" | "c" => "C".into(),
         "lfe" | "sub" | "subwoofer" => "LFE".into(),
-        "rear left" | "back left" | "rl" => "RL".into(),
-        "rear right" | "back right" | "rr" => "RR".into(),
+        "rear left" | "back left" | "surround left" | "rl" => "RL".into(),
+        "rear right" | "back right" | "surround right" | "rr" => "RR".into(),
         "side left" | "sl" => "SL".into(),
         "side right" | "sr" => "SR".into(),
         _ => (index + 1).to_string(),
@@ -71,6 +71,9 @@ pub(crate) fn render(
         "# Sample rate: {} Hz",
         profile.constraints.sample_rate as u64
     );
+    // Starts and ends on every channel, so lines above or below this file in `config.txt`
+    // are never limited to one speaker by it.
+    out.push_str("Channel: all\n");
     let _ = writeln!(
         out,
         "Preamp: {} dB",
@@ -121,6 +124,7 @@ pub(crate) fn render(
             let _ = writeln!(out, "Delay: {} ms", fmt_delay_ms(ch.delay_ms));
         }
     }
+    out.push_str("\nChannel: all\n");
 
     out
 }

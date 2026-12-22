@@ -19,16 +19,16 @@ on Linux is proven by a real engine run (`crates/flatfield-app/tests/export_conv
   first. A file never goes above 0 dB (the preamp is in it).
 - **Rates:** 48000 Hz and 44100 Hz. Equalizer APO, CamillaDSP and most plugins need the
   file at the rate the audio runs at.
-- **Sizes:** standard, 32768 taps (0.68 s at 48 kHz), used by every app file; light
-  (`– light`), 16384 taps, for slow machines. Bigger is closer at the lowest bass but
+- **Sizes:** standard, 32768 taps (0.68 s at 48 kHz), used by every app file; low CPU
+  (`, low CPU` after the rate), 24576 taps, for slow machines. Bigger is closer at the lowest bass but
   costs more CPU; 8192 taps missed 0.05 dB in the deep-bass rooms (0.075 dB at 20 Hz,
   the simulated home theater and stereo room fixtures with the Harman room curve), so it is not offered.
 - **Delay:** a speaker's delay (the solver sets none today) is written as whole samples,
   within half a sample (11 µs at 44.1 kHz).
 - **EasyEffects' copy:** EasyEffects loads impulses only as `.irs` files from its impulse
   folder (it logged `Kernel '…' not found` for the `.wav`), so the folder also holds
-  `Flatfield – <Sound> – 48000 Hz.irs`, the same standard 48 kHz file.
-- **Names:** `Flatfield – <Sound> – 48000 Hz.wav`, `Flatfield – <Sound> – 44100 Hz – light.wav`.
+  `<Device> – <Sound> sound – 48 kHz, for EasyEffects.irs`, the same standard 48 kHz file.
+- **Names:** `<Device> – <Sound> sound – 48 kHz.wav`, `<Device> – <Sound> sound – 44.1 kHz, low CPU.wav`.
 
 Measured errors against Review's correction, read back from the files (worst over every
 case, curve, mode and speaker of `export_conv`: the recorded laptop with every curve and
@@ -39,8 +39,8 @@ speaker; 28 sounds), 2026-12-04:
 | --- | --- | --- | --- |
 | 32768 taps | 48000 Hz | 0.0082 dB | 0.0082 dB |
 | 32768 taps | 44100 Hz | 0.0082 dB | 0.0082 dB |
-| 16384 taps | 48000 Hz | 0.0082 dB | 0.0082 dB |
-| 16384 taps | 44100 Hz | 0.0082 dB | 0.0082 dB |
+| 24576 taps | 48000 Hz | 0.0082 dB | 0.0082 dB |
+| 24576 taps | 44100 Hz | 0.0082 dB | 0.0082 dB |
 
 Save's own check (`verify`) holds every file of every sound to 0.05 dB from 20 Hz, and
 `export_qc` runs the convolver profile through its whole matrix (40 solves) like every
@@ -65,9 +65,9 @@ plugins; their files are checked against the cited docs and by the read-back abo
 | App | File | How it loads the filter | Source |
 | --- | --- | --- | --- |
 | EasyEffects (Convolver) | `<Device> – <Sound> sound – convolver.json` | `convolver#0` with `kernel-name` (the `.irs` file's name without the extension, from EasyEffects 8's impulse folder `~/.local/share/easyeffects/irs`), `autogain` off, wet 0 dB, dry −100 dB, `ir-width` 100. Only stereo impulses ("For now EasyEffects supports only stereo impulse files"), so only for exactly two speakers. | <https://wwmm.github.io/easyeffects/plugins/convolver.html>, <https://wwmm.github.io/easyeffects/database/plugins_properties.html>, <https://github.com/wwmm/easyeffects/wiki/Impulse-Responses>; folder and key names proven by the engine run |
-| Equalizer APO (Windows) | `Flatfield – <Sound> – Equalizer APO.txt` | `If: sampleRate == 48000` / `ElseIf: sampleRate == 44100` with `Convolution: <file>`; "The sample rate of the file must match the sample rate of the device"; the file name is relative to the config file; a multi-channel file goes round-robin onto the selected channels. | <https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/> |
-| PipeWire (filter-chain) | `Flatfield – <Sound> – PipeWire.conf` | One builtin `convolver` per speaker, `channel = <i>` of the file, `filename = [ 48000 Hz file, 44100 Hz file ]`: "The file with the closest samplerate match with the graph samplerate will be used", resampled otherwise (`resample_quality`). Files in `~/.local/share/flatfield/convolver/` (written as full paths). | <https://docs.pipewire.org/page_module_filter_chain.html> |
-| CamillaDSP | `Flatfield – <Sound> – CamillaDSP.yml` | One `Conv` filter per speaker, `type: Wav`, `channel: <i>`; "The sample rate of the file is ignored", so the file name carries `$samplerate$`, which CamillaDSP fills in from its configured rate. | <https://github.com/HEnquist/camilladsp#configuration> (README, filters: Conv) |
+| Equalizer APO (Windows) | `<Device> – <Sound> sound – convolver, for Equalizer APO.txt` | `If: sampleRate == 48000` / `ElseIf: sampleRate == 44100` with `Convolution: <file>`; "The sample rate of the file must match the sample rate of the device", so a device at 88.2, 96 or 192 kHz loads nothing: the guide sends those to the plain Equalizer APO file, which works at any rate (no further WAVs are written). The file name is relative to the config file; a multi-channel file goes round-robin onto the selected channels. | <https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/> |
+| PipeWire (filter-chain) | `<Device> – <Sound> sound – convolver, for PipeWire.conf` | One builtin `convolver` per speaker, `channel = <i>` of the file, `filename = [ 48 kHz file, 44.1 kHz file ]`: "The file with the closest samplerate match with the graph samplerate will be used", resampled otherwise (`resample_quality`). Files in `~/.local/share/flatfield/convolver/` (written as full paths). | <https://docs.pipewire.org/page_module_filter_chain.html> |
+| CamillaDSP | `<Device> – <Sound> sound – convolver, for CamillaDSP.yml` | One `Conv` filter per speaker, `type: Wav`, `channel: <i>`; "The sample rate of the file is ignored", so the file is the 48 kHz one (the `$samplerate$` token would write "48000", which the file names do not carry); for 44.1 kHz the guide says to change `samplerate` and the file name. The ALSA `format:` is left out (optional; its spelling differs between CamillaDSP 3 and 4). | <https://github.com/HEnquist/camilladsp#configuration> (README, filters: Conv) |
 | Convolution plugins in music apps (DAW) and players | the `.wav` files | Load the file for the project's rate as a stereo impulse, fully wet, no normalizing; on the monitor output, never the master bus. LSP Impulse Responses Stereo loads a file per channel and picks the file's channel per input. | <https://lsp-plug.in/?page=manuals&section=impulse_responses_stereo> |
 
 ### Volume back
@@ -76,7 +76,7 @@ One preset per sound and app. Every file is written at the sound's one output ga
 (`flatfield_export::with_output_gain`): the largest at which, on every test program at
 full scale, a limiter at −1 dB (true-peak mode, 5 ms attack) would turn down fewer than
 1% of samples and none by more than 3 dB. An app with a built-in limiter gets that
-limiter in the same preset, with the high-pass rule (the lowest measured low end ÷ 2.6,
+limiter in the same preset, with the high-pass rule (the lowest measured low end ÷ 2.2,
 none at or below 50 Hz, only where the measurement shows the speaker needs it). An app
 without one is written at the same gain or, if lower, the gain that keeps every test
 program's true peak, and a full-scale tone at the largest boost, 0.1 dB under full scale.

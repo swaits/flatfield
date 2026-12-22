@@ -606,8 +606,8 @@ fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
 
         // Common plain-language requirements.
         assert!(
-            md.contains("Verify"),
-            "missing Verify step for {}",
+            md.contains("To turn the correction off"),
+            "missing turn-off step for {}",
             profile.id
         );
         assert!(
@@ -631,12 +631,12 @@ fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
         // Exact paths for Linux targets and dropped-delay warning where unsupported.
         match profile.format {
             FormatId::Pipewire => assert!(md.contains("~/.config/pipewire/pipewire.conf.d/")),
-            FormatId::Easyeffects => assert!(md.contains("~/.local/share/easyeffects/output/")),
+            FormatId::Easyeffects => assert!(md.contains("**Import**"), "{md}"),
             FormatId::EqualizerApo => assert!(md.contains("EqualizerAPO")),
             FormatId::Camilladsp => assert!(md.contains("camilladsp")),
             FormatId::Convolver => {
                 for place in [
-                    "~/.local/share/easyeffects/irs",
+                    "**Impulses** -> **Import**",
                     "~/.config/pipewire/pipewire.conf.d/",
                     "EqualizerAPO",
                     "CamillaDSP",
@@ -714,8 +714,10 @@ fn fix1_camilladsp_s32_le_and_v4_sheet() {
     let corr = sample_global_correction();
     let paths = export(&corr, &profile, &out).expect("export");
     let yml = fs::read_to_string(out.join("Flatfield – for CamillaDSP.yml")).unwrap();
-    assert!(yml.contains("format: S32_LE"), "{yml}");
-    assert!(!yml.contains("S32LE"), "old S32LE must be gone: {yml}");
+    assert!(
+        !yml.contains("format:"),
+        "the sample format is left to CamillaDSP: {yml}"
+    );
     let md = instructions(&corr, &profile, &paths);
     assert!(md.contains("CamillaDSP v4 or newer"), "{md}");
     cleanup_dir(&out);
@@ -854,28 +856,6 @@ fn fix6_latency_lines_are_per_format_and_honest() {
 }
 
 #[test]
-fn fix7_verify_wording_is_remeasure_not_confirmation() {
-    let corr = no_trim_per_channel();
-    for profile in builtin_profiles() {
-        let out = temp_dir(&format!("fix7-{}", profile.id));
-        let c = corr.clone();
-        let paths = export(&c, &profile, &out).expect("export");
-        let md = instructions(&c, &profile, &paths);
-        assert!(
-            md.contains("Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working."),
-            "{}: {md}",
-            profile.id
-        );
-        assert!(
-            !md.contains("confirms the correction is active"),
-            "{}",
-            profile.id
-        );
-        cleanup_dir(&out);
-    }
-}
-
-#[test]
 fn fix8_easyeffects_delay_keys_and_separate_levels() {
     let profile = find_profile("easyeffects");
     // Delay-only (no trim) exports without wet/dry/invert keys, keeps time-*.
@@ -889,14 +869,10 @@ fn fix8_easyeffects_delay_keys_and_separate_levels() {
     assert!(json.contains("time-r"), "{json}");
     assert!(verify(&corr, &profile, &paths).expect("verify").passed);
     cleanup_dir(&out);
-    // Sheet mentions all preset folders.
+    // The sheet leads with EasyEffects' own Import button, which needs no folder.
     let md = instructions(&corr, &profile, &paths);
-    assert!(md.contains("~/.local/share/easyeffects/output"), "{md}");
-    assert!(md.contains("~/.config/easyeffects/output"), "{md}");
-    assert!(
-        md.contains("~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/output"),
-        "{md}"
-    );
+    assert!(md.contains("click the **Import** button"), "{md}");
+    assert!(!md.contains("easyeffects/output"), "{md}");
     // Per-channel level saves and round-trips (details in easyeffects_lr.rs).
     let corr = sample_per_channel_correction();
     let out2 = temp_dir("fix8-ee-levels");

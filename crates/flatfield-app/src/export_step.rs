@@ -837,12 +837,9 @@ impl ExportState {
             ui.horizontal_wrapped(|ui| {
                 paint_status_dot(ui, 6.0, tokens.ok);
                 ui.label(
-                    RichText::new(format!(
-                        "Target: {} — measured & verified",
-                        solved.curve().name()
-                    ))
-                    .text_style(TextStyle::Small)
-                    .color(tokens.text),
+                    RichText::new(format!("Target: {}", solved.curve().name()))
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text),
                 );
             });
             ui.add_space(SPACE_SM);
@@ -1602,13 +1599,9 @@ fn demote_headings(md: &str) -> String {
     out
 }
 
-/// A folder name that is safe to create: no path separators, no surrounding blanks.
+/// A folder name that is safe to create on any system (see [`flatfield_export::folder_name`]).
 fn clean_name(name: &str) -> String {
-    let name = name.trim().replace(['/', '\\'], "-");
-    if name == "." || name == ".." {
-        return String::new();
-    }
-    name
+    flatfield_export::folder_name(name)
 }
 
 fn default_name(title: &str) -> String {

@@ -105,12 +105,10 @@ pub(crate) fn render(
     out.push_str("    type: Alsa\n");
     let _ = writeln!(out, "    channels: {ch_count}");
     out.push_str("    device: \"hw:Loopback,1,0\"\n");
-    out.push_str("    format: S32_LE\n");
     out.push_str("  playback:\n");
     out.push_str("    type: Alsa\n");
     let _ = writeln!(out, "    channels: {ch_count}");
     out.push_str("    device: \"hw:0,0\"\n");
-    out.push_str("    format: S32_LE\n");
     out.push('\n');
 
     out.push_str("filters:\n");

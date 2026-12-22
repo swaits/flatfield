@@ -56,7 +56,39 @@ impl Step {
 pub(crate) const NOTES_HEADING: &str = "Before you start (important)";
 pub(crate) const STEPS_HEADING: &str = "Step-by-step instructions";
 
-const VERIFY_STEP: &str = "Come back to Flatfield and run Verify: it measures your speakers again with the correction on, so you can see it working.";
+/// The one line every guide carries about where the correction belongs.
+const SPEAKERS_ONLY: &str = "**This correction is for these speakers only.** It is made for the speakers you measured. Turn it off when you listen on headphones or any other speakers, or they will sound wrong.";
+
+/// The last step of every guide: how to switch the correction off again.
+fn turn_off_step(format: FormatId, device: &str) -> Step {
+    let how = match format {
+        FormatId::Pipewire => {
+            "open your sound settings and pick your speakers' usual output instead of **{device}**. To remove it for good, delete the file from `~/.config/pipewire/pipewire.conf.d/` and restart PipeWire."
+        }
+        FormatId::Easyeffects => {
+            "switch EasyEffects' global **bypass** on, or load a different preset. If you made an Autoload profile, delete it in the Presets window's **Autoload** tab."
+        }
+        FormatId::EqualizerApo => {
+            "delete the `Include:` line from `config.txt` and save it, or put `#` in front of it. Equalizer APO reloads at once."
+        }
+        FormatId::Camilladsp => {
+            "stop CamillaDSP, or start it without this file, and set your sound output back to your speakers' usual output."
+        }
+        FormatId::GenericPeq => {
+            "switch the equalizer off in your app, or load its flat or default setting."
+        }
+        FormatId::GraphicEq => {
+            "switch the equalizer off in your app, or pick its flat or default setting."
+        }
+        FormatId::Convolver => {
+            "in the app that loads the filter, bypass or remove the convolver (in EasyEffects, switch the global **bypass** on; in Equalizer APO, delete the `Include:` line; in PipeWire, pick your speakers' usual output instead of the convolver device; in CamillaDSP, stop it)."
+        }
+    };
+    Step::new(format!(
+        "**To turn the correction off:** {}",
+        how.replace("{device}", device)
+    ))
+}
 
 /// The note on getting the usual loudness back, the level being `amount` dB down.
 pub(crate) fn raise_volume_note(amount: &str) -> String {
@@ -113,22 +145,17 @@ fn convolver_steps(files: &[String], ee: &str, device: &str) -> Vec<Step> {
     let mut steps = Vec::new();
     if !ee.is_empty() {
         let mut step = Step::new(format!(
-            "**EasyEffects (Linux):** copy `{irs}` (the 48 kHz filter, named the way EasyEffects wants) into EasyEffects' impulse folder and `{ee}` into its output preset folder, then in EasyEffects click **Presets** -> **Output** and **Load** `{}`.",
+            "**EasyEffects (Linux):** open **EasyEffects**, click **Presets**, open the **Output** tab, click **Import** and choose `{ee}`. Then open the **Convolver** effect, click **Impulses** -> **Import** and choose `{irs}` (the 48 kHz filter, named the way EasyEffects wants). Last, click **Load** next to `{}`.",
             ee.strip_suffix(".json").unwrap_or(ee)
-        ))
-        .run(&format!(
-            "mkdir -p ~/.local/share/easyeffects/irs ~/.local/share/easyeffects/output && cp {} ~/.local/share/easyeffects/irs/ && cp {} ~/.local/share/easyeffects/output/",
-            shell_quote(&irs),
-            shell_quote(ee)
         ));
         step.points = vec![
-            "Those are EasyEffects 8's folders; EasyEffects 7.x uses `~/.config/easyeffects/irs` and `~/.config/easyeffects/output`, the Flatpak `~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/` with the same two folders.".to_string(),
+            "To use it only on these speakers, open the **Autoload** tab in the Presets window, pick your speakers as the output device and this preset, and click **Create profile**.".to_string(),
         ];
         steps.push(step);
     }
     steps.push(
         Step::new(format!(
-            "**PipeWire (Linux, nothing to install):** copy every `.wav` file into `{folder}` and `{pw}` into `~/.config/pipewire/pipewire.conf.d/`, restart PipeWire, then pick the output device named **{device} – convolver**."
+            "**PipeWire (Linux, nothing to install):** in a terminal opened in this folder, copy every `.wav` file into `{folder}` and `{pw}` into `~/.config/pipewire/pipewire.conf.d/`, restart PipeWire, then pick the output device named **{device} – convolver**."
         ))
         .run(&format!(
             "mkdir -p {folder} ~/.config/pipewire/pipewire.conf.d && cp *.wav {folder}/ && cp {} ~/.config/pipewire/pipewire.conf.d/ && systemctl --user restart pipewire pipewire-pulse wireplumber",
@@ -136,10 +163,10 @@ fn convolver_steps(files: &[String], ee: &str, device: &str) -> Vec<Step> {
         )),
     );
     steps.push(Step::new(format!(
-        "**Equalizer APO (Windows):** copy `{apo}` and every `.wav` file into `C:\\Program Files\\EqualizerAPO\\config\\`, then add the line `Include: {apo}` at the end of `config.txt` there. It picks the file for your device's rate (44.1 or 48 kHz)."
+        "**Equalizer APO (Windows):** copy `{apo}` and every `.wav` file into `C:\\Program Files\\EqualizerAPO\\config\\` (Windows asks for **Administrator** permission), then add the line `Include: {apo}` at the end of `config.txt` there. It picks the file for your device's rate, 44.1 or 48 kHz. If your device runs at 88.2, 96 or 192 kHz, it would load nothing: use the file in the **Equalizer APO folder** instead, which works at any rate."
     )));
     steps.push(Step::new(format!(
-        "**CamillaDSP:** copy every `.wav` file into `{folder}`, set the capture and playback devices in `{cdsp}`, and start CamillaDSP with it. It is set up for 48000 Hz; for 44100 Hz, change `samplerate` and put the 44.1 kHz file in its `filename` lines."
+        "**CamillaDSP (version 4 or newer):** copy every `.wav` file into `{folder}`, set the capture and playback devices in `{cdsp}`, and start CamillaDSP with it. It is set up for 48000 Hz; for 44100 Hz, change `samplerate` and put the 44.1 kHz file in its `filename` lines."
     )));
     let mut daw = Step::new(
         "**A convolver plugin in your music app (DAW) or player:** load the `.wav` for your project's sample rate into a convolution plugin (for example LSP Impulse Responses Stereo, or your DAW's own convolver), fully wet, no normalizing.",
@@ -240,10 +267,19 @@ pub(crate) fn sheet(
         _ => "",
     };
 
+    // EasyEffects' own page must not tell its reader to turn EasyEffects off.
+    let others = if matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver) {
+        "another equalizer in EasyEffects, another PipeWire filter chain, or Windows audio enhancements"
+    } else {
+        "EasyEffects, another PipeWire filter chain, or Windows audio enhancements"
+    };
     let mut notes = vec![
-        "**Do not stack this on top of another EQ.** Turn off any other equalizer or sound enhancement first (for example EasyEffects, another PipeWire filter chain, or Windows audio enhancements), or your speakers will be corrected twice and sound wrong.".to_string(),
         format!(
-            "**Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp so boosted frequencies never distort or clip. Your maximum volume will be about {preamp_abs} dB quieter than before — that is normal and safe."
+            "**Do not stack this on top of another EQ.** Turn off any other equalizer or sound enhancement first (for example {others}), or your speakers will be corrected twice and sound wrong."
+        ),
+        SPEAKERS_ONLY.to_string(),
+        format!(
+            "**Volume headroom (preamp):** This correction includes a **{preamp_str} dB** preamp to leave room for the boosts. Your maximum volume will be about {preamp_abs} dB quieter than before; the volume note below says how to get it back."
         ),
     ];
     notes.extend(volume_raise_db.as_deref().map(raise_volume_note));
@@ -274,6 +310,11 @@ pub(crate) fn sheet(
     if profile.format == FormatId::Convolver {
         notes.extend(convolver_notes());
     }
+    if profile.format == FormatId::GenericPeq {
+        notes.push(
+            "**Shelf filters:** the bass and treble shelves are written as `LSQ` and `HSQ`. Equalizer APO and PipeWire skip those without saying so, so for those two use their own files (the Equalizer APO and PipeWire folders), not this list.".to_string(),
+        );
+    }
     notes.extend(delay_summary(&q, profile));
 
     let file_list = files
@@ -297,15 +338,16 @@ pub(crate) fn sheet(
         FormatId::Easyeffects => {
             let preset = preset_file.strip_suffix(".json").unwrap_or(preset_file);
             vec![
-                Step::new("Make sure the EasyEffects output preset folder for your version exists (EasyEffects 8.x: `~/.local/share/easyeffects/output`, EasyEffects 7.x: `~/.config/easyeffects/output`, Flatpak: `~/.var/app/com.github.wwmm.easyeffects/config/easyeffects/output`):")
-                    .run("mkdir -p ~/.local/share/easyeffects/output"),
                 Step::new(format!(
-                    "Copy `{preset_file}` into that folder (for example `~/.local/share/easyeffects/output/{preset_file}`)."
+                    "Open **EasyEffects**, click **Presets** (top left), open the **Output** tab, click the **Import** button and choose `{preset_file}`."
                 )),
+                Step::new(format!("Click **Load** next to `{preset}`.")),
+                Step::new(
+                    "Make sure EasyEffects' global bypass button is **off** (processing active) and no other equalizer plugin is added after it.",
+                ),
                 Step::new(format!(
-                    "Open **EasyEffects**, click **Presets** (top left) -> **Output**, and click **Load** next to `{preset}`."
+                    "To use it only on these speakers, open the **Autoload** tab in the same window, pick your speakers as the output device and `{preset}` as the preset, and click **Create profile**. EasyEffects then loads it for these speakers and not for your headphones."
                 )),
-                Step::new("Make sure EasyEffects' global bypass button is **off** (processing active) and no other equalizer plugin is added after it."),
             ]
         }
         FormatId::EqualizerApo => vec![
@@ -313,10 +355,10 @@ pub(crate) fn sheet(
                 "Requires Equalizer APO 1.2.1 or newer. Install **Equalizer APO** (and optionally **Peace**) on Windows and enable it on your playback device using Equalizer APO's **Configurator**, then reboot if prompted.",
             ),
             Step::new(format!(
-                "Copy `{primary}` into `C:\\Program Files\\EqualizerAPO\\config\\{primary}`."
+                "Copy `{primary}` into `C:\\Program Files\\EqualizerAPO\\config\\{primary}`. Windows asks for **Administrator** permission to save into that folder; click **Continue** (or open your editor with **Run as administrator**)."
             )),
             Step::new(format!(
-                "Open the main `config.txt` in that same folder and add the line `Include: {primary}` at the end of it. This keeps your existing config; to undo, delete that line."
+                "Open the main `config.txt` in that same folder (as Administrator) and add the line `Include: {primary}` at the end of it. This keeps your existing config. If you use **Peace**, it manages `config.txt` for you: add the line with Peace's **Commands** box instead of deleting any line of its own."
             )),
             Step::new("Equalizer APO reloads `config.txt` automatically as soon as you save it."),
             Step::new(
@@ -331,7 +373,7 @@ pub(crate) fn sheet(
                 "Copy `{primary}` into `~/.config/camilladsp/{primary}`."
             )),
             Step::new(
-                "Open the file in a text editor and update `devices.capture` and `devices.playback` to match your system's audio interface (keep `samplerate: 48000` unless you re-export at another rate).",
+                "Open the file in a text editor and update `devices.capture` and `devices.playback` to match your system's audio interface (keep `samplerate: 48000`: the filters are made for that rate).",
             ),
             Step::new(format!(
                 "Start or restart CamillaDSP pointing at `~/.config/camilladsp/{primary}` (for example `systemctl --user restart camilladsp` or `camilladsp ~/.config/camilladsp/{}`).",
@@ -377,9 +419,9 @@ pub(crate) fn sheet(
         FormatId::GraphicEq => {
             let mut import = Step::new("Import the file into your app:");
             import.points = [
-                "**Wavelet (Android):** AutoEq -> Import -> choose the `.txt` file.",
+                "**Wavelet (Android):** AutoEq -> Import -> choose the `.txt` file marked \"same EQ both speakers\" (Wavelet has one EQ for both speakers). Wavelet shows the file's name, and it evens out the loudness of what it imports.",
                 "**Poweramp Equalizer:** Equalizer -> Import -> choose the `.txt` file.",
-                "**Equalizer APO (Windows):** copy the file into `C:\\Program Files\\EqualizerAPO\\config\\` and add an `Include:` line pointing to it.",
+                "**Equalizer APO (Windows):** copy the file into `C:\\Program Files\\EqualizerAPO\\config\\` (as Administrator) and add an `Include:` line pointing to it. Equalizer APO has its own file with the left and right speakers kept apart; use that one when you can.",
             ]
             .map(String::from)
             .to_vec();
@@ -389,17 +431,17 @@ pub(crate) fn sheet(
                 )),
                 import,
                 Step::new(
-                    "The clip-safe preamp is already baked into the curve values in the file, so you do not need to add a second preamp on top.",
+                    "The headroom for the boosts is already in the curve values in the file, so do not add a second preamp on top.",
                 ),
             ]
         }
     };
-    steps.push(Step::new(VERIFY_STEP));
     // The EasyEffects preset: its steps end with what it does about the volume.
     if !preset_file.is_empty() {
         let high_pass = crate::has_high_pass(profile.format, written_files);
         steps.push(volume_step(high_pass));
     }
+    steps.push(turn_off_step(profile.format, device));
 
     Sheet {
         title: format!("Installing your Flatfield correction: {}", profile.name),
