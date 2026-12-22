@@ -9,13 +9,8 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
     std::thread::sleep(job.delay);
     let root = job.root;
     let mut problems = Vec::new();
-    let (mut listed, protected) = remove_previous_files(&root, &mut problems);
-    let staging = !protected.is_empty();
-    let work = if staging {
-        root.join(format!(".flatfield-stage-{}", std::process::id()))
-    } else {
-        root.clone()
-    };
+    let app_folders: Vec<&str> = job.apps.iter().map(|a| a.folder_name.as_str()).collect();
+    let (mut listed, blocked) = remove_previous_files(&root, &app_folders, &mut problems);
     let mut results = Vec::with_capacity(job.apps.len());
     // One section per app, put after the opening once it is known what saved.
     let mut readme = String::new();
@@ -26,8 +21,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
     let mut easyeffects_preset = None;
 
     for app in job.apps {
-        let dir = work.join(&app.folder_name);
-        let final_dir = root.join(&app.folder_name);
+        let dir = root.join(&app.folder_name);
         readme.push_str(&format!(
             "\n## {}\n\nWhat it is: {}.\n\n{}.\n\n",
             app.folder_name,
@@ -38,14 +32,26 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
         let low_ends = written_low_ends(job.high_pass.as_ref(), &app.correction, speaker);
         let correction =
             flatfield_export::with_output_gain(&app.correction, &app.profile, &low_ends, speaker);
-        let (outcome, saved_page) = match flatfield_export::export_preset(
-            &correction,
-            &app.profile,
-            &dir,
-            Some(&file_name),
-            &low_ends,
-            speaker,
-        ) {
+        let exported = if blocked.contains(&app.folder_name) {
+            Err(
+                "An earlier file in this folder could not be set aside, so it was not overwritten."
+                    .to_string(),
+            )
+        } else {
+            flatfield_export::export_preset(
+                &correction,
+                &app.profile,
+                &dir,
+                Some(&file_name),
+                &low_ends,
+                speaker,
+            )
+            .map_err(|e| match e {
+                ExportError::UnsupportedCorrection { reason, .. } => reason,
+                other => other.to_string(),
+            })
+        };
+        let (outcome, saved_page) = match exported {
             Ok(written) => {
                 any_saved = true;
                 let verification = flatfield_export::verify_with_high_pass(
@@ -107,16 +113,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                         .map(|f| (app.folder_name.clone(), f.to_string_lossy().into_owned()));
                 }
                 let both_kinds = !one_eq_files.is_empty();
-                let mut written_files: Vec<_> = written.into_iter().chain(one_eq_files).collect();
-                if staging {
-                    written_files = written_files
-                        .into_iter()
-                        .filter_map(|p| {
-                            let rel = p.strip_prefix(&work).ok()?.to_string_lossy().into_owned();
-                            (!protected.contains(&rel)).then(|| root.join(rel))
-                        })
-                        .collect();
-                }
+                let written_files: Vec<_> = written.into_iter().chain(one_eq_files).collect();
                 let page_files = written_files
                     .iter()
                     .filter_map(|f| f.file_name())
@@ -137,10 +134,8 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                 if both_kinds {
                     readme.push_str(&format!("\n{WHICH_KIND}\n"));
                 }
-                if !staging {
-                    for rel in rels {
-                        record_hashed_file(&root, &rel, &mut listed);
-                    }
+                for rel in rels {
+                    record_hashed_file(&root, &rel, &mut listed);
                 }
                 let check_note = plain_verification_text(&verification_all);
                 let steps_note =
@@ -149,7 +144,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                 readme.push_str(&format!("\nCheck: {check_note}.\n\n{steps_note}\n\n"));
                 readme.push_str(&demote_headings(&instructions_markdown));
                 // Recorded after every app, so an interrupted save can still be cleaned up.
-                if !staging && let Err(e) = write_saved_list(&root, &listed) {
+                if let Err(e) = write_saved_list(&root, &listed) {
                     let msg = format!(
                         "Could not record which files were saved ({e}), so saving here again may leave old files behind."
                     );
@@ -172,11 +167,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                     }),
                 )
             }
-            Err(e) => {
-                let reason = match e {
-                    ExportError::UnsupportedCorrection { reason, .. } => reason,
-                    other => other.to_string(),
-                };
+            Err(reason) => {
                 readme.push_str(&format!("Not saved: {reason}\n"));
                 (Err(reason.clone()), Err(reason))
             }
@@ -192,7 +183,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
             profile_id: app.profile.id,
             profile_name: app.profile.name,
             plain_name: app.folder_name,
-            dir: final_dir,
+            dir,
             outcome,
         });
     }
@@ -219,34 +210,32 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
         apps: page_apps,
     };
 
-    let prepared = std::fs::create_dir_all(&work);
+    let prepared = std::fs::create_dir_all(&root);
     // Last but for the README: the pages list what the app folders hold by now.
     let mut pages_written = false;
-    match prepared.as_ref().map(|()| site::write(&work, &pages)) {
-        Ok(Ok(())) => {
-            pages_written = true;
-            if !staging {
+    if !blocked.contains("index.html") {
+        match prepared.as_ref().map(|()| site::write(&root, &pages)) {
+            Ok(Ok(())) => {
+                pages_written = true;
                 record_hashed_file(&root, "index.html", &mut listed);
                 for app in pages.apps.iter().filter(|a| a.saved.is_ok()) {
                     record_hashed_file(&root, &site::page_path(&app.folder), &mut listed);
                 }
+                let after_title = readme.find('\n').map_or(readme.len(), |i| i + 1);
+                readme.insert_str(
+                    after_title,
+                    "\nFor the same steps laid out one page per app, open `index.html` in this \
+                     folder in your web browser.\n",
+                );
             }
-            let after_title = readme.find('\n').map_or(readme.len(), |i| i + 1);
-            readme.insert_str(
-                after_title,
-                "\nFor the same steps laid out one page per app, open `index.html` in this \
-                 folder in your web browser.\n",
-            );
+            Ok(Err(e)) => problems.push(format!("Could not write the web pages: {e}")),
+            Err(_) => {}
         }
-        Ok(Err(e)) => problems.push(format!("Could not write the web pages: {e}")),
-        Err(_) => {}
     }
-    let readme_written = !protected.contains("README.md")
-        && match prepared.and_then(|()| std::fs::write(work.join("README.md"), &readme)) {
+    let readme_written = !blocked.contains("README.md")
+        && match prepared.and_then(|()| std::fs::write(root.join("README.md"), &readme)) {
             Ok(()) => {
-                if !staging {
-                    record_hashed_file(&root, "README.md", &mut listed);
-                }
+                record_hashed_file(&root, "README.md", &mut listed);
                 true
             }
             Err(e) => {
@@ -254,10 +243,6 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                 false
             }
         };
-    if staging {
-        publish_tree(&work, &work, &root, &protected, &mut listed, &mut problems);
-        let _ = std::fs::remove_dir_all(&work);
-    }
     let _ = write_saved_list(&root, &listed);
     SaveOutcome {
         root,
@@ -276,31 +261,24 @@ pub(crate) fn write_saved_list(root: &Path, listed: &[String]) -> std::io::Resul
     std::fs::write(root.join(SAVED_LIST), text)
 }
 
-fn publish_tree(
-    base: &Path,
-    dir: &Path,
-    root: &Path,
-    protected: &std::collections::BTreeSet<String>,
-    listed: &mut Vec<String>,
-    problems: &mut Vec<String>,
-) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            publish_tree(base, &p, root, protected, listed, problems);
-        } else if let Ok(rel) = p
-            .strip_prefix(base)
-            .map(|r| r.to_string_lossy().into_owned())
-            && !protected.contains(&rel)
-        {
-            let dst = root.join(&rel);
-            let _ = dst.parent().map(std::fs::create_dir_all);
-            match std::fs::copy(&p, &dst) {
-                Ok(_) => record_hashed_file(root, &rel, listed),
-                Err(err) => problems.push(format!("Could not write {rel}: {err}")),
-            }
-        }
-    }
+fn aside_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str());
+    (1usize..)
+        .map(|n| {
+            let tag = if n == 1 {
+                "earlier".into()
+            } else {
+                format!("earlier {n}")
+            };
+            parent.join(match ext {
+                Some(e) => format!("{stem} ({tag}).{e}"),
+                None => format!("{stem} ({tag})"),
+            })
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .unwrap()
 }
 
 fn record_hashed_file(root: &Path, rel: &str, listed: &mut Vec<String>) {
@@ -312,21 +290,24 @@ fn record_hashed_file(root: &Path, rel: &str, listed: &mut Vec<String>) {
     }
 }
 
-/// Remove only files listed in `.flatfield-files` whose on-disk hash matches the
-/// recorded hash; files that differ or lack a hash are kept and named in `problems`.
+/// Remove only files listed in `.flatfield-files` whose on-disk hash matches. Any file
+/// whose hash differs or is missing is never deleted: if it lies where this save writes,
+/// it is renamed aside to `<stem> (earlier).<ext>` and leaves the list; anywhere else it
+/// stays in place. A rename failure blocks overwriting that target.
 pub(crate) fn remove_previous_files(
     root: &Path,
+    app_folders: &[&str],
     problems: &mut Vec<String>,
 ) -> (Vec<String>, std::collections::BTreeSet<String>) {
-    let mut protected = std::collections::BTreeSet::new();
+    let mut blocked = std::collections::BTreeSet::new();
     let list = match std::fs::read_to_string(root.join(SAVED_LIST)) {
         Ok(list) => list,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), protected),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), blocked),
         Err(e) => {
             problems.push(format!(
                 "Could not read the list of files saved last time ({e}), so none were removed."
             ));
-            return (Vec::new(), protected);
+            return (Vec::new(), blocked);
         }
     };
     let (mut left, mut folders) = (Vec::new(), Vec::new());
@@ -342,44 +323,70 @@ pub(crate) fn remove_previous_files(
             _ => (None, raw),
         };
         let parts: Vec<Component> = Path::new(rel).components().collect();
-        let (folder_opt, path) = match parts.as_slice() {
+        let (folder_name, path) = match parts.as_slice() {
             [Component::Normal(f)] if *f != SAVED_LIST => (None, root.join(f)),
             [Component::Normal(d), Component::Normal(f)]
                 if std::fs::symlink_metadata(root.join(d)).is_ok_and(|m| m.is_dir()) =>
             {
-                (Some(root.join(d)), root.join(d).join(f))
+                (d.to_str(), root.join(d).join(f))
             }
             _ => continue,
         };
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        let keep_reason = match expected {
-            None => {
-                Some("the previous file list has no checksum to confirm Flatfield wrote it".into())
-            }
-            Some(h) => match std::fs::read(&path) {
-                Ok(b) if content_hash(&b) == h => std::fs::remove_file(&path)
-                    .err()
-                    .map(|e| format!("it could not be removed ({e})")),
-                Ok(_) => Some("it changed since Flatfield saved it".into()),
-                Err(e) => Some(format!("it could not be checked ({e})")),
-            },
+        let target = match folder_name {
+            Some(d) if app_folders.contains(&d) => Some(d),
+            None if matches!(rel, "index.html" | "README.md") => Some(rel),
+            _ => None,
         };
-        if let Some(why) = keep_reason {
-            problems.push(format!("Kept {rel} because {why}."));
-            protected.insert(rel.to_string());
-            left.push(raw.to_string());
-        } else if let Some(d) = folder_opt
-            && !folders.contains(&d)
+        if let Some(h) = expected
+            && std::fs::read(&path).is_ok_and(|b| content_hash(&b) == h)
         {
-            folders.push(d);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    if let Some(d) = folder_name {
+                        let dir = root.join(d);
+                        if !folders.contains(&dir) {
+                            folders.push(dir);
+                        }
+                    }
+                }
+                Err(e) => {
+                    problems.push(format!("Could not remove the old file {rel}: {e}"));
+                    left.push(raw.to_string());
+                    if let Some(t) = target {
+                        blocked.insert(t.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(t) = target {
+            let aside = aside_path(&path);
+            let aside_rel = aside.strip_prefix(root).unwrap_or(&aside).display();
+            match std::fs::rename(&path, &aside) {
+                Ok(()) => problems.push(format!(
+                    "Kept your earlier {rel} as {aside_rel} before writing the new files."
+                )),
+                Err(e) => {
+                    problems.push(format!(
+                        "Could not set aside {rel} ({e}), so Flatfield did not overwrite it."
+                    ));
+                    left.push(raw.to_string());
+                    blocked.insert(t.to_string());
+                }
+            }
+        } else {
+            problems.push(format!(
+                "Kept {rel} in place because it was not confirmed as Flatfield's last save."
+            ));
         }
     }
     folders.into_iter().for_each(|f| {
         let _ = std::fs::remove_dir(f);
     });
-    (left, protected)
+    (left, blocked)
 }
 
 /// Deterministic 128-bit FNV-1a content hash (32 lowercase hex digits).

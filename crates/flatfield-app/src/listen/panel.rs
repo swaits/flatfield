@@ -16,14 +16,12 @@ use egui::{
     Align, Color32, CornerRadius, Key, Layout, Modifiers, RichText, Stroke, TextStyle, WidgetInfo,
     vec2,
 };
-use flatfield_audio::{AudioError, ListenControls, ListenStreamRequest, SinkGain, StopHandle};
+use flatfield_audio::{AudioError, ListenControls, ListenStreamRequest, StopHandle};
 use std::sync::{Arc, atomic::Ordering};
 use std::task::{Context, Poll};
 
 const FILTER_WARN: &str = "A sound filter (such as EasyEffects or a filter chain) may already be \
     running. Turn it off while listening so the correction isn't applied twice.";
-const VOLUME_CHANGED_BEFORE_PLAY: &str =
-    "The volume changed since Level, so check it on the Level page before listening.";
 
 fn small_label(ui: &mut egui::Ui, text: &str, color: Color32) {
     let rich = RichText::new(text)
@@ -71,28 +69,12 @@ fn switch_button(
 }
 
 impl FlatfieldApp {
-    fn refuse_if_volume_moved(&mut self, output: &str, expected: Option<&SinkGain>) -> bool {
-        let moved = expected.is_some_and(|b| {
-            self.backend
-                .output_volume(output)
-                .is_some_and(|c| c.moved_from(b))
-        });
-        if moved {
-            self.invalidate_level_check();
-            self.listen.error = Some(VOLUME_CHANGED_BEFORE_PLAY.into());
-        }
-        moved
-    }
-
     fn launch_listen(
         &mut self,
         ctx: &egui::Context,
         ready: &crate::app::ReadyToMeasure,
         prep: PreparedListen,
     ) {
-        if self.refuse_if_volume_moved(ready.output_name(), ready.output_volume()) {
-            return;
-        }
         if prep.truncated {
             self.listen.note = Some("Playing the first minute.".into());
         }
@@ -126,13 +108,8 @@ impl FlatfieldApp {
         if !matches!(self.listen.mode, Mode::Idle) {
             return;
         }
-        let Ok(ready) = self.connected.ready_to_measure() else {
-            return;
-        };
-        if self.refuse_if_volume_moved(ready.output_name(), ready.output_volume()) {
-            return;
-        }
-        let Some(solved) = self.review.solved() else {
+        let (Ok(ready), Some(solved)) = (self.connected.ready_to_measure(), self.review.solved())
+        else {
             return;
         };
         let sample_rate = self
@@ -225,18 +202,7 @@ impl FlatfieldApp {
                 if let Some(result) = done.audio_result() {
                     self.listen.mode = Mode::Idle;
                     if let Err(err) = result {
-                        let invalidates = match &err {
-                            AudioError::Backend(m) => {
-                                let l = m.to_ascii_lowercase();
-                                ["volume", "disconnect", "device", "stream error"]
-                                    .iter()
-                                    .any(|k| l.contains(k))
-                            }
-                            _ => true,
-                        };
-                        if invalidates {
-                            self.invalidate_level_check();
-                        }
+                        self.invalidate_level_check();
                         let message = match err {
                             AudioError::Backend(msg) | AudioError::NotDirect(msg) => msg,
                             other => other.to_string(),
@@ -571,13 +537,17 @@ mod tests {
             .unwrap()
             .channel_volumes = vec![0.5, 0.5];
         h.get_by_label("With correction").click_accesskit();
-        h.run_steps(3);
+        let t0 = Instant::now();
+        while h
+            .query_by_label_contains("The volume changed since Level")
+            .is_none()
+        {
+            assert!(t0.elapsed() < Duration::from_secs(30));
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(fake.loop_peaks.lock().unwrap().is_empty());
         assert!(h.state().connected().ready_to_measure().is_err());
-        assert!(
-            h.query_by_label_contains("The volume changed since Level")
-                .is_some()
-        );
         h.get_by_label("Go to Level").click_accesskit();
         h.run_steps(2);
         assert_eq!(h.state().screen(), Screen::Level);

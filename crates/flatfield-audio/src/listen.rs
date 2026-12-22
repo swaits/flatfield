@@ -160,27 +160,19 @@ pub(crate) fn play_output(s: &dyn GraphSource, out: &str, r: ListenStreamRequest
     play_cpal(out, r)
 }
 
-#[cfg(target_os = "linux")]
-fn raise_audio_priority(allow_rt: bool) {
-    // SAFETY: reads limits and raises only the calling thread's priority; EPERM is ignored.
-    unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -11);
-        let (mut lim, mut rt): (libc::rlimit, libc::rlimit) =
-            (std::mem::zeroed(), std::mem::zeroed());
-        if allow_rt
-            && libc::getrlimit(libc::RLIMIT_RTTIME, &raw mut lim) == 0
-            && lim.rlim_cur == libc::RLIM_INFINITY
-            && libc::getrlimit(libc::RLIMIT_RTPRIO, &raw mut rt) == 0
-            && rt.rlim_cur >= 20
-        {
-            let p = libc::sched_param { sched_priority: 20 };
-            let _ = libc::sched_setscheduler(
-                0,
-                libc::SCHED_RR | libc::SCHED_RESET_ON_FORK,
-                &raw const p,
-            );
-        }
+pub(crate) fn check_expected_volume(
+    current: Option<&SinkGain>,
+    expected: Option<&SinkGain>,
+) -> Result<()> {
+    if let (Some(cur), Some(base)) = (current, expected)
+        && cur.moved_from(base)
+    {
+        return Err(AudioError::Backend(
+            "The volume changed since Level, so check it on the Level page before listening."
+                .into(),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -216,9 +208,8 @@ fn play_pipewire(
     };
     let hw = g
         .hardware_node(node)
-        .ok_or_else(|| AudioError::DeviceNotFound(out.into()))?
-        .clone();
-    let rate = pipewire::native_rate(&g, &hw, r.sample_rate)
+        .ok_or_else(|| AudioError::DeviceNotFound(out.into()))?;
+    let rate = pipewire::native_rate(&g, hw, r.sample_rate)
         .ok_or_else(|| AudioError::NotDirect(pipewire::RATE_UNKNOWN.into()))?;
     if rate != r.sample_rate {
         return Err(AudioError::SampleRateMismatch {
@@ -227,151 +218,133 @@ fn play_pipewire(
             output: rate,
         });
     }
-    let cur_gain = SinkGain::from_node(&hw);
-    if let Some(expected) = &r.controls.expected_volume
-        && cur_gain.moved_from(expected)
-    {
+    let cur_gain = SinkGain::from_node(hw);
+    check_expected_volume(Some(&cur_gain), r.controls.expected_volume.as_ref())?;
+    let baseline = r.controls.expected_volume.clone().unwrap_or(cur_gain);
+    let watch = SinkWatch(spawn_sink_watch(hw.id, baseline, r.stop.clone()));
+    if r.stop.is_stopped() {
+        return watch
+            .finish()
+            .map_or(Ok(()), |m| Err(AudioError::Backend(m)));
+    }
+    pipewire::prepare_env_once();
+    let open = || -> std::result::Result<(PCM, u32, usize, usize, usize), alsa::Error> {
+        let pcm = PCM::new(
+            &format!("{}{node}", pipewire::NODE_PREFIX),
+            Direction::Playback,
+            true,
+        )?;
+        let (got, ch, per, bsz) = {
+            let h = HwParams::any(&pcm)?;
+            h.set_access(Access::RWInterleaved)?;
+            h.set_format(Format::float())?;
+            h.set_channels(u32::from(hw.channels.max(2)))?;
+            h.set_rate(rate, ValueOr::Nearest)?;
+            h.set_period_size_near(2048, ValueOr::Nearest)?;
+            h.set_buffer_size_near(24576)?;
+            pcm.hw_params(&h)?;
+            let c = pcm.hw_params_current()?;
+            (
+                c.get_rate()?,
+                c.get_channels()? as usize,
+                c.get_period_size()?.max(1) as usize,
+                c.get_buffer_size()?.max(1) as usize,
+            )
+        };
+        Ok((pcm, got, ch, per, bsz))
+    };
+    let (pcm, got, ch, per, bsz) = open().map_err(|e| AudioError::Backend(e.to_string()))?;
+    if got != rate {
+        return Err(AudioError::SampleRateMismatch {
+            requested: rate,
+            input: got,
+            output: got,
+        });
+    }
+    r.controls.buffer_frames.store(bsz, Ordering::Relaxed);
+    let io = pcm
+        .io_f32()
+        .map_err(|e| AudioError::Backend(e.to_string()))?;
+    let (mut mx, mut buf, mut lost, mut last_w, mut primed) = (
+        ListenMixer::new(&r),
+        vec![0.0f32; per * ch],
+        false,
+        Instant::now(),
+        false,
+    );
+    let stall_limit = if watch.0.is_some() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(120)
+    };
+    let note_err = |pcm: &PCM, e: alsa::Error| -> bool {
+        if e.errno() == 32 || matches!(pcm.state(), alsa::pcm::State::XRun) {
+            r.controls.xruns.fetch_add(1, Ordering::Relaxed);
+            r.controls.min_fill_frames.store(0, Ordering::Relaxed);
+        }
+        pcm.try_recover(e, true).is_ok()
+    };
+    while !r.stop.is_stopped() && !lost {
+        match pcm.avail_update() {
+            Ok(avail) => {
+                let avail = avail.max(0) as usize;
+                if primed || avail < per {
+                    primed = true;
+                    r.controls
+                        .min_fill_frames
+                        .fetch_min(bsz.saturating_sub(avail), Ordering::Relaxed);
+                }
+                if avail >= per {
+                    mx.render_interleaved(&mut buf, ch);
+                    let mut w = 0;
+                    while w < per && !r.stop.is_stopped() && !lost {
+                        match io.writei(&buf[w * ch..]) {
+                            Ok(n) if n > 0 => {
+                                w += n;
+                                r.controls.frames_written.fetch_add(n, Ordering::Relaxed);
+                                last_w = Instant::now();
+                            }
+                            Ok(_) => {
+                                let _ = pcm.wait(Some(2));
+                            }
+                            Err(e)
+                                if std::io::Error::from_raw_os_error(e.errno()).kind()
+                                    == std::io::ErrorKind::WouldBlock =>
+                            {
+                                let _ = pcm.wait(Some(2));
+                            }
+                            Err(e) if note_err(&pcm, e) => {}
+                            Err(_) => lost = true,
+                        }
+                    }
+                    continue;
+                }
+            }
+            Err(e) if note_err(&pcm, e) => continue,
+            Err(_) => {
+                lost = true;
+                break;
+            }
+        }
+        match pcm.wait(Some(2)) {
+            Ok(false) if last_w.elapsed() > stall_limit => lost = true,
+            Ok(false) | Ok(true) => {}
+            Err(e) if note_err(&pcm, e) => {}
+            Err(_) => lost = true,
+        }
+    }
+    let _ = pcm.drop();
+    drop(io);
+    drop(pcm);
+    if let Some(msg) = watch.finish() {
+        return Err(AudioError::Backend(msg));
+    }
+    if lost {
         return Err(AudioError::Backend(
-            "The volume changed since Level, so check it on the Level page before listening."
-                .into(),
+            "Your speakers were disconnected.".into(),
         ));
     }
-    let baseline = r.controls.expected_volume.clone().unwrap_or(cur_gain);
-    let node_name = node.to_string();
-    std::thread::Builder::new()
-        .name("flatfield-listen".into())
-        .spawn(move || {
-            raise_audio_priority(false);
-            let watch = SinkWatch(spawn_sink_watch(hw.id, baseline, r.stop.clone()));
-            raise_audio_priority(true);
-            if r.stop.is_stopped() {
-                return watch
-                    .finish()
-                    .map_or(Ok(()), |m| Err(AudioError::Backend(m)));
-            }
-            pipewire::prepare_env_once();
-            let open = || -> std::result::Result<(PCM, u32, usize, usize, usize), alsa::Error> {
-                let pcm = PCM::new(
-                    &format!("{}{node_name}", pipewire::NODE_PREFIX),
-                    Direction::Playback,
-                    true,
-                )?;
-                let (got, ch, per, bsz) = {
-                    let h = HwParams::any(&pcm)?;
-                    h.set_access(Access::RWInterleaved)?;
-                    h.set_format(Format::float())?;
-                    h.set_channels(u32::from(hw.channels.max(2)))?;
-                    h.set_rate(rate, ValueOr::Nearest)?;
-                    h.set_period_size_near(2048, ValueOr::Nearest)?;
-                    h.set_buffer_size_near(24576)?;
-                    pcm.hw_params(&h)?;
-                    let c = pcm.hw_params_current()?;
-                    (
-                        c.get_rate()?,
-                        c.get_channels()? as usize,
-                        c.get_period_size()?.max(1) as usize,
-                        c.get_buffer_size()?.max(1) as usize,
-                    )
-                };
-                Ok((pcm, got, ch, per, bsz))
-            };
-            let (pcm, got, ch, per, bsz) =
-                open().map_err(|e| AudioError::Backend(e.to_string()))?;
-            if got != rate {
-                return Err(AudioError::SampleRateMismatch {
-                    requested: rate,
-                    input: got,
-                    output: got,
-                });
-            }
-            r.controls.buffer_frames.store(bsz, Ordering::Relaxed);
-            let io = pcm
-                .io_f32()
-                .map_err(|e| AudioError::Backend(e.to_string()))?;
-            let (mut mx, mut buf, mut lost, mut last_w, mut primed) = (
-                ListenMixer::new(&r),
-                vec![0.0f32; per * ch],
-                false,
-                Instant::now(),
-                false,
-            );
-            let stall_limit = if watch.0.is_some() {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_millis(120)
-            };
-            let note_err = |pcm: &PCM, e: alsa::Error| -> bool {
-                if e.errno() == 32 || matches!(pcm.state(), alsa::pcm::State::XRun) {
-                    r.controls.xruns.fetch_add(1, Ordering::Relaxed);
-                    r.controls.min_fill_frames.store(0, Ordering::Relaxed);
-                }
-                pcm.try_recover(e, true).is_ok()
-            };
-            while !r.stop.is_stopped() && !lost {
-                match pcm.avail_update() {
-                    Ok(avail) => {
-                        let avail = avail.max(0) as usize;
-                        if primed || avail < per {
-                            primed = true;
-                            r.controls
-                                .min_fill_frames
-                                .fetch_min(bsz.saturating_sub(avail), Ordering::Relaxed);
-                        }
-                        if avail >= per {
-                            mx.render_interleaved(&mut buf, ch);
-                            let mut w = 0;
-                            while w < per && !r.stop.is_stopped() && !lost {
-                                match io.writei(&buf[w * ch..]) {
-                                    Ok(n) if n > 0 => {
-                                        w += n;
-                                        r.controls.frames_written.fetch_add(n, Ordering::Relaxed);
-                                        last_w = Instant::now();
-                                    }
-                                    Ok(_) => {
-                                        let _ = pcm.wait(Some(2));
-                                    }
-                                    Err(e)
-                                        if std::io::Error::from_raw_os_error(e.errno()).kind()
-                                            == std::io::ErrorKind::WouldBlock =>
-                                    {
-                                        let _ = pcm.wait(Some(2));
-                                    }
-                                    Err(e) if note_err(&pcm, e) => {}
-                                    Err(_) => lost = true,
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    Err(e) if note_err(&pcm, e) => continue,
-                    Err(_) => {
-                        lost = true;
-                        break;
-                    }
-                }
-                match pcm.wait(Some(2)) {
-                    Ok(false) if last_w.elapsed() > stall_limit => lost = true,
-                    Ok(false) | Ok(true) => {}
-                    Err(e) if note_err(&pcm, e) => {}
-                    Err(_) => lost = true,
-                }
-            }
-            let _ = pcm.drop();
-            drop(io);
-            drop(pcm);
-            if let Some(msg) = watch.finish() {
-                return Err(AudioError::Backend(msg));
-            }
-            if lost {
-                return Err(AudioError::Backend(
-                    "Your speakers were disconnected.".into(),
-                ));
-            }
-            Ok(())
-        })
-        .map_err(|e| AudioError::Backend(e.to_string()))?
-        .join()
-        .map_err(|_| AudioError::Backend("listen thread panicked".into()))?
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -461,11 +434,8 @@ fn spawn_sink_watch(
     let out = c.stdout.take()?;
     let (rdy_tx, rdy_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let stop_for_wait = stop.clone();
-    let th = std::thread::Builder::new()
-        .name("flatfield-listen-watch".into())
-        .spawn(move || {
-            raise_audio_priority(true);
-            let mut base = initial;
+    let th = std::thread::spawn(move || {
+        let mut base = initial;
         let mut first = true;
         let it = serde_json::Deserializer::from_reader(std::io::BufReader::new(out))
             .into_iter::<serde_json::Value>();
@@ -504,8 +474,7 @@ fn spawn_sink_watch(
             }
         }
         None
-    })
-    .ok()?;
+    });
     let deadline = Instant::now() + Duration::from_millis(2_000);
     while !stop_for_wait.is_stopped() && Instant::now() < deadline {
         match rdy_rx.recv_timeout(Duration::from_millis(20)) {

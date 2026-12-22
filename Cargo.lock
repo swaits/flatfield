@@ -1346,7 +1346,6 @@ dependencies = [
  "coreaudio-sys",
  "cpal",
  "flatfield-dsp",
- "libc",
  "num-complex",
  "realfft",
  "rtrb",

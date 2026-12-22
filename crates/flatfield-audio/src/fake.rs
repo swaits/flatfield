@@ -304,7 +304,11 @@ impl Backend for FakeBackend {
         }
     }
 
-    fn play_listen(&self, _: &str, req: crate::listen::ListenStreamRequest) -> Result<()> {
+    fn play_listen(&self, out: &str, req: crate::listen::ListenStreamRequest) -> Result<()> {
+        crate::listen::check_expected_volume(
+            self.output_volume(out).as_ref(),
+            req.controls.expected_volume.as_ref(),
+        )?;
         let mut m = crate::listen::ListenMixer::new(&req);
         let (mut buf, mut n, mut pk) = (vec![0.0f32; CHUNK * 2], 0, [0.0f64; 2]);
         while !m.is_silent_after_stop() {
