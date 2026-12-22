@@ -72,8 +72,12 @@ pub const SILENT_DBFS: f64 = -140.0;
 /// signal left after taking the noise away is then within 1 dB.
 pub const HEARD_DB: f64 = 6.0;
 /// Capture skipped after each change of step, s: covers the output path's
-/// buffering, so no reading mixes two steps.
-const SETTLE_S: f64 = 0.3;
+/// buffering, and with the frame after it a Bluetooth speaker's delay (up to 0.6 s),
+/// so no step rises before its own sound could be heard (2.2-F1).
+const SETTLE_S: f64 = 0.45;
+/// An amplifier may wake this late after the sound starts, s: until then, unheard,
+/// the sound rises at most one step over the start (2.2-F2).
+const WAKE_S: f64 = 2.0;
 /// Readings at one step before it may rise to the measuring level: the
 /// judge's three-reading median has settled.
 const DECIDE_UPDATES: usize = 3;
@@ -429,6 +433,8 @@ pub fn run_level(
     rec.needs_full_mic_volume = req.needs_full_mic_volume;
     rec.stop = req.stop.clone();
     let silence = backend.record(&req.input_device, rec)?;
+    // The capture clock runs at the rate the microphone really gives (2.2-F7).
+    let in_fs = f64::from(silence.input_sample_rate);
     let noise_ms = analyzer.noise_ms(&silence.samples, NOISE_HOP);
     let noise_spl: Vec<f64> = noise_ms
         .iter()
@@ -536,7 +542,7 @@ pub fn run_level(
             if stop.is_stopped() {
                 return;
             }
-            let ahead = (req.wall_s)() - captured as f64 / fs;
+            let ahead = (req.wall_s)() - captured as f64 / in_fs;
             ahead_min = ahead_min.min(ahead);
             if ahead - ahead_min > GAP_S {
                 ended(&mut update, LevelEnd::Paused, &stop);
@@ -591,10 +597,18 @@ pub fn run_level(
                     .filter_map(|b| b.signal_spl)
                     .fold(f64::NEG_INFINITY, f64::max);
                 quiet.seen += 1;
+                quiet.snr = quiet.snr.max(snr);
                 let heard = snr >= HEARD_DB;
+                // Heard far louder than one step explains after silence: an amplifier
+                // that woke late (2.2-F2). Back down a step before going on.
+                let woke = quiet
+                    .after_silence
+                    .is_some_and(|was| snr > was + RISE_DB + HEARD_DB);
                 let next = if loudest - quiet.db > req.ear_limit_spl {
                     ended(&mut update, LevelEnd::TooLoud, &stop);
                     None
+                } else if heard && woke {
+                    Some((quiet.db + RISE_DB).min(START_QUIETER_DB))
                 } else if heard {
                     quiet.unheard_from = None;
                     // Rises only on a reading, never on none (`loudest` is -inf then).
@@ -604,7 +618,8 @@ pub fn run_level(
                         && loudest <= req.ear_limit_spl)
                         .then_some(0.0)
                 } else if quiet.db > 0.0 {
-                    Some((quiet.db - RISE_DB).max(0.0))
+                    let asleep = quiet.db < START_QUIETER_DB && (end as f64) < WAKE_S * fs;
+                    (!asleep).then(|| (quiet.db - RISE_DB).max(0.0))
                 } else {
                     let from = *quiet.unheard_from.get_or_insert(end);
                     if snr < MEASURABLE_DB && (end - from) as f64 / fs >= UNHEARD_S {
@@ -621,7 +636,9 @@ pub fn run_level(
                 update.quieter_db = quiet.db;
                 on_update(&update);
                 if let Some(db) = next {
+                    let was = (!heard && db < quiet.db).then_some(quiet.snr);
                     quiet = Step::new(db, now);
+                    quiet.after_silence = was;
                     level.set_quieter_db(db);
                     smooth = None;
                     judge = LevelJudge::new(req.targets);
@@ -657,6 +674,10 @@ struct Step {
     from: usize,
     seen: usize,
     unheard_from: Option<usize>,
+    /// The best signal over the room noise read at this step, dB.
+    snr: f64,
+    /// Risen from a step where nothing was heard: the best read there, dB.
+    after_silence: Option<f64>,
 }
 
 impl Step {
@@ -666,6 +687,8 @@ impl Step {
             from,
             seen: 0,
             unheard_from: None,
+            snr: f64::NEG_INFINITY,
+            after_silence: None,
         }
     }
 }
@@ -703,6 +726,90 @@ mod tests {
         be.ambient = white(48_000, noise_rms);
         be.loop_speedup = 0.0;
         be
+    }
+
+    /// A room where the measuring level reads `room_db`, heard `delay_s` late and only
+    /// from `wake_s` after the sound starts: the loudest it played at the ear, dB, how
+    /// long over `limit`, s, and how Level ended (with the steps it took).
+    fn late_room(room_db: f64, delay_s: f64, wake_s: f64, limit: f64) -> (f64, f64, LevelOutcome) {
+        let mut reached = None;
+        let r = late_room_at(room_db, delay_s, wake_s, limit, &mut reached);
+        (r.0, r.1, r.2)
+    }
+
+    fn late_room_at(
+        room_db: f64,
+        delay_s: f64,
+        wake_s: f64,
+        limit: f64,
+        reached: &mut Option<f64>,
+    ) -> (f64, f64, LevelOutcome) {
+        let g = 10f64.powf((room_db - 98.0) / 20.0);
+        let lp = level_loop(48_000.0, LEVEL_DIGITAL_DBFS);
+        let loop_rms = (lp.iter().map(|v| v * v).sum::<f64>() / lp.len() as f64).sqrt();
+        let (delay, wake) = ((delay_s * 48e3) as usize, (wake_s * 48e3) as usize);
+        let at = Arc::new(Mutex::new((0usize, f64::NEG_INFINITY, 0usize)));
+        let seen = Arc::clone(&at);
+        let mut be = FakeBackend::with_closure(move |played| {
+            let mut st = seen.lock().unwrap();
+            let start = st.0;
+            st.0 += played.len();
+            let mut out = vec![0.0; played.len() + delay];
+            for (k, &x) in played.iter().enumerate().filter(|(k, _)| start + k >= wake) {
+                out[k + delay] = x * g;
+            }
+            let woke: Vec<f64> = played
+                .iter()
+                .skip(wake.saturating_sub(start))
+                .copied()
+                .collect();
+            if !woke.is_empty() {
+                let rms = (woke.iter().map(|v| v * v).sum::<f64>() / woke.len() as f64).sqrt();
+                let spl = 98.0 + 20.0 * (g * rms / loop_rms).log10();
+                st.1 = st.1.max(spl);
+                st.2 += if spl > limit { woke.len() } else { 0 };
+            }
+            out
+        });
+        be.ambient = white(48_000, 1e-4);
+        be.loop_speedup = 0.0;
+        let mut req = LevelRequest::new("o", "i");
+        req.ear_limit_spl = limit;
+        req.max_updates = Some(150);
+        let out = run_level(&be, req, &mut |u| {
+            if u.quieter_db == 0.0 && reached.is_none() {
+                *reached = Some(u.t_s);
+            }
+        })
+        .unwrap();
+        let st = *at.lock().unwrap();
+        (st.1, st.2 as f64 / 48e3, out)
+    }
+
+    /// 2.2-F1, F2: a Bluetooth speaker heard 0.6 s late, or an amplifier that wakes 2 s
+    /// after the sound starts, in rooms 7 and 25 dB over the ear limit: never over it.
+    #[test]
+    fn a_late_speaker_or_amplifier_never_plays_over_the_ear_limit() {
+        for room in [92.0, 110.0] {
+            for (delay, wake) in [(0.55, 0.0), (0.6, 0.0), (0.0, 1.85), (0.0, 2.0)] {
+                let (peak, over, out) = late_room(room, delay, wake, 85.0);
+                let q = out.last.quieter_db;
+                assert!(
+                    over == 0.0 && q > 0.0,
+                    "{room} {delay} {wake}: {peak} {over} {q}"
+                );
+            }
+        }
+    }
+
+    /// A normal room still reaches the measuring level quickly (2.3 s before the late
+    /// speaker rules).
+    #[test]
+    fn a_normal_room_settles_within_a_second_of_before() {
+        let mut reached = None;
+        late_room_at(70.0, 0.005, 0.0, 85.0, &mut reached);
+        eprintln!("normal room at the measuring level after {reached:?} s");
+        assert!(reached.is_some_and(|t| t <= 2.3 + 1.0), "{reached:?}");
     }
 
     /// C3-F1: a sensitivity, limit, calibration or timing that is not a number is
@@ -1192,6 +1299,25 @@ mod tests {
         }
         let s = simulate(70.0, 1.0, 85.0, 1e-4, never, |r| r.wall_s = wall);
         assert_eq!(ended(&s), Some(LevelEnd::Paused), "{:?}", s.out.last.t_s);
+    }
+
+    /// 2.2-F7: a microphone at 44.1 kHz for a 48 kHz request, its audio arriving in
+    /// real time, is not a pause.
+    #[test]
+    fn a_44_1_khz_stream_is_not_a_pause() {
+        static CHUNKS: AtomicU64 = AtomicU64::new(0);
+        fn wall() -> f64 {
+            CHUNKS.fetch_add(1, Ordering::SeqCst) as f64 * 2048.0 / 44_100.0
+        }
+        let mut be = FakeBackend::delay_gain(240, 0.01).with_rates(44_100, 44_100);
+        be.ambient = white(48_000, 1e-4);
+        be.loop_speedup = 0.0;
+        let mut req = LevelRequest::new("o", "i");
+        req.allow_rate_mismatch = true;
+        req.wall_s = wall;
+        req.max_updates = Some(400);
+        let out = run_level(&be, req, &mut |_| {}).unwrap();
+        assert_ne!(out.last.ended, Some(LevelEnd::Paused), "{}", out.last.t_s);
     }
 
     /// Input stalls (no audio arrives) while the sound plays: Stop still ends it.
