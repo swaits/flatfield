@@ -182,8 +182,8 @@ fn play_pipewire(
             h.set_format(Format::float())?;
             h.set_channels(u32::from(hw.channels.max(2)))?;
             h.set_rate(rate, ValueOr::Nearest)?;
-            h.set_period_size_near(256, ValueOr::Nearest)?;
-            h.set_buffer_size_near(1024)?;
+            h.set_period_size_near(2048, ValueOr::Nearest)?;
+            h.set_buffer_size_near(24576)?;
             pcm.hw_params(&h)?;
             let c = pcm.hw_params_current()?;
             (
@@ -220,27 +220,61 @@ fn play_pipewire(
         false,
         Instant::now(),
     );
-    while !r.stop.is_stopped() && !lost {
-        match pcm.wait(Some(2)) {
-            Ok(false) if last_w.elapsed() > Duration::from_millis(45) => lost = true,
-            Ok(false) => {}
-            Ok(true) => {
-                mx.render_interleaved(&mut buf, ch);
-                let mut w = 0;
-                while w < per && !r.stop.is_stopped() && !lost {
-                    match io.writei(&buf[w * ch..]) {
-                        Ok(n) if n > 0 => (w, last_w) = (w + n, Instant::now()),
-                        Ok(_) => break,
-                        Err(e) if pcm.try_recover(e, true).is_ok() => {}
-                        Err(_) => lost = true,
-                    }
+    let stall_limit = if watch.is_some() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(120)
+    };
+    let write_period = |pcm: &PCM,
+                        io: &alsa::pcm::IO<'_, f32>,
+                        mx: &mut ListenMixer,
+                        buf: &mut [f32],
+                        last_w: &mut Instant,
+                        lost: &mut bool| {
+        mx.render_interleaved(buf, ch);
+        let mut w = 0;
+        while w < per && !r.stop.is_stopped() && !*lost {
+            match io.writei(&buf[w * ch..]) {
+                Ok(n) if n > 0 => {
+                    w += n;
+                    *last_w = Instant::now();
                 }
+                Ok(_) => break,
+                Err(e)
+                    if std::io::Error::from_raw_os_error(e.errno()).kind()
+                        == std::io::ErrorKind::WouldBlock =>
+                {
+                    let _ = pcm.wait(Some(2));
+                }
+                Err(e) if pcm.try_recover(e, true).is_ok() => {}
+                Err(_) => *lost = true,
             }
+        }
+    };
+    while !r.stop.is_stopped() && !lost {
+        match pcm.avail_update() {
+            Ok(avail) if (avail as usize) >= per => {
+                write_period(&pcm, &io, &mut mx, &mut buf, &mut last_w, &mut lost);
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) if pcm.try_recover(e, true).is_ok() => continue,
+            Err(_) => {
+                lost = true;
+                break;
+            }
+        }
+        match pcm.wait(Some(2)) {
+            Ok(false) if last_w.elapsed() > stall_limit => lost = true,
+            Ok(false) => {}
+            Ok(true) => write_period(&pcm, &io, &mut mx, &mut buf, &mut last_w, &mut lost),
             Err(e) if pcm.try_recover(e, true).is_ok() => {}
             Err(_) => lost = true,
         }
     }
     let _ = pcm.drop();
+    drop(io);
+    drop(pcm);
     if let Some((mut child, th)) = watch {
         let _ = (child.kill(), child.wait());
         if let Ok(Some(msg)) = th.join() {
