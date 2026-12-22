@@ -25,6 +25,10 @@ test jobs="4":
     alone=" flatfield_app flatfield flatfield_audio pipewire_real pw_orphan rtkit_limit spot_timing frame_cost pipewire_devices real_device "
     # The 100 ms Stop check and live recordings also need their own test thread.
     serial=" measure_flow export_qc export_conv "
+    # A program stuck for 40 minutes (the longest takes 10) fails instead of holding up the
+    # rest for ever. Macs have no `timeout`.
+    limit=""
+    ! command -v timeout > /dev/null || limit="timeout -k 10 40m"
     # Run the named programs one after another, each as cargo would (in its package folder).
     run() {
         local name dir exe began log
@@ -33,7 +37,7 @@ test jobs="4":
             log="$out/$(basename "$exe").log"
             began=$SECONDS
             # pw_orphan prints its skips through libtest. Surface them along with the export engines.
-            if (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" --show-output < /dev/null > "$log" 2>&1) &&
+            if (cd "$dir" && CARGO_MANIFEST_DIR="$dir" $limit "$exe" --show-output < /dev/null > "$log" 2>&1) &&
                 ! { [[ "${FLATFIELD_REQUIRE_ENGINES:-0}" == 1 ]] && grep -q '^SKIPPED:' "$log"; }; then
                 grep -oE 'SKIP(PED)?:? .+' "$log" || true
                 echo "$name: $((SECONDS - began)) s, $(grep '^test result:' "$log" | tail -1)"
@@ -48,7 +52,7 @@ test jobs="4":
     while read -r n; do
         [[ "$alone $serial ${first[*]} " == *" $n "* ]] || rest+=("$n")
     done < <(cut -f1 "$out/programs" | sort -u)
-    export out
+    export out limit
     export -f run
     # Each harness defaults to all CPUs. Share them among simultaneous programs.
     jobs={{jobs}}
