@@ -39,8 +39,17 @@ impl CalPoint {
     }
 }
 
-/// Nominal UMIK-1 sensitivity: RMS dBFS at 94 dB SPL, 1 kHz.
-pub const UMIK1_NOMINAL_DBFS_AT_94: f64 = -18.0;
+/// The miniDSP microphone a calibration file belongs to, read from its serial number.
+///
+/// The serial's first digits are the only reliable sign: UMIK-1 serials start `70` or
+/// `71` (7000461, 7076138, 7103946), UMIK-2 serials start `81` (8107550). Whether the
+/// header carries an `AGain` field is no sign at all: public UMIK-1 files exist both
+/// with it (`Sens Factor =4.758dB, AGain =18dB, SERNO: 7076138`) and without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicModel {
+    Umik1,
+    Umik2,
+}
 
 /// A parsed microphone calibration file.
 ///
@@ -87,6 +96,11 @@ pub enum CalError {
     NonPositiveFrequency { line: usize, freq_hz: f64 },
     #[error("line {line}: expected 2 or 3 numeric columns, got `{text}`")]
     MalformedRow { line: usize, text: String },
+    #[error(
+        "line {line}: can't tell how `{text}` is split. Use one separator per row (tabs or \
+         spaces, or commas) and a dot for decimals, with every value filled in"
+    )]
+    AmbiguousRow { line: usize, text: String },
 }
 
 impl Calibration {
@@ -184,22 +198,52 @@ impl Calibration {
         }))
     }
 
-    /// The mic's sensitivity: RMS dBFS at 94 dB SPL, 1 kHz, from the header.
+    /// The microphone model, from the serial number's first digits; `None` when the file
+    /// has no recognisable serial.
+    #[must_use]
+    pub fn model(&self) -> Option<MicModel> {
+        let serial = self.serial.as_deref()?.trim();
+        if serial.starts_with("70") || serial.starts_with("71") {
+            Some(MicModel::Umik1)
+        } else if serial.starts_with("81") {
+            Some(MicModel::Umik2)
+        } else {
+            None
+        }
+    }
+
+    /// The mic's sensitivity: RMS dBFS at 94 dB SPL, 1 kHz, when the app can trust it.
     ///
-    /// UMIK-2 files carry `AGain`; their `Sens Factor` is the sensitivity
-    /// itself at that gain (miniDSP's UMIK-2 brief: -31.9 dBFS at 0 dB gain,
-    /// so about -14 dBFS at the 18 dB the files state; serial 8107550 says
-    /// -10.73). UMIK-1 files have no `AGain`; their `Sens Factor` is the offset
-    /// from the nominal [`UMIK1_NOMINAL_DBFS_AT_94`]. Reading a UMIK-2 figure
-    /// as a UMIK-1 offset made every level 18 dB too loud.
+    /// UMIK-2: `Sens Factor` is the sensitivity itself at the gain the file states
+    /// (miniDSP's UMIK-2 brief: -31.9 dBFS at 0 dB gain, so about -14 dBFS at 18 dB;
+    /// serial 8107550 says -10.73).
+    ///
+    /// UMIK-1 and anything unrecognised: `None`, so the level step takes the
+    /// uncalibrated path with its stricter margin (frequency correction is unaffected).
+    /// The old formula (-18 dBFS plus `Sens Factor`) is not established. Published
+    /// UMIK-1 headers differ in `AGain`, in range (-23 to +17 dB) and in what the
+    /// figure means, and the public statements disagree with it by about 12 dB:
+    /// - REW's author: "the sens factor figure is the rms input level from the mic in
+    ///   dBFS when driven by a 94 dB calibrator with the mic input volume set to
+    ///   maximum ... the actual OS input volume gain/attenuation needs to be accounted
+    ///   for" <https://www.avnirvana.com/threads/umik-1-sensitivity.10637/>
+    /// - REW's author: the figure "is the dBFS input reading for 100 dB SPL with the
+    ///   input volume set to 100%, which is 24 dB of digital gain", so full scale is
+    ///   124 dB minus `Sens Factor`, 12 dB above this app's old reading; reported at
+    ///   <https://github.com/danielfcollier/py-umik-base-app/issues/43> (secondhand, with
+    ///   the HTS forum source named there; REW's change history, 20 April 2022, notes
+    ///   a different volume curve for USB-C units: <https://www.roomeqwizard.com/changehistory.html>)
+    /// - miniDSP gives a reference sensitivity per gain for the UMIK-2 only
+    ///   (<https://www.minidsp.com/images/documents/miniDSP%20UMIK-2-User%20Manual.pdf>, p. 24)
+    ///   and says the 18 dB analog gain has no relation to `Sens Factor`.
+    ///
+    /// Revisit when a real UMIK-1 and a calibrator confirm a figure.
     #[must_use]
     pub fn sensitivity_dbfs_at_94(&self) -> Option<f64> {
-        let sens = self.sens_factor_db?;
-        Some(if self.again_db.is_some() {
-            sens
-        } else {
-            UMIK1_NOMINAL_DBFS_AT_94 + sens
-        })
+        match self.model()? {
+            MicModel::Umik2 => self.sens_factor_db,
+            MicModel::Umik1 => None,
+        }
     }
 
     /// Applies this calibration to a measured level: `measured_db - correction_db(f)`.
@@ -243,12 +287,29 @@ impl Calibration {
     }
 }
 
-/// Parses one data row: `freq dB`, `freq dB phase`, whitespace- or comma-separated.
+/// Parses one data row: `freq dB` or `freq dB phase`, separated by whitespace or by
+/// commas but never both, with a dot for decimals. A comma next to a space inside a
+/// field (`20 -1,25`) or an empty field (`20,,5`) is a line error, never a guess.
 fn parse_row(line: &str, line_no: usize) -> Result<CalPoint, CalError> {
-    let fields: Vec<&str> = line
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|field| !field.is_empty())
-        .collect();
+    let ambiguous = || CalError::AmbiguousRow {
+        line: line_no,
+        text: line.to_owned(),
+    };
+    let fields: Vec<&str> = if line.contains(',') {
+        let mut fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        while fields.len() > 2 && fields.last().is_some_and(|f| f.is_empty()) {
+            fields.pop();
+        }
+        if fields
+            .iter()
+            .any(|f| f.is_empty() || f.contains(char::is_whitespace))
+        {
+            return Err(ambiguous());
+        }
+        fields
+    } else {
+        line.split_whitespace().collect()
+    };
     if fields.len() < 2 || fields.len() > 3 {
         return Err(CalError::MalformedRow {
             line: line_no,
@@ -373,16 +434,78 @@ mod tests {
         assert_eq!(c.serial.as_deref(), Some("7103946"));
     }
 
-    /// UMIK-2 (`AGain` present): Sens Factor is the sensitivity itself.
-    /// UMIK-1: it is the offset from -18 dBFS.
+    /// UMIK-2: Sens Factor is the sensitivity itself. UMIK-1 and files with no serial:
+    /// absolute level is unknown.
     #[test]
     fn sensitivity_follows_the_umik_model() {
         let umik2 = cal("\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0\n20000 0\n");
-        close(umik2.sensitivity_dbfs_at_94().unwrap(), -10.73);
+        assert_eq!(umik2.model(), Some(MicModel::Umik2));
+        assert_eq!(
+            umik2.sensitivity_dbfs_at_94().unwrap().to_bits(),
+            (-10.73f64).to_bits()
+        );
         let umik1 = cal("\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0\n20000 0\n");
-        close(umik1.sensitivity_dbfs_at_94().unwrap(), -19.378);
+        assert_eq!(umik1.model(), Some(MicModel::Umik1));
+        assert_eq!(umik1.sensitivity_dbfs_at_94(), None);
         let generic = cal("20 0\n20000 0\n");
         assert_eq!(generic.sensitivity_dbfs_at_94(), None);
+    }
+
+    /// Every public UMIK-1 header found, with and without `AGain`, reads the same: no
+    /// absolute level. (Headers from avnirvana.com threads 9763 and 10637, the Impala
+    /// manual and other forum posts; an `x` in a serial stands for a hidden digit.)
+    #[test]
+    fn every_public_umik1_header_reads_the_same_level() {
+        let headers = [
+            "Sens Factor =4.758dB, AGain =18dB, SERNO: 7076138",
+            "Sens Factor =-0.141dB, AGain =18dB, SERNO: 7076138",
+            "Sens Factor =-23.07dB, SERNO: 7000461",
+            "Sens Factor =17.2699dB, SERNO: 7006808",
+            "Sens Factor =-0.015585dB, SERNO: 7037",
+            "Sens Factor =4.25dB, SERNO: 7037",
+            "Sens Factor =-0.667dB, SERNO: 7103946",
+            "Sens Factor =-0.837dB, AGain =18dB, SERNO: 7123456",
+        ];
+        for header in headers {
+            let c = cal(&format!("\"{header}\"\n20 0\n20000 0\n"));
+            assert_eq!(c.model(), Some(MicModel::Umik1), "{header}");
+            assert_eq!(c.sensitivity_dbfs_at_94(), None, "{header}");
+        }
+        // A UMIK-2 header is still read as one, with or without the gain field's help.
+        let c = cal("\"Sens Factor =-10.58dB, AGain =18dB, SERNO: 8104xxx\"\n20 0\n20000 0\n");
+        assert_eq!(c.sensitivity_dbfs_at_94(), Some(-10.58));
+    }
+
+    /// DSP-19: a row that can be read two ways is refused with its line number, never
+    /// turned into a different correction.
+    #[test]
+    fn ambiguous_rows_are_refused_with_the_line() {
+        for (text, line) in [
+            ("20 0.0\n1000 1,75\n", 2),    // decimal comma beside a space
+            ("20 -1,25\n1000 0.0\n", 1),   // read as -1 dB and 25 degrees before
+            ("20,,5\n1000,,7\n", 1),       // missing magnitudes
+            ("20,0.5\n1000,,7\n", 2),      // missing magnitude
+            ("20\t-1,25\n1000\t0.0\n", 1), // decimal comma in a tab file
+        ] {
+            let err = Calibration::parse(text).unwrap_err();
+            assert!(
+                matches!(err, CalError::AmbiguousRow { line: l, .. } if l == line),
+                "{text:?} -> {err:?}"
+            );
+            assert!(
+                err.to_string().starts_with(&format!("line {line}:")),
+                "{err}"
+            );
+        }
+    }
+
+    /// Real miniDSP files and ordinary CSV keep loading.
+    #[test]
+    fn plain_csv_and_trailing_commas_still_load() {
+        let c = cal("20, -1.25, 10\n1000,1.75,\n20000 , 0.5\n");
+        assert_eq!(c.points.len(), 3);
+        close(c.points[0].db, -1.25);
+        assert_eq!(c.points[1].phase_deg, None);
     }
 
     #[test]
