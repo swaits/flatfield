@@ -266,6 +266,7 @@ impl RouteWatch {
         routes: &pipewire::CardRoutes,
         every: Duration,
         sweep: bool,
+        full_mic: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let armed = Arc::new(AtomicBool::new(false));
@@ -288,7 +289,7 @@ impl RouteWatch {
             std::thread::spawn(move || {
                 let mut first = true;
                 let check = || {
-                    let ours = pipewire::recheck_streams(&*src, &expect, &routes)
+                    let ours = pipewire::recheck_streams(&*src, &expect, &routes, full_mic)
                         .map_err(|r| r.to_user_text())?;
                     // The first check names our streams: count their
                     // dropouts (and the hardware nodes') from here on.
@@ -855,12 +856,17 @@ impl CpalBackend {
     /// Start `streams` in order (capture first). For PipeWire streams,
     /// before any sound but silence plays: require every stream to link
     /// straight to its chosen hardware node at 100 % volume, else refuse.
-    fn start(&self, streams: &mut [&mut Stream], expect: &[(u64, bool)]) -> Result<()> {
+    fn start(
+        &self,
+        streams: &mut [&mut Stream],
+        expect: &[(u64, bool)],
+        full_mic: bool,
+    ) -> Result<()> {
         for s in streams.iter_mut() {
             s.play()?;
         }
         if streams.iter().any(|s| s.is_pw()) {
-            pipewire::verify_streams(&*self.source, expect).map_err(refused)?;
+            pipewire::verify_streams(&*self.source, expect, full_mic).map_err(refused)?;
         }
         Ok(())
     }
@@ -873,11 +879,12 @@ impl CpalBackend {
         expect: &[(u64, bool)],
         routes: &pipewire::CardRoutes,
         used: &[(&str, bool, u32)],
+        full_mic: bool,
     ) -> Result<()> {
         if expect.is_empty() {
             return self.native_unchanged(used);
         }
-        pipewire::recheck_streams(&*self.source, expect, routes)
+        pipewire::recheck_streams(&*self.source, expect, routes, full_mic)
             .map(|_| ())
             .map_err(refused)
     }
@@ -888,6 +895,7 @@ impl CpalBackend {
         expect: &[(u64, bool)],
         routes: &pipewire::CardRoutes,
         sweep: bool,
+        full_mic: bool,
     ) -> RouteWatch {
         RouteWatch::start(
             self.source.clone(),
@@ -895,6 +903,7 @@ impl CpalBackend {
             routes,
             self.recheck_every,
             sweep,
+            full_mic,
         )
     }
 
@@ -968,6 +977,7 @@ impl Backend for CpalBackend {
         let play_on = req.output_channels();
         let graph = self.graph_for(&[(output_name, false), (input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
+        let full_mic = req.needs_full_mic_volume;
         let routes = graph
             .as_ref()
             .map(|g| g.card_routes_of(&expect))
@@ -1006,8 +1016,8 @@ impl Backend for CpalBackend {
         // route is verified and the pre-roll is captured.
         // The watcher starts before any sound, so its own first read of the
         // graph never lands while the signal plays; it judges once armed.
-        let watch = self.watch(&expect, &routes, true);
-        self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
+        let watch = self.watch(&expect, &routes, true, full_mic);
+        self.start(&mut [&mut in_stream, &mut out_stream], &expect, full_mic)?;
         watch.arm();
 
         let in_scale = in_rate as f64 / req.sample_rate as f64;
@@ -1090,7 +1100,7 @@ impl Backend for CpalBackend {
         let result = result.and_then(|()| watch.finish().map_or(Ok(()), Err));
         drop(watch);
         let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
+        let result = result.and_then(|()| self.recheck(&expect, &routes, &used, full_mic));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1114,6 +1124,7 @@ impl Backend for CpalBackend {
         let play_on = req.channels();
         let graph = self.graph_for(&[(output_name, false), (input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
+        let full_mic = req.needs_full_mic_volume;
         let routes = graph
             .as_ref()
             .map(|g| g.card_routes_of(&expect))
@@ -1173,8 +1184,8 @@ impl Backend for CpalBackend {
         // loop is fed only afterwards.
         // The watcher starts before any sound, so its own first read of the
         // graph never lands while the signal plays; it judges once armed.
-        let watch = self.watch(&expect, &routes, false);
-        self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
+        let watch = self.watch(&expect, &routes, false, full_mic);
+        self.start(&mut [&mut in_stream, &mut out_stream], &expect, full_mic)?;
         watch.arm();
         if pw {
             // Fill the ring now (the loop starts here), then count
@@ -1215,7 +1226,7 @@ impl Backend for CpalBackend {
         };
         drop(watch);
         let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
+        let result = result.and_then(|()| self.recheck(&expect, &routes, &used, full_mic));
         out_stream.stop();
         in_stream.stop();
         result?;
@@ -1225,6 +1236,7 @@ impl Backend for CpalBackend {
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
         let graph = self.graph_for(&[(input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true)])?;
+        let full_mic = req.needs_full_mic_volume;
         let routes = graph
             .as_ref()
             .map(|g| g.card_routes_of(&expect))
@@ -1243,8 +1255,8 @@ impl Backend for CpalBackend {
         let in_rate = input.rate;
         check_rates(req.sample_rate, in_rate, in_rate, req.allow_rate_mismatch)?;
         let mut in_stream = input.stream;
-        let watch = self.watch(&expect, &routes, false);
-        self.start(&mut [&mut in_stream], &expect)?;
+        let watch = self.watch(&expect, &routes, false, full_mic);
+        self.start(&mut [&mut in_stream], &expect, full_mic)?;
         watch.arm();
 
         let target = (req.samples as f64 * in_rate as f64 / req.sample_rate as f64) as usize;
@@ -1277,7 +1289,7 @@ impl Backend for CpalBackend {
         };
         drop(watch);
         let used = [(input_name, true, in_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
+        let result = result.and_then(|()| self.recheck(&expect, &routes, &used, full_mic));
         in_stream.stop();
         result?;
         flags.check_overflow()?;
@@ -1655,6 +1667,7 @@ pub(crate) mod tests {
             &Default::default(),
             Duration::from_millis(10),
             false,
+            false,
         );
         w.arm();
         let t0 = Instant::now();
@@ -1946,6 +1959,7 @@ pub(crate) mod tests {
             &Default::default(),
             Duration::from_millis(10),
             false,
+            false,
         );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(src.snaps.load(Ordering::Relaxed), 0, "read before arm");
@@ -1966,6 +1980,7 @@ pub(crate) mod tests {
             &[(SPK_ID, false), (MIC_ID, true)],
             &Default::default(),
             Duration::from_secs(3600),
+            false,
             false,
         );
         w.arm();
@@ -1992,6 +2007,7 @@ pub(crate) mod tests {
             &Default::default(),
             Duration::from_secs(3600),
             false,
+            false,
         );
         w.arm();
         std::thread::sleep(Duration::from_millis(50));
@@ -2005,6 +2021,7 @@ pub(crate) mod tests {
             &[(SPK_ID, false)],
             &Default::default(),
             Duration::from_secs(3600),
+            false,
             false,
         );
         w.arm();
@@ -2059,6 +2076,7 @@ pub(crate) mod tests {
                 &[(SPK_ID, false)],
                 &Default::default(),
                 Duration::from_secs(3600),
+                false,
                 false,
             );
             w.arm();

@@ -370,6 +370,11 @@ impl PwGraph {
                 .iter()
                 .map(|(id, _)| (*id, self.card_route(*id).map(str::to_string)))
                 .collect(),
+            expect
+                .iter()
+                .filter(|&&(_, capture)| capture)
+                .filter_map(|&(id, _)| Some((id, source_level(self.node_by_id(id)?)?)))
+                .collect(),
         )
     }
 
@@ -1191,8 +1196,12 @@ impl Drop for GraphMonitor {
 
 /// The active card route behind each chosen hardware node at run start
 /// (see [`PwGraph::card_routes_of`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CardRoutes(pub Vec<(u64, Option<String>)>);
+///
+/// The second list holds each chosen microphone's level at that moment (see
+/// [`source_level`]), so a volume that moves during a run is told from one that
+/// was already low.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardRoutes(pub Vec<(u64, Option<String>)>, pub Vec<(u64, f64)>);
 
 /// A card's profile and routes without their volumes, to tell a port or
 /// profile switch from the person turning the volume.
@@ -1441,6 +1450,14 @@ pub enum Refusal {
         was: Option<String>,
         now: Option<String>,
     },
+    /// The chosen microphone is muted in the person's sound settings.
+    SourceMuted { id: u64 },
+    /// The chosen microphone's own volume is not at 100 % (`level` is the
+    /// linear factor the server reports).
+    SourceNotFull { id: u64, level: f64 },
+    /// The microphone's mute or volume changed during a run (the inner cause
+    /// says how).
+    SourceChanged(Box<Refusal>),
     /// The graph could not be read during or at the end of a run.
     UnreadableDuringRun,
     /// The route changed during a run (the inner cause says how).
@@ -1481,6 +1498,9 @@ impl Refusal {
             Self::WrongPeer { capture, peer, .. } => wrong_route(peer, *capture),
             Self::NotHardware { capture, name, .. } => wrong_route(name, *capture),
             Self::VolumeNotUnity { .. } | Self::VolumeUnknown { .. } => CANNOT_SET_VOLUME.into(),
+            Self::SourceMuted { .. } => MIC_MUTED.into(),
+            Self::SourceNotFull { .. } => MIC_TURNED_DOWN.into(),
+            Self::SourceChanged(_) => MIC_CHANGED.into(),
             Self::UnreadableDuringRun => CHECK_FAILED.into(),
             Self::RouteChanged(_) => ROUTE_CHANGED.into(),
             Self::VolumeChanged(_) => VOLUME_CHANGED.into(),
@@ -1549,6 +1569,12 @@ impl std::fmt::Display for Refusal {
                 was.as_deref().unwrap_or("no card"),
                 now.as_deref().unwrap_or("no card")
             ),
+            Self::SourceMuted { id } => write!(f, "microphone node {id} is muted"),
+            Self::SourceNotFull { id, level } => write!(
+                f,
+                "microphone node {id} is at {level:.3} of full volume (linear)"
+            ),
+            Self::SourceChanged(r) => write!(f, "microphone changed during the run: {r}"),
             Self::UnreadableDuringRun => {
                 f.write_str("sound server graph unreadable during the run")
             }
@@ -1611,6 +1637,23 @@ pub const CANNOT_SET_VOLUME: &str = "Flatfield couldn't confirm that its own vol
 pub const CHECK_FAILED: &str = "Flatfield couldn't check where its sound went during the \
      measurement, so the result was thrown away. Press Try again; if it keeps happening, \
      restart your computer's sound (or log out and in).";
+
+/// Plain message when the chosen microphone is muted. Flatfield never changes
+/// the person's volume, so it says where to turn it up.
+pub const MIC_MUTED: &str = "Your microphone is muted in your computer's sound settings, so it \
+     can't hear the speakers. Unmute it, then press Try again. Flatfield never changes your \
+     volume.";
+
+/// Plain message when the microphone's volume is below full: its readings would \
+/// not be the real loudness.
+pub const MIC_TURNED_DOWN: &str = "Your microphone's volume is turned down in your computer's \
+     sound settings, so the loudness it reads would be wrong. Turn it up to 100 %, then press \
+     Try again. Flatfield never changes your volume.";
+
+/// Plain message when the microphone was muted or turned down during a run.
+pub const MIC_CHANGED: &str = "The microphone's volume or mute changed during the measurement, \
+     so the result was thrown away. Leave the microphone's volume at 100 % while it measures, \
+     then press Try again.";
 
 /// Plain message when the route changed during a run.
 pub const ROUTE_CHANGED: &str = "Another app moved Flatfield's sound during the measurement, \
@@ -1722,6 +1765,84 @@ pub fn gain(n: &PwNode) -> Gain {
     }
 }
 
+/// A capture source's own volume, as the person's sound settings leave it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SourceGain {
+    /// Unmuted and within half a dB of 100 %.
+    Full,
+    Muted,
+    /// Reported below (or above) 100 %: the linear factor.
+    NotFull(f64),
+    /// Neither volume nor channel volumes reported: not judged either way.
+    Unknown,
+}
+
+/// A source at a factor within this many dB of 1 counts as full.
+const SOURCE_FULL_TOLERANCE_DB: f64 = 0.5;
+
+/// The microphone node's linear level: the quietest channel times the node volume.
+/// The volume on a node with a hardware slider shows in `channelVolumes` too. `None`
+/// when neither is reported.
+#[must_use]
+pub fn source_level(n: &PwNode) -> Option<f64> {
+    if n.volume.is_none() && n.channel_volumes.is_empty() {
+        return None;
+    }
+    let quietest = n
+        .channel_volumes
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    Some(n.volume.unwrap_or(1.0) * if quietest.is_finite() { quietest } else { 1.0 })
+}
+
+/// Whether two linear levels differ by more than [`SOURCE_FULL_TOLERANCE_DB`].
+fn levels_differ(a: f64, b: f64) -> bool {
+    a <= 0.0 || b <= 0.0 || (20.0 * (a / b).log10()).abs() > SOURCE_FULL_TOLERANCE_DB
+}
+
+/// The microphone node's gain: mute, then [`source_level`] against 100 %.
+#[must_use]
+pub fn source_gain(n: &PwNode) -> SourceGain {
+    if n.mute == Some(true) {
+        return SourceGain::Muted;
+    }
+    match source_level(n) {
+        None => SourceGain::Unknown,
+        Some(level) if levels_differ(level, 1.0) => SourceGain::NotFull(level),
+        Some(_) => SourceGain::Full,
+    }
+}
+
+/// The refusal for a chosen microphone, if any: muted always; not at 100 % only when
+/// `full_mic` (the app is about to rely on calibrated loudness). `was` holds each
+/// microphone's level when the run began: a level that has moved since is refused
+/// whatever `full_mic` says.
+fn source_refusal(
+    g: &PwGraph,
+    expect: &[(u64, bool)],
+    full_mic: bool,
+    was: &[(u64, f64)],
+) -> Option<Refusal> {
+    expect
+        .iter()
+        .filter(|&&(_, capture)| capture)
+        .find_map(|&(id, _)| {
+            let n = g.node_by_id(id)?;
+            match source_gain(n) {
+                SourceGain::Muted => Some(Refusal::SourceMuted { id }),
+                SourceGain::NotFull(level) if full_mic => {
+                    Some(Refusal::SourceNotFull { id, level })
+                }
+                _ => {
+                    let (_, before) = was.iter().find(|(w, _)| *w == id)?;
+                    let now = source_level(n)?;
+                    levels_differ(now, *before).then_some(Refusal::SourceNotFull { id, level: now })
+                }
+            }
+        })
+}
+
 /// The refusal for a stream not shown at unity, if any.
 fn gain_refusal(n: &PwNode) -> Option<Refusal> {
     let (stream, volume, mute, channels) = (n.id, n.volume, n.mute, n.channel_volumes.clone());
@@ -1755,8 +1876,9 @@ pub const VERIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub fn verify_streams(
     src: &dyn GraphSource,
     expect: &[(u64, bool)],
+    full_mic: bool,
 ) -> std::result::Result<(), Refusal> {
-    verify_streams_for(src, std::process::id(), expect, VERIFY_WAIT)
+    verify_streams_for(src, std::process::id(), expect, full_mic, VERIFY_WAIT)
 }
 
 /// [`verify_streams`] for streams of `pid`, waiting up to `wait`.
@@ -1764,6 +1886,7 @@ pub fn verify_streams_for(
     src: &dyn GraphSource,
     pid: u32,
     expect: &[(u64, bool)],
+    full_mic: bool,
     wait: std::time::Duration,
 ) -> std::result::Result<(), Refusal> {
     let deadline = std::time::Instant::now() + wait;
@@ -1776,6 +1899,10 @@ pub fn verify_streams_for(
             Route::Wrong(r) => return Err(r),
             Route::Pending(r) => r,
             Route::Direct => {
+                // The person's own volume: refused, never set.
+                if let Some(r) = source_refusal(&g, expect, full_mic, &[]) {
+                    return Err(r);
+                }
                 let mut off = None;
                 for n in g.streams_of(pid) {
                     if let Some(r) = gain_refusal(n) {
@@ -1809,8 +1936,9 @@ pub fn recheck_streams(
     src: &dyn GraphSource,
     expect: &[(u64, bool)],
     routes: &CardRoutes,
+    full_mic: bool,
 ) -> std::result::Result<Vec<u64>, Refusal> {
-    recheck_streams_for(src, std::process::id(), expect, routes)
+    recheck_streams_for(src, std::process::id(), expect, routes, full_mic)
 }
 
 /// [`recheck_streams`] for streams of `pid`. Also refuses if the card
@@ -1821,6 +1949,7 @@ pub fn recheck_streams_for(
     pid: u32,
     expect: &[(u64, bool)],
     routes: &CardRoutes,
+    full_mic: bool,
 ) -> std::result::Result<Vec<u64>, Refusal> {
     let Server::Graph(g) = src.snapshot() else {
         return Err(Refusal::UnreadableDuringRun);
@@ -1838,6 +1967,9 @@ pub fn recheck_streams_for(
                 now,
             })));
         }
+    }
+    if let Some(r) = source_refusal(&g, expect, full_mic, &routes.1) {
+        return Err(Refusal::SourceChanged(Box::new(r)));
     }
     if let Some(r) = g.streams_of(pid).find_map(gain_refusal) {
         debug_assert!(r.is_volume());
@@ -2111,25 +2243,225 @@ mod tests {
 
             // Set once, reported at 100 %: passes.
             let src = Settable::new(Some(g.clone()), true);
-            assert_eq!(verify_streams_for(&src, pid, &expect, VERIFY_WAIT), Ok(()));
+            assert_eq!(
+                verify_streams_for(&src, pid, &expect, false, VERIFY_WAIT),
+                Ok(())
+            );
             assert_eq!(src.sets(), 1, "{class}: set once, not every poll");
-            assert!(recheck_streams_for(&src, pid, &expect, &CardRoutes::default()).is_ok());
+            assert!(recheck_streams_for(&src, pid, &expect, &CardRoutes::default(), false).is_ok());
 
             // The server never reports channel volumes: still refused, and
             // the refusal says exactly why.
             let src = Settable::new(Some(g.clone()), false);
-            let r = verify_streams_for(&src, pid, &expect, SHORT).unwrap_err();
+            let r = verify_streams_for(&src, pid, &expect, false, SHORT).unwrap_err();
             assert!(matches!(r, Refusal::VolumeUnknown { .. }), "{r:?}");
             assert_eq!(src.sets(), 1);
             assert_eq!(r.message(), CANNOT_SET_VOLUME);
             assert!(r.to_user_text().contains("Details: stream "), "{r}");
             assert!(
                 matches!(
-                    recheck_streams_for(&src, pid, &expect, &CardRoutes::default()).map(|_| ()),
+                    recheck_streams_for(&src, pid, &expect, &CardRoutes::default(), false)
+                        .map(|_| ()),
                     Err(Refusal::VolumeChanged(_))
                 ),
                 "{class}"
             );
+        }
+    }
+
+    /// The microphone's own volume (the person's sound settings, never ours to
+    /// change). Muted: refused for every microphone. Not at 100 %: refused only when
+    /// the app relies on calibrated loudness (`full_mic`, today a UMIK-2); any other
+    /// microphone is allowed, since it takes the stricter uncalibrated path. A level
+    /// that moves during a run spoils the take for every microphone.
+    #[test]
+    fn a_microphone_volume_is_refused_only_when_calibrated_loudness_needs_it() {
+        let g = parse_dump(FRESH).unwrap();
+        let pid = pid_of(&g, "Stream/Input/Audio");
+        let mic = hw(&g, MIC);
+        let expect = [(mic, true)];
+        let set_mic = |g: &PwGraph, volume: Option<f64>, ch: Vec<f64>, mute: bool| {
+            let mut q = g.clone();
+            let n = q.nodes.iter_mut().find(|n| n.id == mic).unwrap();
+            (n.volume, n.channel_volumes, n.mute) = (volume, ch, Some(mute));
+            // Our own stream already at 100 %, as the start check leaves it.
+            for n in q.nodes.iter_mut().filter(|n| n.pid == Some(pid)) {
+                n.channel_volumes = vec![1.0; 2];
+            }
+            q
+        };
+        // (what it is, full_mic, source volume, channels, mute, passes)
+        let cases = [
+            (
+                "UMIK-2 at 100 %",
+                true,
+                Some(1.0),
+                vec![1.0, 1.0],
+                false,
+                true,
+            ),
+            (
+                "UMIK-2 within half a dB",
+                true,
+                Some(1.0),
+                vec![0.97, 0.97],
+                false,
+                true,
+            ),
+            (
+                "UMIK-2 at 0.5",
+                true,
+                Some(1.0),
+                vec![0.5, 0.5],
+                false,
+                false,
+            ),
+            (
+                "UMIK-2 at 0.125",
+                true,
+                Some(1.0),
+                vec![0.125, 0.125],
+                false,
+                false,
+            ),
+            (
+                "UMIK-2 one channel low",
+                true,
+                Some(1.0),
+                vec![1.0, 0.5],
+                false,
+                false,
+            ),
+            (
+                "UMIK-2 node volume low",
+                true,
+                Some(0.5),
+                vec![1.0, 1.0],
+                false,
+                false,
+            ),
+            ("UMIK-2 muted", true, Some(1.0), vec![1.0, 1.0], true, false),
+            (
+                "UMIK-1 at 0.125",
+                false,
+                Some(1.0),
+                vec![0.125, 0.125],
+                false,
+                true,
+            ),
+            (
+                "UMIK-1 at 0.5",
+                false,
+                Some(1.0),
+                vec![0.5, 0.5],
+                false,
+                true,
+            ),
+            (
+                "UMIK-1 muted",
+                false,
+                Some(1.0),
+                vec![0.125, 0.125],
+                true,
+                false,
+            ),
+            (
+                "built-in at 0.125",
+                false,
+                Some(1.0),
+                vec![0.125, 0.125],
+                false,
+                true,
+            ),
+            (
+                "built-in muted",
+                false,
+                Some(1.0),
+                vec![1.0, 1.0],
+                true,
+                false,
+            ),
+            ("built-in not reported", true, None, vec![], false, true),
+        ];
+        for (what, full_mic, volume, channels, mute, passes) in cases {
+            let q = set_mic(&g, volume, channels.clone(), mute);
+            let routes = q.card_routes_of(&expect);
+            let src = Settable::new(Some(q), true);
+            let start = verify_streams_for(&src, pid, &expect, full_mic, SHORT);
+            let during = recheck_streams_for(&src, pid, &expect, &routes, full_mic);
+            assert_eq!(start.is_ok(), passes, "start: {what}: {start:?}");
+            assert_eq!(during.is_ok(), passes, "during: {what}: {during:?}");
+            if !passes {
+                let text = start.unwrap_err().message();
+                assert!(text.contains("microphone"), "{what}: {text}");
+                assert!(text.contains("Try again"), "{what}: {text}");
+                assert_eq!(during.unwrap_err().message(), MIC_CHANGED, "{what}");
+            }
+            let after = src.snapshot().graph().unwrap();
+            let n = after.node_by_id(mic).unwrap();
+            assert_eq!(
+                (n.volume, &n.channel_volumes, n.mute),
+                (volume, &channels, Some(mute)),
+                "never changes the person's volume: {what}"
+            );
+        }
+        // The refusals say which: muted is not turned down.
+        let muted = set_mic(&g, Some(1.0), vec![1.0, 1.0], true);
+        let r = verify_streams_for(
+            &Settable::new(Some(muted), true),
+            pid,
+            &expect,
+            false,
+            SHORT,
+        )
+        .unwrap_err();
+        assert!(r.message().contains("muted"), "{}", r.message());
+        let low = set_mic(&g, Some(1.0), vec![0.5, 0.5], false);
+        let r = verify_streams_for(&Settable::new(Some(low), true), pid, &expect, true, SHORT)
+            .unwrap_err();
+        assert!(r.message().contains("100 %"), "{}", r.message());
+
+        // A volume that moves during a run is thrown away for every microphone, a
+        // low one that stays put is not.
+        for full_mic in [false, true] {
+            let start = set_mic(&g, Some(1.0), vec![1.0, 1.0], false);
+            let routes = start.card_routes_of(&expect);
+            for (to, spoiled) in [(0.97, false), (0.5, true), (1.5, true)] {
+                let now = set_mic(&g, Some(1.0), vec![to, to], false);
+                let r = recheck_streams_for(
+                    &Settable::new(Some(now), true),
+                    pid,
+                    &expect,
+                    &routes,
+                    full_mic,
+                );
+                // At the start the volume was 100 %, so a lower one at full_mic is refused
+                // for that alone; the moved case is judged without it.
+                assert_eq!(
+                    r.is_err(),
+                    spoiled || (full_mic && to < 0.9),
+                    "{full_mic} {to}: {r:?}"
+                );
+            }
+            let low = set_mic(&g, Some(1.0), vec![0.125, 0.125], false);
+            let routes = low.card_routes_of(&expect);
+            let r = recheck_streams_for(
+                &Settable::new(Some(low), true),
+                pid,
+                &expect,
+                &routes,
+                false,
+            );
+            assert!(r.is_ok(), "a low volume that stays put: {r:?}");
+            let moved = set_mic(&g, Some(1.0), vec![0.25, 0.25], false);
+            let r = recheck_streams_for(
+                &Settable::new(Some(moved), true),
+                pid,
+                &expect,
+                &routes,
+                false,
+            );
+            assert!(matches!(r, Err(Refusal::SourceChanged(_))), "{r:?}");
         }
     }
 
@@ -2143,18 +2475,24 @@ mod tests {
         let spk = hw(&g, SPK);
         let set = |g: PwGraph| Settable::new(Some(g), true);
 
-        let r = verify_streams_for(&Settable::new(None, true), pid, &[(mic, true)], SHORT);
+        let r = verify_streams_for(
+            &Settable::new(None, true),
+            pid,
+            &[(mic, true)],
+            false,
+            SHORT,
+        );
         assert_eq!(r, Err(Refusal::GraphUnreadable));
         assert_eq!(r.unwrap_err().message(), CANNOT_VERIFY);
 
-        let r = verify_streams_for(&set(g.clone()), 1, &[(mic, true)], SHORT);
+        let r = verify_streams_for(&set(g.clone()), 1, &[(mic, true)], false, SHORT);
         assert_eq!(r, Err(Refusal::StreamMissing { capture: true }));
 
         let mut u = g.clone();
         let sid = u.streams_of(pid).next().unwrap().id;
         u.links
             .retain(|l| l.input_node != sid && l.output_node != sid);
-        let r = verify_streams_for(&set(u), pid, &[(mic, true)], SHORT);
+        let r = verify_streams_for(&set(u), pid, &[(mic, true)], false, SHORT);
         assert_eq!(
             r,
             Err(Refusal::StreamUnlinked {
@@ -2163,7 +2501,7 @@ mod tests {
             })
         );
 
-        let r = verify_streams_for(&set(g.clone()), pid, &[(spk, true)], SHORT);
+        let r = verify_streams_for(&set(g.clone()), pid, &[(spk, true)], false, SHORT);
         assert!(
             matches!(r, Err(Refusal::WrongPeer { capture: true, peer_id, .. }) if peer_id == mic),
             "{r:?}"
@@ -2171,7 +2509,7 @@ mod tests {
 
         let mut x = g.clone();
         x.nodes.retain(|n| n.id != mic);
-        let r = verify_streams_for(&set(x), pid, &[(mic, true)], SHORT);
+        let r = verify_streams_for(&set(x), pid, &[(mic, true)], false, SHORT);
         assert_eq!(
             r,
             Err(Refusal::HardwareGone {
@@ -2184,7 +2522,7 @@ mod tests {
         let mut twin = d.streams_of(pid).next().unwrap().clone();
         twin.id = 9_999;
         d.nodes.push(twin);
-        let r = verify_streams_for(&set(d), pid, &[(mic, true)], SHORT);
+        let r = verify_streams_for(&set(d), pid, &[(mic, true)], false, SHORT);
         assert_eq!(
             r,
             Err(Refusal::ExtraStreams {
@@ -2201,7 +2539,7 @@ mod tests {
             }
         }
         let src = Settable::new(Some(q), false);
-        let r = verify_streams_for(&src, pid, &[(mic, true)], SHORT);
+        let r = verify_streams_for(&src, pid, &[(mic, true)], false, SHORT);
         assert!(matches!(r, Err(Refusal::VolumeNotUnity { .. })), "{r:?}");
 
         for m in [
@@ -2555,8 +2893,8 @@ mod tests {
         let expect = [(spk, false)];
         let routes = g.card_routes_of(&expect);
         let src = Settable::new(Some(g.clone()), true);
-        let _ = verify_streams_for(&src, pid, &expect, VERIFY_WAIT);
-        let ok = recheck_streams_for(&src, pid, &expect, &routes);
+        let _ = verify_streams_for(&src, pid, &expect, false, VERIFY_WAIT);
+        let ok = recheck_streams_for(&src, pid, &expect, &routes, false);
         assert!(ok.is_ok(), "{ok:?}");
         let mut moved = g.clone();
         for r in &mut moved.card_routes {
@@ -2565,8 +2903,8 @@ mod tests {
             }
         }
         let src = Settable::new(Some(moved), true);
-        let _ = verify_streams_for(&src, pid, &expect, VERIFY_WAIT);
-        let r = recheck_streams_for(&src, pid, &expect, &routes).unwrap_err();
+        let _ = verify_streams_for(&src, pid, &expect, false, VERIFY_WAIT);
+        let r = recheck_streams_for(&src, pid, &expect, &routes, false).unwrap_err();
         assert!(
             matches!(&r, Refusal::RouteChanged(b) if matches!(**b, Refusal::CardRouteChanged { .. })),
             "{r:?}"
