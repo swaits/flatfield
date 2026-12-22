@@ -585,6 +585,8 @@ mod tests {
                 let mut circles = Vec::new();
                 for s in &h.output().shapes {
                     match &s.shape {
+                        // An empty text (a control named only for screen readers) covers nothing.
+                        Shape::Text(t) if t.galley.text().is_empty() => {}
                         Shape::Text(t) => words.push((
                             t.galley.text().to_string(),
                             t.galley.mesh_bounds.translate(t.pos.to_vec2()),
