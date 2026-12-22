@@ -289,11 +289,9 @@ pub fn compute_solve_with_solver_until(
     };
 
     let fs = bank.sample_rate;
-
     let zero_corr = vec![0.0; freqs.len()];
     let mut speaker_plots = Vec::with_capacity(regions.len());
-    let mut before_sq_sum = 0.0;
-    let mut after_sq_sum = 0.0;
+    let (mut before_sq_sum, mut after_sq_sum) = (0.0, 0.0);
 
     for (ci, reg) in regions.iter().enumerate() {
         if stop() {
@@ -306,11 +304,12 @@ pub fn compute_solve_with_solver_until(
             .map_or(err_before, |r| r.error_vs_target_db);
         before_sq_sum += err_before * err_before;
         after_sq_sum += err_after * err_after;
-
+        let own_reg = unpaired.as_ref().and_then(|u| u.0.get(ci)).unwrap_or(reg);
         let sp = build_speaker_plot(
             &freqs,
             &display_channels[ci],
             reg,
+            own_reg,
             &primary.correction,
             ci,
             fs,
@@ -318,33 +317,24 @@ pub fn compute_solve_with_solver_until(
             err_before,
             err_after,
         );
-        let sp = with_loudness_and_proven(
+        speaker_plots.push(with_proven(
             sp,
             reg,
             &decisions.limits_for(&display_channels[ci].name),
-            primary.correction.preamp_db,
-        );
-        speaker_plots.push(sp);
+        ));
     }
 
     let nch = regions.len().max(1) as f64;
-    let before_error_db = (before_sq_sum / nch).sqrt();
-    let after_error_db = (after_sq_sum / nch).sqrt();
-    let spot_count = display_channels.first().map_or(0, |c| c.positions.len());
-
-    let (miss_before, miss_after) = session_miss(&speaker_plots);
-    let mut summary_sentence = format!(
-        "Across your {}: {}.",
-        spot_noun(spot_count),
-        crate::chart::miss_words(miss_before, miss_after)
+    let summary_sentence = verdict_sentence(
+        decisions.target.curve(),
+        &speaker_plots,
+        &regions,
+        decisions,
+        pair_note.as_deref(),
     );
-    if let Some(note) = pair_note {
-        summary_sentence = format!("{summary_sentence} {note}");
-    }
-
-    Some(SolvedReview {
+    let mut solved = SolvedReview {
         decisions: decisions.clone(),
-        spot_count,
+        spot_count: display_channels.first().map_or(0, |c| c.positions.len()),
         freqs,
         regions,
         ideal: id,
@@ -353,11 +343,16 @@ pub fn compute_solve_with_solver_until(
         generation: 0,
         primary_profile_id: primary_profile.id.clone(),
         primary,
+        easyeffects: None,
+        exported_gain_db: 0.0,
+        exported_gain_restored_db: 0.0,
         speaker_plots,
-        before_error_db,
-        after_error_db,
+        before_error_db: (before_sq_sum / nch).sqrt(),
+        after_error_db: (after_sq_sum / nch).sqrt(),
         summary_sentence,
-    })
+    };
+    fill_exported_gains(&mut solved, &primary_profile, &profiles, stop)?;
+    Some(solved)
 }
 
 /// Review's session number ([`session_miss`]) for `regions` with each speaker corrected
@@ -369,21 +364,18 @@ pub(crate) fn pair_miss_db(
     curves: Option<&[Vec<f64>]>,
     upper_limit_hz: f64,
 ) -> f64 {
-    let sq: f64 = regions
-        .iter()
-        .zip(channels)
-        .enumerate()
-        .map(|(ci, (reg, ch))| {
-            let mut curve = seat_curve_db(freqs, ch, reg);
-            if let Some(c) = curves {
-                for (x, d) in curve.iter_mut().zip(&c[ci]) {
-                    *x += d;
-                }
-            }
-            miss_db(freqs, ch, reg, &curve, upper_limit_hz).powi(2)
-        })
-        .sum();
-    (sq / regions.len().max(1) as f64).sqrt()
+    let (mut sq, mut n) = (0.0, 0.0);
+    for (ci, (reg, ch)) in regions.iter().zip(channels).enumerate() {
+        let mut curve = seat_curve_db(freqs, ch, reg);
+        if let Some(c) = curves {
+            curve.iter_mut().zip(&c[ci]).for_each(|(x, d)| *x += d);
+        }
+        let m = miss_db(freqs, ch, reg, &curve, upper_limit_hz);
+        if m.is_finite() {
+            (sq, n) = (sq + m * m, n + 1.0);
+        }
+    }
+    if n == 0.0 { f64::NAN } else { (sq / n).sqrt() }
 }
 
 /// The speaker of each matched pair that would end further from the curve on its own
@@ -461,16 +453,21 @@ pub(crate) fn realize_profiles_until(
     profiles: &[Profile],
     stop: Stop<'_>,
 ) -> Option<BTreeMap<String, Realized>> {
-    let mut cache: Vec<(Constraints, ChannelMode, Engine, Realized)> = profiles
+    let mut cache: Vec<_> = profiles
         .iter()
-        .filter(|p| p.id == solved.primary_profile_id)
-        .map(|p| {
-            (
-                p.constraints.clone(),
-                effective_mode(&p.constraints, solved.mode),
-                engine_of(p),
-                solved.primary.clone(),
-            )
+        .filter_map(|p| {
+            let m = effective_mode(&p.constraints, solved.mode);
+            let r = if p.id == solved.primary_profile_id {
+                Some(&solved.primary)
+            } else if p.format == flatfield_export::FormatId::Easyeffects {
+                solved
+                    .easyeffects
+                    .as_ref()
+                    .filter(|r| r.correction.mode == m)
+            } else {
+                None
+            }?;
+            Some((p.constraints.clone(), m, engine_of(p), r.clone()))
         })
         .collect();
     let mut out = BTreeMap::new();
@@ -574,6 +571,7 @@ pub(crate) fn realize_one_eq_until(
                 ChannelMode::Global,
                 stop,
             )?,
+            easyeffects: None,
             regions: u_regs,
             ideal: u_ideal,
             ..solved.clone()
@@ -651,7 +649,10 @@ pub(crate) fn miss_db(
         .filter(|&i| freqs[i] >= low && freqs[i] <= up && !curve[i].is_nan())
         .map(|i| curve[i] - reg.target_db[i])
         .collect();
-    (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
+    if d.is_empty() {
+        return f64::NAN;
+    }
+    (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt()
 }
 
 /// The one EQ a program that takes one EQ for both speakers is saved with: `raw` itself
@@ -671,6 +672,7 @@ pub(crate) fn build_speaker_plot(
     freqs: &[f64],
     ch: &ChannelMeasurements,
     reg: &ChannelRegion,
+    own_reg: &ChannelRegion,
     corr: &Correction,
     ci: usize,
     fs: f64,
@@ -679,8 +681,9 @@ pub(crate) fn build_speaker_plot(
     error_after_db: f64,
 ) -> SpeakerReviewPlot {
     let n = freqs.len();
+    let requested_upper = upper_limit_hz;
     // The numbers and the range end where the speaker stops playing.
-    let upper_limit_hz = upper_limit_hz.min(reg.hf_cutoff_hz);
+    let upper_limit_hz = requested_upper.min(reg.hf_cutoff_hz);
     // One shared seat average everywhere: mid-band normalized positions and weighted
     // power average (`flatfield_dsp::target::seat_average`).
     let (plain_anchor, norm_positions, avg_db) =
@@ -728,15 +731,32 @@ pub(crate) fn build_speaker_plot(
         (Vec::new(), Vec::new())
     };
 
-    // The header's numbers: unweighted RMS distance from the target over the corrected
-    // range, on the solve's grid.
+    // The header's numbers and range come from the exact same scored grid points.
     let low = reg.playable_low_hz.max(from);
+    let scored_idx: Vec<usize> = (0..n)
+        .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz && !quiet_at(i))
+        .collect();
+    let scored_range = scored_idx
+        .first()
+        .zip(scored_idx.last())
+        .map(|(&a, &b)| (freqs[a], freqs[b]));
+    let (olo, ohi) = (
+        own_reg.playable_low_hz.max(from),
+        requested_upper.min(own_reg.hf_cutoff_hz),
+    );
+    let mut oit = (0..n).filter(|&i| freqs[i] >= olo && freqs[i] <= ohi && !quiet_at(i));
+    let own_scored_range = oit
+        .next()
+        .map(|a| (freqs[a], freqs[oit.next_back().unwrap_or(a)]));
     let rms = |curve: &[f64]| -> f64 {
-        let d: Vec<f64> = (0..n)
-            .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz && !quiet_at(i))
-            .map(|i| curve[i] - display_target_db[i])
-            .collect();
-        (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
+        if scored_idx.is_empty() {
+            return f64::NAN;
+        }
+        let sq: f64 = scored_idx
+            .iter()
+            .map(|&i| (curve[i] - display_target_db[i]).powi(2))
+            .sum();
+        (sq / scored_idx.len() as f64).sqrt()
     };
 
     let overall_measured = to_pts(&avg_db);
@@ -759,26 +779,276 @@ pub(crate) fn build_speaker_plot(
         error_after_db,
         miss_before_db: rms(&avg_db),
         miss_after_db: rms(&pred_db),
+        scored_range,
+        own_scored_range,
         loudness: String::new(),
         proven: Vec::new(),
     }
 }
 
-/// `sp` with its loudness line and the correction strip's proven-lift line over the
-/// speaker's played range. `limits` are the speaker's measured boost limits, `preamp_db`
-/// the correction's preamp.
-pub(crate) fn with_loudness_and_proven(
+fn fill_exported_gains(
+    s: &mut SolvedReview,
+    pw_p: &Profile,
+    profiles: &[Profile],
+    stop: Stop<'_>,
+) -> Option<()> {
+    use crate::export_step::{high_pass_gate, measured_speaker, written_low_ends};
+    let g = s.primary.correction.preamp_db;
+    let (mut u, mut l) = (g, g);
+    if !s.decisions.pushing {
+        let ee_p = profiles
+            .iter()
+            .find(|p| p.format == flatfield_export::FormatId::Easyeffects);
+        if let Some(p) = ee_p {
+            let m = effective_mode(&p.constraints, s.mode);
+            let (r, id) = match (m == ChannelMode::Global, s.unpaired.as_deref()) {
+                (true, Some(un)) => (&un.0[..], &un.1),
+                _ => (&s.regions[..], &s.ideal),
+            };
+            let (f, c, eng) = (&s.freqs, &p.constraints, Engine::EasyEffects);
+            s.easyeffects = Some(realize_for(f, r, id, c, m, eng, stop)?);
+        }
+        if stop() {
+            return None;
+        }
+        let spk = measured_speaker(&s.freqs, &s.regions);
+        let d = &s.decisions;
+        let hp = (!d.has_subwoofer).then(|| {
+            s.regions
+                .iter()
+                .map(|r| high_pass_gate(&s.freqs, r, &d.limits_for(&r.name)))
+                .collect()
+        });
+        let (pw_c, pw_p, ee_p) = (s.primary.correction.clone(), pw_p.clone(), ee_p.cloned());
+        let ee_c = s.easyeffects.as_ref().map(|r| r.correction.clone());
+        (u, l) = std::thread::spawn(move || {
+            let g = |c: &Correction, p: &Profile| {
+                let lp = written_low_ends(hp.as_ref(), c, spk.as_ref());
+                flatfield_export::with_output_gain(c, p, &lp, spk.as_ref()).preamp_db
+            };
+            let u = g(&pw_c, &pw_p);
+            (u, ee_p.zip(ee_c).map_or(u, |(p, c)| g(&c, &p)))
+        })
+        .join()
+        .ok()?;
+    }
+    if stop() {
+        return None;
+    }
+    (s.exported_gain_db, s.exported_gain_restored_db) = (u, l);
+    let vol = gain_change_words(u, l);
+    for sp in &mut s.speaker_plots {
+        let (b, a) = (sp.miss_before_db, sp.miss_after_db);
+        if sp.scored_range.is_some() && b.is_finite() && a.is_finite() {
+            sp.loudness = format!("Closer to the curve: {b:.1} → {a:.1} dB · {vol}");
+        }
+    }
+    Some(())
+}
+
+/// Plain words for exported volume change (without and with volume restored).
+#[must_use]
+pub fn gain_change_words(gain_db: f64, restored_gain_db: f64) -> String {
+    let one = |g: f64| match g {
+        g if g <= -0.05 => format!("{:.1} dB quieter", -g),
+        g if g >= 0.05 => format!("{g:.1} dB louder"),
+        _ => "same volume".into(),
+    };
+    let (a, b) = (one(gain_db), one(restored_gain_db));
+    if (restored_gain_db - gain_db).abs() >= 0.05 {
+        format!("{a} ({b} with volume restored)")
+    } else {
+        a
+    }
+}
+
+/// One plain verdict sentence: closeness, exact scored range, and what limits it.
+pub(crate) fn verdict_sentence(
+    curve: HouseCurve,
+    plots: &[SpeakerReviewPlot],
+    regions: &[ChannelRegion],
+    d: &Decisions,
+    pair_note: Option<&str>,
+) -> String {
+    use crate::chart::hz_edge as hz;
+    let (mut scored, mut miss, mut per_r, mut per_e) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut first_e, mut same_e) = (None::<(String, String)>, true);
+    let (mut lo, mut hi, mut e_lo, mut e_hi) =
+        (0.0f64, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    let (mut lo_q, mut hi_off, mut hi_q) = (false, false, false);
+    for (p, r) in plots.iter().zip(regions) {
+        let nm = p.name.to_lowercase();
+        let Some((a, b)) = p.scored_range.filter(|_| p.miss_after_db.is_finite()) else {
+            miss.push(format!("{nm} speaker"));
+            continue;
+        };
+        let (sa, sb) = (hz(a), hz(b));
+        per_r.push(format!("{nm} {sa} to {sb}"));
+        per_e.push(format!("{nm} {:.1} dB", p.miss_after_db));
+        match &first_e {
+            Some(e) => same_e &= e.0 == sa && e.1 == sb,
+            None => first_e = Some((sa, sb)),
+        }
+        (lo, hi) = (lo.max(a), hi.min(b));
+        (e_lo, e_hi) = (e_lo.min(p.miss_after_db), e_hi.max(p.miss_after_db));
+        lo_q |= a > r.playable_low_hz * 1.05;
+        hi_off |= d.correct_up_to_hz < r.hf_cutoff_hz * 0.99;
+        hi_q |= b < r.hf_cutoff_hz * 0.95;
+        scored.push(p);
+    }
+    let Some((fa, fb)) = first_e else {
+        let tip = if d.correct_up_to_hz < FULL_RANGE_HZ - 1.0 {
+            " inside the correction range. Raise \"Correct up to\" in Advanced settings, or measure again with a clearer signal."
+        } else {
+            ". Turn up the speakers slightly or move closer and measure again."
+        };
+        return format!(
+            "Not enough was measured. No frequencies were heard clearly at every spot{tip}"
+        );
+    };
+    let range = if same_e {
+        format!("from {fa} to {fb}")
+    } else {
+        format!("({})", per_r.join(", "))
+    };
+    let diff = if scored.len() >= 2 && e_hi - e_lo >= 0.5 {
+        format!(" ({})", per_e.join(", "))
+    } else {
+        String::new()
+    };
+    let mut out = format!(
+        "Within {:.1} dB of the {} target {range}{diff}.",
+        session_miss(plots).1,
+        curve.name()
+    );
+    if !miss.is_empty() {
+        let who = capitalized(&miss.join(" and "));
+        out.push_str(&format!(
+            " {who} did not have enough measured signal to score."
+        ));
+    }
+    if let Some(note) = pair_note {
+        return format!("{out} {note}");
+    }
+    if scored.len() >= 2 {
+        let (mut low1, mut hi1) = (Vec::new(), Vec::new());
+        for p in &scored {
+            if let Some((a, b)) = p.own_scored_range {
+                let nm = p.name.to_lowercase();
+                if a < lo * 0.90 {
+                    low1.push((nm.clone(), hz(a)));
+                }
+                if b > hi * 1.10 {
+                    hi1.push((nm, hz(b)));
+                }
+            }
+        }
+        let (slo, shi) = (hz(lo), hz(hi));
+        if let [(w, f)] = low1.as_slice() {
+            out.push_str(&format!(
+                " Only the {w} speaker plays below {slo} (down to {f})."
+            ));
+        }
+        if let [(w, f)] = hi1.as_slice() {
+            out.push_str(&format!(
+                " Only the {w} speaker plays above {shi} (up to {f})."
+            ));
+        }
+        if low1.len() == 1 || hi1.len() == 1 {
+            return out;
+        }
+    }
+    hi_q &= !hi_off;
+    let cant = match (lo > 25.0 && !lo_q, hi < 19_000.0 && !hi_off && !hi_q) {
+        (true, true) => " Outside that range these speakers can't play.",
+        (true, false) => " Below that these speakers can't play.",
+        (false, true) => " Above that these speakers can't play.",
+        _ => "",
+    };
+    out.push_str(cant);
+    if lo_q {
+        out.push_str(" Below that it was too quiet to measure.");
+    }
+    if hi_off {
+        out.push_str(" Higher frequencies are turned off in Advanced settings.");
+    } else if hi_q {
+        out.push_str(" Above that it was too quiet to measure.");
+    }
+    out
+}
+
+/// One plain line when close-mic bass extended the counted range or moved the score.
+#[must_use]
+pub fn close_mic_change_note(
+    s: &SolvedReview,
+    spots: &[Option<SpotMeasurement>],
+    weights: &[f64],
+    cal: Option<&Calibration>,
+) -> Option<String> {
+    let now = s.session_miss().1;
+    let mut ear_spots = Vec::with_capacity(spots.len());
+    for sp in spots {
+        ear_spots.push(sp.as_ref().map(|m| m.clone().for_setup(true, &[], cal)));
+    }
+    let ear_ch = build_channel_measurements(&ear_spots, weights, cal);
+    if !now.is_finite() || ear_ch.is_empty() {
+        return None;
+    }
+    let mut d = s.decisions.clone();
+    d.room_free_from_hz = room_free_from_hz(&ear_spots);
+    let ear_regs = prepare(&s.freqs, &ear_ch, &d.to_target(), &d.rules_for(&ear_ch));
+    let mut lows = Vec::with_capacity(ear_ch.len());
+    for (c, r) in ear_ch.iter().zip(&ear_regs) {
+        let m = r.playable_low_hz.max(drawn_from_hz(&s.freqs, c, r));
+        let f = s.freqs.iter().zip(&r.quiet).find(|&(&f, &q)| f >= m && !q);
+        lows.push(f.map_or(m, |(&f, _)| f));
+    }
+    if s.mode != ChannelMode::Global {
+        let names: Vec<&str> = ear_regs.iter().map(|r| r.name.as_str()).collect();
+        for (a, b) in flatfield_dsp::target::symmetric_pairs(&names) {
+            let sh = lows[a].max(lows[b]);
+            (lows[a], lows[b]) = (sh, sh);
+        }
+    }
+    let (mut from_lo, mut to_lo, mut sq_sum, mut n_spk) = (0.0f64, f64::INFINITY, 0.0, 0usize);
+    for (sp, &ear_lo) in s.speaker_plots.iter().zip(&lows) {
+        let Some((lo, hi)) = sp.scored_range else {
+            continue;
+        };
+        let ear = ear_lo.max(lo);
+        if ear > lo * 1.05 {
+            (from_lo, to_lo) = (from_lo.max(ear), to_lo.min(lo));
+        }
+        let (l0, l1, mut sq, mut cnt) = (ear.log10() - 1e-6, hi.log10() + 1e-6, 0.0, 0usize);
+        for (p, t) in sp.predicted_curve.iter().zip(&sp.target_curve) {
+            if p.x >= l0 && p.x <= l1 && p.y.is_finite() && t.y.is_finite() {
+                (sq, cnt) = (sq + (p.y - t.y).powi(2), cnt + 1);
+            }
+        }
+        if cnt > 0 {
+            (sq_sum, n_spk) = (sq_sum + sq / cnt as f64, n_spk + 1);
+        }
+    }
+    let e = to_lo
+        .is_finite()
+        .then(|| (n_spk > 0).then(|| (sq_sum / n_spk as f64).sqrt()))?;
+    let (a, b) = (crate::chart::hz_edge(from_lo), crate::chart::hz_edge(to_lo));
+    let tail = match e.filter(|e| (now - e).abs() >= 0.05) {
+        Some(e) => format!(", moving the score from {e:.1} to {now:.1} dB."),
+        None => ".".into(),
+    };
+    Some(format!(
+        "Close-mic bass extended the counted range from {a} down to {b}{tail}"
+    ))
+}
+
+/// `sp` with its proven-lift line over the speaker's played range (`loudness` set by `fill_exported_gains`).
+pub(crate) fn with_proven(
     mut sp: SpeakerReviewPlot,
     reg: &ChannelRegion,
     limits: &Limits,
-    preamp_db: f64,
 ) -> SpeakerReviewPlot {
-    sp.loudness = format!(
-        "Closer to the curve: {:.1} → {:.1} dB · {:.1} dB quieter",
-        sp.miss_before_db,
-        sp.miss_after_db,
-        (-preamp_db).max(0.0)
-    );
     let (lo, hi) = (reg.playable_low_hz, reg.hf_cutoff_hz);
     sp.proven = limits
         .bands
