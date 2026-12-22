@@ -550,7 +550,9 @@ impl FlatfieldApp {
                 && self.session_lock.is_none()
                 && !self.read_only_session
             {
-                self.session_lock = SessionLock::acquire(lock_path_for(&path)).ok();
+                self.session_lock = SessionLock::acquire(lock_path_for(&path))
+                    .ok()
+                    .filter(SessionLock::is_locked);
             }
         }
     }
@@ -891,7 +893,7 @@ pub(crate) fn read_session(path: PathBuf) -> Result<LoadedSession, String> {
                 .plain_message());
         }
         let (session_lock, read_only, notice) = match SessionLock::acquire(lock_path_for(&path)) {
-            Ok(lock) => (Some(lock), false, None),
+            Ok(lock) => (lock.is_locked().then_some(lock), false, None),
             Err(SessionError::Locked(msg)) => (None, true, Some(msg)),
             Err(SessionError::Io(e))
                 if matches!(

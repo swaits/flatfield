@@ -7,6 +7,25 @@ use std::fs::File;
 #[cfg(test)]
 #[path = "faults.rs"]
 mod fs;
+#[cfg(not(test))]
+fn open_rw_create(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+#[cfg(not(test))]
+fn to_std_file(f: File) -> File {
+    f
+}
+#[cfg(test)]
+use fs::open_rw_create;
+#[cfg(test)]
+fn to_std_file(f: fs::File) -> File {
+    f.into_std()
+}
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -41,6 +60,11 @@ pub fn work_dir_for(session_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn is_lock_unsupported(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
+        || (cfg!(target_os = "linux") && e.raw_os_error() == Some(37))
+}
+
 /// Lock file path next to a packed `.flatfield` file (`<file>.lock`).
 #[must_use]
 pub fn lock_path_for(session_path: &Path) -> PathBuf {
@@ -54,20 +78,21 @@ pub fn lock_path_for(session_path: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct SessionLock {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<std::fs::File>,
 }
 
 impl SessionLock {
+    /// Whether an OS advisory lock is actively held (false when filesystem lacks lock support).
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Try to acquire an exclusive writer lock at `path` without blocking.
     pub fn acquire(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref().to_path_buf();
         for _ in 0..16 {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)?;
+            let file = open_rw_create(&path)?;
             match file.try_lock() {
                 Ok(()) => {
                     #[cfg(unix)]
@@ -80,7 +105,7 @@ impl SessionLock {
                         {
                             return Ok(Self {
                                 path,
-                                file: Some(file),
+                                file: Some(to_std_file(file)),
                             });
                         }
                         continue;
@@ -88,7 +113,7 @@ impl SessionLock {
                     #[cfg(not(unix))]
                     return Ok(Self {
                         path,
-                        file: Some(file),
+                        file: Some(to_std_file(file)),
                     });
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
@@ -97,6 +122,11 @@ impl SessionLock {
                          only."
                             .into(),
                     ));
+                }
+                Err(std::fs::TryLockError::Error(e)) if is_lock_unsupported(&e) => {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Ok(Self { path, file: None });
                 }
                 Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
             }
@@ -109,6 +139,9 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
+        if self.file.is_none() {
+            return;
+        }
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.path);
@@ -778,7 +811,7 @@ pub struct AutosaveSession {
     target_path: PathBuf,
     work_dir: PathBuf,
     session: Session,
-    _lock: Option<File>,
+    _lock: Option<fs::File>,
 }
 
 impl AutosaveSession {
@@ -794,7 +827,7 @@ impl AutosaveSession {
         // A failed create leaves nothing behind.
         let made = (|| {
             let mut me = Self {
-                _lock: Some(Self::init_dirs(&work_dir)?),
+                _lock: Self::init_dirs(&work_dir)?,
                 target_path,
                 work_dir: work_dir.clone(),
                 session: Session::new(manifest),
@@ -851,7 +884,7 @@ impl AutosaveSession {
             target_path,
             work_dir,
             session: opened.session.clone(),
-            _lock: Some(_lock),
+            _lock,
         };
         if unpack || me.session.manifest.schema_version == 1 {
             me.set_decisions(opened.session.decisions.clone())?;
@@ -861,11 +894,22 @@ impl AutosaveSession {
         Ok((me, opened))
     }
 
-    fn init_dirs(work_dir: &Path) -> Result<File, SessionError> {
-        let lock = fs::File::create(work_dir.join(".lock"))?;
+    fn init_dirs(work_dir: &Path) -> Result<Option<fs::File>, SessionError> {
+        let lock_path = work_dir.join(".lock");
+        let lock = fs::File::create(&lock_path)?;
         let busy = "Another copy of Flatfield has this measurement open — opened to look at only.";
-        lock.try_lock()
-            .map_err(|_| SessionError::Locked(busy.into()))?;
+        let held = match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(SessionError::Locked(busy.into()));
+            }
+            Err(std::fs::TryLockError::Error(e)) if is_lock_unsupported(&e) => {
+                drop(lock);
+                let _ = fs::remove_file(&lock_path);
+                None
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(SessionError::Io(e)),
+        };
         for name in ["", "captures", "calibration"] {
             let dir = work_dir.join(name);
             fs::create_dir_all(&dir)?;
@@ -878,7 +922,7 @@ impl AutosaveSession {
         }
         sync_dir(work_dir)?;
         sync_dir(work_dir.parent().unwrap())?;
-        Ok(lock)
+        Ok(held)
     }
 
     #[must_use]
@@ -1119,7 +1163,10 @@ impl AutosaveSession {
         self.session.save(&self.target_path)?;
         fs::remove_file(self.work_dir.join("manifest.json"))?;
         sync_dir(&self.work_dir)?;
+        #[cfg(windows)]
         self._lock.take();
+        #[cfg(not(windows))]
+        let _keep_lock = self._lock.take();
         fs::remove_dir_all(&self.work_dir)?;
         sync_dir(self.work_dir.parent().unwrap())?;
         Ok(self.target_path)
