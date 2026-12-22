@@ -170,6 +170,37 @@ impl LevelRequest {
     }
 }
 
+impl LevelRequest {
+    /// The request when every number in it is one Level can play by safely; refused
+    /// otherwise, since a sensitivity, limit or calibration that is not a number would
+    /// read every band as quiet and let the sound rise (C3-F1).
+    ///
+    /// # Errors
+    ///
+    /// [`AudioError::Backend`] naming what is wrong.
+    pub fn checked(self) -> Result<Self, AudioError> {
+        let level = crate::safety::playback_dbfs(self.digital_dbfs, self.ceiling_dbfs);
+        let numbers = [
+            level,
+            self.sensitivity_dbfs_at_94,
+            self.ear_limit_spl,
+            self.noise_s,
+        ];
+        let ok = numbers.iter().all(|v| v.is_finite())
+            && self.noise_s > 0.0
+            && self.bands.iter().all(|f| f.is_finite() && *f > 0.0)
+            && self.cal_db.iter().all(|v| v.is_finite());
+        if ok {
+            Ok(self)
+        } else {
+            Err(AudioError::Backend(
+                "The level check got a number it cannot use. Load the calibration file again."
+                    .into(),
+            ))
+        }
+    }
+}
+
 /// One live update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelUpdate {
@@ -378,10 +409,8 @@ pub fn run_level(
     req: LevelRequest,
     on_update: &mut dyn FnMut(&LevelUpdate),
 ) -> Result<LevelOutcome, AudioError> {
+    let req = req.checked()?;
     let digital = crate::safety::playback_dbfs(req.digital_dbfs, req.ceiling_dbfs);
-    if !digital.is_finite() {
-        return Err(AudioError::Backend("Invalid playback level.".into()));
-    }
     let fs = f64::from(req.sample_rate);
     let n = req.bands.len();
     let cal = |i: usize| req.cal_db.get(i).copied().unwrap_or(0.0);
@@ -568,7 +597,11 @@ pub fn run_level(
                     None
                 } else if heard {
                     quiet.unheard_from = None;
-                    (quiet.db > 0.0 && quiet.seen >= DECIDE_UPDATES && loudest <= req.ear_limit_spl)
+                    // Rises only on a reading, never on none (`loudest` is -inf then).
+                    (quiet.db > 0.0
+                        && quiet.seen >= DECIDE_UPDATES
+                        && loudest.is_finite()
+                        && loudest <= req.ear_limit_spl)
                         .then_some(0.0)
                 } else if quiet.db > 0.0 {
                     Some((quiet.db - RISE_DB).max(0.0))
@@ -670,6 +703,34 @@ mod tests {
         be.ambient = white(48_000, noise_rms);
         be.loop_speedup = 0.0;
         be
+    }
+
+    /// C3-F1: a sensitivity, limit, calibration or timing that is not a number is
+    /// refused before anything plays, in a room where the measuring level reads 120 dB.
+    #[test]
+    fn a_request_with_a_number_that_is_not_one_plays_nothing() {
+        let plays = Arc::new(AtomicUsize::new(0));
+        let gain = Arc::new(AtomicU64::new(10f64.powf(22.0 / 20.0).to_bits()));
+        let be = knob_backend(gain, Arc::clone(&plays), 1e-4);
+        let cases: [fn(&mut LevelRequest); 8] = [
+            |r| r.sensitivity_dbfs_at_94 = f64::NAN,
+            |r| r.sensitivity_dbfs_at_94 = f64::INFINITY,
+            |r| r.ear_limit_spl = f64::INFINITY,
+            |r| r.ear_limit_spl = f64::NAN,
+            |r| r.cal_db = vec![f64::NAN; r.bands.len()],
+            |r| r.cal_db = vec![f64::INFINITY; r.bands.len()],
+            |r| r.bands[0] = f64::NAN,
+            |r| r.noise_s = f64::NAN,
+        ];
+        for (i, bad) in cases.iter().enumerate() {
+            let mut req = LevelRequest::new("o", "i");
+            req.ear_limit_spl = 85.0;
+            req.max_updates = Some(30);
+            bad(&mut req);
+            let r = run_level(&be, req, &mut |u| assert!(u.quieter_db > 0.0, "case {i}"));
+            assert!(r.is_err(), "case {i}: {r:?}");
+        }
+        assert_eq!(plays.load(Ordering::SeqCst), 0);
     }
 
     #[test]

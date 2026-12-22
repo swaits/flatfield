@@ -102,12 +102,14 @@ impl LevelReading {
         }
     }
 
-    /// The reading nearest `f` (in octaves).
+    /// The reading nearest `f` (in octaves). A band that is not a number is no
+    /// reading (C3-F2).
     fn spl_at(&self, f: f64) -> Option<f64> {
         self.bands
             .iter()
             .min_by(|a, b| (a.0 / f).log2().abs().total_cmp(&(b.0 / f).log2().abs()))
             .map(|b| b.1)
+            .filter(|v| v.is_finite())
     }
 }
 
@@ -411,6 +413,20 @@ pub fn level_sentence(most_db: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C3-F2: a band reading that is not a number is no reading, never room to rise.
+    #[test]
+    fn a_reading_that_is_not_a_number_is_no_reading() {
+        let base = MeasureRequest::new("o", "i");
+        let none = pre_ceiling(Some(&LevelReading::default()), &base);
+        for bad in [f64::NEG_INFINITY, f64::NAN, f64::INFINITY] {
+            let r = LevelReading {
+                bands: vec![(1_000.0, bad)],
+                calibrated: false,
+            };
+            assert_eq!(pre_ceiling(Some(&r), &base), none, "{bad}");
+        }
+    }
 
     #[test]
     fn ear_cap_holds_a_loud_calibrated_system() {
