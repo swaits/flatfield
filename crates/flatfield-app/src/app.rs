@@ -5802,6 +5802,7 @@ mod tests {
     fn a_partial_round_is_saved_but_does_not_change_reopened_curves_or_limits() {
         use flatfield_dsp::sim::{Rng, SimSystem};
         use flatfield_dsp::{sweep::Sweep, timing::StimulusPlan};
+        let _pool_guard = crate::review::pool_test_read();
         let root = std::env::temp_dir().join(format!("flatfield-partial-{}", std::process::id()));
         let saved = Arc::new(OnceLock::<PathBuf>::new());
         let path_in_loop = Arc::clone(&saved);
