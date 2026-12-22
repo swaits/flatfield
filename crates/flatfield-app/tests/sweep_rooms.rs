@@ -178,15 +178,19 @@ impl Backend for Room {
     }
 }
 
-/// One room: `None` when Level or spot 1 did not let it measure (with why), else
-/// whether spots 2 and 3 stopped as they are and with the volume up 12 and 20 dB.
+/// The volume turned up just before spot 2 or 3, dB: 12 and 20 must be caught; 6 is
+/// at the guard's own threshold, measured only.
+const JUMPS: [f64; 3] = [6.0, 12.0, 20.0];
+
+/// One room: whether Level and spot 1 let it measure (else why not), and whether
+/// spots 2 and 3 stopped as they are and with the volume up by each of [`JUMPS`].
 #[derive(Debug)]
 struct Outcome {
     spot1: std::result::Result<(), String>,
-    /// Spots 2 and 3 as they are: the first stop, if any.
-    plain: Option<String>,
-    /// Per jump (12, 20 dB) and spot (2, 3): whether that spot stopped.
-    caught: [[bool; 2]; 2],
+    /// Per spot (2, 3), as it is: why it stopped, if it did.
+    plain: [Option<String>; 2],
+    /// Per jump and spot (2, 3): whether that spot stopped.
+    caught: [[bool; 2]; 3],
 }
 
 fn sweep(
@@ -218,8 +222,8 @@ fn one_room(seed: u64) -> Outcome {
     });
     let fail = |why: String| Outcome {
         spot1: Err(why),
-        plain: None,
-        caught: [[false; 2]; 2],
+        plain: [None, None],
+        caught: [[false; 2]; 3],
     };
     // Level, turned down as it asks.
     let level = || {
@@ -337,8 +341,8 @@ fn one_room(seed: u64) -> Outcome {
         room.turn(-jump);
         stop
     };
-    let plain = at_spot(0, 0.0).or_else(|| at_spot(1, 0.0));
-    let caught = [12.0, 20.0].map(|j| [0, 1].map(|n| at_spot(n, j).is_some()));
+    let plain = [0, 1].map(|n| at_spot(n, 0.0));
+    let caught = JUMPS.map(|j| [0, 1].map(|n| at_spot(n, j).is_some()));
     Outcome {
         spot1: Ok(()),
         plain,
@@ -367,68 +371,68 @@ fn rooms(from: u64, n: u64) -> (usize, usize, [usize; 2], usize) {
     });
     let mut all = all.into_inner().unwrap();
     all.sort_by_key(|r| r.0);
-    let (mut measured, mut stops, mut caught) = (0, 0, [0; 2]);
+    // Per kind, calibration and spot: measured, false stops, and each jump caught.
     let mut table = std::collections::BTreeMap::<String, [usize; 5]>::new();
+    let (mut measured, mut stops, mut caught) = (0, 0, [0; 3]);
     for (seed, o) in &all {
-        let split = format!(
-            "{} / {}",
-            if seed % 2 == 0 { "stereo" } else { "laptop" },
-            if (seed - 1) / 2 % 2 == 0 {
-                "calibrated"
-            } else {
-                "uncalibrated"
-            }
-        );
-        let row = table.entry(split).or_default();
-        row[0] += 1;
+        let kind = if seed % 2 == 0 { "stereo" } else { "laptop" };
+        let cal = if (seed - 1) / 2 % 2 == 0 {
+            "calibrated"
+        } else {
+            "uncalibrated"
+        };
         if let Err(why) = &o.spot1 {
             println!("room {seed}: stopped before spot 2: {why}");
             continue;
         }
-        row[1] += 1;
-        if let Some(why) = &o.plain {
-            println!("room {seed}: false stop: {why}");
-            row[2] += 1;
-        }
-        for (j, c) in o.caught.iter().enumerate() {
-            row[3 + j] += c.iter().filter(|&&c| c).count();
-            if !c.iter().all(|&c| c) {
-                println!("room {seed}: +{} dB missed at spots {c:?}", [12, 20][j]);
+        measured += 1;
+        stops += usize::from(o.plain.iter().any(Option::is_some));
+        for spot in 0..2 {
+            let row = table
+                .entry(format!("{kind} | {cal} | spot {}", spot + 2))
+                .or_default();
+            row[0] += 1;
+            if let Some(why) = &o.plain[spot] {
+                println!("room {seed}: false stop: {why}");
+                row[1] += 1;
+            }
+            for (j, c) in o.caught.iter().enumerate() {
+                row[2 + j] += usize::from(c[spot]);
+                caught[j] += usize::from(c[spot]);
+                if !c[spot] && j > 0 {
+                    println!("room {seed}: +{} dB missed at spot {}", JUMPS[j], spot + 2);
+                }
             }
         }
     }
     println!(
-        "rooms {from}..{}: split | rooms | measured | false stops | +12 dB caught | +20 dB caught (of 2 per room)",
+        "rooms {from}..{}: kind | mic | spot | measured | false stops | caught +6 | +12 | +20 dB",
         from + n
     );
-    for (split, r) in &table {
+    for (key, r) in &table {
         println!(
-            "{split} | {} | {} | {} | {}/{} | {}/{}",
-            r[0],
-            r[1],
-            r[2],
-            r[3],
-            2 * r[1],
-            r[4],
-            2 * r[1]
+            "{key} | {} | {} | {} | {} | {}",
+            r[0], r[1], r[2], r[3], r[4]
         );
-        measured += r[1];
-        stops += r[2];
-        caught[0] += r[3];
-        caught[1] += r[4];
     }
-    let spots1 = all.len() - measured;
+    let pct = |k: usize, of: usize| 100.0 * k as f64 / of.max(1) as f64;
     println!(
-        "total | {n} | {measured} | {stops} ({:.1}%) | {}/{} ({:.1}%) | {}/{} ({:.1}%) | {spots1} stopped before spot 2",
-        100.0 * stops as f64 / measured as f64,
+        "total: {measured} of {n} rooms measured; rooms with a false stop {stops} ({:.2}%); caught of {} spots: +6 dB {} ({:.1}%), +12 dB {} ({:.1}%), +20 dB {} ({:.1}%)",
+        pct(stops, measured),
+        2 * measured,
         caught[0],
-        2 * measured,
-        50.0 * caught[0] as f64 / measured as f64,
+        pct(caught[0], 2 * measured),
         caught[1],
-        2 * measured,
-        50.0 * caught[1] as f64 / measured as f64,
+        pct(caught[1], 2 * measured),
+        caught[2],
+        pct(caught[2], 2 * measured),
     );
-    (measured, stops, caught, spots1)
+    (
+        measured,
+        stops,
+        [caught[1], caught[2]],
+        all.len() - measured,
+    )
 }
 
 fn judge(from: u64, n: u64) {
