@@ -1,0 +1,24 @@
+pkgname=flatfield
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Measure and correct speakers'
+arch=('x86_64')
+url='https://github.com/swaits/flatfield'
+license=('MIT' 'OFL-1.1')
+depends=('alsa-lib' 'coreutils' 'desktop-file-utils' 'libgcc' 'libx11' 'libxkbcommon-x11' 'mesa' 'pipewire' 'pipewire-alsa' 'shared-mime-info' 'util-linux' 'vulkan-icd-loader' 'wayland' 'xdg-desktop-portal')
+optdepends=('vulkan-swrast: software rendering without a GPU driver'
+            'xdg-desktop-portal-gtk: file dialogs on desktops without their own portal')
+makedepends=('cargo-about' 'git' 'python' 'rust')
+options=('!debug' '!strip')
+source=("$pkgname-$pkgver::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    python3 packaging/linux.py build
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    python3 packaging/linux.py stage "$pkgdir" usr/share/licenses/flatfield
+}

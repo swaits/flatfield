@@ -72,3 +72,9 @@ bench:
 push:
     FLATFIELD_REQUIRE_ENGINES=1 "{{just_executable()}}" check
     git push origin main && git push github main
+
+release version *flags:
+    python3 packaging/release.py release {{quote(version)}} {{flags}}
+
+publish version:
+    python3 packaging/release.py publish {{quote(version)}}

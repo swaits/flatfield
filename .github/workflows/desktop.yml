@@ -2,13 +2,15 @@ name: Desktop packages
 
 on:
   workflow_dispatch:
+  push:
+    tags: ['v[0-9]*']
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -34,11 +36,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare native toolchain
-        run: rustup toolchain install stable --profile minimal --no-self-update
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo install --locked --version 0.9.3 cargo-about
       - name: Check microphone selection and Stereo through export
         run: cargo test --locked --release -p flatfield-app --test workflow -- stereo_ umik --test-threads=1
       - name: Check native audio routing
-        run: cargo test --locked --release -p flatfield-audio --lib -- native_ direction_and_rate_come_from_real_configs
+        run: cargo test --locked --release -p flatfield-audio --lib -- native_ direction_and_rate_come_from_real_configs put_back_only_the_rate_flatfield_changed
       - name: Build, package and launch the extracted executable in version mode
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} packaging/desktop.py ${{ matrix.package }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -47,3 +51,56 @@ jobs:
           path: ${{ matrix.package }}.zip
           if-no-files-found: error
           compression-level: 0
+
+  linux:
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [arch, deb]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test the Linux package in clean containers
+        run: prlimit --core=1:1 -- bash packaging/containers.sh ${{ matrix.distro }} both
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Linux-${{ matrix.distro }}
+          path: ${{ matrix.distro == 'arch' && 'target/dist/*.pkg.tar.zst' || 'target/dist/*.deb' }}
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: [build, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Attach all packages to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          awk -v version="$version" '/^## / { if (found) exit; found = ($2 == version); next } found' CHANGELOG.md > notes.md
+          test -s notes.md
+          (cd packages && sha256sum -- *.zip *.deb *.pkg.tar.zst > SHA256SUMS)
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ $draft == true ]]; then
+              gh release upload "$TAG" packages/* --clobber
+            fi
+          else
+            gh release create "$TAG" packages/* --draft --verify-tag --title "Flatfield $version" --notes-file notes.md
+          fi
