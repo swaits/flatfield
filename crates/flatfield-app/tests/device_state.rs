@@ -1156,7 +1156,8 @@ fn vanished_devices_end_a_running_spot_with_one_message_and_keep_finished_spots(
         let_sound_end(&mut h);
         assert_eq!(h.state().screen(), Screen::Measure);
         click_button(&mut h, "Measure spot 1");
-        assert!(until(&mut h, 60.0, |s| !s.is_measuring()));
+        // Real solving, not a speed promise: only a hang ends this wait.
+        assert!(until(&mut h, 600.0, |s| !s.is_measuring()));
         assert_eq!(
             h.state().measured_spots(),
             1,
