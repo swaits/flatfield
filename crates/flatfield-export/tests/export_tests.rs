@@ -572,7 +572,7 @@ fn round_trip_linked_hf_across_all_writers() {
     for profile in builtin_profiles() {
         // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
         // tests (tests/soundsource_format.rs) cover it.
-        if !profile.constraints.per_channel {
+        if profile.takes_one_eq_only() {
             continue;
         }
         let out = temp_dir(&format!("linked-{}", profile.id));
@@ -595,7 +595,7 @@ fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
     for profile in builtin_profiles() {
         // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
         // tests (tests/soundsource_format.rs) cover it.
-        if !profile.constraints.per_channel {
+        if profile.takes_one_eq_only() {
             continue;
         }
         let out = temp_dir(&format!("inst-{}", profile.id));
@@ -835,7 +835,7 @@ fn fix6_latency_lines_are_per_format_and_honest() {
     for profile in builtin_profiles() {
         // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
         // tests (tests/soundsource_format.rs) cover it.
-        if !profile.constraints.per_channel {
+        if profile.takes_one_eq_only() {
             continue;
         }
         // EasyEffects uses the no-trim variant, which also has a delay.
@@ -992,7 +992,7 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
         for profile in builtin_profiles() {
             // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
             // tests (tests/soundsource_format.rs) cover it.
-            if !profile.constraints.per_channel {
+            if profile.takes_one_eq_only() {
                 continue;
             }
             let out = temp_dir(&format!("{label}-{}", profile.id));
@@ -1039,7 +1039,7 @@ fn named_exports_sit_side_by_side_and_each_round_trips() {
         for profile in builtin_profiles() {
             // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
             // tests (tests/soundsource_format.rs) cover it.
-            if !profile.constraints.per_channel {
+            if profile.takes_one_eq_only() {
                 continue;
             }
             let out = temp_dir(&format!("named-{}", profile.id));

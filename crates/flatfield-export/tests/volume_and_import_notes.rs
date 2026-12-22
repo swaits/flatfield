@@ -63,7 +63,7 @@ fn every_sheet_says_how_far_to_raise_the_volume() {
     for profile in builtin_profiles() {
         // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
         // tests (tests/soundsource_format.rs) cover it.
-        if !profile.constraints.per_channel {
+        if profile.takes_one_eq_only() {
             continue;
         }
         let md = sheet(&profile, &correction(-1.25));
@@ -90,7 +90,7 @@ fn easyeffects_and_apo_sheets_say_what_to_use_in_easyeffects() {
     for profile in builtin_profiles() {
         // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
         // tests (tests/soundsource_format.rs) cover it.
-        if !profile.constraints.per_channel {
+        if profile.takes_one_eq_only() {
             continue;
         }
         let md = sheet(&profile, &correction(-1.25));
@@ -179,7 +179,7 @@ fn only_the_easyeffects_sheets_explain_the_limiter() {
         .flat_map(|c| builtin_profiles().into_iter().map(move |p| (*c, p)))
         // One EQ for both speakers (SoundSource) takes no per-speaker correction; its own
         // tests (tests/soundsource_format.rs) cover it.
-        .filter(|(_, p)| p.constraints.per_channel)
+        .filter(|(_, p)| !p.takes_one_eq_only())
     {
         let dir = root.join(&profile.id);
         let _ = fs::remove_dir_all(&dir);

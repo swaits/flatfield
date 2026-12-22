@@ -274,7 +274,7 @@ fn guides() -> Vec<(Profile, String, String)> {
             fs::create_dir_all(&dir).unwrap();
             // A profile with no per-speaker output (SoundSource) gets its one-EQ file and
             // sheet, as the app writes it.
-            let (sheet_corr, written) = if p.constraints.per_channel {
+            let (sheet_corr, written) = if !p.takes_one_eq_only() {
                 let written =
                     export_preset(&corr, &p, &dir, None, &[150.0, 150.0], None).expect("export");
                 (corr.clone(), written)
@@ -555,7 +555,7 @@ fn soundsource_guide_says_how_to_import_and_turn_off() {
         "Headphone Equalizer",
         "This correction is for these speakers only",
         "To turn the correction off",
-        "One EQ for both speakers",
+        "Left and right are not evened out",
     ] {
         assert!(
             md.contains(needle),

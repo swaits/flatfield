@@ -52,6 +52,15 @@ pub struct Profile {
     pub constraints: Constraints,
 }
 
+impl Profile {
+    /// Whether the program takes one EQ for both speakers and no per-speaker files
+    /// (SoundSource): its file is the one-EQ file, so Save writes only that.
+    #[must_use]
+    pub fn takes_one_eq_only(&self) -> bool {
+        !self.constraints.per_channel
+    }
+}
+
 /// Plain-language errors returned by profile loading, export, and round-trip verification.
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -275,9 +284,15 @@ pub fn with_output_gain(
     let gain_db = if has_limiter(profile.format) {
         gain.limited_db
     } else {
-        // The whole band the file plays, under 10 Hz included ([`largest_boost_db`]).
+        // The whole band the file plays, under 10 Hz included ([`largest_boost_db`]). A
+        // one-EQ file can be played at any of the usual rates, so it is measured at each.
+        let boost = if profile.takes_one_eq_only() {
+            largest_boost_at_rates_db(correction)
+        } else {
+            largest_boost_db(correction)
+        };
         gain.unlimited_db
-            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(correction))
+            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - boost)
     };
     // Rounded down to what the format can write, so that the file plays at exactly
     // this gain and never above it.
@@ -292,6 +307,26 @@ pub fn with_output_gain(
         preamp_db,
         ..correction.clone()
     }
+}
+
+/// The largest gain `correction`'s filters give any one speaker at 44.1, 48, 96 or 192 kHz,
+/// from 1 Hz to just under each rate's Nyquist (the bilinear warping differs per rate).
+fn largest_boost_at_rates_db(correction: &Correction) -> f64 {
+    [44_100.0, 48_000.0, 96_000.0, 192_000.0]
+        .into_iter()
+        .map(|fs| {
+            let freqs = flatfield_dsp::response::log_grid(1.0, fs * 0.49, 96);
+            let eq = Correction {
+                mode: correction.mode,
+                preamp_db: 0.0,
+                shared: correction.shared.clone(),
+                channels: format::effective_channels(correction),
+            };
+            (0..eq.channels.len())
+                .flat_map(|ch| eq.response_db(ch, fs, &freqs))
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// What an EasyEffects preset plays after its correction (the high-pass and the

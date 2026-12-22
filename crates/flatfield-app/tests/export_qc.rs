@@ -32,7 +32,9 @@
 
 mod support;
 
-use flatfield_app::review::{compute_solve, curves_for, one_eq, realize_one_eq, realize_profiles};
+use flatfield_app::review::{
+    compute_solve, curves_for, one_eq, one_eq_for_save, realize_one_eq, realize_profiles,
+};
 use flatfield_app::{ChannelModeChoice, Decisions, TargetPreset};
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::curves::HouseCurve;
@@ -51,6 +53,9 @@ use std::time::{Duration, Instant};
 
 /// Largest difference between a format's read-back and its solved correction, dB.
 const READ_BACK_TOL_DB: f64 = 0.1;
+/// The same for a program that takes one EQ for both speakers: its file is read back
+/// against the one curve it was made from, to this tighter bound.
+const ONE_EQ_READ_BACK_TOL_DB: f64 = 0.05;
 /// Largest difference a GraphicEQ player makes between its 127 points (linear dB over log
 /// frequency) against the exact correction, dB: the narrowest filters the solver uses
 /// (Q up to 6) peak between points. Measured over the whole matrix; see docs/export-qc.md.
@@ -391,8 +396,15 @@ fn save_all(
         .map(|profile| {
             // As Save writes it: at the sound's output gain in place of the solver's
             // preamp. Review's correction is compared at the same level.
-            let raw = &realized[&profile.id].correction;
-            let correction = with_output_gain(raw, &profile, &[], None);
+            let joint_one_eq = one_eqs.as_ref().and_then(|m| m.get(&profile.id));
+            // A one-EQ program is saved with the one EQ Save makes for it (see
+            // `one_eq_for_save`), not with the per-speaker correction.
+            let raw = if profile.takes_one_eq_only() {
+                one_eq_for_save(&realized[&profile.id].correction, joint_one_eq)
+            } else {
+                realized[&profile.id].correction.clone()
+            };
+            let correction = with_output_gain(&raw, &profile, &[], None);
             let gain_shift_db = correction.preamp_db - raw.preamp_db;
             let pdir = dir.join(&profile.id);
             let files = export_named(&correction, &profile, &pdir, Some(curve.name()))
@@ -421,7 +433,7 @@ fn save_all(
             // The same preset with the speakers' measured low ends given (its high-pass),
             // in a folder of its own, at the gain Save writes with that high-pass.
             let with_low_ends = if profile.format == FormatId::Easyeffects {
-                with_output_gain(raw, &profile, &low_ends, None)
+                with_output_gain(&raw, &profile, &low_ends, None)
             } else {
                 correction.clone()
             };
@@ -493,6 +505,7 @@ fn save_all(
                     )
                 })
                 .collect();
+            let one_eq_only = profile.takes_one_eq_only();
             Saved {
                 what: format!(
                     "{} / {} / {:?} / {}",
@@ -504,7 +517,11 @@ fn save_all(
                 profile,
                 correction,
                 primary: {
-                    let mut primary = solved.primary.correction.clone();
+                    let mut primary = if one_eq_only {
+                        one_eq_for_save(&solved.primary.correction, joint_one_eq)
+                    } else {
+                        solved.primary.correction.clone()
+                    };
                     primary.preamp_db += gain_shift_db;
                     primary
                 },
@@ -641,7 +658,13 @@ fn a_every_format_saves() {
     // balance, so all 32 bands stay filters). Each format must still save it.
     let mut at_limit = 0;
     for s in matrix() {
-        if s.files.is_err() || s.names.len() != 2 || s.mode != ChannelModeChoice::PerSpeaker {
+        // A one-EQ program has one curve for both speakers, so there is no per-speaker
+        // gap to test at the limit (its saved file is checked by `a` and `d`).
+        if s.files.is_err()
+            || s.names.len() != 2
+            || s.mode != ChannelModeChoice::PerSpeaker
+            || s.profile.takes_one_eq_only()
+        {
             continue;
         }
         let mut c = s.correction.clone();
@@ -727,6 +750,11 @@ fn c_trims_match_measured_levels() {
             // GraphicEQ is checked through `d` (its points carry the trim).
             continue;
         }
+        if s.profile.takes_one_eq_only() {
+            // One EQ for both speakers writes no level trim (the guide says so); `d`
+            // checks its one curve.
+            continue;
+        }
         // What the file does to each speaker in the mid band, minus what its filters do
         // there, is preamp + that speaker's trim.
         let fs = s.profile.constraints.sample_rate;
@@ -793,6 +821,7 @@ fn d_every_format_reads_back_the_correction() {
     let audible = band(20.0, 20_000.0);
     let mut worst_peq: f64 = 0.0;
     let mut worst_geq: f64 = 0.0;
+    let mut worst_one_eq: f64 = 0.0;
     for s in matrix() {
         let Some(rb) = &s.read_back else { continue };
         let rb = match rb {
@@ -808,6 +837,8 @@ fn d_every_format_reads_back_the_correction() {
             let want = q.response_db(ci, fs, &dense);
             let (tol, idx): (f64, &[usize]) = if s.profile.format == FormatId::GraphicEq {
                 (GRAPHIC_EQ_BETWEEN_DB, &audible)
+            } else if s.profile.takes_one_eq_only() {
+                (ONE_EQ_READ_BACK_TOL_DB, &audible)
             } else {
                 (READ_BACK_TOL_DB, &audible)
             };
@@ -817,6 +848,8 @@ fn d_every_format_reads_back_the_correction() {
                 .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
             if s.profile.format == FormatId::GraphicEq {
                 worst_geq = worst_geq.max(err);
+            } else if s.profile.takes_one_eq_only() {
+                worst_one_eq = worst_one_eq.max(err);
             } else {
                 worst_peq = worst_peq.max(err);
             }
@@ -842,6 +875,8 @@ fn d_every_format_reads_back_the_correction() {
                 || t.profile.constraints.q_min != s.profile.constraints.q_min
                 || t.profile.format == FormatId::GraphicEq
                 || s.profile.format == FormatId::GraphicEq
+                || s.profile.takes_one_eq_only()
+                || t.profile.takes_one_eq_only()
                 || (s.profile.format == FormatId::Easyeffects)
                     != (t.profile.format == FormatId::Easyeffects)
             {
@@ -887,7 +922,7 @@ fn d_every_format_reads_back_the_correction() {
         }
     }
     println!(
-        "largest read-back error: PEQ formats {worst_peq:.3} dB, GraphicEQ between points {worst_geq:.3} dB"
+        "largest read-back error: PEQ formats {worst_peq:.3} dB, GraphicEQ between points {worst_geq:.3} dB, one EQ for both speakers {worst_one_eq:.3} dB"
     );
     for (p, w, at) in spread {
         println!(
@@ -1039,6 +1074,14 @@ fn h_one_eq_files() {
             continue;
         }
         let Ok(files) = &s.files else { continue };
+        if s.profile.takes_one_eq_only() {
+            // Its one file is the one-EQ file: it must carry the one-EQ name.
+            checked += 1;
+            if !files.iter().all(|f| f.to_string_lossy().contains(SAME_EQ)) {
+                fails.push(format!("{}: its file is not named as one EQ", s.what));
+            }
+            continue;
+        }
         if !has_one_eq_file(s.profile.format) {
             // EasyEffects: its preset is a full EQ per speaker; no one-EQ file anywhere.
             let dir = files[0].parent().unwrap();

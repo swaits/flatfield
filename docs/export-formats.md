@@ -100,7 +100,8 @@ a `Preamp: <dB> dB` first line, then up to 32 lines
 of two more, so 32 lines at most; no comment lines, since the page shows none.
 
 SoundSource applies one EQ to the output, so the file is the one-EQ file, "same EQ both
-speakers". A correction whose left and right levels differ is refused, not split.
+speakers", made from the one correction both speakers share. Left and right levels are not
+evened out for this format; the guide says so.
 
 ## Not shipped
 

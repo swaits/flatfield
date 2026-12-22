@@ -12,8 +12,9 @@
 //! The article does not say how an `HP` line is written, so a high-pass gets the same
 //! `Gain` field as the others, at 0 dB (a high-pass has no gain). It does not mention
 //! comment lines, so none are written. SoundSource holds one EQ for the output it is
-//! applied to, so this is one file for both speakers: a correction whose left and right
-//! levels differ is refused, not split into two files.
+//! applied to, so this is one file for both speakers: the caller passes the one EQ
+//! (`review::one_eq_for_save` in flatfield-app), and a correction whose left and right levels
+//! differ is written at its shared EQ and level only, with the difference said in the guide.
 //!
 //! Emits one "… – same EQ both speakers, SoundSource EQ list.txt" file in Global mode, the
 //! same as the generic list's one-EQ file (SPEC §7.5.1).

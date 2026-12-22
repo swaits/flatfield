@@ -320,7 +320,7 @@ pub(crate) fn sheet(
     }
     if profile.format == FormatId::SoundSource {
         notes.push(
-            "**One EQ for both speakers:** SoundSource applies one EQ to the whole output, so it cannot give the left and right speakers their own filters. Use this file where the two speakers measure alike; for speakers that differ, the apps with a separate EQ per speaker (PipeWire, Equalizer APO, EasyEffects, CamillaDSP) keep each one exact.".to_string(),
+            "**Left and right are not evened out:** this app does not match the levels of your left and right speakers for SoundSource. If the two speakers measure differently, use an app with its own EQ per speaker instead (PipeWire, Equalizer APO, EasyEffects or CamillaDSP).".to_string(),
         );
     }
     notes.extend(delay_summary(&q, profile));
