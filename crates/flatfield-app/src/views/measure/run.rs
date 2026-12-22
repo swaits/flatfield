@@ -278,6 +278,7 @@ impl FlatfieldApp {
             outcome,
             save_error: failure,
             louder,
+            lost: false,
         });
         ctx.request_repaint();
     }
@@ -405,6 +406,7 @@ impl FlatfieldApp {
             outcome,
             save_error: failure,
             louder,
+            lost: false,
         });
         ctx.request_repaint();
     }
@@ -447,6 +449,7 @@ impl FlatfieldApp {
         };
         let spot = run.spot;
         let close = run.close.clone();
+        let lost = run.lost;
         let cal = run.cal.clone();
         if let Some(e) = run.save_error.get() {
             let message = save_error(e);
@@ -463,9 +466,19 @@ impl FlatfieldApp {
             self.connected.set_checked_level_dbfs(level);
         }
         self.spot_run = None;
+        if lost && res.is_err() {
+            // The message saying what was unplugged is the one to read.
+            self.show_kept(spot);
+            self.spot_status = None;
+            self.error_message
+                .get_or_insert_with(|| "Measurement stopped.".to_string());
+            return;
+        }
         if let (Some(label), Ok(m)) = (&close, &res) {
             // A close-mic sweep: that speaker's bass, joined onto every spot's curves.
-            self.error_message = None;
+            if !lost {
+                self.error_message = None;
+            }
             if let Some(c) = m.curves.iter().find(|c| &c.label == label) {
                 self.close_mic.retain(|x| &x.label != label);
                 self.close_mic.push(c.clone());
@@ -484,7 +497,9 @@ impl FlatfieldApp {
         }
         match res {
             Ok(m) => {
-                self.error_message = None;
+                if !lost {
+                    self.error_message = None;
+                }
                 if let Some(s) = &mut self.spot_status {
                     s.headline = format!("Spot {} measured", spot + 1);
                     s.targets.clone_from(&m.targets);

@@ -290,13 +290,10 @@ impl FlatfieldApp {
         self.export.sync_scenario(self.kind);
         self.scenario_confirmed = true;
         self.connect_confirmed = true;
-        self.level_confirmed = false;
         self.export_unlocked = self.autosave.is_none();
         self.connected.clear_level();
-        self.level_view = None;
+        self.clear_level_ui();
         self.level_note = None;
-        self.noise_capture = None;
-        self.safe_ceiling = None;
         self.session_calibration = Some(loaded.calibration);
         let labels: Vec<String> = session
             .manifest

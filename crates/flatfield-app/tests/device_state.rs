@@ -69,6 +69,10 @@ struct Rig {
     gain: Arc<AtomicU64>,
     silent: Arc<AtomicBool>,
     log: Mutex<Vec<(String, String, String, f64)>>,
+    /// How long the level sound takes to end after it is told to stop.
+    stop_lag_ms: AtomicU64,
+    /// Sweeps and level sounds play until they are told to stop.
+    hold_sound: AtomicBool,
 }
 
 impl Rig {
@@ -103,6 +107,8 @@ impl Rig {
             gain: g,
             silent,
             log: Mutex::default(),
+            stop_lag_ms: AtomicU64::new(0),
+            hold_sound: AtomicBool::new(false),
         })
     }
 
@@ -133,12 +139,23 @@ impl Backend for Rig {
         Ok(self.devices.lock().unwrap().clone())
     }
 
+    fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {
+        Some(self.devices())
+    }
+
     fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
         let pk = req.stimulus.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         self.log
             .lock()
             .unwrap()
             .push(("sweep".into(), o.into(), i.into(), linear_to_dbfs(pk)));
+        let t = Instant::now();
+        while self.hold_sound.load(Ordering::SeqCst)
+            && !req.stop.is_stopped()
+            && t.elapsed() < Duration::from_secs(30)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         self.inner.play_record(o, i, req)
     }
 
@@ -157,6 +174,12 @@ impl Backend for Rig {
             .lock()
             .unwrap()
             .push(("level".into(), o.into(), i.into(), 0.0));
+        if self.hold_sound.load(Ordering::SeqCst) {
+            while !req.stop.is_stopped() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return Ok(());
+        }
         if self.silent.load(Ordering::SeqCst) {
             let zeros = vec![0.0; 4_800];
             while !req.stop.is_stopped() {
@@ -165,7 +188,11 @@ impl Backend for Rig {
             }
             return Ok(());
         }
-        self.inner.play_loop(o, i, req, on_chunk)
+        let played = self.inner.play_loop(o, i, req, on_chunk);
+        std::thread::sleep(Duration::from_millis(
+            self.stop_lag_ms.load(Ordering::SeqCst),
+        ));
+        played
     }
 }
 
@@ -940,4 +967,228 @@ fn setup_picks_zero_or_ninety_degree_file_immediately() {
         "live ({live_16k:.3}) and reopened ({reopened_16k:.3}) disagreed at 16 kHz (DSP-4)"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Level with the DAC and the calibrated UMIK, the test sound playing and settled,
+/// "Next: Measure" pressed and the sound still ending.
+fn level_ending(rig: &Arc<Rig>) -> Harness<'static, FlatfieldApp> {
+    let mut h = start_app(rig, None, None);
+    click_button(&mut h, "New measurement");
+    click_button(&mut h, "Next: Connect");
+    h.state_mut()
+        .load_cal_bytes("8199999.txt", CAL_UMIK2.as_bytes());
+    h.step();
+    click_button(&mut h, "Next: Level");
+    rig.stop_lag_ms.store(2_000, Ordering::SeqCst);
+    settle_level_good(&mut h);
+    click_button(&mut h, "Next: Measure");
+    assert!(h.state().is_level_running(), "the sound is still ending");
+    h
+}
+
+fn let_sound_end(h: &mut Harness<'_, FlatfieldApp>) {
+    assert!(until(h, 20.0, |s| !s.is_level_running()));
+    h.run_steps(3);
+}
+
+/// Every level sound and sweep went to the speakers that were checked, and no sweep played.
+fn assert_only_dac_heard(rig: &Rig) {
+    let log = rig.log.lock().unwrap();
+    assert!(
+        log.iter().all(|l| l.0 == "level" && l.1 == "Hi-fi DAC"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn level_reading_belongs_to_what_was_playing() {
+    // Another calibration arrives while the sound ends.
+    let rig = Rig::new(0.09, dac_and_umik_devices());
+    let mut h = level_ending(&rig);
+    let other = synthetic_cal("8100001", -3.0);
+    h.state_mut()
+        .load_cal_bytes("8100001.txt", other.as_bytes());
+    let_sound_end(&mut h);
+    assert!(
+        !h.state().connected().has_valid_level(),
+        "wrong calibration"
+    );
+    assert_eq!(h.state().screen(), Screen::Level);
+    assert!(!button_enabled(&h, "Next: Measure"));
+
+    // The reading is over; then the speakers are changed.
+    let rig = Rig::new(0.09, dac_and_umik_devices());
+    let mut h = level_ending(&rig);
+    h.state_mut().set_screen(Screen::Connect);
+    let_sound_end(&mut h);
+    h.get_by_value("Hi-fi DAC").click();
+    h.run_steps(2);
+    h.get_all_by_label("HDMI amplifier").next().unwrap().click();
+    h.run_steps(2);
+    assert_eq!(h.state().connected().output_name(), Some("HDMI amplifier"));
+    click_button(&mut h, "Next: Level");
+    assert!(
+        !button_enabled(&h, "Next: Measure"),
+        "the DAC's reading opens Measure on the amplifier"
+    );
+    assert_only_dac_heard(&rig);
+}
+
+/// Labels of the enabled buttons on screen, in order.
+fn enabled_buttons(h: &Harness<'_, FlatfieldApp>) -> Vec<String> {
+    use egui_kittest::kittest::Queryable as _;
+    h.query_all_by_role(egui::Role::Button)
+        .filter(|n| !n.accesskit_node().is_disabled())
+        .filter_map(|n| n.accesskit_node().label())
+        .collect()
+}
+
+#[test]
+fn every_button_while_the_level_sound_ends_leaves_the_person_where_they_went() {
+    let buttons = {
+        let rig = Rig::new(0.09, dac_and_umik_devices());
+        let h = level_ending(&rig);
+        enabled_buttons(&h)
+    };
+    // The rail's rows are named by their words, open or locked.
+    let rail = Screen::ALL.map(|s| s.label().to_owned());
+    let labels: Vec<String> = buttons.iter().cloned().chain(rail).collect();
+    eprintln!("pressed while the sound ends: {labels:?}");
+    assert!(labels.len() > 3, "{labels:?}");
+    let mut wrong = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        let rig = Rig::new(0.09, dac_and_umik_devices());
+        let mut h = level_ending(&rig);
+        if i < buttons.len() {
+            click_button(&mut h, label);
+        } else {
+            // The leftmost such words are the rail's.
+            h.get_all_by_label(label)
+                .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+                .unwrap()
+                .click();
+        }
+        h.step();
+        h.step();
+        let went = h.state().screen();
+        let_sound_end(&mut h);
+        // Still on Level: they never left, so Next still counts.
+        let want = if went == Screen::Level {
+            Screen::Measure
+        } else {
+            went
+        };
+        let now = h.state().screen();
+        if now != want {
+            wrong.push(format!("{label}: went to {went:?}, ended on {now:?}"));
+        }
+        assert_only_dac_heard(&rig);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn leaving_level_and_coming_back_or_starting_over_keeps_nothing() {
+    // Away and back before the sound ends.
+    let rig = Rig::new(0.09, dac_and_umik_devices());
+    let mut h = level_ending(&rig);
+    h.state_mut().set_screen(Screen::Connect);
+    h.step();
+    h.state_mut().set_screen(Screen::Level);
+    let_sound_end(&mut h);
+    assert_eq!(h.state().screen(), Screen::Level);
+
+    // A new measurement started while the sound ends has no reading.
+    let rig = Rig::new(0.09, dac_and_umik_devices());
+    let mut h = level_ending(&rig);
+    h.state_mut().set_screen(Screen::Home);
+    h.step();
+    click_button(&mut h, "New measurement");
+    let_sound_end(&mut h);
+    assert_eq!(h.state().screen(), Screen::Scenario);
+    assert!(
+        h.state().level_view().is_none(),
+        "old reading in the new measurement"
+    );
+    click_button(&mut h, "Next: Connect");
+    click_button(&mut h, "Next: Level");
+    assert!(!button_enabled(&h, "Next: Measure"));
+    assert_only_dac_heard(&rig);
+}
+
+#[test]
+fn vanished_speakers_or_mic_end_the_level_sound_at_once() {
+    for gone in ["Hi-fi DAC", "front:CARD=UMIK2,DEV=0"] {
+        let rig = Rig::new(0.09, dac_and_umik_devices());
+        let mut h = start_app(&rig, None, None);
+        click_button(&mut h, "New measurement");
+        click_button(&mut h, "Next: Connect");
+        click_button(&mut h, "Next: Level");
+        rig.hold_sound.store(true, Ordering::SeqCst);
+        click_button(&mut h, "Start test sound");
+        assert!(until(&mut h, 10.0, |_| !rig.log.lock().unwrap().is_empty()));
+        rig.set_devices(
+            dac_and_umik_devices()
+                .into_iter()
+                .filter(|d| d.name != gone)
+                .collect(),
+        );
+        h.state().notify_devices_changed();
+        assert!(
+            until(&mut h, 10.0, |s| !s.is_level_running()),
+            "{gone} gone and the sound plays on (still looking: {})",
+            h.state().devices_loading()
+        );
+        h.run_steps(3);
+        assert_eq!(h.state().screen(), Screen::Connect);
+        assert!(h.state().level_view().is_none());
+        assert!(!h.state().connected().has_valid_level());
+        let err = h.state().error_message().unwrap().to_owned();
+        assert!(err.contains("was disconnected"), "{err}");
+    }
+}
+
+#[test]
+fn vanished_devices_end_a_running_spot_with_one_message_and_keep_finished_spots() {
+    for gone in ["Hi-fi DAC", "front:CARD=UMIK2,DEV=0"] {
+        let rig = Rig::new(0.09, dac_and_umik_devices());
+        let mut h = level_ending(&rig);
+        let_sound_end(&mut h);
+        assert_eq!(h.state().screen(), Screen::Measure);
+        click_button(&mut h, "Measure spot 1");
+        assert!(until(&mut h, 60.0, |s| !s.is_measuring()));
+        assert_eq!(
+            h.state().measured_spots(),
+            1,
+            "{:?}",
+            h.state().error_message()
+        );
+
+        rig.hold_sound.store(true, Ordering::SeqCst);
+        let before = rig.sweep_count();
+        click_button(&mut h, "Next spot");
+        click_button(&mut h, "Measure spot 2");
+        assert!(until(&mut h, 20.0, |_| rig.sweep_count() > before));
+        let playing = rig.sweep_count();
+        rig.set_devices(
+            dac_and_umik_devices()
+                .into_iter()
+                .filter(|d| d.name != gone)
+                .collect(),
+        );
+        h.state().notify_devices_changed();
+        h.step();
+        assert!(until(&mut h, 10.0, |s| !s.devices_loading()));
+        let message = h.state().error_message().map(str::to_owned);
+        assert!(
+            until(&mut h, 10.0, |s| !s.is_measuring()),
+            "{gone} gone and the sweep plays on"
+        );
+        h.run_steps(3);
+        assert!(message.is_some());
+        assert_eq!(h.state().error_message().map(str::to_owned), message);
+        assert_eq!(h.state().measured_spots(), 1);
+        assert!(h.state().spot_status().is_none());
+        assert_eq!(rig.sweep_count(), playing, "another sweep started");
+    }
 }

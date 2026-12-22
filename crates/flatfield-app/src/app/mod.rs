@@ -202,6 +202,8 @@ pub(crate) struct SpotRun {
     pub(crate) save_error: Arc<OnceLock<SessionError>>,
     /// The level now being tried, once the run was not heard and is trying louder.
     pub(crate) louder: Louder,
+    /// Its speakers or microphone vanished while it ran.
+    pub(crate) lost: bool,
 }
 
 /// [`SpotRun::louder`].
@@ -242,6 +244,9 @@ pub struct FlatfieldApp {
     pub(crate) export_unlocked: bool,
     pub(crate) active_level: Option<ActiveLevel>,
     pub(crate) level_view: Option<LevelUpdate>,
+    /// What the last level sound was started on: its reading counts for nothing
+    /// else. `None` once that reading is thrown away.
+    pub(crate) level_heard: Option<ReadyForLevel>,
     /// Each speaker's safe ceiling, probed at the first spot measured after the Level
     /// step ([`crate::safe_level`]); a new level setting probes again.
     pub(crate) safe_ceiling: Option<Vec<crate::safe_level::Ceiling>>,
@@ -370,6 +375,7 @@ impl FlatfieldApp {
             export_unlocked: false,
             active_level: None,
             level_view: None,
+            level_heard: None,
             safe_ceiling: None,
             level_note: None,
             noise_capture: None,
@@ -588,14 +594,11 @@ impl FlatfieldApp {
         self.recovery_notice = None;
         self.scenario_confirmed = false;
         self.connect_confirmed = false;
-        self.level_confirmed = false;
         self.export_unlocked = false;
         self.connected.clear_level();
         self.session_calibration = None;
-        self.level_view = None;
-        self.safe_ceiling = None;
+        self.clear_level_ui();
         self.level_note = None;
-        self.noise_capture = None;
         self.seats = 1;
         self.sub_count = Some(0);
         self.target_chosen = false;

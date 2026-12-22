@@ -837,7 +837,7 @@ mod tests {
     }
 
     fn request() -> SpotRequest {
-        let base = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let base = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         SpotRequest::new(
             base,
             vec![

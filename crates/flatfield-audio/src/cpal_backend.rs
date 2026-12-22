@@ -185,6 +185,22 @@ impl CpalBackend {
         only_one(hits, name, input)
     }
 
+    /// Which microphones have a volume PipeWire reports. Level asks on the UI
+    /// thread, so the device scan notes it; each stream verifies it again on
+    /// opening, before any sound can play.
+    fn note_checked_mics(&self, server: &Server) {
+        if let Ok(mut names) = self.checked_mics.lock() {
+            names.clear();
+            if let Server::Graph(g) = server {
+                for n in &g.nodes {
+                    if n.media_class == "Audio/Source" && n.is_hardware() && n.gain_reported() {
+                        names.push(pipewire::device_id(&n.name));
+                    }
+                }
+            }
+        }
+    }
+
     /// After a CoreAudio or WASAPI run: each `(name, is_capture, rate)` must
     /// still be there at the rate it was opened at, else the result is
     /// thrown away. Says nothing about the route, which neither reports.
@@ -1041,18 +1057,7 @@ impl Backend for CpalBackend {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let server = self.source.snapshot();
         let problem = self.source.startup_problem(&server);
-        // Level asks on the UI thread. Reuse the device scan, then verify
-        // again on opening each stream before any sound can play.
-        if let Ok(mut names) = self.checked_mics.lock() {
-            names.clear();
-            if let Server::Graph(g) = &server {
-                for n in &g.nodes {
-                    if n.media_class == "Audio/Source" && n.is_hardware() && n.gain_reported() {
-                        names.push(pipewire::device_id(&n.name));
-                    }
-                }
-            }
-        }
+        self.note_checked_mics(&server);
         let (devs, note) = match (server, problem) {
             (_, Some(problem)) => (Err(AudioError::NotDirect(problem)), None),
             (Server::Graph(g), None) => {
@@ -1081,6 +1086,20 @@ impl Backend for CpalBackend {
             *n = note;
         }
         devs
+    }
+
+    /// PipeWire lists from its graph, opening nothing (so no effects probe
+    /// either). Raw sound cards skip a busy device, so those wait.
+    fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {
+        let server = self.source.snapshot();
+        if self.source.startup_problem(&server).is_some() {
+            return None;
+        }
+        self.note_checked_mics(&server);
+        match server {
+            Server::Graph(g) => Some(Ok(g.devices())),
+            _ => None,
+        }
     }
 
     fn effects_note(&self) -> Option<String> {

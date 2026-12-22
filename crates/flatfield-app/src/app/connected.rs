@@ -285,6 +285,7 @@ pub struct ReadyForLevel {
     output: DeviceId,
     input: DeviceId,
     cal: Option<Calibration>,
+    cal_key: Option<u64>,
     trusted: bool,
 }
 
@@ -497,8 +498,16 @@ impl Connected {
             output,
             input,
             cal: self.calibration().cloned(),
+            cal_key: self.current_cal_key(),
             trusted: self.trusted(),
         })
+    }
+    /// Whether what `heard` was played on is still the chosen, connected pair and
+    /// calibration.
+    pub(crate) fn still_selected(&self, heard: &ReadyForLevel) -> bool {
+        self.require_devices()
+            .is_ok_and(|(out, inp)| out == heard.output && inp == heard.input)
+            && self.current_cal_key() == heard.cal_key
     }
     pub fn ready_to_measure(&self) -> Result<ReadyToMeasure, NotReady> {
         let (output, input) = self.require_devices()?;

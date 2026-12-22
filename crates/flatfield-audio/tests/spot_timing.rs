@@ -89,7 +89,7 @@ impl Backend for Timeline {
 
 fn spot_request() -> SpotRequest {
     SpotRequest::new(
-        flatfield_audio::MeasureRequest::new("Fake Output", "Fake UMIK-1"),
+        flatfield_audio::MeasureRequest::new("Fake Output", "Fake UMIK-2"),
         vec![
             SpotChannel {
                 index: 0,
@@ -495,7 +495,7 @@ fn the_shorter_decay_tail_measures_a_live_room_the_same() {
     be.progress_pace = std::time::Duration::ZERO;
     let grid = log_grid(60.0, 18_000.0, 48);
     let measured = |tail_s: f64| {
-        let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         req.tail_s = tail_s;
         let m = measure(&be, req).expect("measures");
         response(&m.ir.samples, m.ir.fs, m.ir.t0, &grid)
