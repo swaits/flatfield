@@ -35,7 +35,7 @@ fn quiet_room_on_umik2_with_its_cal_file_is_not_too_loud() {
     let mut be = FakeBackend::with_closure(|played| vec![0.0; played.len()]);
     be.ambient = room;
     be.loop_speedup = 0.0;
-    let mut req = level_request("o".into(), "i".into(), 0, Some(&cal));
+    let mut req = level_request("o".into(), "UMIK-2".into(), 0, Some(&cal));
     req.max_updates = Some(1);
     let out = run_level(&be, req, &mut |_| {}).unwrap();
     let noise: Vec<(f64, f64)> = out

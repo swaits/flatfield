@@ -36,7 +36,23 @@ use flatfield_dsp::sweep::Sweep;
 pub const EAR_LIMIT_SPL: f64 = 85.0;
 /// Held back when the mic has no calibration file, dB: its sensitivity is a typical
 /// figure, not this mic's.
-pub const UNCALIBRATED_MARGIN_DB: f64 = 6.0;
+pub use flatfield_audio::pipewire::UNCALIBRATED_MARGIN_DB;
+
+/// Opaque device ids are inconclusive. Generic curves have no absolute reading.
+pub(crate) fn mic_match(cal: &Calibration, input: &str) -> Option<bool> {
+    use flatfield_cal::MicModel;
+    let Some(model) = cal.model() else {
+        return Some(true);
+    };
+    let name = input.to_ascii_lowercase().replace("umik-", "umik");
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .find_map(|part| match part {
+            "umik1" => Some(model == MicModel::Umik1),
+            "umik2" => Some(model == MicModel::Umik2),
+            _ => None,
+        })
+}
+
 /// The mic's sensitivity (RMS dBFS at 94 dB SPL) when the loudness it reads can be
 /// trusted; `None` makes the Level step take the uncalibrated path with its stricter
 /// margin. Trusted: a UMIK-2 file on Linux, where the sound server is asked to show
@@ -50,8 +66,8 @@ pub fn trusted_sensitivity(cal: &Calibration) -> Option<f64> {
 }
 
 /// Whether the microphone's system volume must be at 100 % for the run: the app is
-/// about to rely on its calibrated loudness. Any other microphone may sit at any
-/// volume, since it already takes the stricter uncalibrated path.
+/// about to rely on its calibrated loudness. Other microphones have a margin
+/// of [`UNCALIBRATED_MARGIN_DB`].
 #[must_use]
 pub fn needs_full_mic_volume(cal: Option<&Calibration>) -> bool {
     cal.is_some_and(|c| trusted_sensitivity(c).is_some())
@@ -132,7 +148,12 @@ impl Ceiling {
 /// The digital room above the measuring level, dB.
 #[must_use]
 pub fn digital_db(base: &MeasureRequest) -> f64 {
-    (base.ceiling_dbfs - base.level_dbfs.min(base.ceiling_dbfs)).max(0.0)
+    let level = flatfield_audio::safety::playback_dbfs(base.level_dbfs, base.ceiling_dbfs);
+    if level.is_finite() {
+        base.ceiling_dbfs.min(0.0) - level
+    } else {
+        0.0
+    }
 }
 
 /// Per band, the ceiling before the speaker is probed: hard, digital and ears.
@@ -215,6 +236,9 @@ pub fn drive_db(base: &MeasureRequest, f: Option<&SweepFilter>, lift: f64) -> Ve
 #[must_use]
 pub fn lift_db(base: &MeasureRequest, f: &SweepFilter, ceiling: &[f64]) -> f64 {
     let d = drive_db(base, Some(f), 0.0);
+    if d.len() != ceiling.len() || !d.iter().chain(ceiling).all(|x| x.is_finite()) {
+        return 0.0;
+    }
     let room = d
         .iter()
         .zip(ceiling)
@@ -438,13 +462,23 @@ mod tests {
         let umik2 = parse("Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999");
         let umik1 = parse("Sens Factor =-0.141dB, AGain =18dB, SERNO: 7076138");
         let plain = Calibration::parse("20 0\n20000 0\n").unwrap();
-        let ask = |c: Option<&Calibration>| {
-            crate::level_request("o".into(), "i".into(), 0, c).needs_full_mic_volume
+        let ask = |name: &str, c| {
+            crate::level_request("o".into(), name.into(), 0, c).needs_full_mic_volume
         };
-        assert!(ask(Some(&umik2)));
-        assert!(!ask(Some(&umik1)));
-        assert!(!ask(Some(&plain)));
-        assert!(!ask(None));
+        for name in [
+            "UMIK-2",
+            "alsa_input.usb-miniDSP_Umik-2_123",
+            "Umik-2  Gain: 18dB",
+            "front:CARD=UMIK2,DEV=0",
+            "Microphone (UMIK-2 Gain: 18dB)",
+        ] {
+            assert_eq!(mic_match(&umik2, name), Some(true));
+            assert!(ask(name, Some(&umik2)));
+        }
+        assert!(ask("hw:CARD=U18dB", Some(&umik2)));
+        for c in [Some(&umik1), Some(&plain), None] {
+            assert!(!ask("UMIK-2", c));
+        }
     }
 
     #[test]
@@ -458,6 +492,16 @@ mod tests {
         let (db, by) = pre_ceiling(Some(&quiet), &base);
         assert!(db.iter().all(|d| (d - 4.0).abs() < 1e-9));
         assert!(by.iter().all(|b| *b == HeldBy::Digital));
+        let f = SweepFilter {
+            filters: vec![],
+            gain_db: -6.0,
+        };
+        assert_eq!(lift_db(&base, &f, &[]), 0.0);
+        assert_eq!(lift_db(&base, &f, &vec![f64::NAN; db.len()]), 0.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            base.level_dbfs = bad;
+            assert_eq!(digital_db(&base), 0.0);
+        }
     }
 
     #[test]

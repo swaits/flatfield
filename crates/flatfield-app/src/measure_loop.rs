@@ -896,6 +896,27 @@ pub fn view_of_measured(m: &SpotMeasurement) -> LoopView {
     }
 }
 
+fn valid_ceilings(caps: &[Ceiling], channels: &[SpotChannel], hz: &[f64]) -> bool {
+    let n = hz.len();
+    caps.len() == channels.len()
+        && channels.iter().all(|ch| {
+            let Some(c) = caps.iter().find(|c| c.label == ch.label) else {
+                return false;
+            };
+            c.db.len() == n
+                && c.held_by.len() == n
+                && c.probe.bands.len() == n
+                && c.db.iter().all(|v| v.is_finite())
+                && c.probe.bands.iter().zip(hz).all(|(b, &f)| {
+                    b.hz == f
+                        && b.clean_db.is_finite()
+                        && b.max_db.is_finite()
+                        && b.bad_db.is_none_or(f64::is_finite)
+                        && b.suspect_db.is_none_or(f64::is_finite)
+                })
+        })
+}
+
 /// Measure one spot until it is steady. Runs on a worker thread; `view` is what the
 /// screen draws, `events` the live sweep status. Save each finished sweep immediately,
 /// including a partial last round. Only whole rounds enter the estimate.
@@ -913,6 +934,14 @@ pub fn run_spot(
     events: &Sender<SpotEvent>,
     ctx: &egui::Context,
 ) -> Result<SpotMeasurement, MeasureError> {
+    let centres = push::centres();
+    let base = &req.base;
+    let level_dbfs = flatfield_audio::safety::playback_dbfs(base.level_dbfs, base.ceiling_dbfs);
+    let valid = |c: &[Ceiling]| valid_ceilings(c, &req.channels, &centres);
+    if !level_dbfs.is_finite() || !req.ceiling.as_deref().is_none_or(valid) {
+        let msg = "Check the volume on the Level page again.";
+        return Err(AudioError::NotDirect(msg.into()).into());
+    }
     let sh = Shared { view, ctx };
     let cal = req.cal.as_ref();
     let stopped = || req.base.stop.is_stopped();
@@ -947,9 +976,7 @@ pub fn run_spot(
     let mut session_captures: Vec<SessionCapture> = Vec::new();
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
-    let centres = push::centres();
     // Every sweep is checked against the last of its speaker and what Level heard.
-    let level_dbfs = req.base.level_dbfs.min(req.base.ceiling_dbfs);
     let guard = Mutex::new(crate::sweep_guard::Guard::new(
         req.reading.as_ref(),
         cal,
@@ -2711,6 +2738,32 @@ pub fn mic_meter(ui: &mut egui::Ui, tokens: &Tokens, peak_dbfs: Option<f64>, wid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_incomplete_or_invalid_spot_limits() {
+        let hz = push::centres();
+        let ch = [SpotChannel {
+            index: 0,
+            label: "L".into(),
+        }];
+        let valid = |caps: &[Ceiling]| valid_ceilings(caps, &ch, &hz);
+        let (db, held_by) = safe_level::pre_ceiling(None, &MeasureRequest::new("o", "i"));
+        let mut caps = [Ceiling {
+            label: "L".into(),
+            db,
+            held_by,
+            probe: BandLimits::new(),
+        }];
+        assert!(valid(&caps));
+        assert!(!valid(&[]));
+        caps[0].db.pop();
+        assert!(!valid(&caps));
+        caps[0].db.push(f64::NAN);
+        assert!(!valid(&caps));
+        caps[0].db.fill(0.0);
+        caps[0].probe.bands[0].bad_db = Some(f64::INFINITY);
+        assert!(!valid(&caps));
+    }
 
     /// The clip-safety scale as it was computed before the sweep was shared: the sweep
     /// built at its level, laid out by the stimulus plan, filtered.
