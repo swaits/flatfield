@@ -633,6 +633,7 @@ impl FlatfieldApp {
             self.change_target_and_remeasure();
             ctx.request_discard("change target and re-measure");
         }
+        self.draw_listen_panel(ui, ctx, tokens, compact);
     }
 
     pub(crate) fn draw_export_screen(&mut self, ui: &mut egui::Ui, tokens: &Tokens, compact: bool) {

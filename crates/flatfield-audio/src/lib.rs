@@ -19,6 +19,7 @@ pub mod cpal_backend;
 pub mod device;
 pub mod fake;
 pub mod level;
+pub mod listen;
 #[cfg(any(target_os = "macos", test))]
 mod mac_rate;
 pub mod measure;
@@ -38,6 +39,7 @@ pub use level::{
     Instruction, LEVEL_DIGITAL_DBFS, LevelAssessment, LevelOutcome, LevelRequest, LevelTargets,
     LevelUpdate, NOMINAL_SENSITIVITY_DBFS, run_level,
 };
+pub use listen::{ListenControls, ListenMixer, ListenStreamRequest};
 pub use measure::{
     DEFAULT_LEVEL_DBFS, DEFAULT_PLAN_TAIL_S, MeasureError, MeasureRequest, MeasureResult,
     SweepFilter, SweepPreset, VolumeChange, measure, measure_take, snr_estimate_db,

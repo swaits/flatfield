@@ -239,6 +239,7 @@ impl FlatfieldApp {
                         run.stop.stop();
                         run.lost = true;
                     }
+                    self.listen.stop();
                     self.level_heard = None;
                     self.level_view = None;
                     self.safe_ceiling = None;
@@ -262,6 +263,7 @@ impl FlatfieldApp {
                     self.error_message = outcome.vanished_message;
                 }
                 if outcome.level_invalidated && !outcome.any_vanished {
+                    self.listen.stop();
                     self.clear_level_ui();
                 }
                 self.sync_cal_store();

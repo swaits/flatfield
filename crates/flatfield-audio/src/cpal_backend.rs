@@ -100,6 +100,7 @@ pub struct CpalBackend {
     pw_open: PwOpen,
     recheck_every: Duration,
     note: Mutex<Option<String>>,
+    listen_warning: Mutex<Option<String>>,
     checked_mics: Mutex<Vec<String>>,
     /// Run the silent route probe behind the Devices-page note (off for
     /// stubbed backends, which must never open real devices).
@@ -128,6 +129,7 @@ impl CpalBackend {
             pw_open: real_pw_open,
             recheck_every: RECHECK_EVERY,
             note: Mutex::new(None),
+            listen_warning: Mutex::new(None),
             checked_mics: Mutex::default(),
             probe: false,
         }
@@ -1090,6 +1092,9 @@ impl Backend for CpalBackend {
             (_, Some(problem)) => (Err(AudioError::NotDirect(problem)), None),
             (Server::Graph(g), None) => {
                 let devs = g.devices();
+                if let Ok(mut w) = self.listen_warning.lock() {
+                    *w = crate::listen::detect_effects_warning(&g);
+                }
                 let note = self.verified_note(&g, &devs);
                 (Ok(devs), note)
             }
@@ -1138,6 +1143,17 @@ impl Backend for CpalBackend {
 
     fn effects_note(&self) -> Option<String> {
         self.note.lock().ok().and_then(|n| n.clone())
+    }
+
+    fn listen_effects_warning(&self) -> Option<String> {
+        self.listen_warning
+            .lock()
+            .ok()
+            .and_then(|w| w.clone())
+            .or_else(|| self.effects_note())
+    }
+    fn play_listen(&self, out: &str, req: crate::listen::ListenStreamRequest) -> Result<()> {
+        crate::listen::play_output(&*self.source, out, req)
     }
 
     fn play_record(

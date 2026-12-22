@@ -318,6 +318,10 @@ pub struct ReadyToMeasure {
 
 impl ReadyToMeasure {
     #[must_use]
+    pub fn output_name(&self) -> &str {
+        &self.output.0
+    }
+    #[must_use]
     pub fn calibration(&self) -> Option<&Calibration> {
         self.cal.as_ref()
     }

@@ -285,6 +285,7 @@ pub struct FlatfieldApp {
     /// Each speaker's mean over the measured spots (precomputed for Review).
     pub(crate) overall: Vec<SpeakerCurve>,
     pub(crate) review: ReviewState,
+    pub(crate) listen: crate::listen::ListenState,
     /// Each spot's measuring loop: charts, rounds, steadiness (SPEC §4 step 5).
     pub(crate) loop_views: Vec<Arc<Mutex<LoopView>>>,
     /// Where the Measure screen's charts were drawn last frame.
@@ -400,6 +401,7 @@ impl FlatfieldApp {
             screens_warm: false,
             overall: Vec::new(),
             review: ReviewState::new(),
+            listen: crate::listen::ListenState::new(),
             loop_views: Vec::new(),
             charts_rect: None,
             error_db_noted: None,
@@ -610,6 +612,7 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
+        self.listen.stop();
         self.start_packing();
         self.autosave = None;
         self.active_session_path = None;
@@ -667,10 +670,18 @@ impl FlatfieldApp {
         }
     }
 
-    /// Whether any sound is playing or about to (measuring or level test).
+    /// Whether any sound is playing or about to (measuring, level test, or listen).
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        self.is_measuring() || self.is_level_running()
+        self.is_measuring() || self.is_level_running() || self.listen.is_playing()
+    }
+
+    #[must_use]
+    pub fn listen_state(&self) -> &crate::listen::ListenState {
+        &self.listen
+    }
+    pub fn listen_state_mut(&mut self) -> &mut crate::listen::ListenState {
+        &mut self.listen
     }
 
     /// Current plain-language error banner text, if any.
@@ -859,6 +870,7 @@ impl FlatfieldApp {
             active.continue_after.set(false);
             active.stop.stop();
         }
+        self.listen.stop_now();
     }
 
     pub(crate) fn poll_background(&mut self, ctx: &egui::Context) {
@@ -887,6 +899,7 @@ impl FlatfieldApp {
                 .flatten();
             self.close_mic_note = (s.generation, n);
         }
+        self.poll_listen(ctx);
         self.note_error_db();
         self.export.poll_save(ctx);
 
@@ -1050,6 +1063,7 @@ impl eframe::App for FlatfieldApp {
         if let Some(level) = self.active_level.take() {
             level.done.wait(deadline);
         }
+        self.listen.stop_and_wait(deadline);
         if self.wait_for_packing(deadline) {
             self.start_packing();
             self.wait_for_packing(deadline);

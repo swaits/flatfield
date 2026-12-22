@@ -305,6 +305,9 @@ impl Backend for LongNamesBackend {
     ) -> Result<()> {
         self.0.play_loop(o, i, req, cb)
     }
+    fn play_listen(&self, o: &str, req: flatfield_audio::ListenStreamRequest) -> Result<()> {
+        self.0.play_listen(o, req)
+    }
 }
 
 #[test]
@@ -364,6 +367,26 @@ fn every_page_is_accessible_and_locked_steps_say_locked() {
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
     assert_accessible_screen(&mut h, "review");
+
+    // Start Listen on Review: check names, Tab reachability, and single header Stop button.
+    h.get_all_by_label("With correction")
+        .find(|n| n.accesskit_node().role() == Role::Button)
+        .unwrap()
+        .scroll_to_me();
+    h.run_steps(2);
+    h.get_all_by_label("With correction")
+        .find(|n| n.accesskit_node().role() == Role::Button)
+        .unwrap()
+        .click_accesskit();
+    step_until(&mut h, |s| s.listen_state().is_playing());
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("Playback position").is_some(),
+        "Listen position slider must have a screen-reader name"
+    );
+    assert_accessible_screen(&mut h, "review-listening");
+    h.key_press(Key::Escape);
+    step_until(&mut h, |s| !s.listen_state().is_playing());
 
     click(&mut h, "Next: Export", true);
     wait_export_ready(&mut h);
@@ -490,6 +513,36 @@ fn layout_fits_390_960_1280_normal_and_1_5x_text_with_80_letter_device_name() {
     click(&mut h, "Next: Review", true);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     check_all(&mut h, "review");
+
+    // Review with the Listen panel actively playing at 390/960/1280 and 1.0x/1.5x text.
+    h.get_all_by_label("With correction")
+        .find(|n| n.accesskit_node().role() == Role::Button)
+        .unwrap()
+        .scroll_to_me();
+    h.run_steps(2);
+    h.get_all_by_label("With correction")
+        .find(|n| n.accesskit_node().role() == Role::Button)
+        .unwrap()
+        .click_accesskit();
+    step_until(&mut h, |s| s.listen_state().is_playing());
+    for scale in [1.0f32, 1.5] {
+        h.state_mut().set_text_scale(scale);
+        for (w, hgt) in [(390.0, 844.0), (960.0, 600.0), (1280.0, 800.0)] {
+            h.set_size(Vec2::new(w, hgt));
+            h.run_steps(2);
+            h.get_all_by_label("With correction")
+                .find(|n| n.accesskit_node().role() == Role::Button)
+                .unwrap()
+                .scroll_to_me();
+            h.run_steps(3);
+            assert_layout_fits(&h, &format!("review-listening-{w}-x{scale}"));
+        }
+    }
+    h.state_mut().set_text_scale(1.0);
+    h.set_size(Vec2::new(1280.0, 800.0));
+    h.run_steps(2);
+    h.state_mut().listen_state_mut().stop();
+    step_until(&mut h, |s| !s.listen_state().is_playing());
     click(&mut h, "Next: Export", true);
     wait_export_ready(&mut h);
     let tmp = save_into(&mut h, "access-layout", "Saved");

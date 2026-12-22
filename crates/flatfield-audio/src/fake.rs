@@ -298,6 +298,32 @@ impl Backend for FakeBackend {
         }
     }
 
+    fn play_listen(&self, _: &str, req: crate::listen::ListenStreamRequest) -> Result<()> {
+        let mut m = crate::listen::ListenMixer::new(&req);
+        let (mut buf, mut n, mut pk) = (vec![0.0f32; CHUNK * 2], 0, [0.0f64; 2]);
+        while !m.is_silent_after_stop() {
+            if self.stop_after_samples.is_some_and(|at| n >= at) {
+                req.stop.stop();
+            }
+            m.render_interleaved(&mut buf, 2);
+            for f in buf.as_chunks::<2>().0 {
+                pk = [
+                    pk[0].max(f64::from(f[0]).abs()),
+                    pk[1].max(f64::from(f[1]).abs()),
+                ];
+            }
+            n += CHUNK;
+            if self.loop_speedup > 0.0 {
+                let s = CHUNK as f64 / f64::from(req.sample_rate) / self.loop_speedup;
+                std::thread::sleep(std::time::Duration::from_secs_f64(s));
+            }
+        }
+        if let Ok(mut p) = self.loop_peaks.lock() {
+            *p = vec![(0, pk[0]), (1, pk[1])];
+        }
+        Ok(())
+    }
+
     fn record(&self, _input_name: &str, req: RecordRequest) -> Result<Capture> {
         let rate = self.input_rate.unwrap_or(req.sample_rate);
         check_rates(req.sample_rate, rate, rate, req.allow_rate_mismatch)?;
