@@ -145,10 +145,10 @@ pub(crate) fn decode_cap(bytes: &[u8], left: &mut u64) -> Result<(u32, Vec<f32>)
     let cap = usize::try_from(total_samples)
         .map_err(|_| SessionError::Flac("FLAC sample count exceeds addressable memory".into()))?;
     let max = (*left).min(60 * u64::from(sample_rate));
-    if sample_rate > 384_000 || total_samples > max {
+    if sample_rate > 384_000 || total_samples == 0 || total_samples > max {
         return Err(SessionError::Corrupt("The recording is too long.".into()));
     }
-    let mut pcm = Vec::with_capacity(cap);
+    let mut pcm = Vec::with_capacity(cap.min(262_144));
     let mut frame = [0; 8192];
     loop {
         let n = reader

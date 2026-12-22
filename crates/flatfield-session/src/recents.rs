@@ -1,7 +1,8 @@
 //! Recent sessions list for the Home screen (`$XDG_DATA_HOME/flatfield/recent.json`).
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,10 @@ use crate::model::{CaptureKind, ScenarioKind, Session, SessionError, now_utc_iso
 
 /// Maximum number of recent sessions retained in `recent.json`.
 pub const MAX_RECENT_SESSIONS: usize = 50;
+/// Maximum `recent.json` byte size read before rejecting as oversized (1 MiB).
+pub const MAX_RECENTS_BYTES: u64 = 1024 * 1024;
+/// Maximum entries accepted from `recent.json`.
+const MAX_RECENT_PARSE: usize = 1_000;
 
 /// One item in the Home screen's recent sessions list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,10 +74,40 @@ impl RecentSessions {
         &self.file_path
     }
 
+    /// Parse `recent.json` bytes with count and numeric sanity limits.
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Vec<RecentEntry>, SessionError> {
+        if bytes.len() as u64 > MAX_RECENTS_BYTES {
+            return Err(SessionError::Corrupt(
+                "The saved list of measurements is too large.".into(),
+            ));
+        }
+        let entries = serde_json::from_slice::<Vec<RecentEntry>>(bytes)?;
+        if entries.len() > MAX_RECENT_PARSE
+            || entries
+                .iter()
+                .any(|e| !e.error_db.is_none_or(f64::is_finite))
+        {
+            return Err(SessionError::Corrupt(
+                "The saved list of measurements is damaged.".into(),
+            ));
+        }
+        Ok(entries)
+    }
+
     /// Read recent sessions, most recent first, dropping any files no longer present on disk.
     pub fn list(&self) -> Result<Vec<RecentEntry>, SessionError> {
-        let raw = match fs::read(&self.file_path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<RecentEntry>>(&bytes)?,
+        let raw = match File::open(&self.file_path) {
+            Ok(file) => {
+                let len = file.metadata()?.len();
+                if len > MAX_RECENTS_BYTES {
+                    return Err(SessionError::Corrupt(
+                        "The saved list of measurements is too large.".into(),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(len.min(65_536) as usize);
+                file.take(MAX_RECENTS_BYTES + 1).read_to_end(&mut bytes)?;
+                Self::parse_bytes(&bytes)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(SessionError::Io(e)),
         };

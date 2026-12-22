@@ -754,3 +754,14 @@ fn a_failed_solve_offers_try_again() {
     rs.poll(&ctx, spots, &[], cal.as_ref());
     assert_eq!(rs.solves_started(), 2, "Try again starts a new solve");
 }
+
+#[test]
+fn invalid_decisions_bounds_are_rejected() {
+    for bad in [
+        r#"{"target":"laptop","bass_db":1e100,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"}"#,
+        r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":-5.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"}"#,
+        r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":10.0,"channel_mode":"linked"}"#,
+    ] {
+        assert!(serde_json::from_str::<Decisions>(bad).is_err(), "{bad}");
+    }
+}

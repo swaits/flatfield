@@ -66,7 +66,17 @@ impl SessionError {
     /// Plain-English message suitable for showing directly to the user in the UI.
     #[must_use]
     pub fn plain_message(&self) -> String {
-        self.to_string()
+        match self {
+            Self::Zip(_) | Self::Json(_) | Self::InvalidSchemaVersion { .. } => {
+                "This file is damaged or isn't a Flatfield measurement. Your other measurements \
+                 are fine."
+                    .to_string()
+            }
+            Self::Flac(_) => {
+                "An audio recording in this file is damaged or unreadable.".to_string()
+            }
+            _ => self.to_string(),
+        }
     }
 }
 

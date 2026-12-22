@@ -183,12 +183,45 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<(Manifest, BTreeSet<String>), Se
     let manifest: Manifest = serde_json::from_value(raw)?;
     // Setup allows 999 seats. Legacy plans may be absent or use sparse one-based IDs.
     let invalid = || SessionError::Corrupt("Invalid listening positions or sweep settings.".into());
+    if manifest
+        .captures
+        .len()
+        .saturating_add(manifest.unfinished.len())
+        > 16_384
+        || manifest.level_history.len() > 1_024
+        || manifest.channel_layout.channels.len() > 64
+        || !manifest.error_db.is_none_or(f64::is_finite)
+    {
+        return Err(invalid());
+    }
+    for lvl in manifest.level.iter().chain(&manifest.level_history) {
+        if !lvl.digital_dbfs.is_finite()
+            || !lvl.target_spl.is_finite()
+            || !lvl.measured_spl.is_none_or(f64::is_finite)
+            || lvl.band_centers_hz.len() > 1_024
+            || lvl.noise_floor_spl.len() > 1_024
+        {
+            return Err(invalid());
+        }
+    }
     let spots: BTreeSet<_> = manifest.spots.iter().map(|s| s.index).collect();
     if spots.len() != manifest.spots.len() || spots.iter().any(|s| !(1..=999).contains(s)) {
         return Err(invalid());
     }
     for entry in manifest.captures.iter().chain(&manifest.unfinished) {
         validate_flat_filename(&entry.file, "recording")?;
+        if entry.channels_played.len() > 64
+            || entry
+                .model_adjust_db
+                .as_ref()
+                .is_some_and(|v| v.len() > 1_024 || v.iter().any(|x| !x.is_finite()))
+            || entry
+                .played_through
+                .as_ref()
+                .is_some_and(|p| p.filters.len() > 512 || !p.gain_db.is_finite())
+        {
+            return Err(invalid());
+        }
         if entry
             .spot_index
             .is_some_and(|s| !(1..=999).contains(&s) || (!spots.is_empty() && !spots.contains(&s)))
