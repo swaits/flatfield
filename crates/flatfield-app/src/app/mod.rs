@@ -12,9 +12,12 @@ use crate::spots::{
     LAPTOP_SPOTS, SpeakerCurve, Spot, SpotMeasurement, SpotStatus, average_curve, spot_weights,
 };
 use crate::sub::{self, MissingSub};
-use crate::theme::{SPACE_MD, SPACE_SM, ThemeMode, apply_theme, apply_theme_to_ui, install_fonts};
+use crate::theme::{
+    RAIL_COLLAPSE_BREAKPOINT, RAIL_COLLAPSED_WIDTH, RAIL_WIDTH, SPACE_MD, SPACE_SM, ThemeMode,
+    apply_theme, apply_theme_to_ui_scaled, draw_focused_ring, install_fonts,
+};
 use crate::worker::Worker;
-use egui::{Frame, Key, Margin, Rect, ScrollArea};
+use egui::{Frame, Key, Margin, Rect, ScrollArea, pos2};
 use flatfield_audio::spot::SpotEvent;
 use flatfield_audio::{
     AudioError, Backend, Capture, DeviceInfo, Exclusive, LevelOutcome, LevelUpdate, MeasureError,
@@ -214,6 +217,7 @@ pub struct FlatfieldApp {
     pub(crate) backend: Arc<dyn Backend>,
     pub(crate) is_fake_audio: bool,
     pub(crate) theme_mode: ThemeMode,
+    pub(crate) text_scale: f32,
     pub(crate) devices: Vec<DeviceInfo>,
     /// Chosen output, microphone, that microphone's calibration, and checked level.
     pub(crate) connected: Connected,
@@ -297,6 +301,8 @@ pub struct FlatfieldApp {
     pub(crate) error_db_noted: Option<f64>,
     /// What the scrolled page covered last frame, margins included.
     pub(crate) page_rect: Option<Rect>,
+    /// What the bottom bar covered last frame.
+    pub(crate) bottom_rect: Option<Rect>,
     pub(crate) export: ExportState,
     /// Directory where new autosaved `.flatfield` sessions are created.
     pub(crate) sessions_dir: Option<PathBuf>,
@@ -351,6 +357,7 @@ impl FlatfieldApp {
             retry: None,
             is_fake_audio,
             theme_mode: ThemeMode::Auto,
+            text_scale: 1.0,
             devices: Vec::new(),
             connected: Connected::new(),
             session_calibration: None,
@@ -404,6 +411,7 @@ impl FlatfieldApp {
             charts_rect: None,
             error_db_noted: None,
             page_rect: None,
+            bottom_rect: None,
             export: ExportState::new(ScenarioKind::Laptop),
             sessions_dir: if is_fake_audio {
                 None
@@ -423,6 +431,9 @@ impl FlatfieldApp {
             opened_from_disk: false,
             recovery_notice: None,
         };
+        if is_fake_audio {
+            app.export.set_open_folder_fn(|_| Ok(()));
+        }
         app.refresh_recents();
         app.refresh_devices();
         if !is_fake_audio {
@@ -482,6 +493,11 @@ impl FlatfieldApp {
     /// Force dark or light theme (used by tests/screenshots and manual toggle).
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
+    }
+
+    /// Scale UI text sizes (used by tests to verify 1.5x text layout).
+    pub fn set_text_scale(&mut self, scale: f32) {
+        self.text_scale = scale.clamp(0.5, 3.0);
     }
 
     /// Whether a device enumeration is still running in the background.
@@ -740,6 +756,12 @@ impl FlatfieldApp {
         &self.export
     }
 
+    /// Bottom navigation bar rectangle from the last frame.
+    #[must_use]
+    pub fn bottom_bar_rect(&self) -> Option<Rect> {
+        self.bottom_rect
+    }
+
     /// Mutably access the Export screen state.
     pub fn export_state_mut(&mut self) -> &mut ExportState {
         &mut self.export
@@ -876,7 +898,7 @@ impl FlatfieldApp {
 
 impl eframe::App for FlatfieldApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let tokens = apply_theme_to_ui(ui, self.theme_mode);
+        let tokens = apply_theme_to_ui_scaled(ui, self.theme_mode, self.text_scale);
         let ctx = ui.ctx().clone();
         if !self.glyphs_warm {
             // First frame: the fonts are live now.
@@ -894,83 +916,108 @@ impl eframe::App for FlatfieldApp {
 
         let window_size = ctx.input(|i| i.viewport_rect().size());
         let compact = window_size.y < 680.0 || window_size.x < 1040.0;
+        let rail_w = if window_size.x < RAIL_COLLAPSE_BREAKPOINT {
+            RAIL_COLLAPSED_WIDTH
+        } else {
+            RAIL_WIDTH
+        };
 
-        // Rail and bottom bar first, so a click there shows the new screen
-        // in this same frame.
+        // Rail first, then page content, then bottom bar (reading and Tab order).
         self.draw_rail(ui, &tokens, window_size.x);
-        self.draw_bottom_bar(ui, &ctx, &tokens);
+        let avail = ui.available_rect_before_wrap();
+        let bar_h = self.bottom_bar_height(ui).min(avail.height());
+        let top_rect = Rect::from_min_max(avail.min, pos2(avail.right(), avail.bottom() - bar_h));
+        let bottom_rect = Rect::from_min_max(pos2(avail.left(), top_rect.bottom()), avail.max);
+        self.bottom_rect = Some(bottom_rect);
 
         // Content: 24 px margins on every side. The scroll area runs to the
         // window's right and bottom edges (scrollbar at the edge) and carries
         // the right/bottom margin inside, so cards are never clipped.
         const M: i8 = 24;
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(tokens.bg).inner_margin(Margin {
-                left: M,
-                right: 0,
-                top: if compact { 16 } else { M },
-                bottom: 0,
-            }))
-            .show(ui, |ui| {
-                Frame::new()
-                    .inner_margin(Margin {
-                        right: M,
-                        ..Margin::ZERO
-                    })
-                    .show(ui, |ui| self.draw_header(ui, &tokens, compact));
-                ui.add_space(if compact { 8.0 } else { SPACE_MD });
+        let top_pad = if compact { 16 } else { M };
+        let mut scroll_clip = None;
+        ui.painter().rect_filled(top_rect, 0.0, tokens.bg);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
+            ui.set_clip_rect(top_rect);
+            Frame::new()
+                .fill(tokens.bg)
+                .inner_margin(Margin {
+                    left: M,
+                    right: 0,
+                    top: top_pad,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(
+                        (top_rect.width() - M as f32).max(0.0),
+                        (top_rect.height() - top_pad as f32).max(0.0),
+                    ));
+                    Frame::new()
+                        .inner_margin(Margin {
+                            right: M,
+                            ..Margin::ZERO
+                        })
+                        .show(ui, |ui| self.draw_header(ui, &tokens, compact));
+                    ui.add_space(if compact { 8.0 } else { SPACE_MD });
 
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let page = Frame::new()
-                            .inner_margin(Margin {
-                                right: M,
-                                bottom: M,
-                                ..Margin::ZERO
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if let Some(msg) = self.error_message.clone() {
-                                    let (again, skip) = self.draw_error_banner(ui, &tokens, &msg);
-                                    if again {
-                                        self.try_again(&ctx);
-                                    } else if skip {
-                                        self.skip_close_mic();
+                    ScrollArea::vertical()
+                        .max_height(ui.available_height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            scroll_clip = Some(ui.clip_rect());
+                            let page = Frame::new()
+                                .inner_margin(Margin {
+                                    right: M,
+                                    bottom: M,
+                                    ..Margin::ZERO
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if let Some(msg) = self.error_message.clone() {
+                                        let (again, skip) =
+                                            self.draw_error_banner(ui, &tokens, &msg);
+                                        if again {
+                                            self.try_again(&ctx);
+                                        } else if skip {
+                                            self.skip_close_mic();
+                                        }
+                                        ui.add_space(SPACE_SM);
                                     }
-                                    ui.add_space(SPACE_SM);
-                                }
-                                match self.screen {
-                                    Screen::Home => {
-                                        self.draw_home_screen(ui, &tokens, compact);
+                                    match self.screen {
+                                        Screen::Home => {
+                                            self.draw_home_screen(ui, &tokens, compact);
+                                        }
+                                        Screen::Scenario => {
+                                            self.draw_scenario_screen(ui, &tokens, compact);
+                                        }
+                                        Screen::Connect => {
+                                            self.draw_connect_screen(ui, &ctx, &tokens, compact);
+                                        }
+                                        Screen::Level => {
+                                            self.draw_level_screen(ui, &ctx, &tokens, compact);
+                                        }
+                                        Screen::Measure => {
+                                            self.draw_measure_screen(ui, &tokens, compact);
+                                        }
+                                        Screen::Review => {
+                                            self.draw_review_screen(ui, &ctx, &tokens, compact);
+                                        }
+                                        Screen::Export => {
+                                            self.draw_export_screen(ui, &tokens, compact);
+                                        }
                                     }
-                                    Screen::Scenario => {
-                                        self.draw_scenario_screen(ui, &tokens, compact);
+                                    if !self.screens_warm {
+                                        self.screens_warm = true;
+                                        self.warm_other_screens(ui, &ctx, &tokens, compact);
                                     }
-                                    Screen::Connect => {
-                                        self.draw_connect_screen(ui, &ctx, &tokens, compact);
-                                    }
-                                    Screen::Level => {
-                                        self.draw_level_screen(ui, &ctx, &tokens, compact);
-                                    }
-                                    Screen::Measure => {
-                                        self.draw_measure_screen(ui, &tokens, compact);
-                                    }
-                                    Screen::Review => {
-                                        self.draw_review_screen(ui, &ctx, &tokens, compact);
-                                    }
-                                    Screen::Export => {
-                                        self.draw_export_screen(ui, &tokens, compact);
-                                    }
-                                }
-                                if !self.screens_warm {
-                                    self.screens_warm = true;
-                                    self.warm_other_screens(ui, &ctx, &tokens, compact);
-                                }
-                            });
-                        self.page_rect = Some(page.response.rect);
-                    });
-            });
+                                });
+                            self.page_rect = Some(page.response.rect);
+                        });
+                });
+        });
+
+        self.draw_bottom_bar(ui, &ctx, &tokens, bottom_rect);
+        draw_focused_ring(&ctx, &tokens, scroll_clip, bottom_rect, rail_w);
     }
 
     fn on_exit(&mut self) {

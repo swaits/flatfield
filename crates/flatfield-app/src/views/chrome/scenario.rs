@@ -18,9 +18,18 @@ impl FlatfieldApp {
     ) {
         let locked = self.opened_from_disk || self.is_measuring() || self.measured_spots() > 0;
         let gap = if compact { 6. } else { 12. };
-        let w = (ui.available_width() - 2. * gap) / 3.;
-        let stacked = w < 148.;
-        let card = vec2(w.floor(), if stacked { 68. } else { 54. });
+        let cols = Scenario::ALL.len().max(1) as f32;
+        let w = (ui.available_width() - (cols - 1.) * gap) / cols;
+        let stacked = w < 160.;
+        let body_h = ui.text_style_height(&TextStyle::Body);
+        let card = vec2(
+            w.floor(),
+            if stacked {
+                68.0_f32.max(body_h * 2.0 + 34.0)
+            } else {
+                54.0_f32.max(body_h + 24.0)
+            },
+        );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for sc in Scenario::ALL {
@@ -55,7 +64,7 @@ impl FlatfieldApp {
         } else {
             let mut count = self.sub_count.unwrap_or_default();
             ui.add_enabled_ui(!locked, |ui| {
-                crate::views::chrome::setup::equipment(ui, laptop, &mut count)
+                crate::views::chrome::setup::equipment(ui, tokens, laptop, &mut count)
             });
             if !locked && !laptop && Some(count) != self.sub_count {
                 self.sub_count = Some(count);
@@ -143,6 +152,7 @@ impl FlatfieldApp {
                         RichText::new(text)
                     };
                     let btn = egui::Button::selectable(active == curve, text)
+                        .wrap()
                         .min_size(vec2(0.0, MIN_HIT_TARGET));
                     let resp = ui
                         .add_enabled(!target_locked, btn)
@@ -250,15 +260,19 @@ pub(crate) fn scenario_card(
         tokens.text_muted
     };
 
+    let body_size = TextStyle::Body.resolve(ui.style()).size;
     if stacked {
         let icon = egui::Rect::from_center_size(
-            pos2(rect.center().x, rect.top() + 20.0),
+            pos2(rect.center().x, rect.top() + 18.0),
             vec2(24.0, 22.0),
         );
         paint_scenario_icon(&p, icon, sc, icon_color);
         let galley = p.layout(
             sc.title().to_string(),
-            egui::FontId::new(12.0, egui::FontFamily::Name("semibold".into())),
+            egui::FontId::new(
+                (body_size * 0.9).max(12.0),
+                egui::FontFamily::Name("semibold".into()),
+            ),
             title_color,
             rect.width() - 8.0,
         );
@@ -268,7 +282,7 @@ pub(crate) fn scenario_card(
         p.galley(pos2(gx, gy), galley, title_color);
     } else {
         let icon_size = vec2(26.0, 24.0);
-        let font = egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into()));
+        let font = egui::FontId::new(body_size, egui::FontFamily::Name("semibold".into()));
         let galley = p.layout_no_wrap(sc.title().to_string(), font, title_color);
         let gap = 10.0;
         let group_w = icon_size.x + gap + galley.size().x;

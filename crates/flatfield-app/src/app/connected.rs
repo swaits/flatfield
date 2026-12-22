@@ -78,6 +78,8 @@ impl NotReady {
     }
 }
 
+const UNKNOWN_MIC: &str = "Unknown microphone. Its frequency correction is used, but not its \
+     loudness, so the level stays lower. Check that this file matches it.";
 const MIC_MISMATCH: &str =
     "This file is for a different microphone. Only its frequency correction will be used.";
 
@@ -389,7 +391,7 @@ impl Connected {
     pub fn trusted(&self) -> bool {
         let cal = self
             .calibration()
-            .filter(|c| self.mic_match(c) != Some(false));
+            .filter(|c| self.mic_match(c) == Some(true));
         self.mic_volume_checked && crate::safe_level::needs_full_mic_volume(cal)
     }
     fn mic_match(&self, cal: &Calibration) -> Option<bool> {
@@ -398,9 +400,16 @@ impl Connected {
     }
     fn mic_warning(&self, cal: &Calibration) -> Option<String> {
         match self.mic_match(cal) {
-            Some(true) => None,
+            Some(true) => {
+                let name = self.input_name()?;
+                let other = crate::safe_level::other_serial(cal, name)?;
+                Some(format!(
+                    "This file is for microphone {}, this one is {other}. Check that it matches.",
+                    cal.serial.as_deref().unwrap_or_default().trim()
+                ))
+            }
             Some(false) => Some(MIC_MISMATCH.into()),
-            None => Some("Unknown microphone. Check that this file matches it.".into()),
+            None => Some(UNKNOWN_MIC.into()),
         }
     }
     #[must_use]
@@ -994,7 +1003,8 @@ mod tests {
         };
         assert_eq!(check("UMIK-1"), (false, true));
         assert_eq!(check("Umik-2  Gain: 18dB"), (true, false));
-        assert_eq!(check("USB"), (true, true));
+        // C2-F1: an unknown microphone keeps only the frequency correction, and says so.
+        assert_eq!(check("USB"), (false, true));
         for input in [name, "front:CARD=UMIK1,DEV=0"] {
             let req = crate::level_request("o".into(), input.into(), 0, c.calibration());
             assert!(!req.needs_full_mic_volume);

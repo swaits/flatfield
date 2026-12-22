@@ -199,6 +199,9 @@ pub struct ExportState {
     failed_fit: Option<u64>,
     /// Test hook: extra level on the last speaker of every app's correction, dB.
     level_difference_db: f64,
+    /// Platform folder-opening action (stand-in in tests so no window opens).
+    open_folder_fn: fn(&Path) -> Result<(), String>,
+    open_error: Option<String>,
 }
 
 impl Default for ExportState {
@@ -234,6 +237,8 @@ impl ExportState {
             pending: None,
             failed_fit: None,
             level_difference_db: 0.0,
+            open_folder_fn: open_folder_system,
+            open_error: None,
         }
     }
 
@@ -364,6 +369,17 @@ impl ExportState {
         self.save_delay = Duration::from_millis(ms);
     }
 
+    /// Replace the system folder opener (used in tests so no window opens).
+    pub fn set_open_folder_fn(&mut self, opener: fn(&Path) -> Result<(), String>) {
+        self.open_folder_fn = opener;
+    }
+
+    /// Latest error from clicking "Open folder", if any.
+    #[must_use]
+    pub fn open_folder_error(&self) -> Option<&str> {
+        self.open_error.as_deref()
+    }
+
     /// The person left the Export screen: stop any fitting still running. Coming back
     /// starts it again.
     pub fn leave(&mut self) {
@@ -459,6 +475,7 @@ impl ExportState {
         self.readme_heights = None;
         self.readme_measuring = None;
         self.saved = None;
+        self.open_error = None;
         let ctx_tx = ctx.clone();
         self.saving = Some(std::thread::spawn(move || {
             let outcome = run_save(job);
@@ -692,14 +709,17 @@ impl ExportState {
                     .color(tokens.text),
             );
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Flatfield saves a version for every sound app it supports, plus a README \
-                     and an index.html page. Open index.html in your web browser for \
-                     step-by-step instructions.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Flatfield saves a version for every sound app it supports, plus a README \
+                         and an index.html page. Open index.html in your web browser for \
+                         step-by-step instructions.",
+                    )
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
                 )
-                .text_style(TextStyle::Small)
-                .color(tokens.text_muted),
+                .wrap(),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -712,43 +732,72 @@ impl ExportState {
             });
             ui.add_space(SPACE_SM);
 
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    RichText::new("Name")
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                );
-                let edit_w = (ui.available_width() - PRIMARY_BTN_MIN_WIDTH - SPACE_MD).max(200.0);
-                let resp = ui
-                    .add_enabled_ui(!saving, |ui| {
-                        ui.add_sized(
-                            vec2(edit_w, MIN_HIT_TARGET + 4.0),
-                            TextEdit::singleline(&mut self.name_text),
-                        )
-                    })
-                    .inner
-                    .labelled_by(lbl.id);
-                if resp.changed() {
-                    self.confirm_overwrite = false;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_save = ready
-                        && !saving
-                        && self.has_parent()
-                        && !clean_name(&self.name_text).is_empty();
-                    let save_btn = egui::Button::new(
-                        RichText::new("Save all formats")
-                            .color(tokens.accent_on)
-                            .strong(),
-                    )
-                    .fill(tokens.accent)
-                    .corner_radius(CornerRadius::same(RADIUS_CARD))
-                    .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, PRIMARY_BTN_HEIGHT));
+            let can_save =
+                ready && !saving && self.has_parent() && !clean_name(&self.name_text).is_empty();
+            let btn_h = PRIMARY_BTN_HEIGHT.max(ui.text_style_height(&TextStyle::Button) + 12.0);
+            let save_btn = egui::Button::new(
+                RichText::new("Save all formats")
+                    .color(tokens.accent_on)
+                    .strong(),
+            )
+            .fill(tokens.accent)
+            .corner_radius(CornerRadius::same(RADIUS_CARD))
+            .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, btn_h));
+            if ui.available_width() < 440.0 {
+                ui.horizontal(|ui| {
+                    let lbl = ui.label(
+                        RichText::new("Name")
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    );
+                    let edit_w = (ui.available_width() - SPACE_XS).max(80.0);
+                    let resp = ui
+                        .add_enabled_ui(!saving, |ui| {
+                            ui.add_sized(
+                                vec2(edit_w, MIN_HIT_TARGET + 4.0),
+                                TextEdit::singleline(&mut self.name_text),
+                            )
+                        })
+                        .inner
+                        .labelled_by(lbl.id);
+                    if resp.changed() {
+                        self.confirm_overwrite = false;
+                    }
+                });
+                ui.add_space(SPACE_XS);
+                ui.horizontal(|ui| {
                     if ui.add_enabled(can_save, save_btn).clicked() {
                         trigger_save = true;
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    let lbl = ui.label(
+                        RichText::new("Name")
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    );
+                    let edit_w =
+                        (ui.available_width() - PRIMARY_BTN_MIN_WIDTH - SPACE_MD - 48.0).max(120.0);
+                    let resp = ui
+                        .add_enabled_ui(!saving, |ui| {
+                            ui.add_sized(
+                                vec2(edit_w, MIN_HIT_TARGET + 4.0),
+                                TextEdit::singleline(&mut self.name_text),
+                            )
+                        })
+                        .inner
+                        .labelled_by(lbl.id);
+                    if resp.changed() {
+                        self.confirm_overwrite = false;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add_enabled(can_save, save_btn).clicked() {
+                            trigger_save = true;
+                        }
+                    });
+                });
+            }
             ui.add_space(4.0);
             let row = vec2(ui.available_width(), MIN_HIT_TARGET);
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
@@ -824,14 +873,17 @@ impl ExportState {
                         );
                     });
                     ui.add_space(SPACE_XS);
-                    ui.label(
-                        RichText::new(
-                            "The files Flatfield saved there last time are removed, and files with the same names are replaced. Anything else you put there stays.",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "The files Flatfield saved there last time are removed, and files with the same names are replaced. Anything else you put there stays.",
+                            )
+                            .color(tokens.text),
                         )
-                        .color(tokens.text),
+                        .wrap(),
                     );
                     ui.add_space(SPACE_SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .add(egui::Button::new("Save over them").min_size(vec2(140.0, MIN_HIT_TARGET)))
                             .clicked()
@@ -866,13 +918,32 @@ impl ExportState {
             ui.add_space(gutter);
             card_frame(tokens, pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if clean_ok {
-                        paint_status_dot(ui, 8.0, tokens.ok);
-                    } else {
-                        paint_warn_glyph(ui, 16.0, tokens.warn);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let text = if clean_ok {
+                    format!("Saved to the folder \"{name}\"")
+                } else if ok {
+                    format!("Saved to the folder \"{name}\" with warnings")
+                } else {
+                    format!("Saving to \"{name}\" did not finish")
+                };
+                if ui.available_width() < 440.0 {
+                    ui.horizontal_top(|ui| {
+                        if clean_ok {
+                            paint_status_dot(ui, 8.0, tokens.ok);
+                        } else {
+                            paint_warn_glyph(ui, 16.0, tokens.warn);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&text)
+                                    .text_style(heading_style())
+                                    .color(tokens.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(SPACE_XS);
+                    ui.horizontal(|ui| {
                         if ui
                             .add(
                                 egui::Button::new("Open folder")
@@ -882,26 +953,37 @@ impl ExportState {
                         {
                             open_clicked = true;
                         }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let name = dir.file_name().unwrap_or_default().to_string_lossy();
-                            let text = if clean_ok {
-                                format!("Saved to the folder \"{name}\"")
-                            } else if ok {
-                                format!("Saved to the folder \"{name}\" with warnings")
-                            } else {
-                                format!("Saving to \"{name}\" did not finish")
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(text)
-                                        .text_style(heading_style())
-                                        .color(tokens.text),
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if clean_ok {
+                            paint_status_dot(ui, 8.0, tokens.ok);
+                        } else {
+                            paint_warn_glyph(ui, 16.0, tokens.warn);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("Open folder")
+                                        .min_size(vec2(120.0, MIN_HIT_TARGET)),
                                 )
-                                .truncate(),
-                            );
+                                .clicked()
+                            {
+                                open_clicked = true;
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&text)
+                                            .text_style(heading_style())
+                                            .color(tokens.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                });
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(dir.display().to_string())
@@ -912,28 +994,41 @@ impl ExportState {
                     .wrap(),
                 );
                 if saved.pages_written {
-                    ui.label(
-                        RichText::new(
-                            "Open index.html there in your web browser for step-by-step instructions.",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Open index.html there in your web browser for step-by-step instructions.",
+                            )
+                            .color(tokens.text),
                         )
-                        .color(tokens.text),
+                        .wrap(),
+                    );
+                }
+                if let Some(err) = &self.open_error {
+                    ui.add(
+                        egui::Label::new(RichText::new(err).color(tokens.danger)).wrap(),
                     );
                 }
                 if refused > 0 {
-                    ui.label(
-                        RichText::new(if refused == 1 {
-                            "1 app could not be saved. The reason is in its section below."
-                                .to_string()
-                        } else {
-                            format!(
-                                "{refused} apps could not be saved. The reasons are in their sections below."
-                            )
-                        })
-                        .color(tokens.accent_text),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if refused == 1 {
+                                "1 app could not be saved. The reason is in its section below."
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "{refused} apps could not be saved. The reasons are in their sections below."
+                                )
+                            })
+                            .color(tokens.accent_text),
+                        )
+                        .wrap(),
                     );
                 }
                 for problem in &saved.problems {
-                    ui.label(RichText::new(problem).color(tokens.accent_text));
+                    ui.add(
+                        egui::Label::new(RichText::new(problem).color(tokens.accent_text)).wrap(),
+                    );
                 }
             });
             if !self.readme.is_empty() {
@@ -969,16 +1064,37 @@ impl ExportState {
                     card(&mut hidden);
                 }
             }
-            if open_clicked
-                && let Ok(path) = std::path::absolute(&dir)
-                && let Ok(url) = url::Url::from_directory_path(path)
-            {
-                // Encode drive letters, spaces and # in the native folder path.
-                // The offscreen harness discards this event.
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url.as_str()));
+            if open_clicked {
+                self.open_error = (self.open_folder_fn)(&dir).err().map(|why| {
+                    format!(
+                        "Couldn't open the folder automatically ({why}). You can open it \
+                         yourself at the path above."
+                    )
+                });
             }
         }
     }
+}
+
+/// Open `dir` in the platform's file manager.
+pub(crate) fn open_folder_system(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err("the folder is not on disk anymore".to_string());
+    }
+    let path = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    cmd.arg(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// The working state (tinted, with a spinner), or an empty row of the same height.
@@ -988,6 +1104,7 @@ fn status_row(ui: &mut egui::Ui, tokens: &Tokens, working: Option<(&str, &str)>)
     } else {
         egui::Color32::TRANSPARENT
     };
+    let min_h = WORK_ROW_H.max(ui.text_style_height(&TextStyle::Body) * 2.0);
     Frame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(RADIUS_CHIP))
@@ -995,8 +1112,8 @@ fn status_row(ui: &mut egui::Ui, tokens: &Tokens, working: Option<(&str, &str)>)
         .inner_margin(Margin::symmetric(if working.is_some() { 12 } else { 0 }, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let row = vec2(ui.available_width(), WORK_ROW_H);
-            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_height(min_h);
+            ui.horizontal_wrapped(|ui| {
                 if let Some((title, detail)) = working {
                     working_label(ui, tokens, title, detail);
                 } else {
