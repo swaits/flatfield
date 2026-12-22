@@ -433,8 +433,13 @@ fn unfinished_session_is_listed_and_resumes() {
         "recovery is said plainly"
     );
 
-    // Keep going: measure the next spot into the same session.
+    // Keep going: re-check Level, then measure the next spot into the same session.
     let counts_before = Session::open(&path).unwrap().session.captures.len();
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
     h.state_mut().set_screen(Screen::Measure);
     h.step();
     assert_eq!(h.state().current_spot(), 1);
@@ -804,6 +809,12 @@ fn remeasure_of_an_old_three_take_session_drops_the_old_takes() {
     let mut h = app(Laptop::new(None), &dir);
     h.state_mut().open_session(&path);
     h.step();
+    // Reopened sessions require a fresh Level check before retaking a spot.
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
     h.state_mut().set_screen(Screen::Measure);
     h.state_mut().select_spot(0);
     h.step();

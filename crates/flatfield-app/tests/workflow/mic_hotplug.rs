@@ -184,7 +184,7 @@ fn refresh_with_umik_selected_keeps_it_selected() {
 }
 
 #[test]
-fn unplugged_umik_falls_back_to_the_built_in_mic() {
+fn unplugged_umik_leaves_empty_choice_and_reconnect_restores_it() {
     let mut devices = laptop_only();
     devices.push(umik());
     let backend = Hotplug::new(devices);
@@ -197,8 +197,19 @@ fn unplugged_umik_falls_back_to_the_built_in_mic() {
 
     assert!(h.query_by_value("UMIK-2 measurement microphone").is_none());
     assert!(
-        h.query_by_value("Built-in microphone").is_some(),
-        "falls back when the selected mic goes away"
+        h.query_by_value("Built-in microphone").is_none(),
+        "an unplugged mic must leave an empty choice, never swap to another mic"
+    );
+    assert!(
+        h.state().error_message().is_some(),
+        "shows a plain disconnect message asking to reconnect or pick again"
     );
     assert!(h.query_by_value("Built-in speakers").is_some());
+
+    // Reconnecting the same physical UMIK restores it and clears the disconnect notice.
+    backend.plug_umik();
+    h.state_mut().notify_devices_changed();
+    step_past_refresh(&mut h);
+    assert!(h.query_by_value("UMIK-2 measurement microphone").is_some());
+    assert_eq!(h.state().error_message(), None);
 }
