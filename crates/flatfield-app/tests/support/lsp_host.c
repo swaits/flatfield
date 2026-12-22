@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAX_STAGES 8
 #define MAX_PORTS 1024
@@ -299,12 +300,10 @@ int main(int argc, char **argv) {
   for (int k = 0; k < ns; k++) {
     int li = port_index(st[k].plugin, "out_latency");
     if (li >= 0) latency += st[k].ctl[li];
-    lilv_instance_deactivate(st[k].inst);
-    lilv_instance_free(st[k].inst);
   }
   printf("latency_frames %g\n", latency);
-  fclose(fin);
-  fclose(fout);
-  fclose(fmet);
-  return 0;
+  if (fclose(fout) || fclose(fmet) || fflush(stdout)) return perror("io"), 2;
+  /* Leave without closing the plugins: freeing them can wait for ever on their own
+     background thread, and the system takes everything back. */
+  _exit(0);
 }
