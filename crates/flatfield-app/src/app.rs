@@ -1624,13 +1624,15 @@ impl FlatfieldApp {
     /// Wait until a background zip is written (needed before the file is read
     /// or measured into again), or `deadline` passes: false while it still writes.
     fn wait_for_packing(&mut self, deadline: Option<Instant>) -> bool {
-        let Some(done) = self.packing.as_ref().map(|p| p.0.wait(deadline)) else {
+        let Some(packing) = &self.packing else {
             return true;
         };
-        let (Some(done), Some(Packing(_, request))) = (done, self.packing.take()) else {
+        let Some(done) = packing.0.wait(deadline) else {
             return false;
         };
-        self.note_packed(done.unwrap_or_else(|()| lost(request)));
+        if let Some(Packing(_, request)) = self.packing.take() {
+            self.note_packed(done.unwrap_or_else(|()| lost(request)));
+        }
         true
     }
 
@@ -6161,6 +6163,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_sweep_save_never_counts_as_measured() {
         let root = std::env::temp_dir().join(format!("flatfield-sweep-{}", std::process::id()));
@@ -6169,14 +6172,17 @@ mod tests {
         let app = h.state_mut();
         app.ensure_autosave().unwrap();
         let path = app.active_session_path.clone().unwrap();
-        let block = work_dir_for(&path).join("captures/spot01-left-take1.flac.tmp");
-        std::fs::create_dir(&block).unwrap();
+        // No new file can be made in a read-only folder.
+        use std::os::unix::fs::PermissionsExt as _;
+        let captures = work_dir_for(&path).join("captures");
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&captures, mode(0o555)).unwrap();
         run_measurement(app);
         assert_eq!(app.measured_spots(), 0);
         assert!(app.error_message().unwrap().contains("save"));
         assert_eq!(app.retry, Some(Retry::Measure));
         assert!(Session::open(&path).unwrap().session.captures.is_empty());
-        std::fs::remove_dir(&block).unwrap();
+        std::fs::set_permissions(&captures, mode(0o755)).unwrap();
         app.finish_autosave();
         std::fs::remove_dir_all(root).unwrap();
     }
