@@ -122,6 +122,11 @@ fn hear(played: &[f64], near: Option<f64>, k: u64) -> Vec<f64> {
             l2 += a * (l1 - l2);
             *v += EAR * (0.3 * l2 + 3e-5 * rng.gaussian());
         }
+        if near.is_none() {
+            // As loud at the ears as the Level fake heard one speaker (−6 dB; it
+            // read 6.8 dB over it), noise and all, so the sweeps match the check.
+            y.iter_mut().for_each(|v| *v *= 0.5);
+        }
         y
     }
 }

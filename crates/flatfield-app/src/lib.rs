@@ -34,15 +34,15 @@ use flatfield_audio::{Backend, FakeBackend};
 use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 
+/// The synthetic laptop's level at the mic, linear (−20 dB).
+pub const SYNTH_GAIN: f64 = 0.1;
+
 /// Construct a [`FakeBackend`] modelling a realistic laptop speaker + room + mic
 /// chain for hardware-free testing and `--fake-audio` runs (`flatfield_dsp::sim`).
 ///
 /// The room's noise is steady, at a fixed level about 60 dB under the plain sweep: it
 /// does not follow the level a sweep plays at (the sim's own noise would), as in a
 /// real room, where a sweep played through a quieter correction meets the same noise.
-/// The synthetic laptop's level at the mic, linear (−20 dB).
-pub const SYNTH_GAIN: f64 = 0.1;
-
 #[must_use]
 pub fn synthetic_laptop_backend() -> Arc<dyn Backend> {
     let n = std::sync::atomic::AtomicU64::new(0);
