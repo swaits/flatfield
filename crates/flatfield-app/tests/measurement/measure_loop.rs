@@ -1817,13 +1817,14 @@ fn owner_ir_loop_replay() {
 
 #[test]
 fn two_clipped_sweeps_drop_level_with_note_and_finish() {
-    // Gain 120x causes -30 dBFS and -40 dBFS to clip (>= 0.999) and -50 dBFS to succeed cleanly.
+    // A mic input that overloads at -30 and -40 dBFS and is clean at -50. The clean sweep
+    // keeps its true loudness: a mic reading 40 dB hot would rightly stop as too loud.
     let spy = Spy::with(
         0.0,
         false,
         Some(Box::new(|_, _, _, samples| {
-            for v in samples {
-                *v *= 120.0;
+            if samples.iter().any(|v| (*v * 120.0).abs() >= 1.0) {
+                samples.iter_mut().for_each(|v| *v *= 120.0 / AT_MIC);
             }
         })),
     );
