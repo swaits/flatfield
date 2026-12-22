@@ -929,9 +929,14 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
             .unwrap_or_else(|| panic!("no section for {}", res.plain_name));
         let section = &readme[start + 1..];
         let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        let how_close = if res.plain_name == "SoundSource (Mac)" {
+            "One EQ for both speakers: a compromise"
+        } else {
+            "of the best possible correction"
+        };
         for needed in [
             "What it is: ",
-            "of the best possible correction",
+            how_close,
             "Files:",
             "Installing your Flatfield correction:",
             "Step-by-step instructions",
