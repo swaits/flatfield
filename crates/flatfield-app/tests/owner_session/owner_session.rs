@@ -21,7 +21,7 @@
 use egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
-use flatfield_app::review::{SolvedReview, one_eq};
+use flatfield_app::review::{SolvedReview, one_eq, one_eq_for_save, realize_one_eq};
 use flatfield_app::{FlatfieldApp, RecentSessions, Screen, synthetic_laptop_backend};
 use flatfield_dsp::fft;
 use flatfield_dsp::sweep::{Sweep, SweepParams};
@@ -796,7 +796,9 @@ fn owner_session_export() {
         let mut read = 0;
         let mut want = solved.primary.correction.clone();
         if profile.takes_one_eq_only() {
-            want = flatfield_app::review::one_eq_for_save(&want, None);
+            // Saved from the joint fit for both speakers, as Save does.
+            let joint = realize_one_eq(&solved, std::slice::from_ref(profile));
+            want = one_eq_for_save(&want, joint.as_ref().and_then(|m| m.get(&profile.id)));
         }
         // Saved at the app's output gain, in place of the solver's preamp.
         let gain = saved.output_gain_db;
@@ -838,7 +840,9 @@ fn owner_session_export() {
             .join("one-eq-names")
             .join(&profile.id)
             .join(curve.file_stem());
-        let one_files: Vec<PathBuf> = if !flatfield_export::has_one_eq_file(profile.format) {
+        let no_second_file =
+            profile.takes_one_eq_only() || !flatfield_export::has_one_eq_file(profile.format);
+        let one_files: Vec<PathBuf> = if no_second_file {
             Vec::new()
         } else {
             export_one_eq(&one, profile, &probe, Some(&name))
@@ -931,6 +935,8 @@ fn owner_session_export() {
         }
         let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
         let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
+        // The worst where the speaker plays.
+        let mut heard = 0.0f64;
         for (ci, g) in got.iter().enumerate() {
             let w = want.response_db(ci, fs, &freqs);
             for i in 0..freqs.len() {
@@ -938,6 +944,9 @@ fn owner_session_export() {
                 if e > worst {
                     worst = e;
                     at = format!("{} at {:.0} Hz", names[ci], freqs[i]);
+                }
+                if freqs[i] <= solved.regions[ci].hf_cutoff_hz {
+                    heard = heard.max(e);
                 }
                 if freqs[i] >= 50.0 && freqs[i] <= 10_000.0 {
                     mid = mid.max(e);
@@ -960,11 +969,12 @@ fn owner_session_export() {
         if profile.format == FormatId::Easyeffects {
             // EasyEffects optimizes for its own APO (DR) f32 engine rather than holding
             // PipeWire's exact bank, so check Laptop matches Review within 0.5 dB
-            // (never dropping bands by 3-4 dB) and every curve stays within 1.0 dB.
+            // where the speaker plays (never dropping bands by 3-4 dB), and every curve
+            // stays within 1.0 dB everywhere.
             let tol = if curve.name() == "Laptop" { 0.5 } else { 1.0 };
-            if worst > tol {
+            if heard > tol || worst > 1.0 {
                 failures.push(format!(
-                    "{} / {}: {worst:.3} dB from Review's correction (limit {tol:.2} dB)",
+                    "{} / {}: {heard:.3} dB from Review's correction (limit {tol:.2} dB), {worst:.3} anywhere",
                     profile.id,
                     curve.name()
                 ));
