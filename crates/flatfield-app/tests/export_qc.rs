@@ -30,6 +30,8 @@
 //! curve it offers (slow); `FLATFIELD_OWNER_SESSION=<.flatfield>` adds a private
 //! recording (never committed) through `owner_session_export_qc`.
 
+mod support;
+
 use flatfield_app::review::{compute_solve, curves_for, one_eq, realize_one_eq, realize_profiles};
 use flatfield_app::{ChannelModeChoice, Decisions, TargetPreset};
 use flatfield_dsp::correction::Correction;
@@ -1734,23 +1736,6 @@ fn engine_case(profile_id: &str) -> &'static Saved {
         .expect("engine case")
 }
 
-fn which(prog: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|d| Path::new(d).join(prog))
-        .find(|p| p.is_file())
-}
-
-fn missing(progs: &[&str]) -> Option<String> {
-    let m: Vec<&str> = progs
-        .iter()
-        .copied()
-        .filter(|p| which(p).is_none())
-        .collect();
-    (!m.is_empty()).then(|| m.join(", "))
-}
-
 /// Kills its processes (exact PIDs) when dropped, so a failed test leaves none behind.
 struct Procs(Vec<Child>);
 
@@ -2069,8 +2054,7 @@ fn measure_twice(mut measure: impl FnMut() -> Option<Vec<Vec<f64>>>) -> Vec<Vec<
 
 #[test]
 fn pipewire_engine() {
-    if let Some(m) = missing(&["pipewire", "wireplumber", "pw-cat", "pw-link"]) {
-        println!("SKIP pipewire_engine: not installed: {m}");
+    if !support::pipewire("pipewire_engine") {
         return;
     }
     let t0 = Instant::now();
@@ -2153,19 +2137,7 @@ struct PrivateEe {
 impl PrivateEe {
     /// `None` (with the reason printed) when EasyEffects or its LSP plugins are missing.
     fn start(test: &str, dir: &Path) -> Option<Self> {
-        if let Some(m) = missing(&[
-            "easyeffects",
-            "dbus-run-session",
-            "pipewire",
-            "wireplumber",
-            "pw-cat",
-            "pw-link",
-        ]) {
-            println!("SKIP {test}: not installed: {m}");
-            return None;
-        }
-        if !Path::new("/usr/lib/lv2/lsp-plugins.lv2").exists() {
-            println!("SKIP {test}: LSP plugins (lsp-plugins-lv2) not installed");
+        if !support::easyeffects(test) {
             return None;
         }
         let mut pw = PrivatePw::start(dir, 4096, &[]);
@@ -2431,19 +2403,9 @@ fn easyeffects_level_trim() {
     );
 }
 
-fn camilladsp_bin() -> Option<PathBuf> {
-    std::env::var_os("CAMILLADSP_BIN")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| which("camilladsp"))
-}
-
 #[test]
 fn camilladsp_engine() {
-    let Some(bin) = camilladsp_bin() else {
-        println!(
-            "SKIP camilladsp_engine: camilladsp not installed (put v4 in PATH or set CAMILLADSP_BIN)"
-        );
+    let Some(bin) = support::camilladsp("camilladsp_engine") else {
         return;
     };
     let t0 = Instant::now();
@@ -2918,6 +2880,9 @@ fn without_limiter(file: &Path, out: &Path) {
 /// `FLATFIELD_QC_FULL=1` every curve of every case in the matrix.
 #[test]
 fn easyeffects_limiter() {
+    if !support::easyeffects("easyeffects_limiter") {
+        return;
+    }
     let t0 = Instant::now();
     let sets: Vec<&Saved> = if std::env::var_os("FLATFIELD_QC_FULL").is_some() {
         matrix()
@@ -2971,9 +2936,7 @@ fn easyeffects_limiter() {
         sets.len(),
         t0.elapsed().as_secs_f64()
     );
-    if missing(&["easyeffects"]).is_none() {
-        assert_eq!(done, sets.len(), "not every preset was played");
-    }
+    assert_eq!(done, sets.len(), "not every preset was played");
     report(&fails.into_inner().unwrap());
 }
 
