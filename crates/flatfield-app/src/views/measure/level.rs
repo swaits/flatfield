@@ -133,7 +133,7 @@ impl FlatfieldApp {
             stop,
             latest,
             done,
-            continue_after: false,
+            continue_after: std::cell::Cell::new(false),
         });
         ctx.request_repaint();
     }
@@ -156,7 +156,7 @@ impl FlatfieldApp {
         let usable = self.level_reading_usable();
         if let Some(active) = &mut self.active_level {
             if usable {
-                active.continue_after = true;
+                active.continue_after.set(true);
                 active.stop.stop();
             }
             return;
@@ -179,14 +179,16 @@ impl FlatfieldApp {
             return;
         };
         // Leaving the page takes back the wish to go on to Measure.
-        active.continue_after &= self.screen == Screen::Level;
+        active
+            .continue_after
+            .set(active.continue_after.get() && self.screen == Screen::Level);
         // Sound for devices that are no longer the chosen ones ends, and counts for nothing.
         if !current {
             active.stop.stop();
         }
         let latest = active.latest.lock().ok().and_then(|mut g| g.take());
         let done = active.done.audio_result();
-        let continue_after = active.continue_after;
+        let continue_after = active.continue_after.get();
         if let Some(u) = latest
             && current
         {
@@ -599,13 +601,14 @@ pub fn level_request(
     output_channel: usize,
     cal: Option<&Calibration>,
 ) -> LevelRequest {
+    let trust = crate::safe_level::MicTrust::decide(cal, &[&input_device], true);
     level_request_in_bands(
         output_device,
         input_device,
         output_channel,
         cal,
         band_centers(50.0, 20_000.0),
-        true,
+        trust,
     )
 }
 
@@ -615,16 +618,16 @@ pub(crate) fn level_request_in_bands(
     output_channel: usize,
     cal: Option<&Calibration>,
     bands: Vec<f64>,
-    mic_volume_checked: bool,
+    trust: crate::safe_level::MicTrust,
 ) -> LevelRequest {
     let mut req = LevelRequest::new(output_device, input_device);
     req.output_channel = output_channel;
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
-    let trusted = cal
-        .filter(|c| crate::safe_level::mic_match(c, &req.input_device) == Some(true))
-        .and_then(crate::safe_level::trusted_sensitivity)
-        .filter(|_| mic_volume_checked);
+    let trusted = match trust {
+        crate::safe_level::MicTrust::Calibrated(s) => Some(s),
+        crate::safe_level::MicTrust::Nominal => None,
+    };
     req.needs_full_mic_volume = trusted.is_some();
     req.sensitivity_dbfs_at_94 = trusted.unwrap_or(NOMINAL_SENSITIVITY_DBFS);
     req.ear_limit_spl = crate::safe_level::EAR_LIMIT_SPL
@@ -675,6 +678,9 @@ pub(crate) fn level_end_text(why: flatfield_audio::level::LevelEnd) -> String {
         }
         LevelEnd::RoomLoud => "Other sound in the room is too loud to hear the test sound. \
              Wait for quiet, then press Start again."
+            .to_string(),
+        LevelEnd::MicAdjusts => "This microphone changes its own loudness, so it can't be used \
+             to set the volume. Choose a measurement microphone on Connect."
             .to_string(),
     }
 }

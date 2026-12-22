@@ -7,7 +7,7 @@
 //! opening a saved session invalidates or detaches the checked level.
 
 use crate::app::{MIN_LEVEL_DBFS, Scenario, level_request_in_bands};
-use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB, mic_match};
+use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, MicTrust, UNCALIBRATED_MARGIN_DB, mic_match};
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
     DEFAULT_LEVEL_DBFS, DeviceInfo, Instruction, LevelRequest, LevelUpdate, MeasureRequest,
@@ -286,7 +286,7 @@ pub struct ReadyForLevel {
     input: DeviceId,
     cal: Option<Calibration>,
     cal_key: Option<u64>,
-    trusted: bool,
+    trust: MicTrust,
 }
 
 impl ReadyForLevel {
@@ -298,7 +298,7 @@ impl ReadyForLevel {
             0,
             self.cal.as_ref(),
             bands,
-            self.trusted,
+            self.trust,
         );
         req.output_channels = output_channels;
         req
@@ -385,20 +385,38 @@ impl Connected {
     /// The calibration whose loudness is trusted: only where the mic's volume is checked.
     #[must_use]
     pub fn trusted(&self) -> bool {
-        let cal = self
-            .calibration()
-            .filter(|c| self.mic_match(c) == Some(true));
-        self.mic_volume_checked && crate::safe_level::needs_full_mic_volume(cal)
+        self.mic_trust().is_calibrated()
+    }
+    /// The one decision on the microphone's loudness (N3).
+    fn mic_trust(&self) -> MicTrust {
+        MicTrust::decide(
+            self.calibration(),
+            &self.mic_names(),
+            self.mic_volume_checked,
+        )
+    }
+    /// The microphone's own description: its name, then its card's.
+    fn mic_names(&self) -> Vec<&str> {
+        self.input_name()
+            .into_iter()
+            .chain(
+                self.input
+                    .card_desc
+                    .as_deref()
+                    .filter(|_| self.input_name().is_some()),
+            )
+            .collect()
     }
     fn mic_match(&self, cal: &Calibration) -> Option<bool> {
-        mic_match(cal, self.input_name()?)
-            .or_else(|| mic_match(cal, self.input.card_desc.as_deref()?))
+        self.mic_names().iter().find_map(|n| mic_match(cal, n))
     }
     fn mic_warning(&self, cal: &Calibration) -> Option<String> {
         match self.mic_match(cal) {
             Some(true) => {
-                let name = self.input_name()?;
-                let other = crate::safe_level::other_serial(cal, name)?;
+                let other = self
+                    .mic_names()
+                    .iter()
+                    .find_map(|n| crate::safe_level::other_serial(cal, n))?;
                 Some(format!(
                     "This file is for microphone {}, this one is {other}. Check that it matches.",
                     cal.serial.as_deref().unwrap_or_default().trim()
@@ -499,7 +517,7 @@ impl Connected {
             input,
             cal: self.calibration().cloned(),
             cal_key: self.current_cal_key(),
-            trusted: self.trusted(),
+            trust: self.mic_trust(),
         })
     }
     /// Whether what `heard` was played on is still the chosen, connected pair and
@@ -1009,6 +1027,53 @@ mod tests {
             assert_eq!(req.sensitivity_dbfs_at_94, nominal);
             assert!(req.cal_db.iter().all(|&db| db == 2.0));
         }
+    }
+
+    /// N3: a UMIK-2 named only by its card is trusted once, and the Level request
+    /// carries that same answer (it read -18 dBFS and 79 dB while Measure was told
+    /// -10.75 and 85); "UMIK-200" is no UMIK-2, and a serial named only by the card is
+    /// checked too.
+    #[test]
+    fn one_decision_on_the_microphone_travels_with_the_level_request() {
+        let mut c = Connected::new();
+        c.select_output(&make_dev("o", "DAC", false, true, true, false));
+        let file = b"\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0\n20000 0\n";
+        let mic = |desc| {
+            make_dev(
+                "pipewire:NODE=alsa_input.usb-2752_0011-00",
+                desc,
+                true,
+                false,
+                false,
+                true,
+            )
+        };
+        c.set_mic_volume_checked(true);
+        c.select_input(&mic("Umik-2  Gain: 18dB"));
+        c.load_calibration("mic.txt", file, None, None, false)
+            .unwrap();
+        let req = c
+            .ready_for_level()
+            .unwrap()
+            .level_request(vec![1_000.0], vec![0]);
+        assert!(c.trusted());
+        assert_eq!(req.sensitivity_dbfs_at_94, -10.75);
+        assert!(req.needs_full_mic_volume);
+        assert_eq!(req.ear_limit_spl, EAR_LIMIT_SPL);
+        c.select_input(&mic("UMIK-200"));
+        c.load_calibration("mic.txt", file, None, None, false)
+            .unwrap();
+        let req = c
+            .ready_for_level()
+            .unwrap()
+            .level_request(vec![1_000.0], vec![0]);
+        assert!(!c.trusted());
+        assert_eq!(req.ear_limit_spl, EAR_LIMIT_SPL - UNCALIBRATED_MARGIN_DB);
+        c.select_input(&mic("Umik-2 8100001"));
+        let warning = c
+            .load_calibration("mic.txt", file, None, None, false)
+            .unwrap();
+        assert!(warning.is_some_and(|w| w.contains("8100001")));
     }
 
     #[test]

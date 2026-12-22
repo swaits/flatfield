@@ -1320,6 +1320,7 @@ dependencies = [
  "cpal",
  "flatfield-dsp",
  "num-complex",
+ "realfft",
  "rtrb",
  "serde_json",
 ]

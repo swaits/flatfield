@@ -273,6 +273,15 @@ impl FlatfieldApp {
             // nothing is listed or selected, so nothing can be measured.
             // The message is already plain, with what to do.
             Err(AudioError::NotDirect(msg)) => {
+                // The devices can no longer be confirmed: any sound ends now (N6).
+                if let Some(run) = &mut self.spot_run {
+                    run.stop.stop();
+                    run.lost = true;
+                }
+                if let Some(active) = &self.active_level {
+                    active.continue_after.set(false);
+                    active.stop.stop();
+                }
                 self.devices.clear();
                 self.connected.clear_all_devices();
                 self.effects_note = None;

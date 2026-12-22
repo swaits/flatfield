@@ -260,6 +260,8 @@ impl Backend for FakeBackend {
                 .map(|k| (req.loop_samples[(pos + k) % req.loop_samples.len()] * req.gain()) as f32)
                 .collect();
             pos = (pos + LOOP_BLOCK) % req.loop_samples.len();
+            req.played
+                .fetch_add(LOOP_BLOCK as u64, std::sync::atomic::Ordering::Relaxed);
             safety.process(&mut chunk);
             let played: Vec<f64> = chunk.iter().map(|&s| f64::from(s)).collect();
             // The same samples go to every channel that plays.

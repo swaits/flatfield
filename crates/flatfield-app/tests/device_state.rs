@@ -1072,11 +1072,11 @@ fn every_button_while_the_level_sound_ends_leaves_the_person_where_they_went() {
         h.step();
         let went = h.state().screen();
         let_sound_end(&mut h);
-        // Still on Level: they never left, so Next still counts.
-        let want = if went == Screen::Level {
-            Screen::Measure
-        } else {
+        // Stop means stop (N1); else still on Level: they never left, so Next counts.
+        let want = if label.starts_with("Stop") || went != Screen::Level {
             went
+        } else {
+            Screen::Measure
         };
         let now = h.state().screen();
         if now != want {
@@ -1085,6 +1085,13 @@ fn every_button_while_the_level_sound_ends_leaves_the_person_where_they_went() {
         assert_only_dac_heard(&rig);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // Esc while it ends is Stop too: it stays on Level and records nothing (N1).
+    let rig = Rig::new(0.09, dac_and_umik_devices());
+    let mut h = level_ending(&rig);
+    h.key_press(egui::Key::Escape);
+    h.step();
+    let_sound_end(&mut h);
+    assert_eq!(h.state().screen(), Screen::Level, "Esc went on to Measure");
 }
 
 #[test]
