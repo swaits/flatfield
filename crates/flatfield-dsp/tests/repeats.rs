@@ -272,4 +272,21 @@ fn zero_fill_gap_take_is_rejected() {
         );
         assert!(c.need_retake, "gap {gap} must need retake");
     }
+
+    // Reach: smallest zero-fill gap caught at 48 kHz and its worst 1/12-oct error in dB.
+    let grid = log_grid(BAND.0, BAND.1, 12);
+    let clean_db: Vec<f64> = response(&clean[2].samples, clean[2].fs, clean[2].t0, &grid)
+        .into_iter()
+        .map(db)
+        .collect();
+    for gap in [32, 48, 64, 96, 128, 256, 512, 1024] {
+        let g = take_gapped(103, gap);
+        let c = combine(&[clean[0].clone(), clean[1].clone(), g.clone()], &CombineConfig::default());
+        let worst = response(&g.samples, g.fs, g.t0, &grid)
+            .into_iter()
+            .zip(&clean_db)
+            .map(|(v, &ref_db)| (db(v) - ref_db).abs())
+            .fold(0.0f64, f64::max);
+        println!("REACH zero-fill {gap} samples: {:?}, worst 1/12-oct error {worst:.2} dB", c.takes[2].verdict);
+    }
 }

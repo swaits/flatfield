@@ -535,6 +535,14 @@ fn analyze_from(
     if !ir.samples.iter().all(|v| v.is_finite()) || peak == 0.0 {
         return Err(TimingError::NoSound);
     }
+    let ref_energy: f64 = reference.iter().map(|v| v * v).sum();
+    let ir_energy: f64 = ir.samples.iter().map(|v| v * v).sum();
+    if ref_energy > 0.0 {
+        let est_gain = start.peak / ref_energy;
+        if est_gain > 0.0 && ir_energy < 1e-4 * est_gain * est_gain {
+            return Err(TimingError::NoSound);
+        }
+    }
     let onset = crate::onset::onset_index(&ir.samples, crate::onset::DEFAULT_THRESHOLD_DB);
     if !onset.is_finite()
         || crate::repeats::noise_db(&ir, onset, &crate::repeats::CombineConfig::default()) > -20.0

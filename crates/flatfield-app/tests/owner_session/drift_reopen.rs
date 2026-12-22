@@ -465,3 +465,141 @@ fn owner_sessions_shared_clock_and_plain_before() {
         "DSP-2: verify-a table worst combined-minus-mean 10-19k = {worst_verify_a:.3} dB > 0.05"
     );
 }
+
+#[test]
+#[ignore = "needs owner sessions"]
+fn owner_sessions_verdicts_and_close_mic_match_baseline() {
+    use flatfield_app::close_mic_agrees;
+    use flatfield_app::plot::MeasuredCurve;
+    use flatfield_dsp::biquad::FilterSpec;
+    use flatfield_dsp::repeats::{self, CombineConfig};
+    use flatfield_dsp::timing::{self, TimingConfig};
+    use flatfield_session::{CaptureKind, Session};
+
+    let Ok(dir) = std::env::var("FLATFIELD_OWNER_SESSIONS_DIR") else {
+        return;
+    };
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("flatfield"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+
+    let mut total_takes = 0usize;
+    let mut flips = 0usize;
+    let mut close_ok = 0usize;
+    let mut close_refused = 0usize;
+    let mut base_cfg = CombineConfig::default();
+    base_cfg.guard_s = 0.05;
+    let new_cfg = CombineConfig::default();
+
+    for path in &paths {
+        let opened = Session::open(path).unwrap();
+        let s = &opened.session;
+        let name = path.file_name().unwrap().to_string_lossy();
+        let n_spots = s.manifest.spots.len().max(1);
+        let ppm = timing::median_drift(
+            s.captures
+                .iter()
+                .filter(|c| {
+                    !c.entry.close_mic
+                        && matches!(
+                            c.entry.kind,
+                            CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                        )
+                })
+                .filter_map(|c| {
+                    let st = c.entry.stimulus?;
+                    let sw = Sweep::new(SweepParams::from(st.sweep));
+                    let rp = RefParams::from(st.timing_ref);
+                    let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, st.tail_s);
+                    let i0 = c.entry.playback_start_sample.min(c.samples.len());
+                    let x: Vec<f64> = c.samples[i0..].iter().map(|&v| f64::from(v)).collect();
+                    timing::estimate_drift(&x, &plan, &rp.signal(), sw.params.fs, &TimingConfig::default()).ok()
+                }),
+        );
+        for sp in 1..=n_spots {
+            let mut by_label: std::collections::BTreeMap<&str, Vec<_>> =
+                std::collections::BTreeMap::new();
+            for c in s
+                .captures
+                .iter()
+                .filter(|c| !c.entry.close_mic && c.entry.spot_index == Some(sp) && !c.entry.spoiled)
+            {
+                by_label.entry(&c.entry.target_label).or_default().push(c);
+            }
+            for (label, caps) in by_label {
+                let mut irs = Vec::new();
+                let mut levels = Vec::new();
+                let base_lvl = caps.first().and_then(|c| c.entry.stimulus).map(|s| s.effective_level_dbfs);
+                for c in caps {
+                    let Some(st) = c.entry.stimulus else { continue };
+                    let sw = Sweep::new(SweepParams::from(st.sweep));
+                    let rp = RefParams::from(st.timing_ref);
+                    let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, st.tail_s);
+                    let i0 = c.entry.playback_start_sample.min(c.samples.len());
+                    let x: Vec<f64> = c.samples[i0..].iter().map(|&v| f64::from(v)).collect();
+                    let a = timing::analyze_with_drift(&x, &plan, &sw, &rp.signal(), &TimingConfig::default(), ppm)
+                        .unwrap_or_else(|e| panic!("{name} sp={sp} {label} t={}: {e}", c.entry.take));
+                    let lift = base_lvl.map_or(0.0, |b| st.effective_level_dbfs - b);
+                    let (ir, lvl) = match &c.entry.played_through {
+                        Some(p) => {
+                            let f: Vec<FilterSpec> = p.filters.iter().map(|&x| FilterSpec::from(x)).collect();
+                            let l = repeats::played_level_db(&f, p.gain_db, a.ir.fs, new_cfg.band_hz);
+                            (flatfield_dsp::refine::remove(&a.ir, &f, p.gain_db), l + lift)
+                        }
+                        None => (a.ir, lift),
+                    };
+                    irs.push(ir);
+                    levels.push(lvl);
+                }
+                if irs.is_empty() { continue; }
+                let old_c = repeats::combine_played(&irs, &levels, &base_cfg);
+                let new_c = repeats::combine_played(&irs, &levels, &new_cfg);
+                for (i, (o, n)) in old_c.takes.iter().zip(&new_c.takes).enumerate() {
+                    total_takes += 1;
+                    if (o.verdict == repeats::Verdict::Kept) != (n.verdict == repeats::Verdict::Kept) {
+                        flips += 1;
+                        println!("  FLIP {name} sp={sp} {label} i={i}: {:?} -> {:?}", o.verdict, n.verdict);
+                    }
+                }
+            }
+        }
+        let spots: Vec<_> = (1..=n_spots)
+            .map(|sp| {
+                SpotMeasurement::from_captures(sp, &s.captures, None)
+                    .unwrap()
+                    .for_setup(true, &[], None)
+            })
+            .collect();
+        for c in s.captures.iter().filter(|c| c.entry.close_mic && !c.entry.spoiled) {
+            let st = c.entry.stimulus.unwrap();
+            let sw = Sweep::new(SweepParams::from(st.sweep));
+            let rp = RefParams::from(st.timing_ref);
+            let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, st.tail_s);
+            let i0 = c.entry.playback_start_sample.min(c.samples.len());
+            let x: Vec<f64> = c.samples[i0..].iter().map(|&v| f64::from(v)).collect();
+            let a = timing::analyze_with_drift(&x, &plan, &sw, &rp.signal(), &TimingConfig::default(), ppm)
+                .unwrap_or_else(|e| panic!("{name} close-mic {} failed: {e}", c.entry.target_label));
+            let curve = MeasuredCurve::from_ir_band(&a.ir, None, sw.params.f1.max(20.0));
+            let ears: Vec<&MeasuredCurve> = spots
+                .iter()
+                .filter_map(|m| m.curves.iter().find(|sc| sc.label == c.entry.target_label))
+                .map(|sc| &sc.curve)
+                .collect();
+            if close_mic_agrees(&ears, &curve) {
+                close_ok += 1;
+            } else {
+                close_refused += 1;
+                println!("  FALSE REFUSAL {name} close-mic {}", c.entry.target_label);
+            }
+        }
+    }
+    println!(
+        "OWNER REGRESSION: takes={total_takes}, flips={flips}, close_ok={close_ok}, close_false_refusals={close_refused}"
+    );
+    assert_eq!(flips, 0, "owner session take verdict flips under guard_s=0.15");
+    assert_eq!(close_refused, 0, "false refusal on owner close-mic takes");
+}
