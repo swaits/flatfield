@@ -198,3 +198,21 @@ fn saved_preamp_keeps_the_one_eq_under_full_scale_at_every_rate() {
         assert!(peak <= 0.0, "at {fs} Hz the one EQ peaks at {peak:+.3} dB");
     }
 }
+
+#[test]
+fn low_shelf_uses_documented_ls_token() {
+    let dir = scratch("lowshelf");
+    let mut corr = thirty_filter_correction();
+    corr.shared[0] = FilterSpec::LowShelf {
+        f0: 90.0,
+        q: 0.707,
+        gain_db: 3.0,
+    };
+    let paths = export_one_eq_preset(&corr, &soundsource(), &dir, None, &[]).unwrap();
+    let text = written_text(&paths);
+    for line in text.lines().skip(1) {
+        check_filter_line(line);
+    }
+    assert!(text.contains("ON LS Fc 90.00 Hz"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -220,4 +220,18 @@ mod tests {
         // 0.05 samples ≈ 1 µs at 48 kHz, far inside the ±0.05 ms inter-channel bar.
         assert!(worst < 0.05, "{worst}");
     }
+
+    #[test]
+    fn arrival_s_bridges_half_ms_at_96_khz() {
+        let fs = 96_000.0;
+        let mut h = vec![0.0; 1024];
+        h[400] = 0.3;
+        h[436] = 1.0;
+        let t = arrival_s(&h, fs, 0.0, DEFAULT_THRESHOLD_DB);
+        assert!(
+            t <= 401.0 / fs,
+            "96 kHz arrival missed 0.375 ms early tweeter arrival: {:.4} ms",
+            t * 1e3
+        );
+    }
 }

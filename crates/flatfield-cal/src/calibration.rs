@@ -732,4 +732,14 @@ mod tests {
             Err(CalError::Utf8(_))
         ));
     }
+
+    #[test]
+    fn non_finite_or_non_positive_frequency_clamps_to_first_point() {
+        let c = cal(UMIK1);
+        close(c.correction_db(f64::NAN), 0.02);
+        close(c.correction_db(-5.0), 0.02);
+        close(c.correction_db(0.0), 0.02);
+        let phased = cal("20 0.5 -10\n20000 -1 20\n");
+        close(phased.correction_phase_deg(f64::NAN).unwrap(), -10.0);
+    }
 }

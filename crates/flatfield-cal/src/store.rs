@@ -274,4 +274,32 @@ mod tests {
         assert!(e.zero_deg.unwrap().starts_with(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn single_orientation_falls_back_and_blank_serial_hashes() {
+        let root = tmp("fallback");
+        let store = CalStore::at(&root);
+        let cal = Calibration::parse(CAL).unwrap();
+
+        let only_zero = store.save("ZeroOnly", "zero.txt", &cal).unwrap();
+        assert_eq!(only_zero.file_for(false), only_zero.zero_deg.as_deref());
+        assert_eq!(only_zero.file_for(true), only_zero.zero_deg.as_deref());
+
+        let only_ninety = store.save("NinetyOnly", "cal_90deg.txt", &cal).unwrap();
+        assert_eq!(
+            only_ninety.file_for(true),
+            only_ninety.ninety_deg.as_deref()
+        );
+        assert_eq!(
+            only_ninety.file_for(false),
+            only_ninety.ninety_deg.as_deref()
+        );
+
+        let mut blank_serial = Calibration::parse("20 0\n20000 0\n").unwrap();
+        blank_serial.serial = Some("   ".into());
+        let hashed = store.save("BlankSerial", "c.txt", &blank_serial).unwrap();
+        assert!(hashed.serial.starts_with("file-"), "{hashed:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

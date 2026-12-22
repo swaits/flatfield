@@ -1518,4 +1518,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn high_end_ignores_narrow_dip_shorter_than_min_run_oct() {
+        let freqs = grid();
+        let mut avg: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                if (4_500.0..=5_200.0).contains(&f) {
+                    -25.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        assert_eq!(high_end_hz(&freqs, &avg, 0.0), freqs[freqs.len() - 1]);
+        for (i, &f) in freqs.iter().enumerate() {
+            if f >= 12_000.0 {
+                avg[i] = -25.0;
+            }
+        }
+        assert!(high_end_hz(&freqs, &avg, 0.0) < 12_500.0);
+    }
 }

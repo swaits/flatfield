@@ -489,4 +489,22 @@ mod tests {
         assert!((p.freq_at(0.0) - 20.0).abs() < 1e-12);
         assert!((p.freq_at(p.len as f64) - 20_000.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn tapered_sweep_attenuates_linearly_in_frequency() {
+        let flat = Sweep::new(SweepParams {
+            taper_hz: 0.0,
+            ..narrow(10.0, 1_000.0)
+        });
+        let tap = Sweep::new(SweepParams {
+            taper_hz: 100.0,
+            ..narrow(10.0, 1_000.0)
+        });
+        let ratio = crate::response::dtft(&tap.signal, 48_000.0, 0.0, 25.0).norm()
+            / crate::response::dtft(&flat.signal, 48_000.0, 0.0, 25.0).norm();
+        assert!(
+            (ratio - 0.25).abs() < 0.05,
+            "25 Hz taper ratio {ratio:.4} vs 0.25"
+        );
+    }
 }

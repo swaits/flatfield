@@ -171,4 +171,13 @@ mod tests {
         assert!((g.len_s - GATE_MAX_S).abs() < 1e-9, "{g:?}");
         assert!((g.lowest_hz() - 200.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn negligible_echo_below_floor_keeps_max_gate() {
+        let quiet = choose(&ir_with(&[(0.0003, 0.6), (0.0034, 0.01)]));
+        assert!((quiet.len_s - GATE_MAX_S).abs() < 1e-9, "{quiet:?}");
+        assert!((quiet.lowest_hz() - 200.0).abs() < 1e-6);
+        let wall = choose(&ir_with(&[(0.0003, 0.6), (0.0034, 0.06)]));
+        assert!(wall.len_s < 0.0034, "{wall:?}");
+    }
 }
