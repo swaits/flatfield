@@ -2,6 +2,7 @@
 //! abstracted so tests run against [`crate::FakeBackend`] and never open a
 //! real output stream.
 
+use crate::listen::ListenStreamRequest;
 use crate::safety::DEFAULT_CEILING_DBFS;
 use crate::{DeviceInfo, Result, StopHandle};
 
@@ -277,6 +278,13 @@ pub trait Backend: Send + Sync {
             "this backend cannot play a continuous loop".into(),
         ))
     }
+
+    fn play_listen(&self, _: &str, _: ListenStreamRequest) -> Result<()> {
+        Err(crate::AudioError::Backend("listen unsupported".into()))
+    }
+    fn listen_effects_warning(&self) -> Option<String> {
+        self.effects_note()
+    }
 }
 
 /// Shared negotiated-rate check used by both backends.
@@ -364,6 +372,14 @@ impl Backend for Exclusive {
     ) -> Result<()> {
         let _g = self.guard();
         self.inner.play_loop(output_name, input_name, req, on_chunk)
+    }
+
+    fn play_listen(&self, o: &str, r: ListenStreamRequest) -> Result<()> {
+        let _g = self.guard();
+        self.inner.play_listen(o, r)
+    }
+    fn listen_effects_warning(&self) -> Option<String> {
+        self.inner.listen_effects_warning()
     }
 }
 
