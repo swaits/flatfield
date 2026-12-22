@@ -232,15 +232,44 @@ fn owner_sessions_shared_clock_and_plain_before() {
                 }
                 let comb_self =
                     combine_played(&single_irs, &single_levels, &CombineConfig::default());
-                let kept_curves: Vec<MeasuredCurve> = single_irs
+                let kept_irs: Vec<&flatfield_dsp::deconv::Ir> = single_irs
                     .iter()
                     .zip(&comb_self.takes)
                     .filter(|(_, r)| r.verdict == Verdict::Kept)
-                    .map(|(ir, _)| MeasuredCurve::from_ir_room_free(ir, None, 20.0))
+                    .map(|(ir, _)| ir)
+                    .collect();
+                let kept_curves: Vec<MeasuredCurve> = kept_irs
+                    .iter()
+                    .map(|ir| MeasuredCurve::from_ir_room_free(ir, None, 20.0))
                     .collect();
                 if kept_curves.is_empty() {
                     continue;
                 }
+                // Noise-subtracted power (dB) and SNR (dB) at frequency f using the exact
+                // room-free gate energy and tail noise PSD from `MeasuredCurve::from_ir_room_free`.
+                let noise_floor_db = |ir: &flatfield_dsp::deconv::Ir,
+                                      curve: &MeasuredCurve,
+                                      f: f64|
+                 -> Option<f64> {
+                    let g = flatfield_dsp::gate::choose(ir);
+                    let e = flatfield_dsp::gate::energy(ir, &g);
+                    let psd = flatfield_dsp::noise::NoisePsd::of_ir_tail(ir)?;
+                    let npow: Vec<f64> = curve.freqs_hz.iter().map(|&hz| psd.at(hz) * e).collect();
+                    let sm = flatfield_dsp::smoothing::variable(&curve.freqs_hz, &npow);
+                    let i = curve
+                        .freqs_hz
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| (a.1 / f).ln().abs().total_cmp(&(b.1 / f).ln().abs()))
+                        .unwrap()
+                        .0;
+                    Some(10.0 * sm[i].max(1e-24).log10())
+                };
+                let sig_only_db = |tot_db: f64, n_db: Option<f64>| -> f64 {
+                    let p_tot = 10f64.powf(tot_db / 10.0);
+                    let p_n = n_db.map_or(0.0, |d| 10f64.powf(d / 10.0));
+                    10.0 * (p_tot - p_n).max(1e-24).log10()
+                };
                 let mean_at = |f: f64| {
                     kept_curves.iter().map(|c| at(c, f)).sum::<f64>() / kept_curves.len() as f64
                 };
@@ -254,8 +283,8 @@ fn owner_sessions_shared_clock_and_plain_before() {
                         0.5 * (v[k / 2 - 1] + v[k / 2])
                     }
                 };
-                let combined_plain =
-                    MeasuredCurve::from_ir_room_free(sc.ir.as_ref().expect("ir"), None, 20.0);
+                let comb_ir = sc.ir.as_ref().expect("ir");
+                let combined_plain = MeasuredCurve::from_ir_room_free(comb_ir, None, 20.0);
                 let diffs: Vec<(f64, f64)> = [5_000.0, 10_000.0, 12_500.0, 16_000.0, 19_000.0]
                     .into_iter()
                     .map(|f| (f, at(&combined_plain, f) - mean_at(f)))
@@ -292,14 +321,36 @@ fn owner_sessions_shared_clock_and_plain_before() {
                     med_diffs[3],
                     adj_10k,
                 );
-                if max_hi > 0.04 {
-                    let per16: Vec<String> = kept_curves
+                if max_hi > 0.05 {
+                    let (wf, wd) = diffs
                         .iter()
-                        .map(|c| format!("{:+.2}", at(c, 16_000.0)))
+                        .copied()
+                        .filter(|(f, _)| *f >= 10_000.0)
+                        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                        .unwrap();
+                    let cn = noise_floor_db(comb_ir, &combined_plain, wf);
+                    let comb_sig = sig_only_db(at(&combined_plain, wf), cn);
+                    let take_ns: Vec<Option<f64>> = kept_irs
+                        .iter()
+                        .zip(&kept_curves)
+                        .map(|(ir, c)| noise_floor_db(ir, c, wf))
                         .collect();
-                    let per19: Vec<String> = kept_curves
+                    let mean_take_sig = kept_curves
                         .iter()
-                        .map(|c| format!("{:+.2}", at(c, 19_000.0)))
+                        .zip(&take_ns)
+                        .map(|(c, &n)| sig_only_db(at(c, wf), n))
+                        .sum::<f64>()
+                        / kept_curves.len() as f64;
+                    let mean_snr = kept_curves
+                        .iter()
+                        .zip(&take_ns)
+                        .filter_map(|(c, &n)| Some(at(c, wf) - n?))
+                        .sum::<f64>()
+                        / kept_curves.len() as f64;
+                    let comb_snr = cn.map_or(f64::NAN, |n| at(&combined_plain, wf) - n);
+                    let per_w: Vec<String> = kept_curves
+                        .iter()
+                        .map(|c| format!("{:+.2}", at(c, wf)))
                         .collect();
                     let arrs: Vec<String> = comb_self
                         .takes
@@ -308,9 +359,10 @@ fn owner_sessions_shared_clock_and_plain_before() {
                         .map(|r| format!("{:+.2}", r.arrival))
                         .collect();
                     println!(
-                        "    takes @16k=[{}] @19k=[{}] arrivals=[{}]",
-                        per16.join(", "),
-                        per19.join(", "),
+                        "    @{:.0}Hz raw={wd:+.2}dB | sig_only(comb-mean)={:+.2}dB | SNR(take/comb)={mean_snr:.1}/{comb_snr:.1}dB | takes=[{}] arrivals=[{}]",
+                        wf,
+                        comb_sig - mean_take_sig,
+                        per_w.join(", "),
                         arrs.join(", "),
                     );
                 }
