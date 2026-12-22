@@ -599,3 +599,102 @@ fn level_loop_output_does_not_pulse() {
     assert_eq!(rise(&hw_err) + rise(&ours_err), 0, "xruns");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Run with tests/private-pipewire.sh and this test executable. Only these
+/// two null nodes stand in for hardware. All monitoring and I/O are real.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the isolated PipeWire test server"]
+fn private_microphone() {
+    use flatfield_audio::{CaptureProgress, LoopStreamRequest};
+    use pipewire::{GraphSource, LivePipeWire, Server, device_id};
+    use std::time::Instant;
+    assert_eq!(std::env::var("PIPEWIRE_REMOTE").unwrap(), "flatfield-qc");
+    let runtime = std::env::var("PIPEWIRE_RUNTIME_DIR").unwrap();
+    assert!(runtime.starts_with("/tmp/"));
+    struct Null;
+    impl GraphSource for Null {
+        fn snapshot(&self) -> Server {
+            let mut g = graph();
+            for n in &mut g.nodes {
+                match n.name.as_str() {
+                    "qc_null_source" => n.media_class = "Audio/Source".into(),
+                    "qc_null_sink" => (),
+                    _ => continue,
+                }
+                n.device_api = Some("alsa".into());
+                n.factory = Some("api.alsa.test".into());
+                n.is_virtual = false;
+            }
+            Server::Graph(g)
+        }
+        fn set_unity(&self, n: &pipewire::PwNode) {
+            LivePipeWire.set_unity(n)
+        }
+        fn monitor(&self, pid: u32, hw: &[u64]) -> Option<pipewire::GraphMonitor> {
+            LivePipeWire.monitor(pid, hw)
+        }
+        fn xruns(&self) -> Option<pipewire::XrunWatch> {
+            LivePipeWire.xruns()
+        }
+    }
+    let be = CpalBackend::with_detection(Arc::new(Null), || panic!("no hardware"));
+    let sink = device_id("qc_null_sink");
+    let mic = device_id("qc_null_source");
+    let id = graph().node("qc_null_source").unwrap().id;
+    let set = move |props: &str| {
+        let out = std::process::Command::new("pw-cli")
+            .args(["set-param", &id.to_string(), "Props", props])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    for sweep in [false, true] {
+        for (full, change) in [
+            (true, ""),
+            (true, "{ mute: true }"),
+            (true, "{ channelVolumes: [ 0.125, 0.125 ] }"),
+            (false, "{ channelVolumes: [ 0.75, 0.75 ] }"),
+        ] {
+            set("{ mute: false, channelVolumes: [ 1.0, 1.0 ] }");
+            let changed = Arc::new(std::sync::OnceLock::new());
+            let stamp = changed.clone();
+            let trigger = move |samples| {
+                if samples >= 48000 && !change.is_empty() && stamp.set(Instant::now()).is_ok() {
+                    set(change);
+                }
+            };
+            let wave = vec![0.05; 48000 * 4];
+            let result = if sweep {
+                let mut req = PlayRecordRequest::new(wave, 48000);
+                req.needs_full_mic_volume = full;
+                req.progress = Some(CaptureProgress(Arc::new(move |n, _| trigger(n))));
+                be.play_record(&sink, &mic, req).map(|_| ())
+            } else {
+                let mut req = LoopStreamRequest::new(wave, 48000);
+                req.needs_full_mic_volume = full;
+                let stop = req.stop.clone();
+                let mut n = 0;
+                be.play_loop(&sink, &mic, req, &mut |chunk| {
+                    n += chunk.len();
+                    trigger(n);
+                    if n >= 48000 * if change.is_empty() { 30 } else { 3 } {
+                        stop.stop();
+                    }
+                })
+            };
+            if change.is_empty() {
+                result.unwrap();
+            } else {
+                let elapsed = changed
+                    .get()
+                    .unwrap_or_else(|| panic!("ended before change: {result:?}"))
+                    .elapsed();
+                eprintln!("sweep={sweep} {change} stopped in {elapsed:?}");
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(pipewire::MIC_CHANGED), "{error}");
+                assert!(elapsed < Duration::from_millis(500));
+            }
+        }
+    }
+}

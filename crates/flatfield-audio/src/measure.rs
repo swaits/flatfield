@@ -198,6 +198,16 @@ fn filter_sweep(
 }
 
 impl MeasureRequest {
+    // The inverse sweep needs a positive amplitude. Refuse silence before
+    // generating either the sweep or its timing references.
+    pub(crate) fn playback_level(&self) -> Result<f64, AudioError> {
+        let db = crate::safety::playback_dbfs(self.level_dbfs, self.ceiling_dbfs);
+        if dbfs_to_linear(db) == 0.0 {
+            return Err(AudioError::Backend("Invalid playback level.".into()));
+        }
+        Ok(db)
+    }
+
     /// Build a request with safe defaults (`-30 dBFS` level, `-10 dBFS` ceiling,
     /// 48 kHz, laptop preset, channel 0).
     #[must_use]
@@ -425,7 +435,7 @@ pub fn measure_take(
     }
 
     // SPEC §11: enforce the hard output ceiling on both sweep and timing refs.
-    let effective_level_dbfs = req.level_dbfs.min(req.ceiling_dbfs);
+    let effective_level_dbfs = req.playback_level()?;
     let level_clamped = effective_level_dbfs < req.level_dbfs;
     let amp = dbfs_to_linear(effective_level_dbfs);
     let fs = req.sample_rate as f64;
@@ -601,7 +611,7 @@ pub fn play_takes(
     }
 
     // SPEC §11: enforce the hard output ceiling on both sweep and timing refs.
-    let effective_level_dbfs = req.level_dbfs.min(req.ceiling_dbfs);
+    let effective_level_dbfs = req.playback_level()?;
     let amp = dbfs_to_linear(effective_level_dbfs);
     let fs = f64::from(req.sample_rate);
 
@@ -729,7 +739,7 @@ fn analyze_sweep(
     k: usize,
     near: Option<(f64, usize, f64)>,
 ) -> Result<(MeasureResult, f64, f64), MeasureError> {
-    let effective_level_dbfs = req.level_dbfs.min(req.ceiling_dbfs);
+    let effective_level_dbfs = req.playback_level()?;
     let level_clamped = effective_level_dbfs < req.level_dbfs;
     let samples = &b.cap.samples;
     let spacing = b.per.ref_spacing();

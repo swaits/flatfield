@@ -7,7 +7,7 @@
 //! opening a saved session invalidates or detaches the checked level.
 
 use crate::app::{MIN_LEVEL_DBFS, Scenario, level_request_in_bands};
-use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB};
+use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB, mic_match};
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
     DEFAULT_LEVEL_DBFS, DeviceInfo, Instruction, LevelRequest, LevelUpdate, MeasureRequest,
@@ -28,7 +28,7 @@ pub struct DeviceId(pub String);
 #[must_use]
 pub fn level_reading_valid(update: &LevelUpdate) -> bool {
     // Only a reading at the measuring level from a sound still playing as asked.
-    if update.quieter_db != 0.0 || update.ended.is_some() {
+    if !update.digital_dbfs.is_finite() || update.quieter_db != 0.0 || update.ended.is_some() {
         return false;
     }
     update.assessment.as_ref().is_some_and(|a| {
@@ -77,6 +77,9 @@ impl NotReady {
         }
     }
 }
+
+const MIC_MISMATCH: &str =
+    "This file is for a different microphone. Only its frequency correction will be used.";
 
 /// Calibration file(s) belonging to the connected microphone.
 #[derive(Clone, Debug)]
@@ -216,6 +219,7 @@ impl MicCalibration {
 struct DeviceSlot {
     id: Option<DeviceId>,
     plain_name: String,
+    card_desc: Option<String>,
     present: bool,
     manual: bool,
 }
@@ -230,6 +234,7 @@ impl DeviceSlot {
     fn set(&mut self, dev: &DeviceInfo, is_input: bool, manual: bool) {
         self.id = Some(DeviceId(dev.name.clone()));
         self.plain_name = dev.plain_name(is_input);
+        self.card_desc.clone_from(&dev.card_desc);
         self.present = true;
         self.manual = manual;
     }
@@ -252,8 +257,7 @@ impl DeviceSlot {
         };
         if let Some(d) = devs.iter().find(|d| d.name == id.0) {
             let reconnected = !self.present;
-            self.plain_name = d.plain_name(is_input);
-            self.present = true;
+            self.set(d, is_input, self.manual);
             (false, reconnected)
         } else {
             let just_vanished = self.present;
@@ -337,7 +341,11 @@ impl ReadyToMeasure {
     #[must_use]
     pub fn close_mic_request(&self, quieter_db: f64, stop: StopHandle) -> MeasureRequest {
         let mut req = self.measure_request(SweepPreset::CloseMic, stop);
-        req.level_dbfs = (self.digital_dbfs - quieter_db).max(MIN_LEVEL_DBFS);
+        req.level_dbfs = if quieter_db.is_finite() {
+            (self.digital_dbfs - quieter_db).max(MIN_LEVEL_DBFS)
+        } else {
+            f64::NEG_INFINITY
+        };
         req
     }
 }
@@ -374,7 +382,21 @@ impl Connected {
     /// The calibration whose loudness is trusted: only where the mic's volume is checked.
     #[must_use]
     pub fn trusted(&self) -> bool {
-        self.mic_volume_checked && crate::safe_level::needs_full_mic_volume(self.calibration())
+        let cal = self
+            .calibration()
+            .filter(|c| self.mic_match(c) != Some(false));
+        self.mic_volume_checked && crate::safe_level::needs_full_mic_volume(cal)
+    }
+    fn mic_match(&self, cal: &Calibration) -> Option<bool> {
+        mic_match(cal, self.input_name()?)
+            .or_else(|| mic_match(cal, self.input.card_desc.as_deref()?))
+    }
+    fn mic_warning(&self, cal: &Calibration) -> Option<String> {
+        match self.mic_match(cal) {
+            Some(true) => None,
+            Some(false) => Some(MIC_MISMATCH.into()),
+            None => Some("Unknown microphone. Check that this file matches it.".into()),
+        }
     }
     #[must_use]
     pub fn new() -> Self {
@@ -416,7 +438,8 @@ impl Connected {
     }
     #[must_use]
     pub fn calibration_line(&self) -> Option<String> {
-        self.mic_calibration().map(MicCalibration::line)
+        let mic = self.mic_calibration()?;
+        self.mic_warning(&mic.cal).or_else(|| Some(mic.line()))
     }
     fn current_cal_key(&self) -> Option<u64> {
         self.mic_calibration().map(MicCalibration::fingerprint)
@@ -533,7 +556,9 @@ impl Connected {
         Ok(())
     }
     pub fn set_checked_level_dbfs(&mut self, dbfs: f64) {
-        if self.active_checked_level().is_some()
+        if !dbfs.is_finite() {
+            self.clear_level();
+        } else if self.active_checked_level().is_some()
             && let Some(c) = &mut self.checked_level
         {
             c.digital_dbfs = dbfs.clamp(MIN_LEVEL_DBFS, DEFAULT_CEILING_DBFS);
@@ -619,7 +644,8 @@ impl Connected {
         let prev = (self.cal_owner.as_ref() == Some(&cur_in))
             .then(|| self.calibration.take())
             .flatten();
-        let mut warning = None;
+        let mut warning = self.mic_warning(&cal);
+        let store = store.filter(|_| self.mic_match(&cal) != Some(false));
         let loaded = if let (Some(store), Some(model)) = (store, mic_model) {
             match store.save(model, file_name, &cal) {
                 Ok(entry) => {
@@ -845,10 +871,10 @@ mod tests {
 
     #[test]
     fn level_reading_valid_accepts_usable_and_rejects_too_loud_or_unheard() {
-        assert!(level_reading_valid(&update_with(
-            Instruction::Good,
-            Some(70.0)
-        )));
+        let mut invalid = update_with(Instruction::Good, Some(70.0));
+        assert!(level_reading_valid(&invalid));
+        invalid.digital_dbfs = f64::INFINITY;
+        assert!(!level_reading_valid(&invalid));
         assert!(level_reading_valid(&update_with(
             Instruction::BandTooWeak {
                 band_hz: 63.0,
@@ -925,7 +951,45 @@ mod tests {
         assert!(r2.reconnected);
         assert_eq!(c.output_name(), Some("dac-1"));
         assert_eq!(c.input_name(), Some("umik-1"));
-        assert!(c.ready_to_measure().is_ok());
+        let ready = c.ready_to_measure().unwrap();
+        let close = ready.close_mic_request(f64::NEG_INFINITY, StopHandle::new());
+        assert!(!close.level_dbfs.is_finite());
+    }
+
+    #[test]
+    fn mismatched_calibration_keeps_only_frequency_correction() {
+        let mut c = Connected::new();
+        let name = "pipewire:NODE=alsa_input.usb-miniDSP_UMIK-1_7103946-00.analog-stereo";
+        let mic = |id, desc| make_dev(id, desc, true, false, false, true);
+        c.select_input(&mic(name, "UMIK-1"));
+        c.set_mic_volume_checked(true);
+        let file = b"\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 2\n20000 2\n";
+        let root = std::env::temp_dir().join(format!("flatfield-mismatch-{}", std::process::id()));
+        let store = CalStore::at(&root);
+        let warning = c
+            .load_calibration("mic.txt", file, Some(&store), Some("UMIK-1"), false)
+            .unwrap();
+        assert!(!root.exists());
+        assert!(warning.unwrap().contains("microphone"));
+        assert!(!c.trusted());
+        let mut check = |desc| {
+            c.select_input(&mic("opaque", desc));
+            let warning = c
+                .load_calibration("mic.txt", file, None, None, false)
+                .unwrap();
+            (c.trusted(), warning.is_some())
+        };
+        assert_eq!(check("UMIK-1"), (false, true));
+        assert_eq!(check("Umik-2  Gain: 18dB"), (true, false));
+        assert_eq!(check("USB"), (true, true));
+        for input in [name, "front:CARD=UMIK1,DEV=0"] {
+            let req = crate::level_request("o".into(), input.into(), 0, c.calibration());
+            assert!(!req.needs_full_mic_volume);
+            assert_eq!(req.ear_limit_spl, EAR_LIMIT_SPL - UNCALIBRATED_MARGIN_DB);
+            let nominal = flatfield_audio::NOMINAL_SENSITIVITY_DBFS;
+            assert_eq!(req.sensitivity_dbfs_at_94, nominal);
+            assert!(req.cal_db.iter().all(|&db| db == 2.0));
+        }
     }
 
     #[test]

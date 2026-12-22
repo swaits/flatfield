@@ -16,6 +16,16 @@ pub const DEFAULT_RAMP_UP_SAMPLES: usize = 480; // 10 ms
 /// Default stop fade length, samples at 48 kHz.
 pub const DEFAULT_FADE_OUT_SAMPLES: usize = 240; // 5 ms
 
+/// A requested peak in dBFS, bounded by the ceiling and full scale. Invalid
+/// inputs mean silence (-∞ dBFS), even when only one operand is NaN.
+pub fn playback_dbfs(level: f64, ceiling: f64) -> f64 {
+    if level.is_finite() && ceiling.is_finite() {
+        level.min(ceiling).min(0.0)
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
 /// Cloneable panic-stop flag, usable from a UI (or signal-handler) thread.
 ///
 /// Calling [`StopHandle::stop`] makes the playback path fade to silence
@@ -72,7 +82,7 @@ impl SafetyProcessor {
         fade_out_samples: usize,
     ) -> Self {
         Self {
-            ceiling: dbfs_to_linear(ceiling_dbfs.min(0.0)) as f32,
+            ceiling: dbfs_to_linear(playback_dbfs(0.0, ceiling_dbfs)) as f32,
             ramp_up: ramp_up_samples.max(1),
             fade_out: fade_out_samples.max(1),
             pos: 0,
@@ -131,7 +141,7 @@ impl SafetyProcessor {
 /// Hard-clamp `samples` (f64) to the peak ceiling in dBFS. Convenience for
 /// preparing a stimulus offline; the live path uses [`SafetyProcessor`].
 pub fn apply_ceiling(samples: &mut [f64], ceiling_dbfs: f64) {
-    let c = dbfs_to_linear(ceiling_dbfs.min(0.0));
+    let c = dbfs_to_linear(playback_dbfs(0.0, ceiling_dbfs));
     for s in samples.iter_mut() {
         *s = if s.is_finite() { s.clamp(-c, c) } else { 0.0 };
     }
@@ -140,6 +150,42 @@ pub fn apply_ceiling(samples: &mut [f64], ceiling_dbfs: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_numbers_silence_every_output_path() {
+        use crate::{
+            FakeBackend, LevelRamp, LoopStreamRequest, MeasureRequest, measure, measure::play_takes,
+        };
+        let be = FakeBackend::with_closure(|_| panic!("invalid level reached playback"));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut live = [1.0; 8];
+            SafetyProcessor::with_ramps(bad, StopHandle::new(), 1, 4).process(&mut live);
+            assert_eq!(live, [0.0; 8]);
+            let mut offline = [1.0, -1.0];
+            apply_ceiling(&mut offline, bad);
+            assert_eq!(offline, [0.0; 2]);
+            for (level, ceiling) in [(0.0, bad), (bad, -10.0)] {
+                let mut req = MeasureRequest::new("o", "i");
+                req.level_dbfs = level;
+                req.ceiling_dbfs = ceiling;
+                let mut noise = crate::LevelRequest::new("o", "i");
+                noise.digital_dbfs = level;
+                noise.ceiling_dbfs = ceiling;
+                assert!(crate::run_level(&be, noise, &mut |_| {}).is_err());
+                assert!(measure(&be, req.clone()).is_err());
+                assert!(play_takes(&be, req, &[], 2, None).is_err());
+                let ramp = LevelRamp::new(70.0, ceiling).with_start(level);
+                assert_eq!(ramp.current_gain(), 0.0);
+            }
+            assert_eq!(LevelRamp::new(bad, -10.0).current_gain(), 0.0);
+            let mut ramp = LevelRamp::new(70.0, -10.0);
+            ramp.update(bad, -10.0);
+            assert_eq!(ramp.current_gain(), 0.0);
+            let req = LoopStreamRequest::new(vec![0.5], 48000);
+            req.set_quieter_db(bad);
+            assert_eq!(req.gain(), 0.0);
+        }
+    }
 
     #[test]
     fn ceiling_clamps_every_sample() {

@@ -48,6 +48,16 @@ impl Args {
         }
     }
 
+    fn seconds(&self, flag: &str, default: f64) -> Result<f64, String> {
+        let seconds = self.parse(flag, default)?;
+        if std::time::Duration::try_from_secs_f64(seconds).is_err()
+            || (flag == "--seconds" && seconds == 0.0)
+        {
+            return Err(format!("{flag} needs a valid duration in seconds"));
+        }
+        Ok(seconds)
+    }
+
     fn levels(&self) -> Result<(f64, f64), String> {
         let ceiling = self.parse("--ceiling-dbfs", DEFAULT_CEILING_DBFS)?;
         if !ceiling.is_finite() || ceiling > DEFAULT_CEILING_DBFS {
@@ -69,12 +79,16 @@ impl Args {
     }
 
     fn check_known(&self, valued: &[&str], bools: &[&str]) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
         let mut iter = self.0.iter();
         while let Some(a) = iter.next() {
             if bools.contains(&a.as_str()) {
                 continue;
             }
             if valued.contains(&a.as_str()) {
+                if !seen.insert(a) {
+                    return Err(format!("{a} was given twice"));
+                }
                 iter.next().ok_or_else(|| format!("{a} needs a value"))?;
                 continue;
             }
@@ -158,7 +172,7 @@ pub fn record_noise(args: &[String]) -> ExitCode {
         )?;
         Ok((
             a.require("--input")?,
-            a.parse("--seconds", 3.0)?,
+            a.seconds("--seconds", 3.0)?,
             a.parse("--sample-rate", 48_000)?,
             a.has("--allow-rate-mismatch"),
         ))
@@ -305,7 +319,7 @@ pub fn measure(args: &[String]) -> ExitCode {
                 Some(_) => Some(a.parse("--channel", 0usize)?),
             },
             repeats,
-            start_delay_s: a.parse("--start-delay", 0.0)?,
+            start_delay_s: a.seconds("--start-delay", 0.0)?,
             together: !a.has("--no-together"),
             level_dbfs,
             out: a.get("--out").map(str::to_string),
@@ -321,7 +335,7 @@ pub fn measure(args: &[String]) -> ExitCode {
 
     // SPEC §11: the requested level is clamped to the hard ceiling, and
     // the SafetyProcessor in the playback path enforces it per-sample.
-    let level = m.level_dbfs.min(m.ceiling_dbfs);
+    let level = flatfield_audio::safety::playback_dbfs(m.level_dbfs, m.ceiling_dbfs);
     if level < m.level_dbfs {
         eprintln!(
             "warning: --level-dbfs {} clamped to ceiling {} dBFS",
@@ -529,11 +543,11 @@ mod tests {
         for value in ["0", "-9.99", "NaN", "inf", "-inf"] {
             assert!(parse(value).is_err(), "{value}");
         }
-        assert!(
-            Args(vec!["--level-dbfs".into(), "NaN".into()])
-                .levels()
-                .is_err()
-        );
+        let level = Args(vec!["--level-dbfs".into(), "NaN".into()]);
+        assert!(level.levels().is_err());
+        let flag = "--ceiling-dbfs";
+        let dup = Args([flag, "-20", flag, "0"].map(String::from).into());
+        assert!(dup.check_known(&[flag], &[]).is_err());
         assert_eq!(parse("-10").unwrap(), (-30.0, -10.0));
         assert_eq!(parse("-30").unwrap(), (-30.0, -30.0));
     }
