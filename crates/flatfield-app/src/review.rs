@@ -37,8 +37,8 @@ use flatfield_dsp::biquad::FilterSpec;
 use flatfield_dsp::correction::{ChannelMode, Constraints, Correction};
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::optimize::{
-    Engine, Ideal, LINK_HZ, REPEAT_FLOOR_DB, Realized, Stop, balance_pairs_until, ideal_until,
-    never, realize_for, realize_until, solve_from,
+    Engine, Ideal, LINK_HZ, REPEAT_FLOOR_DB, Realized, Stop, balance_pairs_partly_until,
+    balance_pairs_until, ideal_until, never, realize_for, realize_until, solve_from,
 };
 use flatfield_dsp::push::{self, Limits};
 use flatfield_dsp::target::{ChannelMeasurements, ChannelRegion, Rules, Target, grid, prepare};
@@ -1797,8 +1797,42 @@ pub fn compute_solve_from_until(
     let eff_mode = effective_mode(bank, mode);
     let balance = !decisions.pushing && eff_mode != ChannelMode::Global && regions.len() >= 2;
     let unpaired = balance.then(|| Arc::new((regions.clone(), id.clone())));
-    if balance {
+    let mut pair_note = None;
+    if let Some(base) = &unpaired {
         balance_pairs_until(&freqs, &mut regions, &mut id, eff_mode, stop)?;
+        // Matched to each other, a pair must still end no further from the curve than
+        // with no correction, on Review's own number. If full matching would, the most
+        // matching that does not is used, and Review says so; if none does, the full
+        // matching stays and Review names the speaker that holds the pair back.
+        let miss = |regs: &[ChannelRegion], curves: Option<&[Vec<f64>]>| {
+            pair_miss_db(&freqs, channels, regs, curves, decisions.correct_up_to_hz)
+        };
+        let before = miss(&regions, None);
+        if miss(&regions, Some(&id.curves_db)) > before {
+            let weakest = weakest_of_pairs(&freqs, channels, &regions, &base.1, decisions);
+            let mut partly = None;
+            for share in [0.5, 0.0] {
+                let (mut r, mut i) = (base.0.clone(), base.1.clone());
+                balance_pairs_partly_until(&freqs, &mut r, &mut i, eff_mode, share, stop)?;
+                if miss(&r, Some(&i.curves_db)) <= before {
+                    partly = Some((r, i));
+                    break;
+                }
+            }
+            pair_note = Some(if let Some((r, i)) = partly {
+                (regions, id) = (r, i);
+                format!(
+                    "Your speakers are matched only partly: matching them fully to {weakest} \
+                     would leave them further from your target than no correction."
+                )
+            } else {
+                format!(
+                    "{} holds the pair back: matched to it, your speakers end further from \
+                     your target than with no correction.",
+                    capitalized(&weakest)
+                )
+            });
+        }
     }
     let engine = engine_of(&primary_profile);
     let primary = match previous {
@@ -1859,11 +1893,14 @@ pub fn compute_solve_from_until(
     let spot_count = channels.first().map_or(0, |c| c.positions.len());
 
     let (miss_before, miss_after) = session_miss(&speaker_plots);
-    let summary_sentence = format!(
+    let mut summary_sentence = format!(
         "Across your {}: {}.",
         spot_noun(spot_count),
         crate::chart::miss_words(miss_before, miss_after)
     );
+    if let Some(note) = pair_note {
+        summary_sentence = format!("{summary_sentence} {note}");
+    }
 
     Some(SolvedReview {
         decisions: decisions.clone(),
@@ -1882,6 +1919,67 @@ pub fn compute_solve_from_until(
         summary_sentence,
         curves: Arc::default(),
     })
+}
+
+/// Review's session number ([`session_miss`]) for `regions` with each speaker corrected
+/// by `curves` (dB, preamp and trims left out; `None`: uncorrected), dB.
+fn pair_miss_db(
+    freqs: &[f64],
+    channels: &[ChannelMeasurements],
+    regions: &[ChannelRegion],
+    curves: Option<&[Vec<f64>]>,
+    upper_limit_hz: f64,
+) -> f64 {
+    let sq: f64 = regions
+        .iter()
+        .zip(channels)
+        .enumerate()
+        .map(|(ci, (reg, ch))| {
+            let mut curve = spot_average_db(ch, reg, &normalized_spots(freqs, ch, reg));
+            if let Some(c) = curves {
+                for (x, d) in curve.iter_mut().zip(&c[ci]) {
+                    *x += d;
+                }
+            }
+            miss_db(freqs, ch, reg, &curve, upper_limit_hz).powi(2)
+        })
+        .sum();
+    (sq / regions.len().max(1) as f64).sqrt()
+}
+
+/// The speaker of each matched pair that would end further from the curve on its own
+/// (`alone`: the unmatched ideal), as "the right speaker" (several joined by "and").
+fn weakest_of_pairs(
+    freqs: &[f64],
+    channels: &[ChannelMeasurements],
+    regions: &[ChannelRegion],
+    alone: &Ideal,
+    decisions: &Decisions,
+) -> String {
+    let names: Vec<&str> = regions.iter().map(|r| r.name.as_str()).collect();
+    let alone_miss = |k: usize| {
+        let (ch, reg) = (&channels[k], &regions[k]);
+        let mut curve = spot_average_db(ch, reg, &normalized_spots(freqs, ch, reg));
+        for (x, d) in curve.iter_mut().zip(&alone.curves_db[k]) {
+            *x += d;
+        }
+        miss_db(freqs, ch, reg, &curve, decisions.correct_up_to_hz)
+    };
+    flatfield_dsp::target::symmetric_pairs(&names)
+        .into_iter()
+        .map(|(a, b)| {
+            let k = if alone_miss(a) >= alone_miss(b) { a } else { b };
+            format!("the {} speaker", names[k].to_lowercase())
+        })
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// Make the calling thread (and the threads it spawns) yield to the UI thread: the
@@ -2077,6 +2175,79 @@ pub fn one_eq(correction: &Correction) -> Correction {
     c
 }
 
+/// Each spot's response level-normalized to the speaker's anchor, as Review draws it.
+fn normalized_spots(freqs: &[f64], ch: &ChannelMeasurements, reg: &ChannelRegion) -> Vec<Vec<f64>> {
+    // Each position's level-normalized response: `target_db + deviation_db[p]`,
+    // except above `upper_limit_hz` where `prepare` octave-smoothed `deviation_db`;
+    // reconstruct directly from `ch.positions` normalized to `reg.anchor_db` so the
+    // displayed measured curve shows the true variable-smoothed measurement everywhere.
+    ch.positions
+        .iter()
+        .map(|p| {
+            let (mut s, mut cnt) = (0.0, 0usize);
+            for (&f, &v) in freqs.iter().zip(p) {
+                if (500.0..=2_000.0).contains(&f) && !v.is_nan() {
+                    s += v;
+                    cnt += 1;
+                }
+            }
+            let m = if cnt > 0 { s / cnt as f64 } else { 0.0 };
+            p.iter().map(|&d| d - m + reg.anchor_db).collect()
+        })
+        .collect()
+}
+
+/// The spots' power average (`normalized_spots`), NaN where any spot was too quiet.
+fn spot_average_db(ch: &ChannelMeasurements, reg: &ChannelRegion, norm: &[Vec<f64>]) -> Vec<f64> {
+    // A point too quiet to measure at any spot has no average: a gap (NaN), never a
+    // level. (`NaN.max(1e-24)` is 1e-24, i.e. -240 dB, which stretched Review's y-axis
+    // to -230 dB and hid the "too quiet" hatching.)
+    (0..reg.target_db.len())
+        .map(|i| {
+            if ch.positions.iter().any(|p| p[i].is_nan()) {
+                return f64::NAN;
+            }
+            let pwr: f64 = norm
+                .iter()
+                .zip(&reg.position_weights)
+                .map(|(p, &w)| w * 10f64.powf(p[i] / 10.0))
+                .sum();
+            10.0 * pwr.max(1e-24).log10()
+        })
+        .collect()
+}
+
+/// Where Review starts drawing, Hz: nothing below the measurements' sweep was measured;
+/// a point too quiet at any spot is drawn as such (hatched, no line). (`held`, not
+/// `in_range`: what is under the playable low edge was measured and is drawn, shaded as
+/// what the speaker cannot play.)
+fn drawn_from_hz(freqs: &[f64], ch: &ChannelMeasurements, reg: &ChannelRegion) -> f64 {
+    (0..freqs.len())
+        .find(|&i| reg.held[i] || ch.positions.iter().any(|p| p[i].is_nan()))
+        .map_or(NEARFIELD_F1_HZ, |i| freqs[i])
+}
+
+/// Review's header number for `curve` (a spot average, plus any correction): the
+/// unweighted RMS distance from the target over the corrected range (the playable low
+/// edge to `upper_limit_hz`, the points measured at every spot), on the solve's grid, dB.
+fn miss_db(
+    freqs: &[f64],
+    ch: &ChannelMeasurements,
+    reg: &ChannelRegion,
+    curve: &[f64],
+    upper_limit_hz: f64,
+) -> f64 {
+    let low = reg.playable_low_hz.max(drawn_from_hz(freqs, ch, reg));
+    let up = upper_limit_hz.min(reg.hf_cutoff_hz);
+    let d: Vec<f64> = (0..freqs.len())
+        .filter(|&i| {
+            freqs[i] >= low && freqs[i] <= up && !ch.positions.iter().any(|p| p[i].is_nan())
+        })
+        .map(|i| curve[i] - reg.target_db[i])
+        .collect();
+    (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_speaker_plot(
     freqs: &[f64],
@@ -2092,51 +2263,9 @@ fn build_speaker_plot(
     let n = freqs.len();
     // The numbers and the range end where the speaker stops playing.
     let upper_limit_hz = upper_limit_hz.min(reg.hf_cutoff_hz);
-    // Each position's level-normalized response: `target_db + deviation_db[p]`,
-    // except above `upper_limit_hz` where `prepare` octave-smoothed `deviation_db`;
-    // reconstruct directly from `ch.positions` normalized to `reg.anchor_db` so the
-    // displayed measured curve shows the true variable-smoothed measurement everywhere.
-    let mids: Vec<f64> = ch
-        .positions
-        .iter()
-        .map(|p| {
-            let (mut s, mut cnt) = (0.0, 0usize);
-            for (&f, &v) in freqs.iter().zip(p) {
-                if (500.0..=2_000.0).contains(&f) && !v.is_nan() {
-                    s += v;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 { s / cnt as f64 } else { 0.0 }
-        })
-        .collect();
-
-    let norm_positions: Vec<Vec<f64>> = ch
-        .positions
-        .iter()
-        .zip(&mids)
-        .map(|(p, &m)| p.iter().map(|&d| d - m + reg.anchor_db).collect())
-        .collect();
-
-    // A point too quiet to measure at any spot has no average: a gap (NaN), never a
-    // level. (`NaN.max(1e-24)` is 1e-24, i.e. -240 dB, which stretched Review's y-axis
-    // to -230 dB and hid the "too quiet" hatching.)
+    let norm_positions = normalized_spots(freqs, ch, reg);
     let quiet_at = |i: usize| ch.positions.iter().any(|p| p[i].is_nan());
-
-    // Spatial power average across positions.
-    let avg_db: Vec<f64> = (0..n)
-        .map(|i| {
-            if quiet_at(i) {
-                return f64::NAN;
-            }
-            let pwr: f64 = norm_positions
-                .iter()
-                .zip(&reg.position_weights)
-                .map(|(p, &w)| w * 10f64.powf(p[i] / 10.0))
-                .sum();
-            10.0 * pwr.max(1e-24).log10()
-        })
-        .collect();
+    let avg_db = spot_average_db(ch, reg, &norm_positions);
 
     // Correction curve without preamp/trim offset so predicted aligns with target_db.
     let offset = corr.preamp_db + corr.channels[ci].gain_db;
@@ -2151,13 +2280,7 @@ fn build_speaker_plot(
     // spatially averaged response.
     let pred_db: Vec<f64> = avg_db.iter().zip(&corr_db).map(|(m, c)| m + c).collect();
 
-    // Nothing below the measurements' sweep was measured, so nothing there is drawn; a
-    // point too quiet to measure at any spot is drawn as such (hatched, no line).
-    // (`held`, not `in_range`: what is under the playable low edge was measured and is
-    // drawn, shaded as what the speaker cannot play.)
-    let from = (0..n)
-        .find(|&i| reg.held[i] || quiet_at(i))
-        .map_or(NEARFIELD_F1_HZ, |i| freqs[i]);
+    let from = drawn_from_hz(freqs, ch, reg);
     let to_pts = |curve: &[f64]| -> Vec<PlotPoint> {
         freqs
             .iter()
@@ -2183,16 +2306,7 @@ fn build_speaker_plot(
         (Vec::new(), Vec::new())
     };
 
-    // The header's numbers: unweighted RMS distance from the target over the corrected
-    // range, on the solve's grid.
-    let low = reg.playable_low_hz.max(from);
-    let rms = |curve: &[f64]| -> f64 {
-        let d: Vec<f64> = (0..n)
-            .filter(|&i| freqs[i] >= low && freqs[i] <= upper_limit_hz && !quiet_at(i))
-            .map(|i| curve[i] - reg.target_db[i])
-            .collect();
-        (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
-    };
+    let rms = |curve: &[f64]| miss_db(freqs, ch, reg, curve, upper_limit_hz);
 
     let overall_measured = to_pts(&avg_db);
     SpeakerReviewPlot {

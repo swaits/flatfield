@@ -863,6 +863,20 @@ pub fn balance_pairs_until(
     mode: ChannelMode,
     stop: Stop<'_>,
 ) -> Option<()> {
+    balance_pairs_partly_until(freqs, regions, ideal_sol, mode, 1.0, stop)
+}
+
+/// [`balance_pairs_until`] matching each pair's shared edges in full but only `share`
+/// (0..=1) of its common envelope: 1 is the full rule, 0 the shared edges alone.
+#[must_use]
+pub fn balance_pairs_partly_until(
+    freqs: &[f64],
+    regions: &mut [ChannelRegion],
+    ideal_sol: &mut Ideal,
+    mode: ChannelMode,
+    share: f64,
+    stop: Stop<'_>,
+) -> Option<()> {
     assert_eq!(
         regions.len(),
         ideal_sol.curves_db.len(),
@@ -897,7 +911,7 @@ pub fn balance_pairs_until(
         let common_env: Vec<f64> = env_a
             .iter()
             .zip(&env_b)
-            .map(|(&x, &y)| x.min(y).min(0.0))
+            .map(|(&x, &y)| share * x.min(y).min(0.0))
             .collect();
 
         let changed_env = common_env.iter().any(|&x| x < -1e-4);
