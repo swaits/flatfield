@@ -78,7 +78,8 @@ impl Laptop {
                         *v += 0.3 * rng.gaussian();
                     }
                 }
-                y
+                // As loud at the mic as the Level fake above, like the app's own laptop.
+                y.iter().map(|v| v * flatfield_app::SYNTH_GAIN).collect()
             }),
             fail_first: AtomicUsize::new(fail_first),
             played,

@@ -40,6 +40,9 @@ use std::sync::Arc;
 /// The room's noise is steady, at a fixed level about 60 dB under the plain sweep: it
 /// does not follow the level a sweep plays at (the sim's own noise would), as in a
 /// real room, where a sweep played through a quieter correction meets the same noise.
+/// The synthetic laptop's level at the mic, linear (−20 dB).
+pub const SYNTH_GAIN: f64 = 0.1;
+
 #[must_use]
 pub fn synthetic_laptop_backend() -> Arc<dyn Backend> {
     let n = std::sync::atomic::AtomicU64::new(0);
@@ -50,7 +53,9 @@ pub fn synthetic_laptop_backend() -> Arc<dyn Backend> {
         let mut y = sys.run(played, 48_000);
         let mut rng = Rng::new(1 + n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         for v in &mut y {
-            *v += 3e-5 * rng.gaussian();
+            // At a real listening level: about 70 dB at the ear, as its Level reads,
+            // so its sweeps pass the ear check (unscaled they read over 90 dB).
+            *v = (*v + 3e-5 * rng.gaussian()) * SYNTH_GAIN;
         }
         y
     }))
