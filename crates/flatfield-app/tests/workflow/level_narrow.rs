@@ -10,7 +10,7 @@ use flatfield_audio::FakeBackend;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 const W: f32 = 420.0;
 const H: f32 = 860.0;
 

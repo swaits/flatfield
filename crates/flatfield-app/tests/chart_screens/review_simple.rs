@@ -14,7 +14,7 @@ use flatfield_dsp::sim::SimSystem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 
 /// This laptop's devices with fake audio behind them (as in `every_button.rs`).
 struct Laptop {

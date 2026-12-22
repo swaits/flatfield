@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 
 const SEPARATE: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED: &str =

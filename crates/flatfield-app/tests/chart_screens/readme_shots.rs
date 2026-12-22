@@ -5,7 +5,7 @@
 //! cp "/home/swaits/.local/share/flatfield/sessions/2026-12-08 21-41 Laptop.flatfield" /tmp/readme-2141.flatfield
 //! FLATFIELD_OWNER_SESSION=/tmp/readme-2141.flatfield \
 //!   FLATFIELD_SHOTS=docs/images \
-//!   prlimit --core=1:1 -- cargo test -p flatfield-app --test readme_shots -- --ignored --nocapture
+//!   prlimit --core=1:1 -- cargo test -p flatfield-app --test chart_screens readme_shots:: -- --ignored --nocapture
 //! rm -f /tmp/readme-2141.flatfield
 //! ```
 

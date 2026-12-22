@@ -5,7 +5,7 @@
 //! spot, fitted on all spots, and with each spot held out of the fit in turn.
 //!
 //! `FLATFIELD_OWNER_SESSION=<a scratch copy of the .flatfield> cargo test -p flatfield-app
-//! --test owner_push -- --ignored --nocapture`. The recording is never committed.
+//! --test owner_session owner_push:: -- --ignored --nocapture`. The recording is never committed.
 
 use flatfield_app::review::{
     ProvenSpeaker, build_channel_measurements, compute_solve_until, predict_proven, swept_from_hz,

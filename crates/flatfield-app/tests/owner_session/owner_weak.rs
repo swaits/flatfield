@@ -12,7 +12,7 @@
 //! `a_session_saved_with_one_db_of_room_is_still_corrected` runs always, on a made-up
 //! speaker with the owner's saved limits. The real recording is never committed:
 //! `FLATFIELD_OWNER_SESSION=<a copy of the .flatfield> cargo test -p flatfield-app
-//! --test owner_weak -- --ignored --nocapture`.
+//! --test owner_session owner_weak:: -- --ignored --nocapture`.
 
 use egui::Vec2;
 use egui_kittest::Harness;
