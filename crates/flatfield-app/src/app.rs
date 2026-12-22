@@ -5800,7 +5800,7 @@ mod tests {
 
     #[test]
     fn a_partial_round_is_saved_but_does_not_change_reopened_curves_or_limits() {
-        use flatfield_dsp::sim::{Rng, SimSystem};
+        use flatfield_dsp::sim::Rng;
         use flatfield_dsp::{sweep::Sweep, timing::StimulusPlan};
         let _pool_guard = crate::review::pool_test_read();
         let root = std::env::temp_dir().join(format!("flatfield-partial-{}", std::process::id()));
@@ -5811,7 +5811,11 @@ mod tests {
         let count = AtomicUsize::new(0);
         let fake = flatfield_audio::FakeBackend::with_closure(move |played| {
             let k = count.fetch_add(1, Ordering::SeqCst);
-            let mut y = SimSystem::laptop(48_000.0).run(played, 48_000);
+            // A delayed loopback. Make the extra Left sweep 6 dB quieter so
+            // including it in the saved curve would be easy to detect.
+            let gain = if k == 3 { 0.05 } else { 0.1 };
+            let mut y = vec![0.0; 240];
+            y.extend(played.iter().map(|s| gain * s));
             if k >= 4 {
                 if k == 4 {
                     let s = Session::open(path_in_loop.get().unwrap()).unwrap().session;
