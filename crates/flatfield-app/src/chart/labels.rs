@@ -208,7 +208,7 @@ impl FrequencyChart<'_> {
         let sides = [
             (
                 (plot.left(), xa),
-                ["can't play · filtered out", "filtered out"],
+                ["too quiet · filtered out", "filtered out"],
             ),
             ((xb, plot.right()), ["filtered out", "filtered"]),
         ];
@@ -238,7 +238,7 @@ impl FrequencyChart<'_> {
         for &(line, pts) in &self.lines {
             let (text, color, font) = match line {
                 Line::After => (
-                    "After correction".into(),
+                    "After (predicted)".into(),
                     tokens.accent_text,
                     semibold(13.0),
                 ),

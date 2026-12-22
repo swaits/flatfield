@@ -84,6 +84,7 @@ fn spot_words() {
 /// spot left out.
 #[test]
 fn ear_spots_dominate_the_solve() {
+    let _pool_guard = crate::review::pool_test_read();
     let (left, right, centre) = (
         LAPTOP_SPOTS[0].weight,
         LAPTOP_SPOTS[1].weight,
@@ -390,6 +391,7 @@ fn close_mic_bass_is_not_corrupted_by_ear_model_adjust() {
 /// reflects `model_adjust_db` so reopening a session keeps its correction.
 #[test]
 fn model_adjust_keeps_before_curve_plain_and_steers_solver() {
+    let _pool_guard = crate::review::pool_test_read();
     let centres = flatfield_dsp::push::centres();
     let mut adj = vec![0.0; centres.len()];
     for (a, &hz) in adj.iter_mut().zip(&centres) {

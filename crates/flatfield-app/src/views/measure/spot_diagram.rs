@@ -77,8 +77,32 @@ pub fn draw(
     let side = screen_word.x.max(forward_word.x) + 8.0;
     let block_w = width.max(keys_w + 2.0 * side);
     let block_h = head_y + r.max(back_reach + now_r).max(text_h / 2.0) + 2.0;
-    let (block, _) = ui.allocate_exact_size(vec2(block_w, block_h), Sense::hover());
+    let (block, _) = ui.allocate_exact_size(vec2(block_w, block_h + text_h + 4.0), Sense::hover());
     let p = ui.painter_at(block);
+    // The old eight-spot drawing has no caption. Painting empty text gives it invalid bounds.
+    if spots.len() <= 3 {
+        // The order, in words under the head: the numbers do not run left to right.
+        let order: Vec<String> = spots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let at = match (s.ear, s.offset) {
+                    (Ear::Left, "") => "left",
+                    (Ear::Right, "") => "right",
+                    (Ear::Centre, _) => "middle",
+                    _ => "",
+                };
+                format!("{} {at}", i + 1)
+            })
+            .collect();
+        p.text(
+            block.center_bottom(),
+            Align2::CENTER_BOTTOM,
+            order.join(" · "),
+            small.clone(),
+            tokens.text_muted,
+        );
+    }
     let origin = block.min;
     let mid = block.center().x;
 
@@ -352,7 +376,8 @@ pub fn draw_close_mic(ui: &mut Ui, tokens: &Tokens, width: f32, left: bool) {
 /// One row saying what the three kinds of spot in the drawing look like.
 pub fn draw_legend(ui: &mut Ui, tokens: &Tokens) {
     let small = FontId::proportional(12.0);
-    let (row, _) = ui.allocate_exact_size(vec2(300.0, 20.0), Sense::hover());
+    let (row, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().min(300.0), 20.0), Sense::hover());
     let p = ui.painter_at(row);
     let mut x = row.min.x;
     for (kind, label, gap) in [
@@ -506,6 +531,7 @@ pub(crate) fn stereo(
         }
         egui::ComboBox::from_id_salt("seat-selector")
             .width(width)
+            .truncate()
             .selected_text(format!("Seat {} of {seats}", marks.current + 1))
             .show_ui(&mut child, |ui| {
                 for (i, &done) in marks.done.iter().enumerate() {
@@ -514,6 +540,10 @@ pub(crate) fn stereo(
                         picked = Some(i);
                     }
                 }
+            })
+            .response
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, marks.clickable, "Listening seat")
             });
     }
     picked

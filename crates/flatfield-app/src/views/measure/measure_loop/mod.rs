@@ -531,17 +531,10 @@ impl Shared<'_> {
 
 /// Seconds one single-sweep stream takes (pre-roll, stimulus, capture tail), for the
 /// time-left estimate.
-fn sweep_seconds(base: &MeasureRequest) -> f64 {
+pub(crate) fn sweep_seconds(base: &MeasureRequest) -> f64 {
     let fs = f64::from(base.sample_rate);
     let p = base.preset.params(fs, 1.0);
-    let plan = StimulusPlan::new(
-        1,
-        0,
-        0,
-        &Sweep::new(p),
-        &RefParams::default_at(fs),
-        base.tail_s,
-    );
+    let plan = StimulusPlan::for_params(1, 0, 0, &p, &RefParams::default_at(fs), base.tail_s);
     let mut r = base.clone();
     r.tail_latency_s = Some(FIRST_TAIL_LATENCY_S);
     let pre = PlayRecordRequest::new(Vec::new(), base.sample_rate).pre_roll_samples;

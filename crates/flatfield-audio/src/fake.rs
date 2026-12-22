@@ -39,6 +39,8 @@ pub struct FakeBackend {
     /// The answer to [`Backend::checks_mic_volume`]: true models PipeWire, which
     /// checks the microphone's volume; false models raw ALSA, which cannot.
     pub checks_mic_volume: bool,
+    /// Optional simulated output volume returned by [`Backend::output_volume`].
+    pub output_volume: std::sync::Mutex<Option<crate::listen::SinkGain>>,
 }
 
 impl FakeBackend {
@@ -71,6 +73,7 @@ impl FakeBackend {
             loop_peaks: std::sync::Mutex::new(Vec::new()),
             progress_pace: std::time::Duration::from_millis(1),
             checks_mic_volume: true,
+            output_volume: std::sync::Mutex::new(None),
         }
     }
 
@@ -85,6 +88,9 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     fn checks_mic_volume(&self, _input_name: &str) -> bool {
         self.checks_mic_volume
+    }
+    fn output_volume(&self, _output_name: &str) -> Option<crate::listen::SinkGain> {
+        self.output_volume.lock().ok().and_then(|v| v.clone())
     }
 
     fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {
@@ -260,6 +266,8 @@ impl Backend for FakeBackend {
                 .map(|k| (req.loop_samples[(pos + k) % req.loop_samples.len()] * req.gain()) as f32)
                 .collect();
             pos = (pos + LOOP_BLOCK) % req.loop_samples.len();
+            req.played
+                .fetch_add(LOOP_BLOCK as u64, std::sync::atomic::Ordering::Relaxed);
             safety.process(&mut chunk);
             let played: Vec<f64> = chunk.iter().map(|&s| f64::from(s)).collect();
             // The same samples go to every channel that plays.
@@ -294,6 +302,36 @@ impl Backend for FakeBackend {
                 ));
             }
         }
+    }
+
+    fn play_listen(&self, out: &str, req: crate::listen::ListenStreamRequest) -> Result<()> {
+        crate::listen::check_expected_volume(
+            self.output_volume(out).as_ref(),
+            req.controls.expected_volume.as_ref(),
+        )?;
+        let mut m = crate::listen::ListenMixer::new(&req);
+        let (mut buf, mut n, mut pk) = (vec![0.0f32; CHUNK * 2], 0, [0.0f64; 2]);
+        while !m.is_silent_after_stop() {
+            if self.stop_after_samples.is_some_and(|at| n >= at) {
+                req.stop.stop();
+            }
+            m.render_interleaved(&mut buf, 2);
+            for f in buf.as_chunks::<2>().0 {
+                pk = [
+                    pk[0].max(f64::from(f[0]).abs()),
+                    pk[1].max(f64::from(f[1]).abs()),
+                ];
+            }
+            n += CHUNK;
+            if self.loop_speedup > 0.0 {
+                let s = CHUNK as f64 / f64::from(req.sample_rate) / self.loop_speedup;
+                std::thread::sleep(std::time::Duration::from_secs_f64(s));
+            }
+        }
+        if let Ok(mut p) = self.loop_peaks.lock() {
+            *p = vec![(0, pk[0]), (1, pk[1])];
+        }
+        Ok(())
     }
 
     fn record(&self, _input_name: &str, req: RecordRequest) -> Result<Capture> {

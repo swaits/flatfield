@@ -1,8 +1,8 @@
 check:
     cargo fmt --all --check
+    cargo deny check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     "{{just_executable()}}" test
-    cargo deny check
 
 # Cargo runs test programs one after another, and many slow ones keep only 1-3 cores
 # busy, so they run side by side here. Afterwards, one at a time: programs that assert
@@ -17,6 +17,9 @@ test jobs="4":
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
     cargo test --locked --workspace --no-run --message-format=json-render-diagnostics > "$out/build.json"
+    # Every folder a test makes goes with this one, also when a test fails or is killed.
+    mkdir "$out/t"
+    export TMPDIR="$out/t"
     # One line per test program: name, package folder, program.
     jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
         | [.target.name, (.manifest_path | rtrimstr("/Cargo.toml")), .executable] | @tsv' \
@@ -82,3 +85,12 @@ release version *flags:
 
 publish version:
     python3 packaging/release.py publish {{quote(version)}}
+
+# Listen on a private sound server: how fast Stop is, and 60 s without a gap (about 3 minutes).
+listen-real:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin=$(cargo test -p flatfield-audio --test listen_pipewire --no-run --message-format=json | jq -r 'select(.target.name? == "listen_pipewire") | .executable // empty' | tail -1)
+    for t in listen_stop_under_100ms_idle_and_loaded listen_60s_uninterrupted_idle_and_loaded; do
+        crates/flatfield-audio/tests/private-pipewire.sh "$PWD/${bin#"$PWD"/}" "$t"
+    done

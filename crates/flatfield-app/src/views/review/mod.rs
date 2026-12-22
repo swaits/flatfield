@@ -241,6 +241,8 @@ pub struct Decisions {
     /// True after a close-mic failure when the user chose "Continue without it".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub close_mic_skipped: bool,
+    #[serde(skip)]
+    pub has_subwoofer: bool,
     /// The Measure loop is solving: each band may boost to its next try, not only to
     /// what is proven.
     #[serde(skip)]
@@ -387,6 +389,32 @@ impl<'de> Deserialize<'de> for Decisions {
         }
 
         let raw = RawDecisions::deserialize(deserializer)?;
+        let correct_up_to_hz = if raw.correct_up_to_hz == 10_000.0 {
+            FULL_RANGE_HZ
+        } else {
+            raw.correct_up_to_hz
+        };
+        let valid = raw.bass_db.is_finite()
+            && (-24.0..=24.0).contains(&raw.bass_db)
+            && raw.treble_tilt_db_per_oct.is_finite()
+            && (-12.0..=12.0).contains(&raw.treble_tilt_db_per_oct)
+            && raw.max_boost_db.is_finite()
+            && (0.0..=30.0).contains(&raw.max_boost_db)
+            && correct_up_to_hz.is_finite()
+            && (100.0..=24_000.0).contains(&correct_up_to_hz)
+            && raw.proven.len() <= 64
+            && raw.proven.iter().all(|p| {
+                p.bands.len() <= 256
+                    && p.bands.iter().all(|b| {
+                        b.hz.is_finite()
+                            && b.hz > 0.0
+                            && b.clean_db.is_finite()
+                            && b.bad_db.is_none_or(f64::is_finite)
+                    })
+            });
+        if !valid {
+            return Err(serde::de::Error::custom("invalid saved settings"));
+        }
         let (target, legacy) = match raw.target {
             RawTarget::Laptop => (TargetPreset::Laptop, false),
             RawTarget::Flat => (TargetPreset::Flat, false),
@@ -410,11 +438,7 @@ impl<'de> Deserialize<'de> for Decisions {
             max_boost_db: raw.max_boost_db,
             // 10 kHz was the default every session saved before 2026-12-07, never a
             // choice: it reads as the full range.
-            correct_up_to_hz: if raw.correct_up_to_hz == 10_000.0 {
-                FULL_RANGE_HZ
-            } else {
-                raw.correct_up_to_hz
-            },
+            correct_up_to_hz,
             channel_mode: raw.channel_mode,
             proven: raw
                 .proven
@@ -422,6 +446,7 @@ impl<'de> Deserialize<'de> for Decisions {
                 .filter(|p| p.version >= PROVEN_VERSION)
                 .collect(),
             close_mic_skipped: raw.close_mic_skipped,
+            has_subwoofer: false,
             pushing: false,
             swept_from_hz: 0.0,
             room_free_from_hz: None,
@@ -453,6 +478,7 @@ impl Decisions {
             channel_mode: ChannelModeChoice::Linked,
             proven: Vec::new(),
             close_mic_skipped: false,
+            has_subwoofer: false,
             pushing: false,
             swept_from_hz: 0.0,
             room_free_from_hz: None,
@@ -600,11 +626,12 @@ pub struct SpeakerReviewPlot {
     pub error_before_db: f64,
     /// RMS error vs target after correction, dB.
     pub error_after_db: f64,
-    /// Chart header: unweighted RMS distance of the spot average from the target over
-    /// the corrected range (low end to "Correct up to"), before and after, dB.
+    /// Chart header: unweighted RMS distance from target over scored range (`NaN` if empty).
     pub miss_before_db: f64,
     pub miss_after_db: f64,
-    /// "Closer to the curve: 2.5 → 1.4 dB · 5.0 dB quieter".
+    pub scored_range: Option<(f64, f64)>,
+    pub own_scored_range: Option<(f64, f64)>,
+    /// Average distance from target before and after correction, and volume by format.
     pub loudness: String,
     /// The most lift each band of the played range was measured clean at
     /// (`push::Band::clean_db`; log10 Hz, dB): the correction strip's limit line.
@@ -631,26 +658,34 @@ pub struct SolvedReview {
     pub(crate) primary_profile_id: String,
     /// Realized correction shown on Review (the PipeWire profile's limits).
     pub primary: Realized,
+    pub(crate) easyeffects: Option<Realized>,
+    pub exported_gain_db: f64,
+    pub exported_gain_restored_db: f64,
     /// Plot data per speaker channel.
     pub speaker_plots: Vec<SpeakerReviewPlot>,
     /// Region-wide RMS error before correction across all channels and spots, dB.
     pub before_error_db: f64,
     /// Region-wide RMS error after correction across all channels and spots, dB.
     pub after_error_db: f64,
-    /// Summary sentence shown at the top of Review.
+    /// Verdict sentence shown first at the top of Review.
     pub summary_sentence: String,
 }
 
-/// A session's one distance from its target, before and after, dB: each speaker's
-/// header number ([`SpeakerReviewPlot::miss_before_db`], `miss_after_db`), RMS over the
-/// speakers. Review's summary, Measure and the session list all show this.
+/// Session RMS distance from target across scored speakers (`(NaN, NaN)` if none).
 #[must_use]
 pub fn session_miss(plots: &[SpeakerReviewPlot]) -> (f64, f64) {
-    let n = plots.len().max(1) as f64;
-    let rms = |f: fn(&SpeakerReviewPlot) -> f64| {
-        (plots.iter().map(|p| f(p).powi(2)).sum::<f64>() / n).sqrt()
-    };
-    (rms(|p| p.miss_before_db), rms(|p| p.miss_after_db))
+    let (mut b, mut a, mut n) = (0.0, 0.0, 0.0);
+    for p in plots {
+        if p.scored_range.is_some() && p.miss_before_db.is_finite() && p.miss_after_db.is_finite() {
+            b += p.miss_before_db * p.miss_before_db;
+            a += p.miss_after_db * p.miss_after_db;
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    ((b / n).sqrt(), (a / n).sqrt())
 }
 
 impl SolvedReview {

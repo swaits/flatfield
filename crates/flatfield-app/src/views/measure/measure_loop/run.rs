@@ -348,9 +348,9 @@ pub fn run_spot(
                     v.solve = Some(Arc::clone(&shown));
                     v.work = Work::Idle;
                     v.notes.push(format!(
-                        "Stopped after {done} round{}: a noise kept covering the timing chirp \
-                         of round {round}, so the spot is measured from the rounds before it.",
-                        if done == 1 { "" } else { "s" }
+                        "Stopped after {done} pass{}: a noise kept covering the timing chirp \
+                         of pass {round}, so the spot is measured from the passes before it.",
+                        if done == 1 { "" } else { "es" }
                     ));
                 });
                 return Ok(m);
@@ -781,9 +781,9 @@ pub fn run_spot(
             notes.insert(
                 0,
                 format!(
-                    "{name}, round {r}: a noise spoiled the sweep, so it is left out{}.",
+                    "{name}, pass {r}: a noise spoiled the sweep, so it is left out{}.",
                     if more {
-                        " and another round is measured"
+                        " and another pass is measured"
                     } else {
                         ""
                     }
@@ -800,15 +800,15 @@ pub fn run_spot(
             notes.push(match decision {
                 Next::GaveUp if !unsteady.is_empty() => gave_up_note(round, &unsteady),
                 Next::Continue => format!(
-                    "Done after {round} rounds: every band is on the curve or can come no closer."
+                    "Done after {round} passes: every band is on the curve or can come no closer."
                 ),
                 _ => format!(
-                    "Steady after {round} rounds: every band agrees to within {STEADY_DB} dB."
+                    "Steady after {round} passes: every band agrees to within {STEADY_DB} dB."
                 ),
             });
             notes.push(if pending {
                 format!(
-                    "Stopped at the {} round limit: some bands might still come closer to the curve.",
+                    "Stopped at the {}-pass limit: some bands might still come closer to the curve.",
                     push::MAX_ROUNDS
                 )
             } else {

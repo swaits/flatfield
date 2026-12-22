@@ -49,32 +49,36 @@ fn make_correction(right_gain_db: f64) -> Correction {
     }
 }
 
-#[test]
-fn refusal_names_no_file_and_success_names_the_measured_curve() {
+fn ee_job(root: &Path, device: &str, gain: f64) -> SaveJob {
     let profile = flatfield_export::builtin_profiles()
         .into_iter()
         .find(|p| p.id == "easyeffects")
         .expect("easyeffects profile");
+    SaveJob {
+        root: root.to_path_buf(),
+        device: device.into(),
+        readme_intro: format!("# {device}\n"),
+        curve: HouseCurve::Laptop,
+        high_pass: None,
+        speaker: None,
+        apps: vec![AppJob {
+            profile,
+            folder_name: "EasyEffects".into(),
+            correction: make_correction(gain),
+            one_eq: None,
+            closeness: String::new(),
+        }],
+        delay: Duration::ZERO,
+    }
+}
+
+#[test]
+fn refusal_names_no_file_and_success_names_the_measured_curve() {
     let root = std::env::temp_dir().join(format!("flatfield-b7-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
 
     for (gain, saves) in [(40.0, false), (0.0, true)] {
-        let outcome = run_save(SaveJob {
-            root: root.clone(),
-            device: "Test".into(),
-            readme_intro: "# Test\n".into(),
-            curve: HouseCurve::Laptop,
-            high_pass: None,
-            speaker: None,
-            apps: vec![AppJob {
-                profile: profile.clone(),
-                folder_name: "EasyEffects".into(),
-                correction: make_correction(gain),
-                one_eq: None,
-                closeness: String::new(),
-            }],
-            delay: Duration::ZERO,
-        });
+        let outcome = run_save(ee_job(&root, "Test", gain));
         assert_eq!(outcome.results[0].outcome.is_ok(), saves);
         assert_eq!(outcome.readme.contains("Not saved:"), !saves);
         assert_eq!(outcome.readme.contains("names start with"), saves);
@@ -504,4 +508,67 @@ fn two_speakers() -> Vec<ChannelMeasurements> {
             weights: vec![1.0],
         })
         .collect()
+}
+
+#[test]
+fn saved_list_sets_aside_old_unhashed_and_edited_presets_and_replaces_cleanly() {
+    let root = std::env::temp_dir().join(format!("flatfield-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let rel = "EasyEffects/Desk – Laptop sound.json";
+    let preset = root.join(rel);
+    let aside1 = root.join("EasyEffects/Desk – Laptop sound (earlier).json");
+    let aside2 = root.join("EasyEffects/Desk – Laptop sound (earlier 2).json");
+    // 1. Old hashless folder: old bytes survive under (earlier), new preset written at its name;
+    // an unlisted-target file in another folder stays right where it is.
+    let other = root.join("OtherApp/keep.txt");
+    std::fs::create_dir_all(preset.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&preset, b"legacy").unwrap();
+    std::fs::write(&other, b"stays").unwrap();
+    std::fs::write(root.join(SAVED_LIST), format!("{rel}\nOtherApp/keep.txt\n")).unwrap();
+    let out = run_save(ee_job(&root, "Desk", 0.0));
+    assert!(out.results[0].outcome.is_ok());
+    assert_eq!(std::fs::read(&aside1).unwrap(), b"legacy");
+    assert_eq!(std::fs::read(&other).unwrap(), b"stays");
+    let fresh = std::fs::read(&preset).unwrap();
+    assert_ne!(fresh, b"legacy");
+    assert!(
+        out.problems.iter().any(|p| p.contains("(earlier).json")),
+        "{:?}",
+        out.problems
+    );
+    // Second save is quiet and never removes (earlier) or the untouched file.
+    assert!(run_save(ee_job(&root, "Desk", 0.0)).problems.is_empty());
+    assert_eq!(std::fs::read(&aside1).unwrap(), b"legacy");
+    assert_eq!(std::fs::read(&other).unwrap(), b"stays");
+
+    // 2. Edited preset: moved aside to (earlier 2), new preset written, next save quiet.
+    std::fs::write(&preset, b"edited").unwrap();
+    let out = run_save(ee_job(&root, "Desk", 0.0));
+    assert!(out.results[0].outcome.is_ok());
+    assert_eq!(std::fs::read(&aside1).unwrap(), b"legacy");
+    assert_eq!(std::fs::read(&aside2).unwrap(), b"edited");
+    assert_eq!(std::fs::read(&preset).unwrap(), fresh);
+    assert!(
+        out.problems.iter().any(|p| p.contains("(earlier 2).json")),
+        "{:?}",
+        out.problems
+    );
+    assert!(run_save(ee_job(&root, "Desk", 0.0)).problems.is_empty());
+    assert_eq!(std::fs::read(&aside1).unwrap(), b"legacy");
+    assert_eq!(std::fs::read(&aside2).unwrap(), b"edited");
+
+    // 3. If renaming aside fails, do not overwrite the edited file and report an error for that app.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&preset, b"precious").unwrap();
+        let dir = preset.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out = run_save(ee_job(&root, "Desk", 0.0));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(out.results[0].outcome.is_err(), "{:?}", out.results[0]);
+        assert_eq!(std::fs::read(&preset).unwrap(), b"precious");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

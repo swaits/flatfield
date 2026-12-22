@@ -1,12 +1,18 @@
 //! Session files: open, save, autosave, recents, and session files to app state and back.
 
+pub(crate) mod support;
+pub(crate) mod trash;
+pub use support::install_crash_hook;
+pub(crate) use trash::RemovedRecent;
+
 use crate::review::Decisions;
 use crate::spots::{LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, spot_table_for, spot_weights};
 use crate::worker::Worker;
 use flatfield_session::{
-    AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
-    DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
-    SessionCapture, SessionDevices, SessionError, SpotSpec, SubwooferQuestion, work_dir_for,
+    AutosaveSession, CalibrationCopy, CaptureEntry, ChannelLayout, ChannelSpec, DeviceRecord,
+    LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session, SessionCapture,
+    SessionDevices, SessionError, SessionLock, SpotSpec, SubwooferQuestion, lock_path_for,
+    work_dir_for,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,60 +37,114 @@ impl FlatfieldApp {
     }
 
     /// Reload the recent sessions list (and scan `sessions_dir` for any
-    /// unfinished `.flatfield.work` autosaves not yet listed).
+    /// `.flatfield` / `.flatfield.work` measurements not yet listed).
     pub fn refresh_recents(&mut self) {
-        let mut list = self
+        let (mut list, set_aside) = self
             .recent_sessions
             .as_ref()
-            .and_then(|r| r.list().ok())
+            .and_then(|r| r.list_or_set_aside().ok())
             .unwrap_or_default();
+        if set_aside.is_some() && self.recovery_notice.is_none() {
+            self.recovery_notice =
+                Some("Your saved history file was damaged, set aside safely, and rebuilt.".into());
+        }
 
-        if let Some(dir) = &self.sessions_dir
-            && let Ok(rd) = std::fs::read_dir(dir)
-        {
-            for item in rd.flatten() {
-                let path = item.path();
-                let name = item.file_name().to_string_lossy().into_owned();
-                if path.is_dir() && name.ends_with(".flatfield.work") {
-                    let target_name = name.trim_end_matches(".work");
-                    let target_path = dir.join(target_name);
-                    if !list.iter().any(|e| e.path == target_path)
-                        && let Ok(opened) = Session::open(&target_path)
-                    {
-                        if let Some(r) = &self.recent_sessions {
-                            let _ = r.record(&target_path, &opened.session);
-                        } else {
-                            let spots_measured = opened
-                                .session
-                                .manifest
-                                .captures
-                                .iter()
-                                .filter(|c| c.kind != CaptureKind::NoiseFloor)
-                                .filter_map(|c| c.spot_index)
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .len();
-                            list.insert(
-                                0,
-                                RecentEntry {
-                                    path: target_path.clone(),
-                                    title: target_name.trim_end_matches(".flatfield").to_string(),
-                                    scenario: opened.session.manifest.scenario,
-                                    spots_measured,
-                                    last_opened_at: opened.session.manifest.updated_at.clone(),
-                                    error_db: opened.session.manifest.error_db,
-                                },
-                            );
-                        }
+        if let Some(dir) = &self.sessions_dir {
+            if let Some(note) = trash::finish_interrupted_restore(dir) {
+                self.recovery_notice = Some(note);
+            }
+            trash::prune_expired_trash(dir);
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for item in rd.flatten() {
+                    let path = item.path();
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let target_path = if path.is_dir() && name.ends_with(".flatfield.work") {
+                        dir.join(name.trim_end_matches(".work"))
+                    } else if path.is_file() && name.ends_with(".flatfield") {
+                        path
+                    } else {
+                        continue;
+                    };
+                    if list.iter().any(|e| e.path == target_path) {
+                        continue;
+                    }
+                    let Ok(manifest) = Session::peek_manifest(&target_path) else {
+                        continue;
+                    };
+                    if let Some(r) = &self.recent_sessions {
+                        let _ = r.record(&target_path, &Session::new(manifest));
                     }
                 }
             }
             if let Some(r) = &self.recent_sessions
-                && let Ok(updated) = r.list()
+                && let Ok((updated, _)) = r.list_or_set_aside()
             {
                 list = updated;
             }
         }
+        list.retain(|e| e.spots_measured > 0);
         self.recent_list = list;
+    }
+
+    /// Hide `path` from the Home list (moving files inside `sessions_dir` to trash with Undo).
+    pub(crate) fn remove_recent(&mut self, path: &Path) {
+        let Some(entry) = self.recent_list.iter().find(|e| e.path == path).cloned() else {
+            return;
+        };
+        if self.active_session_path.as_deref() == Some(path) {
+            self.wait_for_packing(None);
+            self.session_lock = None;
+            self.autosave = None;
+            self.active_session_path = None;
+            self.has_active_session = false;
+            self.opened_from_disk = false;
+        }
+        let (moved, left) = match &self.sessions_dir {
+            Some(dir) if trash::is_in_sessions_dir(path, dir) => {
+                match trash::move_to_trash(&entry, dir) {
+                    Ok(m) => m,
+                    Err(message) => return self.show_error(message, None),
+                }
+            }
+            _ => (Vec::new(), None),
+        };
+        if let Some(r) = &self.recent_sessions {
+            let _ = r.remove(path);
+        }
+        self.removed_notice = left;
+        self.removed_undo = Some(RemovedRecent {
+            entry,
+            inside_sessions_dir: !moved.is_empty(),
+            moved,
+        });
+        self.refresh_recents();
+    }
+
+    /// Restore the most recently removed session from `.flatfield-removed` / Undo bar.
+    pub(crate) fn undo_remove_recent(&mut self) {
+        let Some(removed) = self.removed_undo.take() else {
+            return;
+        };
+        let outcome = match trash::restore_from_trash(&removed.entry, &removed.moved) {
+            Ok(o) => o,
+            Err(e) => {
+                self.removed_undo = Some(removed);
+                return self.show_error(save_error(&SessionError::Io(e)), None);
+            }
+        };
+        self.removed_notice = outcome.renamed.then(|| {
+            format!(
+                "The old name was taken — restored as {}.",
+                outcome.entry.title
+            )
+        });
+        if let Some(r) = &self.recent_sessions {
+            let _ = r.restore(outcome.entry);
+        }
+        self.refresh_recents();
     }
 
     /// Record `session` in the recents list. An autosave's in-memory
@@ -133,6 +193,9 @@ impl FlatfieldApp {
             return;
         }
         self.sub_count = Some(usize::from(answer));
+        if self.read_only_session {
+            return;
+        }
         let stored = self.stored_sub_answer();
         if let Some(auto) = self.autosave.clone() {
             if let Ok(mut g) = auto.lock()
@@ -154,27 +217,41 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn pack_file(&mut self, active: Option<AutosaveSession>, request: PackRequest) {
+        let saved_decisions = request
+            .2
+            .as_deref()
+            .map(|(d, _)| d.clone())
+            .or_else(|| Some(self.decisions().clone()));
         let again = request.clone();
         let (path, sub, settings) = request;
+        // The writer that resumes takes over this copy's hold on the file.
+        let held = (active.is_none() && self.active_session_path.as_ref() == Some(&path))
+            .then(|| self.session_lock.take())
+            .flatten();
         let earlier = self.packing.take();
         let job = Worker::start(&self.repaint_ctx, move || {
             let earlier = earlier.and_then(Packing::wait);
             let packed = (|| {
                 let mut auto = match active {
                     Some(auto) => auto,
-                    None => AutosaveSession::resume(&path)?.0,
+                    None => AutosaveSession::resume_holding(&path, held)?.0,
                 };
                 store_sub_answer(&mut auto, sub)?;
-                if let Some(d) = &settings {
-                    auto.set_decisions(serde_json::to_value(d)?)?;
+                if let Some((d, score)) = settings.as_deref() {
+                    let d = serde_json::to_value(d)?;
+                    // The score saved is the one of the solve these settings made.
+                    if auto.session().decisions != d || score.is_some() {
+                        auto.set_scored_decisions(d, *score)?;
+                    }
                 }
                 let session = without_samples(auto.session());
-                auto.finish().map(|p| (p, session))
+                auto.finish().map(|p| (path.clone(), p, session))
             })();
             let result = packed.map_err(|e| (e, Retry::Pack((path, sub, settings))));
             earlier.filter(Result::is_err).or(Some(result))
         });
         self.packing = Some(Packing(job, again));
+        self.last_saved_decisions = saved_decisions;
     }
 
     /// Open a `.flatfield` session (or resume an unfinished `.flatfield.work`
@@ -230,6 +307,7 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
+        self.session_lock = None;
         let path = path.to_path_buf();
         if path.is_dir()
             && path
@@ -261,6 +339,9 @@ impl FlatfieldApp {
         self.recovery_notice = loaded.recovery_notice;
         self.active_session_path = Some(path.clone());
         self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
+        self.from_work_dir = self.autosave.is_some();
+        self.session_lock = loaded.session_lock;
+        self.read_only_session = loaded.read_only;
         self.has_active_session = true;
         self.opened_from_disk = true;
         self.kind = session.manifest.scenario;
@@ -284,17 +365,30 @@ impl FlatfieldApp {
             1
         };
         self.target_chosen = true;
+        self.saved_level = session.manifest.level.clone();
+        self.saved_level_history = session.manifest.level_history.clone();
+        self.saved_devices = session.manifest.devices.clone();
+        self.saved_channel_layout = Some(session.manifest.channel_layout.clone());
+        self.error_db_noted = session.manifest.error_db;
         self.review.set_scenario(self.kind);
         self.review
             .set_decisions(Decisions::for_scenario(self.kind));
         self.export.sync_scenario(self.kind);
+        self.export
+            .set_subwoofer(self.stored_sub_answer().unwrap_or(false));
         self.scenario_confirmed = true;
         self.connect_confirmed = true;
-        self.export_unlocked = self.autosave.is_none();
         self.connected.clear_level();
         self.clear_level_ui();
         self.level_note = None;
         self.session_calibration = Some(loaded.calibration);
+        if let Some(SessionCalibration::Calibrated(c)) = &self.session_calibration
+            && let Some(s) = c.serial.as_deref()
+        {
+            support::note_serial(s);
+        }
+        let inp = session.manifest.devices.input.as_ref();
+        self.session_mic_name = inp.and_then(|d| d.plain_name.clone());
         let labels: Vec<String> = session
             .manifest
             .spots
@@ -308,6 +402,7 @@ impl FlatfieldApp {
             std::mem::replace(&mut self.spots, loaded.spots),
         );
         self.close_mic = loaded.close_mic;
+        self.close_mic_note = (0, None);
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
         // Older files use the recognized placement table, or equal weights for
         // unknown layouts. Only Stereo records the active seat weights directly.
@@ -318,15 +413,13 @@ impl FlatfieldApp {
                 }
             }
         }
-        // Restore the saved target curve and measured boost limits (legacy files with `{}`
-        // keep the scenario's default target curve).
-        if let Ok(saved) = serde_json::from_value::<Decisions>(session.decisions.clone()) {
-            let mut d = self.review.decisions().clone();
-            d.target = saved.target;
-            d.proven = saved.proven;
-            d.close_mic_skipped = saved.close_mic_skipped;
-            self.review.set_decisions(d);
+        // Restore every Review setting (legacy files with `{}` keep defaults).
+        if session.decisions != serde_json::json!({})
+            && let Ok(saved) = serde_json::from_value::<Decisions>(session.decisions.clone())
+        {
+            self.review.set_decisions(saved);
         }
+        self.last_saved_decisions = Some(self.decisions().clone());
         self.rebuild_overall();
         // Each measured spot's charts show its stored curves.
         self.loop_views = self
@@ -342,12 +435,62 @@ impl FlatfieldApp {
             .collect();
         self.current_spot = self.spots.iter().position(Option::is_none).unwrap_or(0);
         self.spot_status = None;
+        let finished = self.is_measured();
+        self.export_unlocked = finished || !self.from_work_dir;
 
         if let Some(recents) = &self.recent_sessions {
             let _ = recents.record(&path, &session);
         }
         self.refresh_recents();
-        self.screen = Screen::Review;
+        self.screen = if finished || !self.from_work_dir {
+            Screen::Review
+        } else {
+            Screen::Measure
+        };
+    }
+
+    /// Persist changed Review settings into an active autosave without packing.
+    pub(crate) fn sync_decisions_to_autosave(&mut self) {
+        if self.read_only_session {
+            return;
+        }
+        let current = self.decisions().clone();
+        if self.last_saved_decisions.as_ref() == Some(&current) {
+            return;
+        }
+        if let Some(auto) = self.autosave.clone()
+            && let Ok(mut g) = auto.lock()
+        {
+            match serde_json::to_value(&current).map_err(SessionError::from) {
+                Ok(v) => {
+                    if let Err(e) = g.set_decisions(v) {
+                        self.show_error(save_error(&e), Some(Retry::Save));
+                    } else {
+                        self.last_saved_decisions = Some(current);
+                    }
+                }
+                Err(e) => self.show_error(save_error(&e), Some(Retry::Save)),
+            }
+        }
+    }
+
+    /// Persist edited Review settings on a packed `.flatfield` session when changed.
+    pub(crate) fn pack_changed_decisions(&mut self) {
+        if self.read_only_session || self.autosave.is_some() {
+            return;
+        }
+        let current = self.decisions().clone();
+        if self.last_saved_decisions.as_ref() == Some(&current) {
+            return;
+        }
+        let Some(path) = self.active_session_path.clone() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        self.last_saved_decisions = Some(current);
+        self.pack_file(None, (path, self.stored_sub_answer(), Some(self.scored())));
     }
 
     pub(crate) fn poll_session_files(&mut self, ctx: &egui::Context) {
@@ -386,7 +529,7 @@ impl FlatfieldApp {
     /// Start zipping the active autosave in the background (leaving Review):
     /// encoding every recording takes seconds.
     pub(crate) fn start_packing(&mut self) {
-        if self.autosave.is_none() {
+        if self.autosave.is_none() || self.read_only_session {
             return;
         }
         self.wait_for_packing(None);
@@ -404,7 +547,7 @@ impl FlatfieldApp {
             }
         };
         let path = auto.target_path().to_owned();
-        let settings = Some(Box::new(self.decisions().clone()));
+        let settings = Some(self.scored());
         self.pack_file(Some(auto), (path, self.stored_sub_answer(), settings));
     }
 
@@ -423,12 +566,45 @@ impl FlatfieldApp {
         true
     }
 
+    /// Review's settings with the score of the solve that used exactly them, if it is done.
+    fn scored(&self) -> Box<(Decisions, Option<f64>)> {
+        let d = self.decisions().clone();
+        let score = (self.review.solved())
+            .filter(|s| s.decisions == d)
+            .map(|s| s.session_miss().1)
+            .filter(|e| e.is_finite());
+        Box::new((d, score))
+    }
+
     pub(crate) fn note_packed(&mut self, packed: Packed) {
         if let Some(Err((e, retry))) = packed {
             self.show_error(save_error(&e), Some(retry));
-        } else if let Some(Ok((path, session))) = packed {
+        } else if let Some(Ok((asked, path, session))) = packed {
+            // Another file took the name meanwhile: this one went next to it.
+            if asked != path {
+                if self.active_session_path.as_ref() == Some(&asked) {
+                    self.active_session_path = Some(path.clone());
+                }
+                if let Some(r) = &self.recent_sessions {
+                    let _ = r.remove(&asked);
+                }
+                let name = |p: &Path| p.file_name().unwrap_or_default().display().to_string();
+                self.recovery_notice = Some(format!(
+                    "Another file took the name {}, so this measurement was saved as {}.",
+                    name(&asked),
+                    name(&path)
+                ));
+            }
             self.record_recent(&path, &session);
             self.refresh_recents();
+            if self.active_session_path.as_deref() == Some(path.as_path())
+                && self.session_lock.is_none()
+                && !self.read_only_session
+            {
+                self.session_lock = SessionLock::acquire(lock_path_for(&path))
+                    .ok()
+                    .filter(SessionLock::is_locked);
+            }
         }
     }
 
@@ -488,9 +664,9 @@ impl FlatfieldApp {
             }
         });
         m.devices = SessionDevices {
-            output: out_dev,
-            input: in_dev,
-            host_model_id: None,
+            output: out_dev.or_else(|| self.saved_devices.output.clone()),
+            input: in_dev.or_else(|| self.saved_devices.input.clone()),
+            host_model_id: self.saved_devices.host_model_id.clone(),
         };
         if let Some(lvl) = self.connected.level_setting().or(self.level_view.as_ref()) {
             m.level = Some(LevelRecord {
@@ -500,7 +676,10 @@ impl FlatfieldApp {
                 band_centers_hz: lvl.bands.clone(),
                 noise_floor_spl: lvl.noise_spl.clone(),
             });
+        } else {
+            m.level = self.saved_level.clone();
         }
+        m.level_history = self.saved_level_history.clone();
         m.spots = if self.kind == ScenarioKind::Stereo {
             m.subwoofer_count = self.sub_count.filter(|&n| n > 1);
             crate::spots::stereo_plan(self.seats)
@@ -521,10 +700,18 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn ensure_autosave(&mut self) -> Result<(), SessionError> {
+        if self.read_only_session {
+            return Err(SessionError::Locked(
+                "Another copy of Flatfield has this measurement open — opened to look at only."
+                    .into(),
+            ));
+        }
         self.wait_for_packing(None);
         if let Some(auto) = &self.autosave {
             if let Ok(mut g) = auto.lock() {
-                g.set_calibration(self.build_calibration_copy())?;
+                if let Some(cal) = self.build_calibration_copy() {
+                    g.set_calibration(Some(cal))?;
+                }
                 store_sub_answer(&mut g, self.stored_sub_answer())?;
                 if let Some(level) = self.build_session_manifest().level
                     && g.session().manifest.level.as_ref() != Some(&level)
@@ -540,7 +727,7 @@ impl FlatfieldApp {
         if let Some(path) = self.active_session_path.clone()
             && (path.is_file() || work_dir_for(&path).is_dir())
         {
-            let (auto, _) = AutosaveSession::resume(&path)?;
+            let (auto, _) = AutosaveSession::resume_holding(&path, self.session_lock.take())?;
             self.autosave = Some(Arc::new(Mutex::new(auto)));
             return self.ensure_autosave();
         }
@@ -549,18 +736,35 @@ impl FlatfieldApp {
         }
         let missing = || SessionError::Corrupt("No save folder is available.".into());
         let dir = self.sessions_dir.as_ref().ok_or_else(missing)?;
+        std::fs::create_dir_all(dir)?;
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()) as i64;
         let stem = session_stem_at(secs, self.kind);
         let mut target_path = dir.join(format!("{stem}.flatfield"));
         let mut suffix = 2u32;
-        while target_path.exists() || work_dir_for(&target_path).exists() {
+        while target_path.exists()
+            || work_dir_for(&target_path).exists()
+            || lock_path_for(&target_path).exists()
+        {
             target_path = dir.join(format!("{stem} ({suffix}).flatfield"));
             suffix += 1;
         }
         let manifest = self.build_session_manifest();
-        let mut auto = AutosaveSession::create(&target_path, manifest)?;
+        let mut attempt = 0u32;
+        let mut auto = loop {
+            match AutosaveSession::create(&target_path, manifest.clone()) {
+                Ok(a) => break a,
+                Err(SessionError::Io(e))
+                    if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 32 =>
+                {
+                    attempt += 1;
+                    target_path = dir.join(format!("{stem} ({suffix}).flatfield"));
+                    suffix += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         auto.set_calibration(self.build_calibration_copy())?;
         auto.set_decisions(serde_json::to_value(self.review.decisions())?)?;
         if let Some(noise) = &self.noise_capture {
@@ -581,7 +785,11 @@ impl FlatfieldApp {
         let Some(e) = self.review.solved().map(|s| s.session_miss().1) else {
             return;
         };
-        if self.error_db_noted.is_some_and(|n| (n - e).abs() < 1e-9) || self.is_measuring() {
+        if !e.is_finite()
+            || self.read_only_session
+            || self.error_db_noted.is_some_and(|n| (n - e).abs() < 1e-9)
+            || self.is_measuring()
+        {
             return;
         }
         self.error_db_noted = Some(e);
@@ -644,6 +852,8 @@ pub(crate) struct LoadedSession {
     pub(crate) recovery_notice: Option<String>,
     /// Set when the measurement was unfinished and goes on being autosaved.
     pub(crate) autosave: Option<AutosaveSession>,
+    pub(crate) session_lock: Option<SessionLock>,
+    pub(crate) read_only: bool,
     /// The session's own calibration state (strictly isolated from connected mic).
     pub(crate) calibration: SessionCalibration,
     pub(crate) spots: Vec<Option<SpotMeasurement>>,
@@ -675,9 +885,10 @@ pub(crate) fn lost(request: PackRequest) -> Packed {
 }
 
 /// A finished autosave: the `.flatfield` file written and what it holds.
-pub(crate) type Packed = Option<Result<(PathBuf, Session), (SessionError, Retry)>>;
+pub(crate) type Packed = Option<Result<(PathBuf, PathBuf, Session), (SessionError, Retry)>>;
 
-pub(crate) type PackRequest = (PathBuf, Option<bool>, Option<Box<Decisions>>);
+/// The session file, the subwoofer answer, and Review's settings with their score.
+pub(crate) type PackRequest = (PathBuf, Option<bool>, Option<Box<(Decisions, Option<f64>)>>);
 
 pub(crate) fn save_error(e: &SessionError) -> String {
     match e {
@@ -712,12 +923,53 @@ pub(crate) fn without_samples(session: &Session) -> Session {
 /// background thread. Uses strictly the session's own calibration, never the
 /// connected microphone's.
 pub(crate) fn read_session(path: PathBuf) -> Result<LoadedSession, String> {
-    let (opened, autosave) = if work_dir_for(&path).is_dir() {
-        let (auto, opened) = AutosaveSession::resume(&path).map_err(|e| e.plain_message())?;
-        (opened, Some(auto))
+    let (opened, autosave, session_lock, read_only) = if path.is_dir()
+        || work_dir_for(&path).is_dir()
+    {
+        match AutosaveSession::resume(&path) {
+            Ok((auto, opened)) => (opened, Some(auto), None, false),
+            Err(SessionError::Locked(notice)) => {
+                let mut opened = Session::open(&path).map_err(|e| e.plain_message())?;
+                let msg = match opened.recovery_notice.take() {
+                    Some(r) => format!("{notice} {r}"),
+                    None => notice,
+                };
+                opened.recovery_notice = Some(msg);
+                (opened, None, None, true)
+            }
+            Err(e) => return Err(e.plain_message()),
+        }
     } else {
-        let opened = Session::open(&path).map_err(|e| e.plain_message())?;
-        (opened, None)
+        if !path.is_file() {
+            return Err(Session::open(&path)
+                .expect_err("non-file session must fail")
+                .plain_message());
+        }
+        let (session_lock, read_only, notice) = match SessionLock::acquire(lock_path_for(&path)) {
+            Ok(lock) => (lock.is_locked().then_some(lock), false, None),
+            Err(SessionError::Locked(msg)) => (None, true, Some(msg)),
+            Err(SessionError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                (
+                    None,
+                    true,
+                    Some(
+                        "This measurement is in a read-only folder — opened to look at only."
+                            .into(),
+                    ),
+                )
+            }
+            Err(e) => return Err(e.plain_message()),
+        };
+        let mut opened = Session::open(&path).map_err(|e| e.plain_message())?;
+        if let Some(msg) = notice {
+            opened.recovery_notice = Some(msg);
+        }
+        (opened, None, session_lock, read_only)
     };
     if opened.session.decisions != serde_json::json!({}) {
         serde_json::from_value::<Decisions>(opened.session.decisions.clone())
@@ -758,6 +1010,8 @@ pub(crate) fn read_session(path: PathBuf) -> Result<LoadedSession, String> {
         session: without_samples(&opened.session),
         recovery_notice: opened.recovery_notice,
         autosave,
+        session_lock,
+        read_only,
         calibration,
         spots,
     })

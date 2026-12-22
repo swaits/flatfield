@@ -58,6 +58,14 @@ impl FlatfieldApp {
         if self.is_playing() || self.needs_sub_answer() {
             return;
         }
+        if self.read_only_session {
+            self.show_error(
+                "Another copy of Flatfield has this measurement open — opened to look at only."
+                    .into(),
+                None,
+            );
+            return;
+        }
         if let Some(problem) = self.stereo_output_problem() {
             self.show_error(problem.to_string(), None);
             return;
@@ -279,6 +287,7 @@ impl FlatfieldApp {
             save_error: failure,
             louder,
             lost: false,
+            eta: Mutex::new(f64::INFINITY),
         });
         ctx.request_repaint();
     }
@@ -313,6 +322,14 @@ impl FlatfieldApp {
     /// level that check calls for ([`measure_close_mic`]; never clip: owner 2026-12-02).
     pub(crate) fn start_close_mic(&mut self, ctx: &egui::Context) {
         if self.is_playing() {
+            return;
+        }
+        if self.read_only_session {
+            self.show_error(
+                "Another copy of Flatfield has this measurement open — opened to look at only."
+                    .into(),
+                None,
+            );
             return;
         }
         let Some(label) = self.close_mic_next() else {
@@ -407,6 +424,7 @@ impl FlatfieldApp {
             save_error: failure,
             louder,
             lost: false,
+            eta: Mutex::new(f64::INFINITY),
         });
         ctx.request_repaint();
     }
@@ -537,7 +555,6 @@ impl FlatfieldApp {
             }
             Err(MeasureError::Stopped) => {
                 self.show_kept(spot);
-                self.error_message = Some("Measurement stopped.".to_string());
                 if let Some(s) = &mut self.spot_status {
                     s.headline = "Stopped".to_string();
                     s.countdown_s = None;
@@ -546,11 +563,7 @@ impl FlatfieldApp {
             Err(err @ MeasureError::VolumeChanged(_)) => {
                 // The volume changed since Level: its check no longer holds.
                 self.show_kept(spot);
-                self.connected.clear_level();
-                self.level_confirmed = false;
-                self.level_view = None;
-                self.level_note = None;
-                self.safe_ceiling = None;
+                self.invalidate_level_check();
                 self.spot_status = None;
                 self.screen = Screen::Level;
                 self.show_error(err.plain_message(), None);

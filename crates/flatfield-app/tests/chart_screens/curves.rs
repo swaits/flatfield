@@ -348,8 +348,7 @@ fn scenario_preselects_recommended_curve_and_override_carries_into_measure_and_r
     let shown = h.state().solved_review().expect("solved").clone();
     assert_eq!(shown.curve(), HouseCurve::Flat);
     assert!(
-        h.query_by_label("Target: Flat — measured & verified")
-            .is_some(),
+        h.query_by_label("Target: Flat").is_some(),
         "Review must display the locked Flat target banner"
     );
 
@@ -431,10 +430,7 @@ fn review_locks_target_curve_and_change_target_returns_to_scenario() {
     review_solved_with_curve(&mut h, Some(HouseCurve::Flat));
 
     // Locked banner shown, no multi-curve switch buttons on Review.
-    assert!(
-        h.query_by_label("Target: Flat — measured & verified")
-            .is_some()
-    );
+    assert!(h.query_by_label("Target: Flat").is_some());
     assert!(
         h.query_by_label_contains(HouseCurve::Flat.sounds_like())
             .is_some()
@@ -577,15 +573,17 @@ fn export_writes_only_single_measured_curve_and_cleans_up_on_resave() {
     }
 
     // Re-save cleanup check: plant a stale Flatfield-tracked file from a previous curve
-    // plus an unrelated user file; saving over the folder removes the stale Flatfield
-    // file and preserves the user's file.
+    // (with matching SHA-256 of "{}") plus an unrelated user file; saving over the folder
+    // removes the stale Flatfield file and preserves the user's file.
     let stale_rel = "EasyEffects/Studio – Laptop sound.json";
     std::fs::write(root.join(stale_rel), "{}").unwrap();
     let user_note = root.join("EasyEffects").join("my-notes.txt");
     std::fs::write(&user_note, "keep me").unwrap();
     let mut list = std::fs::read_to_string(root.join(".flatfield-files")).unwrap();
-    list.push_str(stale_rel);
-    list.push('\n');
+    list.push_str(&format!(
+        "{}\t{stale_rel}\n",
+        flatfield_app::export_step::content_hash(b"{}")
+    ));
     std::fs::write(root.join(".flatfield-files"), list).unwrap();
 
     click(&mut h, "Save all formats", true);
@@ -651,10 +649,7 @@ fn opening_saved_session_loads_saved_target_curve_locked_on_review() {
         h.state().solved_review().unwrap().curve(),
         HouseCurve::HarmanRoom
     );
-    assert!(
-        h.query_by_label("Target: Harman room — measured & verified")
-            .is_some()
-    );
+    assert!(h.query_by_label("Target: Harman room").is_some());
     assert!(!has_button(&h, "Flat"));
     assert!(!has_button(&h, "Laptop (recommended)"));
 
@@ -680,10 +675,7 @@ fn opening_saved_session_loads_saved_target_curve_locked_on_review() {
         h.state().solved_review().unwrap().curve(),
         HouseCurve::Laptop
     );
-    assert!(
-        h.query_by_label("Target: Laptop — measured & verified")
-            .is_some()
-    );
+    assert!(h.query_by_label("Target: Laptop").is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

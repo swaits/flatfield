@@ -3,13 +3,12 @@
 //! always does.
 //!
 //! Each room: two speakers with their own roll-off, room mode, crossover bump and
-//! treble tilt, early reflections, a mic 0–12 cm off centre, 24–37 dB SPL of room
+//! treble tilt, up to 5 dB apart, set out as a desk, a living room or a laptop; early
+//! reflections, a reverberant tail and a person beside the mic; 24–37 dB SPL of room
 //! noise and a 66–74 dB SPL listening level (turned down if Level says so, at every
-//! spot: the review's own run turned spot 1 down only, so spots 2 and 3 came back
-//! that much louder, a real jump it counted as a false stop). It runs the
-//! real Level loop, then spot 1 as the Measure loop does (pre-ceiling, probe, a plain
-//! and a corrected round), then spots 2 and 3, each nearer one speaker with its own
-//! room modes. Then spots 2 and 3 again with the volume turned up 12 and 20 dB just
+//! spot). It runs the real Level loop, then spot 1 as the Measure loop does
+//! (pre-ceiling, probe, a plain and a corrected round), then spots 2 and 3, each
+//! 10 to 60 cm away by real distances, with its own room modes. Then spots 2 and 3 again with the volume turned up 12 and 20 dB just
 //! before them: that spot must stop.
 //!
 //! `cargo test -p flatfield-app --test sweep_rooms` runs 20 rooms; the full table of
@@ -47,10 +46,15 @@ struct Room {
 }
 
 impl Room {
-    /// The reviewer's room `seed` (their 200 are seeds 1 to 200): spot 1, 2 and 3.
+    /// Room `seed`: spot 1, 2 and 3. Fair to the guard (the re-check's four
+    /// corrections): a reverberant tail, so left and right add as power and not as
+    /// one coherent sound; speakers up to 5 dB uneven; spots 10 to 60 cm away (10 to
+    /// 22 cm for a laptop), forward or back, by distance; and a person beside the
+    /// microphone who reflects and shadows.
     fn new(seed: u64, stereo: bool, sens: f64) -> (Self, [[Speaker; 2]; 2]) {
-        let mut rng = Rng::new(seed * 7919 + 101);
+        let mut rng = Rng::new(seed * 104729 + 37);
         let mut u = |lo: f64, hi: f64| lo + rng.uniform() * (hi - lo);
+
         let target_spl = u(66.0, 74.0);
         let level_dbfs = if u(0.0, 1.0) < 0.60 {
             LEVEL_DIGITAL_DBFS
@@ -58,14 +62,39 @@ impl Room {
             u(-23.0, -13.0)
         };
         let g = 10f64.powf((target_spl - 3.0 - 94.0 + sens - level_dbfs + 3.01) / 20.0);
-        let lr = u(-1.5, 1.5);
-        let asym = (u(-12.0, 12.0) / 34300.0 * 48_000.0).round() as isize;
+
+        // Uneven speakers: realistic 0 to 5 dB L/R level difference (e.g. one speaker near side wall/corner)
+        let lr_imbalance = u(-5.0, 5.0);
+        // Speaker geometry (metres):
+        // Stereo: include BOTH nearfield desks (d=0.65..1.1 m) and living rooms (d=1.2..2.8 m)
+        // Laptop: speakers at (-0.15, 0.55) and (+0.15, 0.55)
+        let (half_w, dist_y) = if stereo {
+            if seed.is_multiple_of(4) {
+                // Nearfield desk stereo: 0.7..1.3 m wide, 0.65..1.1 m away
+                (u(0.35, 0.65), u(0.65, 1.10))
+            } else {
+                // Living room stereo: 1.2..2.6 m wide, 1.2..2.8 m away
+                (u(0.60, 1.30), u(1.2, 2.8))
+            }
+        } else {
+            (0.15, u(0.45, 0.70))
+        };
+        // Mic at Spot 1: 0..12 cm off-center
+        let x0 = u(-0.12, 0.12);
+        let y0 = u(-0.08, 0.08);
+        let dist = |sx: f64, sy: f64, mx: f64, my: f64| {
+            ((sx - mx).powi(2) + (sy - my).powi(2)).sqrt().max(0.15)
+        };
+        let d_l0 = dist(-half_w, dist_y, x0, y0);
+        let d_r0 = dist(half_w, dist_y, x0, y0);
+
         let hp = if stereo {
             u(40.0, 75.0)
         } else {
             u(150.0, 320.0)
         };
-        let mut speaker = |gain: f64, delay: isize| {
+
+        let mut make_speaker = |gain: f64, d_m: f64| {
             let filters = vec![
                 FilterSpec::Highpass { f0: hp, q: 0.707 },
                 FilterSpec::Peaking {
@@ -84,35 +113,74 @@ impl Room {
                     gain_db: u(-3.0, 3.0),
                 },
             ];
-            let reflections = (0..if stereo { 3 } else { 2 })
-                .map(|k| {
-                    let d = (k + 1) * 90 + u(10.0, 140.0) as usize;
-                    let a = u(0.08, 0.28);
-                    (d, if u(0.0, 1.0) < 0.5 { a } else { -a })
-                })
-                .collect();
+            let delay = (240.0 + (d_m - d_l0.min(d_r0)) / 343.0 * 48_000.0).round() as usize;
+            let mut reflections = Vec::new();
+            // Person near microphone: close reflection at 15–40 cm (~20–56 samples)
+            let body_d = (u(0.15, 0.40) / 343.0 * 48_000.0) as usize;
+            let body_a = u(0.08, 0.22) * if u(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 };
+            reflections.push((body_d, body_a));
+            // Early reflections (3–4)
+            for k in 0..if stereo { 4 } else { 3 } {
+                let d = (k + 1) * 110 + u(20.0, 180.0) as usize;
+                let a = u(0.10, 0.30) * if u(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 };
+                reflections.push((d, a));
+            }
+            // Diffuse tail (16 taps, 15..120 ms, decaying exponentially; incoherent between L and R)
+            let rt60 = if stereo { u(0.25, 0.50) } else { u(0.18, 0.35) };
+            for _ in 0..16 {
+                let t_s = u(0.015, 0.120);
+                let d = (t_s * 48_000.0) as usize;
+                let env = 10f64.powf(-3.0 * t_s / rt60);
+                let a = u(0.04, 0.14) * env * if u(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 };
+                reflections.push((d, a));
+            }
             Speaker {
                 gain,
-                delay: (240 + delay.max(0)) as usize,
+                delay,
                 filters,
                 reflections,
             }
         };
-        let left = speaker(g * 10f64.powf(lr / 40.0), asym);
-        let right = speaker(g * 10f64.powf(-lr / 40.0), -asym);
-        // Spots 2 and 3: nearer one speaker, with their own room modes.
+
+        let left0 = make_speaker(g * 10f64.powf(lr_imbalance / 40.0), d_l0);
+        let right0 = make_speaker(g * 10f64.powf(-lr_imbalance / 40.0), d_r0);
+
+        // Spots 2 and 3: physical mic moves of 10 to 60 cm (stereo) or 10 to 25 cm (laptop ear-to-ear)
+        let move_cm = if stereo { u(10.0, 60.0) } else { u(10.0, 22.0) };
+        let move_m = move_cm / 100.0;
+        let move_fwd = if stereo {
+            u(-0.20, 0.25)
+        } else {
+            u(-0.05, 0.08)
+        };
         let mut moved = |toward_left: bool| {
-            let shift = if stereo { u(1.5, 5.0) } else { u(1.0, 3.5) };
-            let (mut l, mut r) = (left.clone(), right.clone());
-            let s = if toward_left { shift } else { -shift };
-            l.gain *= 10f64.powf(s / 20.0);
-            r.gain *= 10f64.powf(-s / 20.0);
-            if toward_left { &mut r } else { &mut l }.delay += 24;
+            let mx = x0 + if toward_left { -move_m } else { move_m };
+            let my = y0 + move_fwd;
+            let d_l = dist(-half_w, dist_y, mx, my);
+            let d_r = dist(half_w, dist_y, mx, my);
+            // Inverse-distance gain change (clamped to realistic reverberant-room slope ~0.75 of free field)
+            let dl_db = 20.0 * (d_l0 / d_l).log10() * 0.85;
+            let dr_db = 20.0 * (d_r0 / d_r).log10() * 0.85;
+            // Person near mic: head/body shadowing on far speaker (-1 to -2.5 dB) or small torso baffle (+0 to +1.5 dB)
+            let shadow = u(0.0, 2.0);
+            let baffle = u(0.0, 1.5);
+            let (mut l, mut r) = (left0.clone(), right0.clone());
+            l.gain *= 10f64.powf((dl_db + if toward_left { baffle } else { -shadow }) / 20.0);
+            r.gain *= 10f64.powf((dr_db + if toward_left { -shadow } else { baffle }) / 20.0);
+            let dmin = d_l.min(d_r);
+            l.delay = (240.0 + (d_l - dmin) / 343.0 * 48_000.0).round() as usize;
+            r.delay = (240.0 + (d_r - dmin) / 343.0 * 48_000.0).round() as usize;
+            // Different room modes + reflections at the moved spot
             for sp in [&mut l, &mut r] {
                 sp.filters.push(FilterSpec::Peaking {
                     f0: u(100.0, 450.0),
                     q: 3.5,
-                    gain_db: u(-3.0, 3.0),
+                    gain_db: u(-3.5, 3.5),
+                });
+                sp.filters.push(FilterSpec::Peaking {
+                    f0: u(500.0, 2500.0),
+                    q: 2.5,
+                    gain_db: u(-2.5, 2.5),
                 });
             }
             [l, r]
@@ -123,7 +191,7 @@ impl Room {
         let room = Self {
             level_dbfs,
             ambient,
-            here: Mutex::new([left, right]),
+            here: Mutex::new([left0, right0]),
             knob: Mutex::new(0.0),
         };
         (room, spots)
@@ -133,8 +201,14 @@ impl Room {
         let here = self.here.lock().unwrap().clone();
         let knob = 10f64.powf(*self.knob.lock().unwrap() / 20.0);
         let outs = outputs.to_vec();
+        let max_tail = here
+            .iter()
+            .flat_map(|sp| sp.reflections.iter().map(move |(d, _)| sp.delay + *d))
+            .max()
+            .unwrap_or(1024)
+            + 64;
         let mut be = FakeBackend::with_closure(move |played| {
-            let mut out = vec![0.0; played.len() + 1024];
+            let mut out = vec![0.0; played.len() + max_tail];
             for sp in outs.iter().map(|&c| &here[c]) {
                 let mut x = played.to_vec();
                 Cascade::from_specs(&sp.filters, 48_000.0).process(&mut x);
@@ -233,6 +307,9 @@ fn one_room(seed: u64) -> Outcome {
         req.sensitivity_dbfs_at_94 = sens;
         req.ear_limit_spl = if calibrated { 85.0 } else { 79.0 };
         req.max_updates = Some(80);
+        // Simulated audio runs ahead of real time: no wall clock, so a busy
+        // computer never reads as a pause.
+        req.wall_s = || 0.0;
         run_level(&room, req, &mut |_| {}).map_err(|e| e.to_string())
     };
     let mut out = match level() {

@@ -17,14 +17,14 @@ use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
+pub(super) const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's devices (after collapsing aliases), with fake audio behind
 /// them. The first `fail_first` mic opens fail as "not found"; play call
 /// number `bark_on` (1-based, counted over the whole run; one call is one
 /// speaker's stream of 3 sweeps, or a single re-take) gets a loud noise in its
 /// second sweep.
-struct Laptop {
+pub(super) struct Laptop {
     level: FakeBackend,
     measure: FakeBackend,
     fail_first: AtomicUsize,
@@ -55,7 +55,7 @@ fn dev(name: &str, desc: &str, input: bool, output: bool) -> DeviceInfo {
 }
 
 impl Laptop {
-    fn new(fail_first: usize, bark_on: Option<usize>) -> Arc<Self> {
+    pub(super) fn new(fail_first: usize, bark_on: Option<usize>) -> Arc<Self> {
         let mut level = FakeBackend::delay_gain(240, 0.092); // ~70 dB per band with the UMIK-2 cal
         level.ambient = (0..48_000)
             .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
@@ -141,6 +141,9 @@ impl Backend for Laptop {
     ) -> Result<()> {
         self.level.play_loop(o, i, req, on_chunk)
     }
+    fn play_listen(&self, o: &str, req: flatfield_audio::ListenStreamRequest) -> Result<()> {
+        self.level.play_listen(o, req)
+    }
 }
 
 const FRAME_CAP: usize = 2_000_000;
@@ -153,7 +156,7 @@ const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// Draw frames until `cond` holds. For states that stay once reached: a state
 /// that only passes through needs its own frame-by-frame loop.
-fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
+pub(super) fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
     for _ in 0..FRAME_CAP {
         h.step();
         if cond(h.state()) {
@@ -164,7 +167,7 @@ fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) ->
     panic!("condition never held");
 }
 
-fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
+pub(super) fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
     h.get_all_by_label(label)
         .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
         .unwrap_or_else(|| panic!("no {label}"))
@@ -192,7 +195,7 @@ fn click_scrolled(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) 
 }
 
 /// Wait until Export has worked out every app's numbers for the current correction.
-fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
+pub(super) fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
     step_until(h, |s| {
         s.solved_review()
             .is_some_and(|r| s.export_state().is_ready_for(r))
@@ -200,7 +203,7 @@ fn wait_export_ready(h: &mut Harness<'_, FlatfieldApp>) {
     h.step();
 }
 
-fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
+pub(super) fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
     step_until(h, |s| !s.export_state().is_saving());
     // The README card appears once its layout is measured, a few frames later.
     step_until(h, |s| {
@@ -210,7 +213,7 @@ fn wait_saved(h: &mut Harness<'_, FlatfieldApp>) {
 }
 
 /// Navigate via the guided flow from Home to Measure (loading the UMIK-2 calibration on Connect).
-fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
+pub(super) fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
     click(h, "New measurement", true);
     click(h, "Next: Connect", true);
     if load_cal {
@@ -229,7 +232,7 @@ fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
 }
 
 /// Finish all measurement spots (and any close-mic sweeps) on Measure.
-fn finish_all_spots(h: &mut Harness<'_, FlatfieldApp>) {
+pub(super) fn finish_all_spots(h: &mut Harness<'_, FlatfieldApp>) {
     let total = h.state().spot_count();
     for spot in 1..=total {
         if spot > 1 {
@@ -272,7 +275,11 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
 const WORKING: &str = "Working out your correction…";
 
 /// A fresh temp folder for one test, with the Export screen pointed at `<it>/<name>`.
-fn save_into(h: &mut Harness<'_, FlatfieldApp>, tag: &str, name: &str) -> std::path::PathBuf {
+pub(super) fn save_into(
+    h: &mut Harness<'_, FlatfieldApp>,
+    tag: &str,
+    name: &str,
+) -> std::path::PathBuf {
     let tmp = std::env::temp_dir().join(format!("flatfield-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     h.state_mut().export_state_mut().set_parent_folder(&tmp);
@@ -306,7 +313,7 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
 /// The same app in a window of a chosen size. Ordinary tests use the laptop
 /// 1280×800; the pointer-drag test needs a window tall enough to show Review's
 /// whole Advanced section, because a pointer drag only reaches a visible widget.
-fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp> {
+pub(super) fn app_sized(backend: Arc<Laptop>, size: Vec2) -> Harness<'static, FlatfieldApp> {
     let mut h = Harness::builder().with_size(size).build_eframe(move |cc| {
         let mut a = FlatfieldApp::new(cc, backend, true);
         a.set_countdown_s(0.2);
@@ -636,7 +643,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     // Measure spot 1.
     h.step();
     assert!(
-        h.query_by_label("Spot 1 of 3 — Mic at your left ear")
+        h.query_by_label("Put the mic at your left ear, then press Measure spot 1")
             .is_some()
     );
     assert!(h.query_by_label("Measure this spot again").is_none());
@@ -649,7 +656,12 @@ fn whole_path_every_rail_item_and_primary_button() {
     let m = h.state().spot_measurement(0).expect("spot 1 kept");
     assert_eq!(m.curves.len(), 3, "left, right, together");
     assert!(m.curves.iter().all(|c| c.curve.calibrated));
-    assert!(h.query_by_label("Spot 1 measured").is_some());
+    assert!(
+        h.query_by_label(
+            "Spot 1 done. Next: move the mic to your right ear (spot 2), then press Next spot"
+        )
+        .is_some()
+    );
     assert!(h.query_by_label("Measure this spot again").is_some());
 
     // Next spot, then measure spot 2: its second Left sweep is spoiled (each round plays
@@ -657,17 +669,13 @@ fn whole_path_every_rail_item_and_primary_button() {
     backend.bark_in(4);
     click(&mut h, "Next spot", true);
     assert_eq!(h.state().current_spot(), 1);
-    assert!(
-        h.query_by_label("Spot 2 of 3 — Mic at your right ear")
-            .is_some()
-    );
+    assert!(h.query_by_label("Spot 2 of 3 · your right ear").is_some());
     click(&mut h, "Measure spot 2", true);
     let mut saw_round_status = false;
     for _ in 0..FRAME_CAP {
         h.step();
-        if h.query_by_label_contains("round 2 · Left speaker")
-            .is_some()
-            || h.query_by_label_contains("Solving the correction:")
+        if h.query_by_label_contains("Pass 2 · Left speaker").is_some()
+            || h.query_by_label_contains("working out the correction")
                 .is_some()
         {
             saw_round_status = true;
@@ -735,15 +743,15 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(st(&h), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-    // The summary is Review's one session number, in the words every screen uses.
-    let (before, after) = h.state().solved_review().unwrap().session_miss();
+    // The verdict is Review's one session number, at the top of the page.
+    let solved = h.state().solved_review().unwrap().clone();
+    let (_, after) = solved.session_miss();
     assert!(
-        h.query_by_label(&format!(
-            "Across your 3 spots: {}.",
-            flatfield_app::chart::miss_words(before, after)
-        ))
-        .is_some()
+        solved
+            .summary_sentence
+            .starts_with(&format!("On average {after:.1} dB from "))
     );
+    assert!(h.query_by_label(&solved.summary_sentence).is_some());
 
     // Every Review button: the one Advanced disclosure, then the channel mode
     // choices (in plain words) and everything else it holds.
@@ -936,7 +944,7 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
         let how_close = if res.plain_name == "SoundSource (Mac)" {
             "One EQ for both speakers: a compromise"
         } else {
-            "of the best possible correction"
+            "from the best possible correction on average"
         };
         for needed in [
             "What it is: ",
@@ -1376,7 +1384,7 @@ fn measured_spot_page_is_never_wider_than_the_window() {
                     failures.push(format!("{w}: no {speaker} speaker chart"));
                 }
             }
-            if h.query_all_by_label_contains("dB from your target · was")
+            if h.query_all_by_label_contains("dB from target on average · was")
                 .count()
                 != 2
             {
@@ -1444,7 +1452,9 @@ fn measure_page_fits_the_width_at_phone_width() {
 /// chart comes: one line, whole, inside the card, over nothing else (fault 39).
 #[test]
 fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
-    let (w, hgt) = (420.0, 860.0);
+    // Tall enough that the first chart card's top is above the fold under the
+    // instruction's larger words.
+    let (w, hgt) = (420.0, 1100.0);
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
     go_to_measure(&mut h, false);
     h.step();
@@ -1465,7 +1475,7 @@ fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
         .collect();
     let notes: Vec<_> = words
         .iter()
-        .filter(|(t, ..)| t == "The chart appears after the first round.")
+        .filter(|(t, ..)| t == "The chart appears after the first pass.")
         .collect();
     // Stacked at phone width: the second card is below the fold (the page scrolls).
     assert!(!notes.is_empty(), "a note per card: {words:?}");
@@ -1750,8 +1760,7 @@ fn longest_measure_wordings_read_whole_on_a_phone() {
                 filters: 99,
                 ..m::LoopView::default()
             };
-            let sweep =
-                "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in this round";
+            let sweep = "Sweep 100%";
             let headline = m::LONGEST_HEADLINE.to_string();
             let short = headline.replacen("Spot 8 of 8 · ", "", 1);
             for (wordings, style, width) in [

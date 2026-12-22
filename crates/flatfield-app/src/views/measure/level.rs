@@ -3,10 +3,10 @@
 use crate::sub::{self};
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, PRIMARY_BTN_HEIGHT, RADIUS_CHIP, SPACE_SM, SPACE_XS, Tokens,
-    heading_style, readout_xl_style,
+    readout_style,
 };
 use crate::worker::Worker;
-use egui::{Align, CornerRadius, Layout, RichText, Stroke, TextStyle, vec2};
+use egui::{CornerRadius, RichText, Stroke, TextStyle, vec2};
 use flatfield_audio::level::band_centers;
 use flatfield_audio::safety::DEFAULT_CEILING_DBFS;
 use flatfield_audio::{
@@ -32,7 +32,7 @@ impl FlatfieldApp {
         self.level_view.as_ref()
     }
 
-    /// The level setting noted when the person pressed Next (for Verify).
+    /// The level setting noted when the person pressed Next.
     #[must_use]
     pub fn level_setting(&self) -> Option<&LevelUpdate> {
         self.connected.level_setting()
@@ -54,9 +54,18 @@ impl FlatfieldApp {
     pub(crate) fn clear_level_ui(&mut self) {
         self.level_confirmed = false;
         self.level_view = None;
+        self.level_output_volume = None;
         self.level_heard = None;
         self.safe_ceiling = None;
         self.noise_capture = None;
+    }
+
+    /// Clear the proven Level check after a volume or device change.
+    pub(crate) fn invalidate_level_check(&mut self) {
+        self.connected.clear_level();
+        self.clear_level_ui();
+        self.level_note = None;
+        self.listen.cached = None;
     }
 
     /// Whether what the last level sound was started on is still what is chosen.
@@ -106,6 +115,8 @@ impl FlatfieldApp {
         self.disconnect_error = false;
         self.level_note = None;
         self.level_view = None;
+        self.level_output_volume = None;
+        self.listen.error = None;
         self.connected.clear_level();
         self.level_confirmed = false;
         self.safe_ceiling = None;
@@ -133,7 +144,7 @@ impl FlatfieldApp {
             stop,
             latest,
             done,
-            continue_after: false,
+            continue_after: std::cell::Cell::new(false),
         });
         ctx.request_repaint();
     }
@@ -156,13 +167,15 @@ impl FlatfieldApp {
         let usable = self.level_reading_usable();
         if let Some(active) = &mut self.active_level {
             if usable {
-                active.continue_after = true;
+                active.continue_after.set(true);
                 active.stop.stop();
             }
             return;
         }
         if usable && let Some(view) = self.level_view.clone() {
             if self.connected.record_level(view).is_ok() {
+                self.connected
+                    .set_checked_output_volume(self.level_output_volume.clone());
                 self.safe_ceiling = None;
                 self.level_confirmed = true;
                 self.screen = Screen::Measure;
@@ -179,14 +192,16 @@ impl FlatfieldApp {
             return;
         };
         // Leaving the page takes back the wish to go on to Measure.
-        active.continue_after &= self.screen == Screen::Level;
+        active
+            .continue_after
+            .set(active.continue_after.get() && self.screen == Screen::Level);
         // Sound for devices that are no longer the chosen ones ends, and counts for nothing.
         if !current {
             active.stop.stop();
         }
         let latest = active.latest.lock().ok().and_then(|mut g| g.take());
         let done = active.done.audio_result();
-        let continue_after = active.continue_after;
+        let continue_after = active.continue_after.get();
         if let Some(u) = latest
             && current
         {
@@ -209,8 +224,10 @@ impl FlatfieldApp {
                 // room-silence recording (SPEC §5.5).
                 self.noise_capture = Some(out.noise_capture);
                 self.level_view = Some(out.last.clone());
+                self.level_output_volume = out.output_volume.clone();
                 let ended = out.last.ended;
                 if continue_after && self.connected.record_level(out.last).is_ok() {
+                    self.connected.set_checked_output_volume(out.output_volume);
                     self.safe_ceiling = None;
                     self.level_confirmed = true;
                     self.screen = Screen::Measure;
@@ -230,7 +247,14 @@ impl FlatfieldApp {
     /// Measure as if the Level step had read `r` at the listening spot, when it was not
     /// run (a scripted session on a fake device); a real Level reading wins.
     pub fn assume_level_reading(&mut self, r: crate::safe_level::LevelReading) {
-        let _ = self.connected.accept_assumed_reading(r);
+        if self.connected.accept_assumed_reading(r).is_ok() {
+            let vol = self
+                .connected
+                .output_name()
+                .and_then(|o| self.backend.output_volume(o));
+            self.connected.set_checked_output_volume(vol);
+        }
+        self.listen.error = None;
         self.safe_ceiling = None;
     }
 
@@ -263,16 +287,55 @@ impl FlatfieldApp {
         crate::safe_level::level_sentence(most)
     }
 
+    /// The Level page's one time: how long the test sound still plays.
+    pub(crate) fn level_time(&self) -> String {
+        match &self.level_view {
+            Some(v) if self.is_level_running() => format!(
+                "Test sound stops by itself in {}",
+                crate::measure_loop::seconds_words(
+                    (flatfield_audio::level::MAX_S - v.t_s).max(1.0)
+                )
+            ),
+            _ if self.is_level_running() => "Test sound starts in a moment".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// What to check when the speakers were not heard (help under the instruction).
+    fn level_help(&self) -> Option<&'static str> {
+        let ended = self.level_view.as_ref().and_then(|v| v.ended);
+        (!self.is_level_running() && ended == Some(flatfield_audio::level::LevelEnd::NotHeard))
+            .then_some(
+                "Check that the speakers are on and picked on Connect, the microphone isn't \
+                 muted and this app may use it, and the right microphone input is picked.",
+            )
+    }
+
     /// The plain instruction line for the Level screen.
     pub(crate) fn level_instruction_text(&self) -> String {
+        if let Some(msg) = &self.error_message {
+            return super::guide::split_error(msg).1;
+        }
         let running = self.is_level_running();
         let Some(view) = &self.level_view else {
             if running {
                 return "Listening to the room — keep it quiet for a moment…".to_string();
             }
-            return self.level_note.clone().unwrap_or_else(|| {
-                "Press Start test sound, then turn your volume control while it plays.".to_string()
-            });
+            if let Some(note) = &self.level_note {
+                return note.clone();
+            }
+            if let Some(lvl) = &self.saved_level {
+                return lvl.measured_spl.map_or_else(
+                    || "The level was right last time. Press Start test sound to check it again.".into(),
+                    |spl| {
+                        format!(
+                            "Last time it was {spl:.0} dB at the microphone. Press Start test sound to check it again."
+                        )
+                    },
+                );
+            }
+            return "Press Start test sound, then turn your volume control while it plays."
+                .to_string();
         };
         if !running && let Some(note) = &self.level_note {
             return note.clone();
@@ -305,7 +368,16 @@ impl FlatfieldApp {
         let gutter = if compact { 12.0 } else { CARD_GUTTER };
         let running = self.is_level_running();
         let assessment = self.level_view.as_ref().and_then(|v| v.assessment.clone());
-        let reading = assessment.as_ref().and_then(|a| a.reading_spl);
+        // Only what was really heard: a reading made while the sound still played
+        // quieter is shown as heard, not as predicted at full level.
+        let heard = self
+            .level_view
+            .as_ref()
+            .map_or(0.0, |v| v.quieter_db.max(0.0));
+        let reading = assessment
+            .as_ref()
+            .and_then(|a| a.reading_spl)
+            .map(|r| r - heard);
         let (win_lo, win_hi) = level_window();
         let instruction = self.level_instruction_text();
 
@@ -329,108 +401,79 @@ impl FlatfieldApp {
             }
         }
 
-        // Meter card: huge readout, segmented meter, one instruction line.
-        card_frame(tokens, pad).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // Fixed-height row: a bottom-aligned row would otherwise take all
-            // the height it is offered.
-            let row_w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                vec2(row_w, 116.0),
-                Layout::left_to_right(Align::Max),
-                |ui| {
-                    ui.set_min_size(vec2(row_w, 116.0));
-                    let txt = reading.map_or_else(|| "--.-".to_string(), |r| format!("{r:.1}"));
-                    ui.label(
-                        RichText::new(txt)
-                            .text_style(readout_xl_style())
-                            .color(tokens.text),
-                    );
-                    // On a narrow window the unit and its note go under the
-                    // number: beside it they would run past the window's edge.
-                    if !compact {
-                        ui.add_space(SPACE_XS);
-                        ui.add(egui::Label::new(
-                            RichText::new("dB SPL")
-                                .text_style(heading_style())
-                                .color(tokens.text_muted),
-                        ));
-                        ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
-                            ui.label(
-                                RichText::new("typical band level")
-                                    .text_style(TextStyle::Small)
-                                    .color(tokens.text_muted),
-                            );
-                        });
-                    }
-                },
-            );
-            if compact {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("dB SPL")
-                            .text_style(heading_style())
-                            .color(tokens.text_muted),
-                    );
-                    ui.label(
-                        RichText::new("typical band level")
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text_muted),
-                    );
-                });
-            }
-            ui.add_space(SPACE_SM);
-            draw_level_meter(ui, tokens, reading, (win_lo, win_hi), compact);
-            ui.add_space(SPACE_SM);
-            // Fixed two-line slot so the card height never changes with the text.
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::top_down(Align::LEFT), |ui| {
-                ui.set_min_size(vec2(w, 52.0));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&instruction)
-                            .text_style(heading_style())
-                            .color(tokens.text),
-                    )
-                    .wrap(),
-                );
-            });
-        });
-
-        ui.add_space(gutter);
-
-        // Start or restart the test sound, straight under the reading: below the
-        // tiles it started out of sight (on a phone, and on a desktop window with
-        // the subwoofer card), with only "Next: Measure" to see. Moving on is that
-        // bottom bar button, which notes the setting.
-        let info = match &self.level_view {
+        // Meter card: the one instruction and its time, the button, then the reading.
+        let guide = super::guide::Guide {
+            step: instruction,
+            time: self.level_time(),
+        };
+        let mut info = match &self.level_view {
             Some(v) => format!(
                 "{} · target {win_lo:.0}–{win_hi:.0} dB per band",
                 room_noise_text(v)
             ),
             None => format!("Target {win_lo:.0}–{win_hi:.0} dB per band"),
         };
+        if running {
+            info.push_str(" · Esc stops sound anytime");
+        }
         let info = RichText::new(info)
             .text_style(TextStyle::Small)
             .color(tokens.text_muted);
-        let label = if self.level_view.is_some() {
-            "Start again"
-        } else {
-            "Start test sound"
-        };
-        let btn = egui::Button::new(label).min_size(vec2(160.0, PRIMARY_BTN_HEIGHT));
-        let start = if compact {
-            ui.add_enabled(!running, btn).clicked()
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(info.clone());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled(!running, btn).clicked()
-                })
-                .inner
-            })
-            .inner
-        };
+        let mut start = false;
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            super::guide::draw_guide(ui, tokens, &guide, super::guide::LONGEST_LEVEL);
+            if let Some(help) = self.level_help() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(help)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(SPACE_SM);
+            // Start or restart the test sound, straight under the instruction, so it is in
+            // sight whatever notice shows above. Moving on is the bottom bar's button.
+            let label = if self.level_view.is_some() {
+                "Start again"
+            } else {
+                "Start test sound"
+            };
+            let btn_h = PRIMARY_BTN_HEIGHT.max(ui.text_style_height(&TextStyle::Button) + 12.0);
+            let btn = crate::views::chrome::action_button(
+                label,
+                !running && !self.can_continue_from_level() && self.retry.is_none(),
+                tokens,
+            )
+            .min_size(vec2(160.0, btn_h));
+            ui.horizontal_wrapped(|ui| {
+                start = ui.add_enabled(!running, btn).clicked();
+                ui.add_space(SPACE_SM);
+                let txt = reading.map_or_else(|| "--.-".to_string(), |r| format!("{r:.1}"));
+                // Never split: a reading moves to its own line whole, unit and all.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{txt} dB SPL"))
+                            .text_style(readout_style())
+                            .color(tokens.text),
+                    )
+                    .extend(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("typical band level")
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .extend(),
+                );
+            });
+            ui.add_space(SPACE_SM);
+            draw_level_meter(ui, tokens, reading, (win_lo, win_hi), compact);
+            ui.add(egui::Label::new(info.clone()).wrap());
+        });
         if start {
             self.start_level(ctx);
         }
@@ -453,13 +496,6 @@ impl FlatfieldApp {
         ui.add(
             egui::Label::new(RichText::new(self.safe_level_sentence()).color(tokens.text)).wrap(),
         );
-
-        // On a narrow window the note comes last and wraps: it grows a line when a
-        // reading arrives without moving anything, and never runs past the window.
-        if compact {
-            ui.add_space(gutter);
-            ui.add(egui::Label::new(info).wrap());
-        }
     }
 
     pub(crate) fn draw_band_tiles(&self, ui: &mut egui::Ui, tokens: &Tokens) {
@@ -467,13 +503,29 @@ impl FlatfieldApp {
         let n = bands.len().max(1);
         let gap = SPACE_XS;
         let w = ui.available_width();
+        let small = TextStyle::Small.resolve(ui.style());
+        let mono = TextStyle::Monospace.resolve(ui.style());
+        let min_tile_w = LEVEL_TILE_MIN_W.max(
+            ui.painter()
+                .layout_no_wrap("out of range".to_string(), small.clone(), tokens.text)
+                .size()
+                .x
+                + 20.0,
+        );
         // Every band shows, whole: one row where the tiles fit at their narrowest (room
         // for "out of range"), else balanced rows (nine tiles at phone width: 3 × 3).
-        let fit = (((w + gap) / (LEVEL_TILE_MIN_W + gap)).floor() as usize).clamp(1, n);
+        let fit = (((w + gap) / (min_tile_w + gap)).floor() as usize).clamp(1, n);
         let rows = n.div_ceil(fit);
         let cols = n.div_ceil(rows);
         let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let tile_h = if rows == 1 { 76.0 } else { 64.0 };
+        let small_h = ui.text_style_height(&TextStyle::Small);
+        let mono_h = ui.text_style_height(&TextStyle::Monospace);
+        let min_tile_h = (small_h * 2.0 + mono_h + 18.0).ceil();
+        let tile_h = if rows == 1 {
+            76.0_f32.max(min_tile_h)
+        } else {
+            64.0_f32.max(min_tile_h)
+        };
         let (rect, _) = ui.allocate_exact_size(
             vec2(w, rows as f32 * tile_h + (rows - 1) as f32 * gap),
             egui::Sense::hover(),
@@ -481,8 +533,6 @@ impl FlatfieldApp {
         let painter = ui.painter_at(rect);
         let view = self.level_view.as_ref();
         let assessment = view.and_then(|v| v.assessment.as_ref());
-        let mono = egui::FontId::new(18.0, egui::FontFamily::Monospace);
-        let small = egui::FontId::proportional(12.0);
         for (i, &fc) in bands.iter().enumerate() {
             let x = rect.left() + (i % cols) as f32 * (tile_w + gap);
             let y = rect.top() + (i / cols) as f32 * (tile_h + gap);
@@ -502,22 +552,29 @@ impl FlatfieldApp {
             painter.text(
                 r.left_top() + vec2(10.0, 8.0),
                 egui::Align2::LEFT_TOP,
-                label,
+                label.clone(),
                 small.clone(),
                 tokens.text_muted,
             );
             let status = assessment.and_then(|a| a.bands.get(i));
             let level = view.and_then(|v| v.level_spl.get(i).copied().flatten());
-            let shown = status.and_then(|b| b.signal_spl).or(level);
-            let value = match (status, shown) {
+            let heard = view.map_or(0.0, |v| v.quieter_db.max(0.0));
+            let shown = status
+                .and_then(|b| b.signal_spl)
+                .or(level)
+                .map(|v| v - heard);
+            // A verdict is for the full level; while quieter there is none to give.
+            let status = status.filter(|_| heard == 0.0);
+            let value = match (assessment.and_then(|a| a.bands.get(i)), shown) {
                 (Some(b), _) if b.signal_spl.is_none() => "—".to_string(),
-                (_, Some(v)) => format!("{v:.0}"),
+                // Under the quietest audible sound there is no reading, only its absence.
+                (_, Some(v)) if v >= 0.0 => format!("{v:.0}"),
                 _ => "—".to_string(),
             };
             painter.text(
                 r.left_center() + vec2(10.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                value,
+                value.clone(),
                 mono.clone(),
                 tokens.text,
             );
@@ -534,7 +591,7 @@ impl FlatfieldApp {
                 }
                 Some(_) => (Some(tokens.ok), "ok"),
             };
-            let mut tx = r.left_bottom() + vec2(10.0, -14.0);
+            let mut tx = r.left_bottom() + vec2(10.0, -(small_h * 0.6 + 4.0));
             if let Some(c) = dot {
                 painter.circle_filled(tx + vec2(3.0, 0.0), 3.0, c);
                 tx.x += 10.0;
@@ -546,6 +603,19 @@ impl FlatfieldApp {
                 small.clone(),
                 tokens.text_muted,
             );
+            let tile_summary = if text.is_empty() {
+                format!("{label} Hz: {value}")
+            } else {
+                format!("{label} Hz: {value} dB, {text}")
+            };
+            ui.interact(
+                r,
+                ui.make_persistent_id(("band_tile", i)),
+                egui::Sense::hover(),
+            )
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Label, true, tile_summary.clone())
+            });
         }
     }
 }
@@ -571,13 +641,14 @@ pub fn level_request(
     output_channel: usize,
     cal: Option<&Calibration>,
 ) -> LevelRequest {
+    let trust = crate::safe_level::MicTrust::decide(cal, &[&input_device], true);
     level_request_in_bands(
         output_device,
         input_device,
         output_channel,
         cal,
         band_centers(50.0, 20_000.0),
-        true,
+        trust,
     )
 }
 
@@ -587,16 +658,16 @@ pub(crate) fn level_request_in_bands(
     output_channel: usize,
     cal: Option<&Calibration>,
     bands: Vec<f64>,
-    mic_volume_checked: bool,
+    trust: crate::safe_level::MicTrust,
 ) -> LevelRequest {
     let mut req = LevelRequest::new(output_device, input_device);
     req.output_channel = output_channel;
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
-    let trusted = cal
-        .filter(|c| crate::safe_level::mic_match(c, &req.input_device) == Some(true))
-        .and_then(crate::safe_level::trusted_sensitivity)
-        .filter(|_| mic_volume_checked);
+    let trusted = match trust {
+        crate::safe_level::MicTrust::Calibrated(s) => Some(s),
+        crate::safe_level::MicTrust::Nominal => None,
+    };
     req.needs_full_mic_volume = trusted.is_some();
     req.sensitivity_dbfs_at_94 = trusted.unwrap_or(NOMINAL_SENSITIVITY_DBFS);
     req.ear_limit_spl = crate::safe_level::EAR_LIMIT_SPL
@@ -633,12 +704,9 @@ pub(crate) const LEVEL_TILE_MIN_W: f32 = 88.0;
 pub(crate) fn level_end_text(why: flatfield_audio::level::LevelEnd) -> String {
     use flatfield_audio::level::LevelEnd;
     match why {
-        LevelEnd::NotHeard => "I can't hear the speakers. Check that:\n\
-             • the speakers are on, and picked on Connect\n\
-             • the microphone isn't muted, and this app may use it\n\
-             • the right microphone input is picked\n\
-             Then press Start again."
-            .to_string(),
+        LevelEnd::NotHeard => {
+            "I can't hear the speakers. Check the list below, then press Start again.".into()
+        }
         LevelEnd::TooLoud => "Too loud, so the test sound stopped. Turn your volume well down, \
              then press Start again."
             .to_string(),
@@ -651,13 +719,17 @@ pub(crate) fn level_end_text(why: flatfield_audio::level::LevelEnd) -> String {
         LevelEnd::RoomLoud => "Other sound in the room is too loud to hear the test sound. \
              Wait for quiet, then press Start again."
             .to_string(),
+        LevelEnd::MicAdjusts => "This microphone changes its own loudness, so it can't be used \
+             to set the volume. Choose a measurement microphone on Connect."
+            .to_string(),
     }
 }
 
 pub(crate) fn room_noise_text(view: &LevelUpdate) -> String {
     let (noise, limit) = room_noise(view);
-    if !noise.is_finite() {
-        return "Room noise not measured yet".to_string();
+    // Under 0 dB SPL is no reading of a room: the mic heard nothing to measure.
+    if !noise.is_finite() || noise < 0.0 {
+        return "Room noise not measured".to_string();
     }
     let verdict = if noise > limit { "too loud" } else { "fine" };
     format!("Room noise {noise:.0} dB — {verdict} (limit {limit:.0} dB)")
@@ -688,15 +760,30 @@ pub(crate) fn draw_level_meter(
 ) {
     let w = ui.available_width();
     let bar_h = if compact { 24.0 } else { 32.0 };
-    let label_h = 16.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, label_h + bar_h + 20.0), egui::Sense::hover());
+    let small = TextStyle::Small.resolve(ui.style());
+    let label_h = ui.text_style_height(&TextStyle::Small).max(16.0);
+    let (rect, meter_resp) = ui.allocate_exact_size(
+        vec2(w, label_h + bar_h + label_h + 8.0),
+        egui::Sense::hover(),
+    );
+    let meter_label = match reading {
+        Some(r) => format!(
+            "Level meter: {r:.1} dB SPL, target {:.0} to {:.0} dB",
+            window.0, window.1
+        ),
+        None => format!(
+            "Level meter: waiting for reading, target {:.0} to {:.0} dB",
+            window.0, window.1
+        ),
+    };
+    meter_resp
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, meter_label.clone()));
     let painter = ui.painter_at(rect);
     let bar = egui::Rect::from_min_size(rect.left_top() + vec2(0.0, label_h + 4.0), vec2(w, bar_h));
     let segs = (METER_MAX - METER_MIN) as usize;
     let gap = 2.0;
     let seg_w = (w - gap * (segs as f32 - 1.0)) / segs as f32;
     let x_of = |db: f64| bar.left() + ((db - METER_MIN) / (METER_MAX - METER_MIN)) as f32 * w;
-    let small = egui::FontId::proportional(12.0);
     for k in 0..segs {
         let lo = METER_MIN + k as f64;
         let in_window = lo >= window.0 && lo < window.1;

@@ -2,6 +2,7 @@
 //! abstracted so tests run against [`crate::FakeBackend`] and never open a
 //! real output stream.
 
+use crate::listen::ListenStreamRequest;
 use crate::safety::DEFAULT_CEILING_DBFS;
 use crate::{DeviceInfo, Result, StopHandle};
 
@@ -141,6 +142,9 @@ pub struct LoopStreamRequest {
     /// Live linear gain on the loop (f64 bits, 0..=1), read by every output
     /// callback, so the level can change while the loop plays.
     pub(crate) gain: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Loop samples handed to the output so far: the next one plays at the gain set
+    /// now. The backend adds to it as it plays.
+    pub(crate) played: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LoopStreamRequest {
@@ -149,6 +153,11 @@ impl LoopStreamRequest {
         let g = crate::dbfs_to_linear(crate::safety::playback_dbfs(-db, 0.0));
         self.gain
             .store(g.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Loop samples handed to the output so far (0 if the backend does not count).
+    #[must_use]
+    pub fn played(&self) -> u64 {
+        self.played.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// The live linear gain (at most 1).
     #[must_use]
@@ -178,6 +187,7 @@ impl LoopStreamRequest {
             needs_full_mic_volume: false,
             stop: StopHandle::new(),
             gain: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1f64.to_bits())),
+            played: std::sync::Arc::default(),
         }
     }
 }
@@ -277,6 +287,17 @@ pub trait Backend: Send + Sync {
             "this backend cannot play a continuous loop".into(),
         ))
     }
+
+    fn play_listen(&self, _: &str, _: ListenStreamRequest) -> Result<()> {
+        Err(crate::AudioError::Backend("listen unsupported".into()))
+    }
+    fn output_volume(&self, output_name: &str) -> Option<crate::listen::SinkGain> {
+        let _ = output_name;
+        None
+    }
+    fn listen_effects_warning(&self) -> Option<String> {
+        self.effects_note()
+    }
 }
 
 /// Shared negotiated-rate check used by both backends.
@@ -364,6 +385,17 @@ impl Backend for Exclusive {
     ) -> Result<()> {
         let _g = self.guard();
         self.inner.play_loop(output_name, input_name, req, on_chunk)
+    }
+
+    fn play_listen(&self, o: &str, r: ListenStreamRequest) -> Result<()> {
+        let _g = self.guard();
+        self.inner.play_listen(o, r)
+    }
+    fn output_volume(&self, output_name: &str) -> Option<crate::listen::SinkGain> {
+        self.inner.output_volume(output_name)
+    }
+    fn listen_effects_warning(&self) -> Option<String> {
+        self.inner.listen_effects_warning()
     }
 }
 

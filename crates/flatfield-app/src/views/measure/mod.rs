@@ -3,11 +3,8 @@
 use crate::icons::paint_warn_glyph;
 use crate::measure_loop::{LoopView, Work};
 use crate::review::SolvedReview;
-use crate::spots::spot_label;
 use crate::sub::{self};
-use crate::theme::{
-    CARD_GUTTER, CARD_PADDING, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
-};
+use crate::theme::{CARD_GUTTER, CARD_PADDING, SPACE_MD, SPACE_SM, SPACE_XS, Tokens};
 use egui::{Align, Layout, Rect, RichText, Sense, TextStyle, Vec2, vec2};
 use flatfield_session::ScenarioKind;
 
@@ -17,6 +14,7 @@ use crate::session_io::*;
 use crate::views::chrome::*;
 use crate::views::measure::run::*;
 
+pub mod guide;
 pub mod level;
 pub mod measure_loop;
 pub mod run;
@@ -66,6 +64,11 @@ impl FlatfieldApp {
         let cur = self.current_spot;
         let mut go: Option<usize> = None;
         let mut asked: Option<SubClick> = None;
+
+        if let Some(notice) = &self.recovery_notice {
+            ui.add(egui::Label::new(RichText::new(notice).color(tokens.text)).wrap());
+            ui.add_space(SPACE_SM);
+        }
 
         // Where the mic goes: the picture beside the words, or above them when narrow
         // (so the charts below keep room on a phone-width window).
@@ -133,23 +136,7 @@ impl FlatfieldApp {
             let w = ui.available_width();
             let (frac, progress_text, peak) =
                 crate::measure_loop::sweep_progress_row(status, measuring);
-            let line = match status.and_then(|s| s.countdown_s) {
-                Some(left) if measuring => {
-                    format!(
-                        "Starting in {}… step away from the mic.",
-                        left.ceil().max(1.0)
-                    )
-                }
-                _ if measuring => {
-                    crate::measure_loop::status_line(&view, status, &self.spot_wording())
-                }
-                _ if self.spots[cur].is_some() => format!("Spot {} measured", cur + 1),
-                _ => format!("Ready to measure spot {}", cur + 1),
-            };
-            let mut lines = vec![line.clone()];
-            if let Some(rest) = line.strip_prefix(&format!("{} · ", self.spot_wording())) {
-                lines.push(rest.to_string());
-            }
+            let lines = vec![crate::measure_loop::now_line(&view, status, measuring)];
             // The mic meter sits at the right of the headline; on a narrow window it
             // moves beside the progress bar, so the words get the whole width.
             let lead = 18.0 + SPACE_SM;
@@ -311,104 +298,55 @@ impl FlatfieldApp {
         tokens: &Tokens,
         cur: usize,
     ) -> Option<SubClick> {
-        // After the spots, a laptop whose bass is too quiet at the ears: the same card asks
-        // for each speaker's close-mic sweep (owner 2026-12-05).
-        if let Some(label) = self.close_mic_label() {
-            let who = speaker_word(&label).to_lowercase();
-            ui.label(
-                RichText::new(format!("Bass up close — {who} speaker"))
-                    .text_style(heading_style())
-                    .color(tokens.text),
-            );
-            ui.add_space(SPACE_XS);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!(
-                        "Hold the mic about 2 cm from the {who} speaker — a finger's width — \
-                         pointing at the grille, and keep still. If the speaker is underneath, \
-                         hold the mic at the front edge on that side and keep the laptop on its \
-                         usual surface. A quick level check, then one sweep: about 15 seconds with the \
-                         countdown. At your ears this laptop's bass is too quiet to measure over \
-                         the room's noise."
-                    ))
-                    .text_style(TextStyle::Body)
-                    .color(tokens.text_muted),
-                )
-                .wrap(),
-            );
-            return None;
-        }
-        let mut words = spot_label(self.spot_table, &self.spot_labels, cur);
-        if let Some(f) = words.get_mut(0..1) {
-            f.make_ascii_uppercase();
-        }
-        ui.label(
-            RichText::new(format!("{} — {words}", self.spot_wording()))
-                .text_style(heading_style())
-                .color(tokens.text),
-        );
-        ui.add_space(SPACE_XS);
-        // Fewer, smaller words on a narrow window, so every spot's page fits
-        // without scrolling.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
-        let sub = self.has_subwoofer() || self.needs_sub_answer();
-        // Owner 2026-12-05: a laptop's mic points at the middle between its two
-        // speakers, not at the screen.
-        let aim = if self.kind == ScenarioKind::Laptop {
-            "pointing at the middle between the two speakers (usually the front edge or \
-             keyboard)"
-        } else {
-            "pointing between the speakers"
+        let close = self.close_mic_label();
+        let context = match &close {
+            Some(label) => format!("Bass up close · {} speaker", speaker_word(label)),
+            None => format!("{} · {}", self.spot_wording(), self.spot_place(cur)),
         };
-        // The loop's real stop rule (measure_loop.rs): every band steady and none able to
-        // come closer to the curve, at least 2 rounds, at most push::MAX_ROUNDS.
-        let rounds = format!(
-            "{} to {} rounds",
-            flatfield_dsp::stopping::MIN_ROUNDS,
-            flatfield_dsp::push::MAX_ROUNDS
+        ui.label(
+            RichText::new(context)
+                .text_style(TextStyle::Small)
+                .color(tokens.text_muted),
         );
-        let how = match (narrow, sub) {
-            (true, false) => format!(
-                "Hold the mic here, {aim}, at ear height, still and quiet. Flatfield stops \
-                 when every band is steady and as close to the curve as it can get ({rounds})."
-            ),
-            (false, false) => format!(
-                "Hold the mic at the highlighted spot, {aim}, at ear height, and keep still \
-                 and quiet. Flatfield plays each speaker and all speakers together in rounds, \
-                 builds the correction as it goes, and stops when every band is steady and as \
-                 close to the curve as the speakers allow ({rounds})."
-            ),
-            (true, true) => {
-                "Hold the mic at the highlighted spot, at ear height; keep still.".to_string()
+        guide::draw_guide(
+            ui,
+            tokens,
+            &self.measure_guide(self.compact_close_action(ui)),
+            guide::LONGEST_MEASURE,
+        );
+        // How to hold the mic: help, never a second instruction.
+        let how = match (&close, self.kind) {
+            (Some(_), _) => {
+                "Point it at the grille, a finger's width away. If the speaker is underneath, \
+                 hold it at the front edge on that side. The room hides this laptop's bass at \
+                 your ears."
             }
-            (false, true) => format!(
-                "Hold the mic at the highlighted spot, {aim}, at ear height, and keep still \
-                 and quiet. Flatfield sweeps in rounds ({rounds})."
-            ),
+            (None, ScenarioKind::Laptop) => {
+                "Mic at ear height, pointing at the middle between the two speakers. A mic \
+                 stand or a stack of books keeps it still."
+            }
+            (None, _) => {
+                "Mic at ear height, pointing between the speakers. A mic stand or a stack of \
+                 books keeps it still."
+            }
         };
         ui.add(
             egui::Label::new(
-                RichText::new(&how)
-                    .text_style(if narrow {
-                        TextStyle::Small
-                    } else {
-                        TextStyle::Body
-                    })
+                RichText::new(how)
+                    .text_style(TextStyle::Small)
                     .color(tokens.text_muted),
             )
             .wrap(),
         );
-        ui.add_space(SPACE_XS);
-        let done = match (self.spots[cur].is_some(), narrow) {
-            (true, false) => "This spot is measured. Press Next spot, or measure it again.",
-            (true, true) => "Measured. Go on, or measure it again.",
-            (false, _) if self.kind == ScenarioKind::Stereo && self.seats > 1 => {
-                "Choose any seat. Use the same seat for retakes."
-            }
-            (false, false) => {
-                "The picture is you seen from above. Click a dot to pick another spot."
-            }
-            (false, true) => "You, from above. Click a dot to switch.",
+        if close.is_some() {
+            return None;
+        }
+        let sub = self.has_subwoofer() || self.needs_sub_answer();
+        let done = if narrow {
+            "You, from above. Tap a dot to switch."
+        } else {
+            "The picture is you seen from above. Click a dot to pick another spot."
         };
         let small = |ui: &mut egui::Ui, text: &str| {
             ui.label(

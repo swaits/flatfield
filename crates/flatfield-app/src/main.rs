@@ -15,6 +15,7 @@ fn use_fake_audio() -> bool {
 }
 
 fn main() -> eframe::Result {
+    flatfield_app::install_crash_hook();
     match std::env::args_os()
         .nth(1)
         .as_deref()

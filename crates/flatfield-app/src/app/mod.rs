@@ -12,9 +12,12 @@ use crate::spots::{
     LAPTOP_SPOTS, SpeakerCurve, Spot, SpotMeasurement, SpotStatus, average_curve, spot_weights,
 };
 use crate::sub::{self, MissingSub};
-use crate::theme::{SPACE_MD, SPACE_SM, ThemeMode, apply_theme, apply_theme_to_ui, install_fonts};
+use crate::theme::{
+    RAIL_COLLAPSE_BREAKPOINT, RAIL_COLLAPSED_WIDTH, RAIL_WIDTH, SPACE_MD, SPACE_SM, ThemeMode,
+    apply_theme, apply_theme_to_ui_scaled, draw_focused_ring, install_fonts,
+};
 use crate::worker::Worker;
-use egui::{Frame, Key, Margin, Rect, ScrollArea};
+use egui::{Frame, Key, Margin, Rect, ScrollArea, pos2};
 use flatfield_audio::spot::SpotEvent;
 use flatfield_audio::{
     AudioError, Backend, Capture, DeviceInfo, Exclusive, LevelOutcome, LevelUpdate, MeasureError,
@@ -22,7 +25,8 @@ use flatfield_audio::{
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
 use flatfield_session::{
-    AutosaveSession, RecentEntry, RecentSessions, ScenarioKind, SessionError, SubwooferQuestion,
+    AutosaveSession, ChannelLayout, LevelRecord, RecentEntry, RecentSessions, ScenarioKind,
+    SessionDevices, SessionError, SessionLock, SubwooferQuestion,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -65,20 +69,6 @@ impl SessionCalibration {
         match self {
             Self::Calibrated(c) => Some(c),
             Self::Uncalibrated | Self::Damaged(_) => None,
-        }
-    }
-
-    pub(crate) fn notice(&self) -> Option<String> {
-        match self {
-            Self::Calibrated(_) => None,
-            Self::Uncalibrated => Some(
-                "This session has no microphone calibration file — showing uncalibrated curves."
-                    .to_string(),
-            ),
-            Self::Damaged(err) => Some(format!(
-                "This session's saved microphone calibration couldn't be read ({err}) — \
-                 showing uncalibrated curves."
-            )),
         }
     }
 }
@@ -185,8 +175,9 @@ pub(crate) struct ActiveLevel {
     pub(crate) stop: StopHandle,
     pub(crate) latest: Arc<Mutex<Option<LevelUpdate>>>,
     pub(crate) done: Worker<Result<LevelOutcome, AudioError>>,
-    /// Stopped because the person pressed Next (not Stop / Esc).
-    pub(crate) continue_after: bool,
+    /// Stopped because the person pressed Next; Stop sound or Esc clears it, even
+    /// while the sound winds down (N1).
+    pub(crate) continue_after: std::cell::Cell<bool>,
 }
 
 /// A spot being measured on a worker thread.
@@ -204,6 +195,8 @@ pub(crate) struct SpotRun {
     pub(crate) louder: Louder,
     /// Its speakers or microphone vanished while it ran.
     pub(crate) lost: bool,
+    /// The seconds left last shown: the time never counts up.
+    pub(crate) eta: Mutex<f64>,
 }
 
 /// [`SpotRun::louder`].
@@ -214,11 +207,16 @@ pub struct FlatfieldApp {
     pub(crate) backend: Arc<dyn Backend>,
     pub(crate) is_fake_audio: bool,
     pub(crate) theme_mode: ThemeMode,
+    pub(crate) text_scale: f32,
     pub(crate) devices: Vec<DeviceInfo>,
     /// Chosen output, microphone, that microphone's calibration, and checked level.
     pub(crate) connected: Connected,
     /// Calibration belonging strictly to an opened session (never the connected mic).
     pub(crate) session_calibration: Option<SessionCalibration>,
+    /// Microphone plain name recorded in an opened session's manifest.
+    pub(crate) session_mic_name: Option<String>,
+    /// Cached close-mic score-change note for `review.solved().generation`.
+    pub(crate) close_mic_note: (u64, Option<String>),
     /// True when `error_message` is a disconnected-device banner cleared on reconnect.
     pub(crate) disconnect_error: bool,
     pub(crate) cal_store: Option<CalStore>,
@@ -226,6 +224,9 @@ pub struct FlatfieldApp {
     pub(crate) stored_cals: Vec<StoredCal>,
     pub(crate) error_message: Option<String>,
     pub(crate) pending_file_pick: Option<FilePickFuture>,
+    pub(crate) pending_support_save: Option<support::SupportSaveFuture>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) last_crash: Option<String>,
     pub(crate) screen: Screen,
     /// The session's setup, exactly as saved (several kinds share a picker card).
     pub(crate) kind: ScenarioKind,
@@ -244,6 +245,7 @@ pub struct FlatfieldApp {
     pub(crate) export_unlocked: bool,
     pub(crate) active_level: Option<ActiveLevel>,
     pub(crate) level_view: Option<LevelUpdate>,
+    pub(crate) level_output_volume: Option<flatfield_audio::SinkGain>,
     /// What the last level sound was started on: its reading counts for nothing
     /// else. `None` once that reading is thrown away.
     pub(crate) level_heard: Option<ReadyForLevel>,
@@ -288,6 +290,7 @@ pub struct FlatfieldApp {
     /// Each speaker's mean over the measured spots (precomputed for Review).
     pub(crate) overall: Vec<SpeakerCurve>,
     pub(crate) review: ReviewState,
+    pub(crate) listen: crate::listen::ListenState,
     /// Each spot's measuring loop: charts, rounds, steadiness (SPEC §4 step 5).
     pub(crate) loop_views: Vec<Arc<Mutex<LoopView>>>,
     /// Where the Measure screen's charts were drawn last frame.
@@ -296,6 +299,8 @@ pub struct FlatfieldApp {
     pub(crate) error_db_noted: Option<f64>,
     /// What the scrolled page covered last frame, margins included.
     pub(crate) page_rect: Option<Rect>,
+    /// What the bottom bar covered last frame.
+    pub(crate) bottom_rect: Option<Rect>,
     pub(crate) export: ExportState,
     /// Directory where new autosaved `.flatfield` sessions are created.
     pub(crate) sessions_dir: Option<PathBuf>,
@@ -303,8 +308,23 @@ pub struct FlatfieldApp {
     pub(crate) recent_sessions: Option<RecentSessions>,
     /// Cached recent sessions shown on Home.
     pub(crate) recent_list: Vec<RecentEntry>,
+    pub(crate) removed_undo: Option<RemovedRecent>,
+    pub(crate) removed_notice: Option<String>,
     /// Active incremental autosave session while measuring.
     pub(crate) autosave: Option<Arc<Mutex<AutosaveSession>>>,
+    /// Advisory writer lock on an opened packed `.flatfield` file.
+    pub(crate) session_lock: Option<SessionLock>,
+    /// True when the active session was opened read-only (locked by another copy or non-writable).
+    pub(crate) read_only_session: bool,
+    /// True when the opened session came from an unpacked `.flatfield.work` folder.
+    pub(crate) from_work_dir: bool,
+    /// Historical level setting & history from a reopened session (context only; never authorizes sweeps).
+    pub(crate) saved_level: Option<LevelRecord>,
+    pub(crate) saved_level_history: Vec<LevelRecord>,
+    pub(crate) saved_devices: SessionDevices,
+    pub(crate) saved_channel_layout: Option<ChannelLayout>,
+    /// Last `Decisions` written to disk (avoids rewriting finished zips unnecessarily).
+    pub(crate) last_saved_decisions: Option<Decisions>,
     /// An autosave being zipped into its `.flatfield` file in the background.
     pub(crate) packing: Option<Packing>,
     /// A saved session being read in the background.
@@ -350,9 +370,12 @@ impl FlatfieldApp {
             retry: None,
             is_fake_audio,
             theme_mode: ThemeMode::Auto,
+            text_scale: 1.0,
             devices: Vec::new(),
             connected: Connected::new(),
             session_calibration: None,
+            session_mic_name: None,
+            close_mic_note: (0, None),
             disconnect_error: false,
             cal_store: if is_fake_audio {
                 None
@@ -362,6 +385,11 @@ impl FlatfieldApp {
             stored_cals: Vec::new(),
             error_message: None,
             pending_file_pick: None,
+            pending_support_save: None,
+            state_dir: (!is_fake_audio || std::env::var_os("XDG_STATE_HOME").is_some())
+                .then(support::default_state_dir)
+                .flatten(),
+            last_crash: None,
             screen: Screen::Home,
             kind: ScenarioKind::Laptop,
             sub_count: Some(0),
@@ -375,6 +403,7 @@ impl FlatfieldApp {
             export_unlocked: false,
             active_level: None,
             level_view: None,
+            level_output_volume: None,
             level_heard: None,
             safe_ceiling: None,
             level_note: None,
@@ -398,10 +427,12 @@ impl FlatfieldApp {
             screens_warm: false,
             overall: Vec::new(),
             review: ReviewState::new(),
+            listen: crate::listen::ListenState::new(),
             loop_views: Vec::new(),
             charts_rect: None,
             error_db_noted: None,
             page_rect: None,
+            bottom_rect: None,
             export: ExportState::new(ScenarioKind::Laptop),
             sessions_dir: if is_fake_audio {
                 None
@@ -414,14 +445,29 @@ impl FlatfieldApp {
                 RecentSessions::default_location()
             },
             recent_list: Vec::new(),
+            removed_undo: None,
+            removed_notice: None,
             autosave: None,
+            session_lock: None,
+            read_only_session: false,
+            from_work_dir: false,
+            saved_level: None,
+            saved_level_history: Vec::new(),
+            saved_devices: SessionDevices::default(),
+            saved_channel_layout: None,
+            last_saved_decisions: None,
             packing: None,
             opening: None,
             active_session_path: None,
             opened_from_disk: false,
             recovery_notice: None,
         };
+        if is_fake_audio {
+            app.export.set_open_folder_fn(|_| Ok(()));
+        }
         app.refresh_recents();
+        support::set_log_state_dir(app.state_dir.clone());
+        app.last_crash = support::read_last_crash(app.state_dir.as_deref());
         app.refresh_devices();
         if !is_fake_audio {
             spawn_device_watcher(&app.devices_changed, cc.egui_ctx.clone());
@@ -452,16 +498,28 @@ impl FlatfieldApp {
         &self.connected
     }
 
-    /// Notice shown on Review when an opened session has no (or a damaged) calibration.
+    /// Plain warning on Review and README for no calibration, damaged calibration, or built-in mic.
     #[must_use]
-    pub fn session_calibration_notice(&self) -> Option<String> {
-        self.opened_from_disk
-            .then(|| {
-                self.session_calibration
-                    .as_ref()
-                    .and_then(SessionCalibration::notice)
-            })
-            .flatten()
+    pub fn review_mic_note(&self) -> Option<String> {
+        if self.opened_from_disk
+            && let Some(SessionCalibration::Damaged(err)) = &self.session_calibration
+        {
+            return Some(format!(
+                "This session's saved microphone calibration couldn't be read ({err}) — \
+                 showing uncalibrated curves."
+            ));
+        }
+        let name = if self.opened_from_disk {
+            self.session_mic_name.clone()
+        } else {
+            self.connected.input_name().map(|n| self.label_of(n, true))
+        };
+        if name.is_some_and(|n| n.to_ascii_lowercase().contains("built-in")) {
+            return Some("Measured with a built-in microphone (no microphone calibration file): its own response is baked into the correction, so bass and treble accuracy will be rough.".into());
+        }
+        self.active_session_calibration().is_none().then(|| {
+            "Measured with no microphone calibration file: the mic's own response is not removed, so bass and treble may be off by a few dB.".into()
+        })
     }
 
     /// Calibration used to interpret and solve the active session's curves: for an
@@ -480,6 +538,11 @@ impl FlatfieldApp {
     /// Force dark or light theme (used by tests/screenshots and manual toggle).
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
+    }
+
+    /// Scale UI text sizes (used by tests to verify 1.5x text layout).
+    pub fn set_text_scale(&mut self, scale: f32) {
+        self.text_scale = scale.clamp(0.5, 3.0);
     }
 
     /// Whether a device enumeration is still running in the background.
@@ -532,6 +595,36 @@ impl FlatfieldApp {
         Scenario::from_session_kind(self.kind)
     }
 
+    /// Whether the active session was opened read-only (another copy holds the writer lock).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_session
+    }
+
+    /// Historical level setting from a reopened session (display context only; never authorizes sweeps).
+    #[must_use]
+    pub fn saved_level(&self) -> Option<&LevelRecord> {
+        self.saved_level.as_ref()
+    }
+
+    /// Earlier level readings recorded in a reopened session.
+    #[must_use]
+    pub fn saved_level_history(&self) -> &[LevelRecord] {
+        &self.saved_level_history
+    }
+
+    /// Saved audio device metadata from a reopened session.
+    #[must_use]
+    pub fn saved_devices(&self) -> &SessionDevices {
+        &self.saved_devices
+    }
+
+    /// Saved channel layout from a reopened session.
+    #[must_use]
+    pub fn saved_channel_layout(&self) -> Option<&ChannelLayout> {
+        self.saved_channel_layout.as_ref()
+    }
+
     /// Whether a measurement session is active (started via "New measurement" or opened
     /// from disk). On cold Home this is `false` and all six calibration steps are locked.
     #[must_use]
@@ -557,6 +650,7 @@ impl FlatfieldApp {
             std::mem::replace(&mut self.spots, vec![None; self.spot_weights.len()]),
         );
         self.close_mic.clear();
+        self.close_mic_note = (0, None);
         self.spot_status = None;
         self.overall.clear();
         self.spot_low_ends.clear();
@@ -586,8 +680,19 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
+        self.listen.stop();
         self.start_packing();
         self.autosave = None;
+        self.session_lock = None;
+        self.read_only_session = false;
+        self.from_work_dir = false;
+        self.saved_level = None;
+        self.saved_level_history.clear();
+        self.saved_devices = SessionDevices::default();
+        self.saved_channel_layout = None;
+        self.last_saved_decisions = None;
+        self.error_db_noted = None;
+        self.removed_undo = None;
         self.active_session_path = None;
         self.has_active_session = true;
         self.opened_from_disk = false;
@@ -597,6 +702,8 @@ impl FlatfieldApp {
         self.export_unlocked = false;
         self.connected.clear_level();
         self.session_calibration = None;
+        self.session_mic_name = None;
+        self.close_mic_note = (0, None);
         self.clear_level_ui();
         self.level_note = None;
         self.seats = 1;
@@ -641,10 +748,18 @@ impl FlatfieldApp {
         }
     }
 
-    /// Whether any sound is playing or about to (measuring or level test).
+    /// Whether any sound is playing or about to (measuring, level test, or listen).
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        self.is_measuring() || self.is_level_running()
+        self.is_measuring() || self.is_level_running() || self.listen.is_playing()
+    }
+
+    #[must_use]
+    pub fn listen_state(&self) -> &crate::listen::ListenState {
+        &self.listen
+    }
+    pub fn listen_state_mut(&mut self) -> &mut crate::listen::ListenState {
+        &mut self.listen
     }
 
     /// Current plain-language error banner text, if any.
@@ -729,6 +844,12 @@ impl FlatfieldApp {
         &self.export
     }
 
+    /// Bottom navigation bar rectangle from the last frame.
+    #[must_use]
+    pub fn bottom_bar_rect(&self) -> Option<Rect> {
+        self.bottom_rect
+    }
+
     /// Mutably access the Export screen state.
     pub fn export_state_mut(&mut self) -> &mut ExportState {
         &mut self.export
@@ -741,6 +862,7 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn show_error(&mut self, msg: String, retry: Option<Retry>) {
+        support::record_error(&msg);
         self.error_message = Some(msg);
         self.retry = retry;
         self.disconnect_error = false;
@@ -824,8 +946,10 @@ impl FlatfieldApp {
             run.stop.stop();
         }
         if let Some(active) = &self.active_level {
+            active.continue_after.set(false);
             active.stop.stop();
         }
+        self.listen.stop_now();
     }
 
     pub(crate) fn poll_background(&mut self, ctx: &egui::Context) {
@@ -841,7 +965,23 @@ impl FlatfieldApp {
         } else {
             self.connected.calibration()
         };
+        self.review.set_has_subwoofer(self.has_subwoofer());
         self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
+        if let Some(s) = self.review.solved()
+            && self.close_mic_note.0 != s.generation
+        {
+            let cm = !self.close_mic.is_empty() && self.kind == ScenarioKind::Laptop;
+            let n = cm
+                .then(|| {
+                    crate::review::close_mic_change_note(s, &self.spots, &self.spot_weights, cal)
+                })
+                .flatten();
+            self.close_mic_note = (s.generation, n);
+        }
+        self.poll_listen(ctx);
+        if !self.review.is_solving() {
+            self.sync_decisions_to_autosave();
+        }
         self.note_error_db();
         self.export.poll_save(ctx);
 
@@ -858,12 +998,23 @@ impl FlatfieldApp {
                 }
             }
         }
+        if let Some(mut fut) = self.pending_support_save.take() {
+            let waker = repaint_waker(ctx);
+            let mut task_ctx = Context::from_waker(&waker);
+            match fut.as_mut().poll(&mut task_ctx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => {
+                    self.show_error(format!("Couldn’t save support file: {e}"), None)
+                }
+                Poll::Pending => self.pending_support_save = Some(fut),
+            }
+        }
     }
 }
 
 impl eframe::App for FlatfieldApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let tokens = apply_theme_to_ui(ui, self.theme_mode);
+        let tokens = apply_theme_to_ui_scaled(ui, self.theme_mode, self.text_scale);
         let ctx = ui.ctx().clone();
         if !self.glyphs_warm {
             // First frame: the fonts are live now.
@@ -881,83 +1032,116 @@ impl eframe::App for FlatfieldApp {
 
         let window_size = ctx.input(|i| i.viewport_rect().size());
         let compact = window_size.y < 680.0 || window_size.x < 1040.0;
+        let rail_w = if window_size.x < RAIL_COLLAPSE_BREAKPOINT {
+            RAIL_COLLAPSED_WIDTH
+        } else {
+            RAIL_WIDTH
+        };
 
-        // Rail and bottom bar first, so a click there shows the new screen
-        // in this same frame.
+        // Rail first, then page content, then bottom bar (reading and Tab order).
         self.draw_rail(ui, &tokens, window_size.x);
-        self.draw_bottom_bar(ui, &ctx, &tokens);
+        let avail = ui.available_rect_before_wrap();
+        let bar_h = self.bottom_bar_height(ui).min(avail.height());
+        let top_rect = Rect::from_min_max(avail.min, pos2(avail.right(), avail.bottom() - bar_h));
+        let bottom_rect = Rect::from_min_max(pos2(avail.left(), top_rect.bottom()), avail.max);
+        self.bottom_rect = Some(bottom_rect);
 
         // Content: 24 px margins on every side. The scroll area runs to the
         // window's right and bottom edges (scrollbar at the edge) and carries
         // the right/bottom margin inside, so cards are never clipped.
         const M: i8 = 24;
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(tokens.bg).inner_margin(Margin {
-                left: M,
-                right: 0,
-                top: if compact { 16 } else { M },
-                bottom: 0,
-            }))
-            .show(ui, |ui| {
-                Frame::new()
-                    .inner_margin(Margin {
-                        right: M,
-                        ..Margin::ZERO
-                    })
-                    .show(ui, |ui| self.draw_header(ui, &tokens, compact));
-                ui.add_space(if compact { 8.0 } else { SPACE_MD });
+        let top_pad = if compact { 16 } else { M };
+        let mut scroll_clip = None;
+        ui.painter().rect_filled(top_rect, 0.0, tokens.bg);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
+            ui.set_clip_rect(top_rect);
+            Frame::new()
+                .fill(tokens.bg)
+                .inner_margin(Margin {
+                    left: M,
+                    right: 0,
+                    top: top_pad,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(
+                        (top_rect.width() - M as f32).max(0.0),
+                        (top_rect.height() - top_pad as f32).max(0.0),
+                    ));
+                    Frame::new()
+                        .inner_margin(Margin {
+                            right: M,
+                            ..Margin::ZERO
+                        })
+                        .show(ui, |ui| self.draw_header(ui, &tokens, compact));
+                    ui.add_space(if compact { 8.0 } else { SPACE_MD });
 
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let page = Frame::new()
-                            .inner_margin(Margin {
-                                right: M,
-                                bottom: M,
-                                ..Margin::ZERO
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if let Some(msg) = self.error_message.clone() {
-                                    let (again, skip) = self.draw_error_banner(ui, &tokens, &msg);
-                                    if again {
-                                        self.try_again(&ctx);
-                                    } else if skip {
-                                        self.skip_close_mic();
+                    ScrollArea::vertical()
+                        .max_height(ui.available_height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            scroll_clip = Some(ui.clip_rect());
+                            let page = Frame::new()
+                                .inner_margin(Margin {
+                                    right: M,
+                                    bottom: M,
+                                    ..Margin::ZERO
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if let Some(msg) = self.error_message.clone() {
+                                        // On Level and Measure the page's instruction says
+                                        // what to do; the banner keeps what happened.
+                                        let msg = match self.screen {
+                                            Screen::Level | Screen::Measure => {
+                                                crate::views::measure::guide::split_error(&msg).0
+                                            }
+                                            _ => msg,
+                                        };
+                                        let (again, skip) =
+                                            self.draw_error_banner(ui, &tokens, &msg);
+                                        if again {
+                                            self.try_again(&ctx);
+                                        } else if skip {
+                                            self.skip_close_mic();
+                                        }
+                                        ui.add_space(SPACE_SM);
                                     }
-                                    ui.add_space(SPACE_SM);
-                                }
-                                match self.screen {
-                                    Screen::Home => {
-                                        self.draw_home_screen(ui, &tokens, compact);
+                                    match self.screen {
+                                        Screen::Home => {
+                                            self.draw_home_screen(ui, &tokens, compact);
+                                        }
+                                        Screen::Scenario => {
+                                            self.draw_scenario_screen(ui, &tokens, compact);
+                                        }
+                                        Screen::Connect => {
+                                            self.draw_connect_screen(ui, &ctx, &tokens, compact);
+                                        }
+                                        Screen::Level => {
+                                            self.draw_level_screen(ui, &ctx, &tokens, compact);
+                                        }
+                                        Screen::Measure => {
+                                            self.draw_measure_screen(ui, &tokens, compact);
+                                        }
+                                        Screen::Review => {
+                                            self.draw_review_screen(ui, &ctx, &tokens, compact);
+                                        }
+                                        Screen::Export => {
+                                            self.draw_export_screen(ui, &tokens, compact);
+                                        }
                                     }
-                                    Screen::Scenario => {
-                                        self.draw_scenario_screen(ui, &tokens, compact);
+                                    if !self.screens_warm {
+                                        self.screens_warm = true;
+                                        self.warm_other_screens(ui, &ctx, &tokens, compact);
                                     }
-                                    Screen::Connect => {
-                                        self.draw_connect_screen(ui, &ctx, &tokens, compact);
-                                    }
-                                    Screen::Level => {
-                                        self.draw_level_screen(ui, &ctx, &tokens, compact);
-                                    }
-                                    Screen::Measure => {
-                                        self.draw_measure_screen(ui, &tokens, compact);
-                                    }
-                                    Screen::Review => {
-                                        self.draw_review_screen(ui, &ctx, &tokens, compact);
-                                    }
-                                    Screen::Export => {
-                                        self.draw_export_screen(ui, &tokens, compact);
-                                    }
-                                }
-                                if !self.screens_warm {
-                                    self.screens_warm = true;
-                                    self.warm_other_screens(ui, &ctx, &tokens, compact);
-                                }
-                            });
-                        self.page_rect = Some(page.response.rect);
-                    });
-            });
+                                });
+                            self.page_rect = Some(page.response.rect);
+                        });
+                });
+        });
+
+        self.draw_bottom_bar(ui, &ctx, &tokens, bottom_rect);
+        draw_focused_ring(&ctx, &tokens, scroll_clip, bottom_rect, rail_w);
     }
 
     fn on_exit(&mut self) {
@@ -972,8 +1156,13 @@ impl eframe::App for FlatfieldApp {
         if let Some(level) = self.active_level.take() {
             level.done.wait(deadline);
         }
+        self.listen.stop_and_wait(deadline);
         if self.wait_for_packing(deadline) {
-            self.start_packing();
+            if self.autosave.is_some() {
+                self.start_packing();
+            } else {
+                self.pack_changed_decisions();
+            }
             self.wait_for_packing(deadline);
         }
     }

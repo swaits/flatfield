@@ -454,7 +454,8 @@ fn unfinished_session_is_listed_and_resumes() {
     );
     click(&mut h, "Open", true);
     settle_files(&mut h);
-    assert_eq!(h.state().screen(), Screen::Review);
+    assert_eq!(h.state().screen(), Screen::Measure);
+    assert_eq!(h.state().current_spot(), 1);
     assert_eq!(h.state().measured_spots(), 1, "resumed with its captures");
     assert!(
         h.state().recovery_notice().is_some(),
@@ -468,7 +469,6 @@ fn unfinished_session_is_listed_and_resumes() {
             bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
             calibrated: true,
         });
-    h.state_mut().set_screen(Screen::Measure);
     h.step();
     assert_eq!(h.state().current_spot(), 1);
     measure_current_spot(&mut h);
@@ -606,7 +606,12 @@ fn stop_in_round_two(h: &mut Harness<'_, FlatfieldApp>, spot: usize) {
     h.get_by_label("Stop sound").click();
     step_until(h, |s| !s.is_measuring());
     h.step();
-    assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+    assert_eq!(
+        h.state().error_message(),
+        None,
+        "stopping by hand is no error"
+    );
+    assert!(h.query_by_label_contains("Stopped. ").is_some());
 }
 
 /// B4: a spot measured again replaces its captures as a whole. Spot 1 takes every
@@ -800,7 +805,13 @@ fn stopped_first_measurement_stays_unmeasured_after_reopen() {
         spot1_captures(&path).is_empty(),
         "no takes from the stopped run"
     );
-    reopen(&mut h);
+    click(&mut h, "Home", false);
+    settle_files(&mut h);
+    assert!(
+        h.state().recent_entries().is_empty(),
+        "0-spot session hidden from Home"
+    );
+    h.state_mut().open_session(&path);
     assert_eq!(
         h.state().measured_spots(),
         0,

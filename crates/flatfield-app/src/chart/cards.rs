@@ -4,9 +4,14 @@ use super::*;
 
 impl Header<'_> {
     fn numbers(&self, tokens: &Tokens, wide: bool) -> LayoutJob {
-        // The words of [`miss_words`], the number large: "3.9 dB from your target · was 5.6".
         let size = if wide { 26.0 } else { 22.0 };
         let mut job = LayoutJob::default();
+        if !self.before_db.is_finite() || !self.after_db.is_finite() {
+            let fmt = TextFormat::simple(FontId::proportional(size * 0.7), tokens.text_muted);
+            job.append("Not enough was measured", 0.0, fmt);
+            return job;
+        }
+        // The words of [`miss_words`], the number large: "3.9 dB from target on average · was 5.6".
         let (was, now) = (tokens.text_muted, tokens.accent_text);
         let words = miss_words(self.before_db, self.after_db);
         let num = format!("{:.1}", self.after_db);
@@ -28,19 +33,23 @@ impl Header<'_> {
 
     /// Where the score is counted: "counted where it plays: 249 Hz – 13.7 kHz".
     fn counted(&self) -> String {
+        if !(self.before_db.is_finite() && self.after_db.is_finite()) {
+            return String::new();
+        }
         let (a, b) = (hz_edge(self.range.0), hz_edge(self.range.1));
         format!("counted where it plays: {a} – {b}")
     }
 
     /// Each chip's text and whether it is tinted (else outlined).
     fn chips(&self, tokens: &Tokens) -> impl Iterator<Item = (LayoutJob, bool)> {
+        let scored = self.before_db.is_finite() && self.after_db.is_finite();
         let at = |(db, f): (f64, f64)| format!(" {} dB at {}", signed(db, 1), hz_short(f));
-        let lift = self.lift.filter(|l| l.0 >= 0.05);
+        let lift = self.lift.filter(|_| scored).filter(|l| l.0 >= 0.05);
         let (a, b) = (hz_edge(self.plays.0), hz_edge(self.plays.1));
         let words = [
-            (self.cut.0 <= -0.05).then(|| ("Cuts", at(self.cut), true)),
+            (scored && self.cut.0 <= -0.05).then(|| ("Cuts", at(self.cut), true)),
             lift.map(|l| ("Lifts", at(l), true)),
-            Some(("Plays", format!(" {a} – {b}"), false)),
+            scored.then(|| ("Plays", format!(" {a} – {b}"), false)),
         ];
         let (bold, mono) = (semibold(12.0), FontId::monospace(12.0));
         let color = tokens.text;
@@ -214,7 +223,7 @@ pub fn speaker_cards(
                             .color(tokens.text),
                     );
                     ui.label(
-                        RichText::new("The chart appears after the first round.")
+                        RichText::new("The chart appears after the first pass.")
                             .text_style(egui::TextStyle::Small)
                             .color(tokens.text_muted),
                     );
@@ -256,7 +265,13 @@ pub(crate) fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> 
         error_after_db: 88.8,
         miss_before_db: 88.8,
         miss_after_db: 88.8,
-        loudness: "Closer to the curve: 88.8 → 88.8 dB · 88.8 dB quieter".into(),
+        scored_range: Some((4_440.0, 18_800.0)),
+        own_scored_range: Some((4_440.0, 18_800.0)),
+        loudness: crate::review::loudness_line(
+            88.8,
+            88.8,
+            &crate::review::gain_change_words(-88.8, -77.7),
+        ),
         proven: vec![PlotPoint::new(3.7, 6.0), PlotPoint::new(4.2, 6.0)],
     };
     let mut sizing = ui.new_child(

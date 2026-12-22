@@ -16,6 +16,18 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
 ]
+# Listen reads the person's own song with symphonia, used unmodified. MPL-2.0 covers only
+# symphonia's own files; packages carry its text and source link in THIRD-PARTY.txt.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "symphonia" },
+    { allow = ["MPL-2.0"], crate = "symphonia-bundle-flac" },
+    { allow = ["MPL-2.0"], crate = "symphonia-bundle-mp3" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-pcm" },
+    { allow = ["MPL-2.0"], crate = "symphonia-core" },
+    { allow = ["MPL-2.0"], crate = "symphonia-format-riff" },
+    { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
+    { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" },
+]
 # Add "Apache-2.0 WITH LLVM-exception" only if a dependency needs it.
 
 # Font assets (OFL-1.1) are allowed only for specific font crates, never

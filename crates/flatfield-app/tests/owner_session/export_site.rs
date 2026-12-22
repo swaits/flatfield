@@ -475,9 +475,11 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
         );
         // Saved pages are Flatfield's own files: the next save removes them.
         let list = std::fs::read_to_string(root.join(".flatfield-files")).unwrap();
+        let want = format!("{}/index.html", res.plain_name);
         assert!(
-            list.lines()
-                .any(|l| l == format!("{}/index.html", res.plain_name)),
+            list.lines().any(|l| l
+                .split_once('\t')
+                .is_some_and(|(h, p)| h.len() == 32 && p == want)),
             "{list}"
         );
         pages.push((page_path, page));

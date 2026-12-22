@@ -75,6 +75,11 @@ impl ReviewState {
         }
     }
 
+    /// Keep the subwoofer setting in sync so Review's exported volume matches Export.
+    pub fn set_has_subwoofer(&mut self, has_subwoofer: bool) {
+        self.decisions.has_subwoofer = has_subwoofer;
+    }
+
     #[must_use]
     pub fn solved(&self) -> Option<&SolvedReview> {
         self.solved.as_ref()
@@ -206,21 +211,19 @@ impl ReviewState {
         self.pending = Some(PendingSolve { job, cancel });
     }
 
-    /// Draw the Review screen content. Returns `true` when the user clicked
-    /// "Change target & re-measure". (`_cal` is not read while drawing; the
-    /// parameter keeps the call site in `app.rs` stable.)
+    /// Draw the Review screen content (`notes` = `(close_mic_note, mic_note)`).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         tokens: &Tokens,
         spots: &[Option<SpotMeasurement>],
-        _cal: Option<&Calibration>,
         compact: bool,
+        notes: (Option<&str>, Option<&str>),
     ) -> bool {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
-        let measured_count = spots.iter().flatten().count();
-        if measured_count == 0 {
+        if spots.iter().flatten().count() == 0 {
             card_frame(tokens, pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_min_height(160.0);
@@ -233,11 +236,12 @@ impl ReviewState {
             });
             return false;
         }
-
-        // The background solve is polled once per frame in
-        // `FlatfieldApp::poll_background`, before drawing; not again here.
         let solving = self.is_solving();
         let gutter = if compact { 12.0 } else { CARD_GUTTER };
+
+        // Verdict first, large, before the graphs.
+        self.draw_verdict_card(ui, tokens, pad, compact, solving, notes);
+        ui.add_space(SPACE_SM);
 
         // Locked target curve banner with a button to change target & re-measure.
         let change_target = self.draw_locked_target_row(ui, tokens, pad, compact);
@@ -264,44 +268,8 @@ impl ReviewState {
             });
         }
 
-        // One plain result line. While a solve runs it becomes the working
-        // state; the row keeps its height either way, so nothing below moves.
-        ui.add_space(SPACE_SM);
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), WORK_ROW_H),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                if solving {
-                    let detail = if self.solved.is_some() {
-                        "The graphs show the last result until it's ready."
-                    } else {
-                        "This can take a few seconds."
-                    };
-                    working_label(ui, tokens, WORKING_TITLE, detail);
-                } else if self.failed {
-                    if crate::worker::retry(ui, "Couldn't work out your correction.") {
-                        // The next poll solves the same inputs again.
-                        self.last_key = None;
-                    }
-                } else {
-                    let headline = match &self.solved {
-                        Some(s) => s.summary_sentence.clone(),
-                        None => format!("Your {}", spot_noun(measured_count)),
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(headline)
-                                .text_style(heading_style())
-                                .color(tokens.text),
-                        )
-                        .truncate(),
-                    );
-                }
-            },
-        );
-
         // One text-style disclosure button: everything else lives behind it.
-        ui.add_space(SPACE_XS);
+        ui.add_space(SPACE_SM);
         let adv_text = if self.advanced_open {
             "Advanced settings ▼"
         } else {
@@ -330,15 +298,74 @@ impl ReviewState {
             defaults.target = self.decisions.target;
             defaults.swept_from_hz = self.decisions.swept_from_hz;
             defaults.room_free_from_hz = self.decisions.room_free_from_hz;
+            defaults.has_subwoofer = self.decisions.has_subwoofer;
             let at_defaults = self.decisions == defaults;
             let reset_btn =
                 egui::Button::new("Reset to defaults").min_size(vec2(140.0, MIN_HIT_TARGET));
-            if ui.add_enabled(!at_defaults, reset_btn).clicked() {
-                self.set_decisions(defaults);
-                ctx.request_repaint();
-            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!at_defaults, reset_btn).clicked() {
+                    self.set_decisions(defaults);
+                    ctx.request_repaint();
+                }
+            });
         }
         change_target
+    }
+
+    fn draw_verdict_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        tokens: &Tokens,
+        pad: i8,
+        compact: bool,
+        solving: bool,
+        notes: (Option<&str>, Option<&str>),
+    ) {
+        let wrap = |ui: &mut egui::Ui, s: &str, style: TextStyle, c: Color32| {
+            ui.add(egui::Label::new(RichText::new(s).text_style(style).color(c)).wrap());
+        };
+        card_frame(tokens, pad).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if solving || self.failed {
+                let row = vec2(ui.available_width(), WORK_ROW_H);
+                ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                    if solving {
+                        let d = if self.solved.is_some() {
+                            "The graphs show the last result until it's ready."
+                        } else {
+                            "This can take a few seconds."
+                        };
+                        working_label(ui, tokens, WORKING_TITLE, d);
+                    } else if crate::worker::retry(ui, "Couldn't work out your correction.") {
+                        self.last_key = None;
+                    }
+                });
+            } else if let Some(s) = &self.solved {
+                wrap(ui, &s.summary_sentence, heading_style(), tokens.text);
+                let (before, after) = s.session_miss();
+                let sub = (before.is_finite() && after.is_finite()).then(|| {
+                    let v = gain_change_words(s.exported_gain_db, s.exported_gain_restored_db);
+                    format!("Average before correction: {before:.1} dB. Volume: {v}")
+                });
+                let st = if compact {
+                    TextStyle::Small
+                } else {
+                    TextStyle::Body
+                };
+                for (t, style) in [(sub.as_deref(), st), (notes.0, TextStyle::Small)] {
+                    if let Some(t) = t {
+                        ui.add_space(4.0);
+                        wrap(ui, t, style, tokens.text_muted);
+                    }
+                }
+            } else {
+                wrap(ui, WORKING_TITLE, heading_style(), tokens.text_muted);
+            }
+            if let Some(t) = notes.1 {
+                ui.add_space(4.0);
+                wrap(ui, t, TextStyle::Small, tokens.warn);
+            }
+        });
     }
 
     /// Shows the locked, empirically measured target curve and a button to return to
@@ -355,7 +382,7 @@ impl ReviewState {
             .as_ref()
             .map(SolvedReview::curve)
             .unwrap_or_else(|| self.decisions.target.curve());
-        let title = format!("Target: {} — measured & verified", active.name());
+        let title = format!("Target: {}", active.name());
         let desc = format!("{}: {}.", active.name(), active.sounds_like());
         let mut change_clicked = false;
         let narrow = compact || ui.available_width() < 640.0;
@@ -676,30 +703,50 @@ impl ReviewState {
             );
             ui.add_space(SPACE_XS);
 
-            ui.columns(corr.channels.len().max(1), |cols| {
-                for (ci, ch) in corr.channels.iter().enumerate() {
-                    let col = &mut cols[ci];
-                    col.label(
-                        RichText::new(format!(
-                            "{} speaker ({} filters, trim {:+.1} dB)",
-                            ch.name,
-                            corr.filters_for(ci).len(),
-                            ch.gain_db
-                        ))
-                        .strong()
-                        .color(tokens.text),
+            let draw_channel =
+                |col: &mut egui::Ui,
+                 ci: usize,
+                 ch: &flatfield_dsp::correction::ChannelCorrection| {
+                    col.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} speaker ({} filters, trim {:+.1} dB)",
+                                ch.name,
+                                corr.filters_for(ci).len(),
+                                ch.gain_db
+                            ))
+                            .strong()
+                            .color(tokens.text),
+                        )
+                        .wrap(),
                     );
                     col.add_space(4.0);
                     for (fi, spec) in corr.filters_for(ci).iter().enumerate() {
-                        col.label(
-                            RichText::new(format_filter_line(fi + 1, *spec))
-                                .text_style(TextStyle::Small)
-                                .monospace()
-                                .color(tokens.text_muted),
+                        col.add(
+                            egui::Label::new(
+                                RichText::new(format_filter_line(fi + 1, *spec))
+                                    .text_style(TextStyle::Small)
+                                    .monospace()
+                                    .color(tokens.text_muted),
+                            )
+                            .wrap(),
                         );
                     }
+                };
+            if ui.available_width() < 520.0 || corr.channels.len() <= 1 {
+                for (ci, ch) in corr.channels.iter().enumerate() {
+                    if ci > 0 {
+                        ui.add_space(SPACE_SM);
+                    }
+                    draw_channel(ui, ci, ch);
                 }
-            });
+            } else {
+                ui.columns(corr.channels.len().max(1), |cols| {
+                    for (ci, ch) in corr.channels.iter().enumerate() {
+                        draw_channel(&mut cols[ci], ci, ch);
+                    }
+                });
+            }
         });
     }
 }
@@ -734,8 +781,10 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
         .target_curve
         .first()
         .map_or(NEARFIELD_F1_HZ, |p| 10f64.powf(p.x));
-    let low = sp.lf_cutoff_hz.max(from);
-    let (lo, hi) = (low.log10(), sp.upper_limit_hz.log10());
+    let (low, high) = sp
+        .scored_range
+        .unwrap_or((sp.lf_cutoff_hz.max(from), sp.upper_limit_hz));
+    let (lo, hi) = (low.log10(), high.log10());
     let inside = || {
         sp.correction
             .iter()
@@ -750,7 +799,7 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
     FrequencyChart {
         id: sp.chart_id.as_str(),
         f_lo: from,
-        plays: Some((low, sp.high_edge_hz)),
+        plays: sp.scored_range,
         proven: &sp.proven,
         // Shaded only when the person turned the range down under where it plays.
         broad_above: (sp.upper_limit_hz < sp.high_edge_hz * 0.99).then_some(sp.upper_limit_hz),
@@ -767,10 +816,10 @@ pub(crate) fn speaker_chart<'a>(sp: &'a SpeakerReviewPlot, curve: &'a str) -> Fr
             curve,
             before_db: sp.miss_before_db,
             after_db: sp.miss_after_db,
-            range: (low, sp.upper_limit_hz),
+            range: (low, high),
             cut,
             lift,
-            plays: (low, sp.high_edge_hz),
+            plays: (low, high),
         }),
         ..FrequencyChart::default()
     }
@@ -787,12 +836,4 @@ pub(crate) fn format_filter_line(index: usize, spec: FilterSpec) -> String {
         "#{index:02}  {kind:<10} {:>6.0} Hz  {:>+5.1} dB  Q {:.2}",
         f0, gain, q
     )
-}
-
-pub(crate) fn spot_noun(count: usize) -> String {
-    if count == 1 {
-        "1 spot".to_string()
-    } else {
-        format!("{count} spots")
-    }
 }

@@ -142,5 +142,8 @@ fn words_and_numbers() {
     assert_eq!(hz_short(452.0), "450 Hz");
     assert_eq!(hz_short(4_130.0), "4.1 kHz");
     assert_eq!(hz_short(10_000.0), "10 kHz");
-    assert_eq!(miss_words(5.64, 3.86), "3.9 dB from your target · was 5.6");
+    assert_eq!(
+        miss_words(5.64, 3.86),
+        "3.9 dB from target on average · was 5.6"
+    );
 }

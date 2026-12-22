@@ -53,18 +53,43 @@ pub(crate) fn mic_match(cal: &Calibration, input: &str) -> Option<bool> {
         .any(|p| p == "u18db");
     let named = u18.then_some(MicModel::Umik1).or_else(|| {
         name.match_indices("umik").find_map(|(i, _)| {
-            match name[i + 4..]
-                .trim_start_matches(['-', '_', ' '])
-                .chars()
-                .next()
-            {
-                Some('1') => Some(MicModel::Umik1),
-                Some('2') => Some(MicModel::Umik2),
+            let mut rest = name[i + 4..].trim_start_matches(['-', '_', ' ']).chars();
+            // "UMIK-200" is no UMIK-2 (N11).
+            match (rest.next(), rest.next().filter(char::is_ascii_digit)) {
+                (Some('1'), None) => Some(MicModel::Umik1),
+                (Some('2'), None) => Some(MicModel::Umik2),
                 _ => None,
             }
         })
     })?;
     Some(named == model)
+}
+
+/// How far the microphone's loudness is relied on, decided once, here, from the
+/// calibration, the device's own description (its names, in order) and whether the
+/// sound system checks its volume. The Level request carries it, so Level and what
+/// Level records can never judge one microphone two ways (N3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MicTrust {
+    /// A calibrated microphone whose volume is checked: its sensitivity, RMS dBFS at
+    /// 94 dB SPL.
+    Calibrated(f64),
+    /// Anything else: a typical sensitivity, and the uncalibrated margin.
+    Nominal,
+}
+
+impl MicTrust {
+    #[must_use]
+    pub fn decide(cal: Option<&Calibration>, names: &[&str], volume_checked: bool) -> Self {
+        cal.filter(|c| names.iter().find_map(|n| mic_match(c, n)) == Some(true))
+            .and_then(trusted_sensitivity)
+            .filter(|_| volume_checked)
+            .map_or(Self::Nominal, Self::Calibrated)
+    }
+    #[must_use]
+    pub fn is_calibrated(self) -> bool {
+        matches!(self, Self::Calibrated(_))
+    }
 }
 
 /// The serial number in `input` when it differs from `cal`'s (C2-F2): the file may be

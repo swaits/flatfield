@@ -311,7 +311,7 @@ const MAX_CHECKS_AFTER_STOP: usize = 8;
 /// bounds the work left after a stop. Generous for a slow, busy processor.
 const MAX_CPU_BETWEEN_CHECKS_MS: f64 = 300.0;
 /// Only a guard against a hang: wall-clock time depends on what else is running.
-const HANG_GUARD: Duration = Duration::from_secs(5);
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 /// Exclusive lock for tests that time `fit::pool()` worker CPU (`assert_stops_at_once`),
 /// so concurrent unit tests on the shared pool cannot inflate another thread's CPU gap.
@@ -450,7 +450,10 @@ fn solve_from_the_last_correction_keeps_it_under_the_floor() {
 #[test]
 fn a_stopped_export_fit_ends_at_its_next_check() {
     let (d, channels) = stop_test_channels();
-    let solved = compute_solve(&d, &channels);
+    let solved = {
+        let _pool_guard = pool_test_read();
+        compute_solve(&d, &channels)
+    };
     let profiles = flatfield_export::builtin_profiles();
     assert_stops_at_once("one-EQ fit", &|stop| {
         realize_one_eq_until(&solved, &profiles, stop).is_some()
@@ -743,7 +746,7 @@ fn a_failed_solve_offers_try_again() {
             |ui, (rs, spots): &mut (ReviewState, Vec<Option<SpotMeasurement>>)| {
                 let tokens = crate::theme::apply_theme_to_ui(ui, crate::theme::ThemeMode::Dark);
                 let ctx = ui.ctx().clone();
-                rs.draw(ui, &ctx, &tokens, spots, None, false);
+                rs.draw(ui, &ctx, &tokens, spots, false, (None, None));
             },
             (rs, spots),
         );
@@ -753,4 +756,64 @@ fn a_failed_solve_offers_try_again() {
     let (rs, spots) = h.state_mut();
     rs.poll(&ctx, spots, &[], cal.as_ref());
     assert_eq!(rs.solves_started(), 2, "Try again starts a new solve");
+}
+
+#[test]
+fn invalid_decisions_bounds_are_rejected() {
+    for bad in [
+        r#"{"target":"laptop","bass_db":1e100,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"}"#,
+        r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":-5.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"}"#,
+        r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":10.0,"channel_mode":"linked"}"#,
+    ] {
+        assert!(serde_json::from_str::<Decisions>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn review_verdict_empty_range_scored_points_and_asymmetry() {
+    let _pool_guard = pool_test_read();
+    use crate::chart::{Line, hz_edge};
+    assert_eq!(Line::After.names().1, "After (predicted)");
+    let (freqs, base) = (grid(), db_curve(75.0, 800.0, 0.7, 5.0));
+    let mk = |name: &str, q: f64| {
+        let s0 = freqs
+            .iter()
+            .zip(&base)
+            .map(|(&f, &v)| if f < q { f64::NAN } else { v })
+            .collect();
+        ChannelMeasurements {
+            name: name.into(),
+            positions: vec![s0, base.clone()],
+            weights: vec![1.0, 1.0],
+        }
+    };
+    let mut d = Decisions::for_scenario(ScenarioKind::Stereo);
+    (d.target, d.correct_up_to_hz) = (TargetPreset::HarmanRoom, 500.0);
+    let e = compute_solve(&d, &[mk("Left", 550.0), mk("Right", 550.0)]);
+    let es = e.summary_sentence.to_lowercase();
+    assert!(es.contains("not enough was measured") && !es.contains("0.0 db"));
+    assert!(e.session_miss().1.is_nan());
+    let m = compute_solve(&d, &[mk("Left", 0.0), mk("Right", 550.0)]);
+    assert!(m.summary_sentence.contains("Right speaker did not"));
+    d.correct_up_to_hz = FULL_RANGE_HZ;
+    for (ql, qr, must) in [
+        (215.0, 215.0, "too quiet"),
+        (
+            0.0,
+            150.0,
+            "Only the left speaker was loud enough to measure below",
+        ),
+    ] {
+        let s = compute_solve(&d, &[mk("Left", ql), mk("Right", qr)]);
+        assert!(
+            s.summary_sentence.contains(must),
+            "{:?}",
+            s.summary_sentence
+        );
+        for sp in &s.speaker_plots {
+            let (lo, hi) = sp.scored_range.unwrap();
+            let (a, b) = (hz_edge(lo), hz_edge(hi));
+            assert!(s.summary_sentence.contains(&a) && s.summary_sentence.contains(&b));
+        }
+    }
 }
