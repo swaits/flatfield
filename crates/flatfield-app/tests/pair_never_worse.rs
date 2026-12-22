@@ -144,7 +144,7 @@ fn speaker(seed: u64) -> (Vec<ChannelMeasurements>, HouseCurve) {
         mk(&mut rng, &right, "Right", r_level),
     ];
     // The audit drew its own limits next (unused by the app); keep the draws in step.
-    if seed % 3 == 0 && rng.unit() < 0.5 {
+    if seed.is_multiple_of(3) && rng.unit() < 0.5 {
         rng.unit();
     }
     if rng.unit() < 0.5 {
