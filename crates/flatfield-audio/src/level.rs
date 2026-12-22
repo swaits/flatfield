@@ -73,11 +73,20 @@ pub const SILENT_DBFS: f64 = -140.0;
 pub const HEARD_DB: f64 = 6.0;
 /// Capture skipped after each change of step, s: covers the output path's
 /// buffering, and with the frame after it a Bluetooth speaker's delay (up to 0.6 s),
-/// so no step rises before its own sound could be heard (2.2-F1).
-const SETTLE_S: f64 = 0.45;
-/// An amplifier may wake this late after the sound starts, s: until then, unheard,
-/// the sound rises at most one step over the start (2.2-F2).
-const WAKE_S: f64 = 2.0;
+/// so no step rises before its own sound could be heard (2.2-F1). 0.5 lets a late
+/// speaker's older, quieter sound be read as the new step's; 0.6 made a normal room
+/// take 5 s instead of 3.2.
+const SETTLE_S: f64 = 0.55;
+/// An amplifier may wake this late after the sound starts, s: 2 s, and a Bluetooth
+/// speaker's 0.6 s on top. Until then, unheard, the sound rises at most one step
+/// over the start (2.2-F2).
+const WAKE_S: f64 = 2.6;
+/// Frames in a row over the ear limit that end the sound: a door slam or a cough
+/// lasts at most three (2.2-F4); a real rise ends it within a third of a second.
+const HOT_FRAMES: usize = 4;
+/// A sound that drops less than this when the test sound drops [`RISE_DB`] is not
+/// the test sound, dB.
+const OURS_DROP_DB: f64 = 6.0;
 /// Readings at one step before it may rise to the measuring level: the
 /// judge's three-reading median has settled.
 const DECIDE_UPDATES: usize = 3;
@@ -101,6 +110,9 @@ pub enum LevelEnd {
     TimeLimit,
     /// The computer slept or the sound stalled ([`GAP_S`]).
     Paused,
+    /// Other sound in the room, not the test sound, read too loud at a quiet step:
+    /// it did not get quieter with the test sound (2.2-F5).
+    RoomLoud,
 }
 
 fn wall_now() -> f64 {
@@ -527,6 +539,8 @@ pub fn run_level(
     let mut quiet = Step::new(START_QUIETER_DB, 0);
     let mut ahead_min = f64::INFINITY;
     let mut captured = 0usize;
+    // The loud sound at a quiet step was shown to be the test sound.
+    let mut ours = false;
     let ended = |update: &mut LevelUpdate, why: LevelEnd, stop: &StopHandle| {
         if update.ended.is_none() {
             update.ended = Some(why);
@@ -566,6 +580,16 @@ pub fn run_level(
                     return;
                 }
                 let ms = analyzer.frame_ms(frame);
+                let g2 = dbfs_to_linear(-quiet.db).powi(2);
+                // This frame's loudest band at the ear now, unsmoothed.
+                let raw = (0..n)
+                    .map(|i| to_spl((ms[i] - noise_ms[i]).max(0.0) / g2 * to_sine[i], i))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                quiet.hot = if raw - quiet.db > req.ear_limit_spl {
+                    quiet.hot + 1
+                } else {
+                    0
+                };
                 let sm = match &mut smooth {
                     Some(sm) => {
                         for (s, m) in sm.iter_mut().zip(&ms) {
@@ -575,7 +599,6 @@ pub fn run_level(
                     }
                     none => none.insert(ms),
                 };
-                let g2 = dbfs_to_linear(-quiet.db).powi(2);
                 for i in 0..n {
                     let sig = (sm[i] - noise_ms[i]).max(0.0) / g2;
                     update.level_spl[i] = Some(to_spl(sig * to_sine[i] + noise_ms[i], i));
@@ -604,9 +627,28 @@ pub fn run_level(
                 let woke = quiet
                     .after_silence
                     .is_some_and(|was| snr > was + RISE_DB + HEARD_DB);
-                let next = if loudest - quiet.db > req.ear_limit_spl {
+                let next = if quiet.hot >= HOT_FRAMES {
                     ended(&mut update, LevelEnd::TooLoud, &stop);
                     None
+                } else if heard
+                    && !ours
+                    && quiet.db > 0.0
+                    && quiet.seen >= DECIDE_UPDATES
+                    && loudest > req.ear_limit_spl
+                {
+                    // Too loud to rise at a quiet step: the test sound one step
+                    // quieter must read that much quieter, or it is the room (2.2-F5).
+                    match quiet.check {
+                        None => Some(quiet.db + RISE_DB),
+                        Some(was) if loudest - quiet.db > was - OURS_DROP_DB => {
+                            ended(&mut update, LevelEnd::RoomLoud, &stop);
+                            None
+                        }
+                        Some(_) => {
+                            ours = true;
+                            None
+                        }
+                    }
                 } else if heard && woke {
                     Some((quiet.db + RISE_DB).min(START_QUIETER_DB))
                 } else if heard {
@@ -618,6 +660,8 @@ pub fn run_level(
                         && loudest <= req.ear_limit_spl)
                         .then_some(0.0)
                 } else if quiet.db > 0.0 {
+                    // Unheard one step quieter: the loud sound was the test sound.
+                    ours |= quiet.check.is_some();
                     let asleep = quiet.db < START_QUIETER_DB && (end as f64) < WAKE_S * fs;
                     (!asleep).then(|| (quiet.db - RISE_DB).max(0.0))
                 } else {
@@ -639,8 +683,10 @@ pub fn run_level(
                 on_update(&update);
                 if let Some(db) = next {
                     let was = (!heard && db < quiet.db).then_some(quiet.snr);
+                    let check = (heard && db > quiet.db && !woke).then_some(loudest - quiet.db);
                     quiet = Step::new(db, now);
                     quiet.after_silence = was;
+                    quiet.check = check;
                     level.set_quieter_db(db);
                     smooth = None;
                     judge = LevelJudge::new(req.targets);
@@ -680,6 +726,11 @@ struct Step {
     snr: f64,
     /// Risen from a step where nothing was heard: the best read there, dB.
     after_silence: Option<f64>,
+    /// Frames in a row over the ear limit.
+    hot: usize,
+    /// Stepped down to check the loud sound is the test sound: its level at the
+    /// ear one step louder, dB.
+    check: Option<f64>,
 }
 
 impl Step {
@@ -691,6 +742,8 @@ impl Step {
             unheard_from: None,
             snr: f64::NEG_INFINITY,
             after_silence: None,
+            hot: 0,
+            check: None,
         }
     }
 }
@@ -788,12 +841,13 @@ mod tests {
         (st.1, st.2 as f64 / 48e3, out)
     }
 
-    /// 2.2-F1, F2: a Bluetooth speaker heard 0.6 s late, or an amplifier that wakes 2 s
-    /// after the sound starts, in rooms 7 and 25 dB over the ear limit: never over it.
+    /// 2.2-F1, F2: a Bluetooth speaker heard 0.6 s late, an amplifier that wakes 2 s
+    /// after the sound starts, or both, in rooms 7 and 25 dB over the ear limit: never
+    /// over it (both in 110 dB played 91 dB for 0.7 s with a 2 s wake and 0.45 s settle).
     #[test]
     fn a_late_speaker_or_amplifier_never_plays_over_the_ear_limit() {
         for room in [92.0, 110.0] {
-            for (delay, wake) in [(0.55, 0.0), (0.6, 0.0), (0.0, 1.85), (0.0, 2.0)] {
+            for (delay, wake) in [(0.55, 0.0), (0.6, 0.0), (0.0, 1.85), (0.0, 2.0), (0.6, 2.0)] {
                 let (peak, over, out) = late_room(room, delay, wake, 85.0);
                 let q = out.last.quieter_db;
                 assert!(
@@ -804,8 +858,8 @@ mod tests {
         }
     }
 
-    /// A normal room still reaches the measuring level quickly (2.3 s before the late
-    /// speaker rules).
+    /// A normal room still reaches the measuring level quickly: 3.15 s (2.3 s before
+    /// the late speaker rules).
     #[test]
     fn a_normal_room_settles_within_a_second_of_before() {
         let mut reached = None;
@@ -1220,8 +1274,9 @@ mod tests {
                 s.out.last.t_s
             );
             assert_eq!(ended(&s), Some(LevelEnd::NotHeard), "{name}");
-            // 6.0 s before each step waited for a late speaker and amplifier (2.2-F1, F2).
-            assert!(s.out.last.t_s < 6.5, "{name}: {}", s.out.last.t_s);
+            // 6.0 s before each step waited for a late speaker and amplifier (2.2-F1, F2);
+            // 6.8 s once the waits cover both together (Bluetooth 0.6 s + a 2 s wake).
+            assert!(s.out.last.t_s < 7.0, "{name}: {}", s.out.last.t_s);
             assert!(
                 !s.turn_up_on_silence,
                 "{name} asked for more volume on silence"
@@ -1302,6 +1357,69 @@ mod tests {
         }
         let s = simulate(70.0, 1.0, 85.0, 1e-4, never, |r| r.wall_s = wall);
         assert_eq!(ended(&s), Some(LevelEnd::Paused), "{:?}", s.out.last.t_s);
+    }
+
+    /// A 70 dB room (ear limit 79) where, `t` s into the sound, the speaker's gain
+    /// is `at(t).0` times and `at(t).1` is added at the mic.
+    fn changing_room(at: impl Fn(f64) -> (f64, f64) + Send + Sync + 'static) -> LevelOutcome {
+        let g = 10f64.powf((70.0 - 98.0) / 20.0);
+        let pos = AtomicUsize::new(0);
+        let mut be = FakeBackend::with_closure(move |played| {
+            let start = pos.fetch_add(played.len(), Ordering::SeqCst);
+            let mut out = vec![0.0; played.len() + 240];
+            for (k, &x) in played.iter().enumerate() {
+                let (gain, extra) = at((start + k) as f64 / 48e3);
+                out[k + 240] += x * g * gain + extra;
+            }
+            out
+        });
+        be.ambient = white(48_000, 1e-4);
+        be.loop_speedup = 0.0;
+        let mut req = LevelRequest::new("o", "i");
+        req.ear_limit_spl = 79.0;
+        req.max_updates = Some(120);
+        run_level(&be, req, &mut |_| {}).unwrap()
+    }
+
+    /// A 1 kHz tone at `spl` dB SPL (nominal mic) at time `t`.
+    fn tone(spl: f64, t: f64) -> f64 {
+        dbfs_to_linear(spl - 94.0 + NOMINAL_SENSITIVITY_DBFS) * SQRT_2 * (2.0 * PI * 1e3 * t).sin()
+    }
+
+    /// 2.2-F4: one 60 ms door slam (88 dB) does not end Level; the test sound turned
+    /// up 20 dB at the same moment does, within half a second.
+    #[test]
+    fn a_door_slam_does_not_end_level_and_a_real_rise_does() {
+        let slam = changing_room(|t| {
+            (
+                1.0,
+                if (4.0..4.06).contains(&t) {
+                    tone(88.0, t)
+                } else {
+                    0.0
+                },
+            )
+        });
+        assert_eq!(slam.last.ended, None, "{}", slam.last.t_s);
+        assert_eq!(slam.last.quieter_db, 0.0);
+        let up = changing_room(|t| (if t >= 4.0 { 10.0 } else { 1.0 }, 0.0));
+        assert_eq!(up.last.ended, Some(LevelEnd::TooLoud));
+        // t_s counts the noise floor (0.6 s) before the sound.
+        assert!(up.last.t_s - req_noise() < 4.5, "{}", up.last.t_s);
+    }
+
+    /// 2.2-F5: speech in the room (48 dB) with the speakers off reads 88 dB at the
+    /// quiet start; it does not get quieter with the test sound, so Level says the
+    /// room is too loud within seconds instead of "turn it down" for two minutes.
+    #[test]
+    fn other_sound_at_a_quiet_step_is_the_room() {
+        let speech = changing_room(|t| (0.0, tone(48.0, t)));
+        assert_eq!(speech.last.ended, Some(LevelEnd::RoomLoud));
+        assert!(speech.last.t_s < 6.0, "{}", speech.last.t_s);
+        // A really loud speaker (110 dB) is the test sound: it keeps saying turn down.
+        let loud = changing_room(|_| (10f64.powf(40.0 / 20.0), 0.0));
+        assert_ne!(loud.last.ended, Some(LevelEnd::RoomLoud));
+        assert!(loud.last.quieter_db > 0.0);
     }
 
     /// 2.2-F7: a microphone at 44.1 kHz for a 48 kHz request, its audio arriving in

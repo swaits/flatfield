@@ -648,6 +648,9 @@ pub(crate) fn level_end_text(why: flatfield_audio::level::LevelEnd) -> String {
         LevelEnd::Paused => {
             "The test sound stopped because the computer paused. Press Start again.".into()
         }
+        LevelEnd::RoomLoud => "Other sound in the room is too loud to hear the test sound. \
+             Wait for quiet, then press Start again."
+            .to_string(),
     }
 }
 
