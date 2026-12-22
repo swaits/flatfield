@@ -87,6 +87,10 @@ impl Backend for FakeBackend {
         self.checks_mic_volume
     }
 
+    fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {
+        Some(self.devices())
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         Ok(vec![
             DeviceInfo {

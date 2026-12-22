@@ -151,9 +151,13 @@ impl FlatfieldApp {
                     self.is_playing(),
                 );
                 if outcome.just_vanished {
-                    if let Some(active) = &self.active_level {
-                        active.stop.stop();
+                    // Whatever is playing ends now; a level sound does because
+                    // its reading is thrown away.
+                    if let Some(run) = &mut self.spot_run {
+                        run.stop.stop();
+                        run.lost = true;
                     }
+                    self.level_heard = None;
                     self.level_view = None;
                     self.safe_ceiling = None;
                     if let Some(msg) = outcome.vanished_message {

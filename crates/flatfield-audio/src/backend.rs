@@ -227,6 +227,12 @@ impl Capture {
 pub trait Backend: Send + Sync {
     fn devices(&self) -> Result<Vec<DeviceInfo>>;
 
+    /// [`Self::devices`] while this backend is playing or recording, or `None`
+    /// where listing has to wait for that to end.
+    fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {
+        None
+    }
+
     /// Play `req.stimulus` on `output_name` while recording from
     /// `input_name`. Capture starts before playback and runs past the
     /// stimulus end + tail.
@@ -315,8 +321,15 @@ impl Exclusive {
 
 impl Backend for Exclusive {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
-        let _g = self.guard();
-        self.inner.devices()
+        // A level sound holds the lock for minutes: a backend that can list
+        // beside it does, so an unplugged device is noticed while it plays.
+        if let Ok(_g) = self.lock.try_lock() {
+            return self.inner.devices();
+        }
+        self.inner.devices_beside_sound().unwrap_or_else(|| {
+            let _g = self.guard();
+            self.inner.devices()
+        })
     }
 
     fn effects_note(&self) -> Option<String> {
