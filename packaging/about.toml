@@ -9,3 +9,21 @@ accepted = [
     "CC0-1.0",
 ]
 ignore-dev-dependencies = true
+
+# As in deny.toml: MPL-2.0 for symphonia only.
+[symphonia]
+accepted = ["MPL-2.0"]
+[symphonia-bundle-flac]
+accepted = ["MPL-2.0"]
+[symphonia-bundle-mp3]
+accepted = ["MPL-2.0"]
+[symphonia-codec-pcm]
+accepted = ["MPL-2.0"]
+[symphonia-core]
+accepted = ["MPL-2.0"]
+[symphonia-format-riff]
+accepted = ["MPL-2.0"]
+[symphonia-metadata]
+accepted = ["MPL-2.0"]
+[symphonia-utils-xiph]
+accepted = ["MPL-2.0"]
