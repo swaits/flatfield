@@ -40,7 +40,7 @@ pub use level::{
 };
 pub use measure::{
     DEFAULT_LEVEL_DBFS, DEFAULT_PLAN_TAIL_S, MeasureError, MeasureRequest, MeasureResult,
-    SweepFilter, SweepPreset, measure, measure_take, snr_estimate_db,
+    SweepFilter, SweepPreset, VolumeChange, measure, measure_take, snr_estimate_db,
 };
 pub use safety::{DEFAULT_CEILING_DBFS, SafetyProcessor, StopHandle};
 pub use signal::{

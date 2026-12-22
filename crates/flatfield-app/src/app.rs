@@ -2835,7 +2835,7 @@ impl FlatfieldApp {
                     s.countdown_s = None;
                 }
             }
-            Err(err) if crate::sweep_guard::is_volume_stop(&err) => {
+            Err(err @ MeasureError::VolumeChanged(_)) => {
                 // The volume changed since Level: its check no longer holds.
                 self.show_kept(spot);
                 self.connected.clear_level();
@@ -2844,8 +2844,7 @@ impl FlatfieldApp {
                 self.safe_ceiling = None;
                 self.spot_status = None;
                 self.screen = Screen::Level;
-                let msg = self.plain_error(&err);
-                self.show_error(msg, None);
+                self.show_error(err.plain_message(), None);
             }
             Err(err) => {
                 self.show_kept(spot);
@@ -5779,7 +5778,7 @@ mod tests {
     /// with its margin; where it is checked (PipeWire) the request is exactly main's.
     #[test]
     fn umik2_is_trusted_only_where_its_volume_is_checked() {
-        let cal = Calibration::parse_bytes(include_bytes!("../tests/fixtures/umik2_8107550.txt"))
+        let cal = Calibration::parse_bytes(include_bytes!("../tests/fixtures/umik2_8199999.txt"))
             .unwrap();
         let bands = band_centers(50.0, 20_000.0);
         let req = |checked| {

@@ -8,12 +8,11 @@
 use flatfield_app::Decisions;
 use flatfield_app::measure_loop::{LoopRequest, LoopView, run_spot};
 use flatfield_app::safe_level::{Ceiling, HeldBy, LevelReading};
-use flatfield_app::sweep_guard::{LOUDER, QUIETER, TOO_LOUD};
 use flatfield_audio::level::{LevelRequest, run_level};
 use flatfield_audio::spot::SpotChannel;
 use flatfield_audio::{
-    AudioError, Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, MeasureError,
-    MeasureRequest, PlayRecordRequest, RecordRequest, Result,
+    Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, MeasureError, MeasureRequest,
+    PlayRecordRequest, RecordRequest, Result, VolumeChange,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -132,7 +131,12 @@ fn measure(room: &Arc<Room>, reading: LevelReading) -> std::result::Result<(), M
 }
 
 fn volume_stop(r: &std::result::Result<(), MeasureError>) -> bool {
-    matches!(r, Err(MeasureError::Audio(AudioError::NotDirect(m))) if m == LOUDER || m == TOO_LOUD)
+    matches!(
+        r,
+        Err(MeasureError::VolumeChanged(
+            VolumeChange::Louder | VolumeChange::TooLoud
+        ))
+    )
 }
 
 /// Level at ~70 dB (uncalibrated); the knob turned up `db` before sweep `at`
@@ -190,7 +194,7 @@ fn amplifier_down_between_rounds_is_not_mixed() {
     room.sweeps.store(0, Ordering::SeqCst);
     let r = measure(&room, reading);
     assert!(
-        matches!(&r, Err(MeasureError::Audio(AudioError::NotDirect(m))) if m == QUIETER),
+        matches!(&r, Err(MeasureError::VolumeChanged(VolumeChange::Quieter))),
         "{r:?}"
     );
     assert_eq!(room.sweeps.load(Ordering::SeqCst), 4);

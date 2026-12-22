@@ -270,6 +270,19 @@ pub enum MeasureError {
         ref_channel: usize,
         output_channel: usize,
     },
+    /// The volume changed since the Level step checked it, so measuring stopped.
+    VolumeChanged(VolumeChange),
+}
+
+/// How a sweep showed the volume had changed since the Level step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeChange {
+    /// Louder than the sweep before it, or than Level heard.
+    Louder,
+    /// Much quieter than the sweep before it: takes either side are not mixed.
+    Quieter,
+    /// The sweep itself was over the ear limit.
+    TooLoud,
 }
 
 impl MeasureError {
@@ -321,6 +334,21 @@ impl MeasureError {
             Self::Timing(TimingError::CaptureTooShort) => {
                 "Recording ended before the sweep finished.".to_string()
             }
+            Self::VolumeChanged(VolumeChange::Louder) => {
+                "The sound got louder since the volume was checked, so measuring stopped. \
+                 Go back to Level and check the volume again."
+                    .to_string()
+            }
+            Self::VolumeChanged(VolumeChange::Quieter) => {
+                "The sound got quieter since the volume was checked, so measuring stopped. \
+                 Go back to Level and check the volume again."
+                    .to_string()
+            }
+            Self::VolumeChanged(VolumeChange::TooLoud) => {
+                "That sweep was too loud for your ears, so measuring stopped. Go back to \
+                 Level, turn the volume down and check it again."
+                    .to_string()
+            }
         }
     }
 }
@@ -332,6 +360,7 @@ impl std::fmt::Display for MeasureError {
             Self::Timing(e) => write!(f, "{e}"),
             Self::Stopped => write!(f, "measurement stopped by user"),
             Self::SolveFailed => write!(f, "the correction could not be calculated"),
+            Self::VolumeChanged(c) => write!(f, "the volume changed since Level: {c:?}"),
             Self::UnsupportedRefChannel {
                 ref_channel,
                 output_channel,

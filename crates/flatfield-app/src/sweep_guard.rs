@@ -10,7 +10,7 @@
 
 use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB};
 use flatfield_audio::spot::TOGETHER_LABEL;
-use flatfield_audio::{AudioError, MeasureError, MeasureResult, NOMINAL_SENSITIVITY_DBFS};
+use flatfield_audio::{MeasureError, MeasureResult, NOMINAL_SENSITIVITY_DBFS, VolumeChange};
 use flatfield_audio::{SweepFilter, spl_from_dbfs};
 use flatfield_cal::Calibration;
 use flatfield_dsp::deconv::Ir;
@@ -27,16 +27,6 @@ const EAR_HZ: [f64; 9] = [
 ];
 /// The sweep's sine against a full-scale peak: rms is 3 dB under the peak.
 const SINE_RMS_DB: f64 = 3.010_299_956_639_812;
-
-/// Shown when a sweep came back louder than the one before it, or than Level heard.
-pub const LOUDER: &str = "The sound got louder since the volume was checked, so measuring \
-     stopped. Go back to Level and check the volume again.";
-/// Shown when a sweep came back much quieter: earlier and later takes are not mixed.
-pub const QUIETER: &str = "The sound got quieter since the volume was checked, so measuring \
-     stopped. Go back to Level and check the volume again.";
-/// Shown when a sweep was itself too loud.
-pub const TOO_LOUD: &str = "That sweep was too loud for your ears, so measuring stopped. Go \
-     back to Level, turn the volume down and check it again.";
 
 /// How a sweep compares with the one it is checked against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,7 +140,7 @@ impl Guard {
     ///
     /// # Errors
     ///
-    /// The plain reason to stop: [`TOO_LOUD`] or [`LOUDER`].
+    /// [`MeasureError::VolumeChanged`]: how the volume changed.
     pub fn check(
         &mut self,
         label: &str,
@@ -161,7 +151,7 @@ impl Guard {
         let raw = filter.map_or_else(|| m.ir.clone(), |f| remove(&m.ir, &f.filters, f.gain_db));
         self.check_irs(label, &m.ir, &raw, played_dbfs)
             .map(|_| ())
-            .map_err(|(why, _)| MeasureError::Audio(AudioError::NotDirect(why.into())))
+            .map_err(|(why, _)| MeasureError::VolumeChanged(why))
     }
 
     /// [`Self::check`] on the sweep as heard (`through`, the correction in it) and the
@@ -169,14 +159,14 @@ impl Guard {
     ///
     /// # Errors
     ///
-    /// [`TOO_LOUD`] or [`LOUDER`], with what it read.
+    /// How the volume changed, with what it read.
     pub fn check_irs(
         &mut self,
         label: &str,
         through: &Ir,
         raw: &Ir,
         played_dbfs: f64,
-    ) -> Result<Seen, (&'static str, Seen)> {
+    ) -> Result<Seen, (VolumeChange, Seen)> {
         let at_ear = octaves(through, &EAR_HZ)
             .iter()
             .zip(EAR_HZ)
@@ -205,13 +195,13 @@ impl Guard {
             change_db: before.map(|b| now - b),
         };
         if at_ear > self.ear_limit {
-            return Err((TOO_LOUD, seen));
+            return Err((VolumeChange::TooLoud, seen));
         }
         match before.map(|b| compare(b, now)) {
-            Some(Verdict::Louder(_)) => Err((LOUDER, seen)),
+            Some(Verdict::Louder(_)) => Err((VolumeChange::Louder, seen)),
             // Not dangerous, but takes either side of it must not be combined (a
             // speaker quieter than Level heard them all together is just weaker here).
-            Some(Verdict::Quieter(_)) if earlier.is_some() => Err((QUIETER, seen)),
+            Some(Verdict::Quieter(_)) if earlier.is_some() => Err((VolumeChange::Quieter, seen)),
             _ => Ok(seen),
         }
     }
@@ -225,12 +215,6 @@ pub struct Seen {
     pub ear_limit: f64,
     /// Its rise over the sweep (or Level reading) it was compared with, dB.
     pub change_db: Option<f64>,
-}
-
-/// True when a run ended because the volume changed since Level.
-#[must_use]
-pub fn is_volume_stop(err: &MeasureError) -> bool {
-    matches!(err, MeasureError::Audio(AudioError::NotDirect(m)) if m == LOUDER || m == QUIETER || m == TOO_LOUD)
 }
 
 #[cfg(test)]
@@ -269,7 +253,7 @@ mod tests {
         let Err((why, seen)) = loud else {
             panic!("{loud:?}")
         };
-        assert_eq!(why, TOO_LOUD);
+        assert_eq!(why, VolumeChange::TooLoud);
         assert!(
             (seen.at_ear - 98.0).abs() < 1.0 && seen.change_db.is_none(),
             "{seen:?}"

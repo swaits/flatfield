@@ -142,7 +142,7 @@ fn owner_sessions_never_stop() {
                     }
                     Err((why, seen)) => {
                         println!(
-                            "  STOP spot {spot} {label} take {}: {seen:?}: {why}",
+                            "  STOP spot {spot} {label} take {}: {seen:?}: {why:?}",
                             c.entry.take
                         );
                         stops.push((path.clone(), spot, label.clone(), c.entry.take));
