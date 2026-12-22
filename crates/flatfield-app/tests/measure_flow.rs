@@ -653,12 +653,17 @@ fn error_states_render_in_plain_words() {
     step_until(&mut harness, |s| !s.is_measuring());
     harness.step();
     let err = harness.state().error_message().unwrap_or_default();
-    assert!(err.contains("Sample rates differ"), "got {err}");
-    assert!(
-        harness
-            .query_by_label_contains("Sample rates differ")
-            .is_some()
-    );
+    let guidance = if cfg!(target_os = "linux") {
+        "pw-metadata -n settings 0 clock.force-rate 48000"
+    } else if cfg!(target_os = "macos") {
+        "Audio MIDI Setup"
+    } else if cfg!(windows) {
+        "Windows Sound settings"
+    } else {
+        "Sample rates differ"
+    };
+    assert!(err.contains(guidance) && err.contains("48000"), "got {err}");
+    assert!(harness.query_by_label_contains(guidance).is_some());
     assert!(harness.query_by_label("Try again").is_some());
 }
 

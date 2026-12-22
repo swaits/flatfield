@@ -130,6 +130,7 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
     let all: Value = serde_json::from_str(text)
         .map_err(|e| AudioError::Backend(format!("cannot read the PipeWire graph: {e}")))?;
     let mut g = PwGraph::default();
+    let mut forced_rate = None;
     let mut clients: Vec<(u64, u32)> = Vec::new();
     // Node id -> (card device id, card.profile.device); card id -> params.
     let mut node_cards: Vec<(u64, u64, Option<u64>)> = Vec::new();
@@ -244,6 +245,9 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                         ("settings", "clock.rate") => {
                             g.clock_rate = parse_rate_list(val).first().copied().filter(|&r| r > 0);
                         }
+                        ("settings", "clock.force-rate") => {
+                            forced_rate = parse_rate_list(val).first().copied().filter(|&r| r > 0);
+                        }
                         ("settings", "clock.allowed-rates") => {
                             g.allowed_rates = parse_rate_list(val);
                         }
@@ -253,6 +257,10 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
             }
             _ => {}
         }
+    }
+    if let Some(rate) = forced_rate {
+        g.clock_rate = Some(rate);
+        g.allowed_rates.clear();
     }
     for (node, card, pd) in node_cards {
         let sig = cards.get(&card).map_or_else(
@@ -567,21 +575,41 @@ impl Server {
 }
 
 #[cfg(target_os = "linux")]
-fn find_setpriv(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+fn is_executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    let is_exec = |p: &std::path::Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-    };
-    if let Some(paths) = path_var {
-        for dir in std::env::split_paths(paths) {
-            let candidate = dir.join("setpriv");
-            if is_exec(&candidate) {
-                return Some(candidate);
-            }
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(target_os = "linux")]
+fn find_tool(path: &std::ffi::OsStr, tool: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(target_os = "linux")]
+fn missing_tool(present: impl Fn(&str) -> bool) -> Option<String> {
+    for (tool, package) in [
+        ("pw-dump", "pipewire (pipewire-bin on Debian)"),
+        ("pw-cli", "pipewire (pipewire-bin on Debian)"),
+        ("pw-top", "pipewire (pipewire-bin on Debian)"),
+        ("stdbuf", "coreutils"),
+    ] {
+        if !present(tool) {
+            return Some(format!(
+                "Flatfield needs {tool} to check your sound. Install {package}, then press Try again."
+            ));
         }
     }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_setpriv(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
     let fallback = std::path::Path::new("/usr/bin/setpriv");
-    is_exec(fallback).then(|| fallback.to_path_buf())
+    path_var
+        .and_then(|path| find_tool(path, "setpriv"))
+        .or_else(|| is_executable(fallback).then(|| fallback.to_path_buf()))
 }
 
 #[cfg(target_os = "linux")]
@@ -730,6 +758,10 @@ pub fn detect() -> Server {
 pub trait GraphSource: Send + Sync {
     /// One snapshot of the sound server.
     fn snapshot(&self) -> Server;
+    /// A system prerequisite that prevents this server from being checked.
+    fn startup_problem(&self, _server: &Server) -> Option<String> {
+        None
+    }
     /// Set one of our own streams to 100 % and unmuted (that stream only;
     /// nothing system-wide changes).
     fn set_unity(&self, node: &PwNode);
@@ -752,6 +784,26 @@ pub struct LivePipeWire;
 impl GraphSource for LivePipeWire {
     fn snapshot(&self) -> Server {
         detect()
+    }
+    #[cfg(target_os = "linux")]
+    fn startup_problem(&self, server: &Server) -> Option<String> {
+        if !matches!(server, Server::Graph(_) | Server::Unverifiable) {
+            return None;
+        }
+        if !socket_present() && pulse_present() {
+            return Some("Your sound is using PulseAudio. Install PipeWire with WirePlumber, log out and back in, then press Try again.".into());
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(problem) = missing_tool(|tool| find_tool(&path, tool).is_some()) {
+            return Some(problem);
+        }
+        // No answer in time (a busy computer) is not an old version: go on.
+        let old = run_with_timeout("pw-top", &["--help"], TOOL_TIMEOUT)
+            .is_some_and(|help| !String::from_utf8_lossy(&help).contains("--batch-mode"));
+        if old {
+            return Some("Flatfield needs a newer pw-top with batch mode (-b). Update PipeWire and its tools, then press Try again.".into());
+        }
+        None
     }
     fn set_unity(&self, n: &PwNode) {
         // One 1.0 per channel: the reported list if there is one, else the
@@ -922,6 +974,24 @@ impl XrunWatch {
         s.ended
             .as_ref()
             .map(|e| format!("cannot watch for dropouts: {e}"))
+    }
+
+    /// Require one usable table before the measurement plays anything.
+    pub(crate) fn ready(&self) -> bool {
+        let deadline = std::time::Instant::now() + XRUN_FINISH;
+        loop {
+            let Ok(state) = self.state.lock() else {
+                return false;
+            };
+            if state.ended.is_some() || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if !state.last.is_empty() {
+                return true;
+            }
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// After a sweep: wait until every watched node has been reported
@@ -2020,6 +2090,35 @@ mod tests {
     use super::*;
 
     const DUMP: &str = include_str!("../tests/fixtures/pw-dump-easyeffects.json");
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_names_the_missing_program_and_package() {
+        let problem = missing_tool(|tool| tool != "pw-top").unwrap();
+        assert!(problem.contains("pw-top") && problem.contains("pipewire-bin on Debian"));
+        assert!(missing_tool(|_| true).is_none());
+    }
+
+    #[test]
+    fn forced_graph_rate_wins_over_the_default_and_allowed_rates() {
+        let graph = |value| {
+            parse_dump(&format!(
+                r#"[{{"type":"PipeWire:Interface:Metadata",
+                "props":{{"metadata.name":"settings"}},"metadata":[
+                    {{"subject":0,"key":"clock.force-rate","value":{value}}},
+                    {{"subject":0,"key":"clock.rate","value":44100}},
+                    {{"subject":0,"key":"clock.allowed-rates","value":[44100,96000]}}
+                ]}}]"#
+            ))
+            .unwrap()
+        };
+        let forced = graph(48_000);
+        assert_eq!(forced.clock_rate, Some(48_000));
+        assert!(forced.allowed_rates.is_empty());
+        let unset = graph(0);
+        assert_eq!(unset.clock_rate, Some(44_100));
+        assert_eq!(unset.allowed_rates, [44_100, 96_000]);
+    }
 
     #[test]
     fn hardware_nodes_only_with_plain_labels() {
