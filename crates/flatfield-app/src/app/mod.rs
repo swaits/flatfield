@@ -418,7 +418,7 @@ impl FlatfieldApp {
         app.refresh_recents();
         app.refresh_devices();
         if !is_fake_audio {
-            spawn_device_watcher(Arc::clone(&app.devices_changed), cc.egui_ctx.clone());
+            spawn_device_watcher(&app.devices_changed, cc.egui_ctx.clone());
         }
         app
     }

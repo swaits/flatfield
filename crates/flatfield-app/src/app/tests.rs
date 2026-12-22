@@ -591,3 +591,16 @@ fn drawn_target_window_is_exactly_the_good_range() {
         assert_eq!(good, inside, "{level} dB: good={good} inside={inside}");
     }
 }
+
+/// The hotplug watcher is the app's: once the app is gone, so is its thread.
+#[test]
+fn the_device_watcher_ends_with_the_app() {
+    let changed = Arc::new(AtomicBool::new(false));
+    let watcher = spawn_device_watcher(&changed, egui::Context::default());
+    drop(changed);
+    let ended = watcher.wait(Some(Instant::now() + Duration::from_secs(3)));
+    assert!(
+        ended.is_some(),
+        "the watcher still runs after its app is gone"
+    );
+}

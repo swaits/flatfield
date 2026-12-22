@@ -435,7 +435,9 @@ pub(crate) fn repaint_waker(ctx: &egui::Context) -> Waker {
 }
 
 /// Watch sound cards on Linux and native endpoints on macOS and Windows.
-pub(crate) fn spawn_device_watcher(changed: Arc<AtomicBool>, ctx: egui::Context) {
+pub(crate) fn spawn_device_watcher(changed: &Arc<AtomicBool>, ctx: egui::Context) -> Worker<()> {
+    // Weak: the app owns the flag, and the watcher stops once the app is gone.
+    let changed = Arc::downgrade(changed);
     Worker::start(&ctx.clone(), move || {
         #[cfg(target_os = "linux")]
         let snapshot = || std::fs::read_to_string("/proc/asound/cards").ok();
@@ -444,6 +446,9 @@ pub(crate) fn spawn_device_watcher(changed: Arc<AtomicBool>, ctx: egui::Context)
         let mut seen = snapshot();
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            let Some(changed) = changed.upgrade() else {
+                return;
+            };
             if let Some(now) = snapshot()
                 && seen.as_ref() != Some(&now)
             {
@@ -452,5 +457,5 @@ pub(crate) fn spawn_device_watcher(changed: Arc<AtomicBool>, ctx: egui::Context)
                 ctx.request_repaint();
             }
         }
-    });
+    })
 }
