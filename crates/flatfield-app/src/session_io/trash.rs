@@ -23,6 +23,9 @@ fn stop_here() {
     });
 }
 
+/// Each moved item: where it was, and where it is in the trash.
+pub(crate) type Moved = Vec<(PathBuf, PathBuf)>;
+
 pub(crate) struct RemovedRecent {
     pub(crate) entry: RecentEntry,
     pub(crate) moved: Vec<(PathBuf, PathBuf)>,
@@ -79,7 +82,7 @@ fn is_session(path: &Path, entry: &RecentEntry) -> bool {
 pub(crate) fn move_to_trash(
     entry: &RecentEntry,
     dir: &Path,
-) -> Result<(Vec<(PathBuf, PathBuf)>, Option<String>), String> {
+) -> Result<(Moved, Option<String>), String> {
     let path = entry.path.as_path();
     let busy = |e| match e {
         SessionError::Locked(_) => format!(
