@@ -12,13 +12,13 @@ pub(crate) fn paint_gear(p: &Painter, rect: Rect, kind: &str) {
         .data(|d| d.get_temp::<egui::TextureHandle>(key))
         .unwrap_or_else(|| {
             let bytes: &[u8] = match kind {
-                "laptop" => include_bytes!("../assets/setup/laptop.png"),
-                "pair" => include_bytes!("../assets/setup/pair.png"),
-                "sub" => include_bytes!("../assets/setup/sub.png"),
-                "satellite" => include_bytes!("../assets/setup/satellite.png"),
-                "surround" => include_bytes!("../assets/setup/surround.png"),
-                "center" => include_bytes!("../assets/setup/center.png"),
-                "bar" => include_bytes!("../assets/setup/bar.png"),
+                "laptop" => include_bytes!("../../../assets/setup/laptop.png"),
+                "pair" => include_bytes!("../../../assets/setup/pair.png"),
+                "sub" => include_bytes!("../../../assets/setup/sub.png"),
+                "satellite" => include_bytes!("../../../assets/setup/satellite.png"),
+                "surround" => include_bytes!("../../../assets/setup/surround.png"),
+                "center" => include_bytes!("../../../assets/setup/center.png"),
+                "bar" => include_bytes!("../../../assets/setup/bar.png"),
                 _ => unreachable!("unknown equipment graphic {kind}"),
             };
             let art = image::load_from_memory(bytes)
