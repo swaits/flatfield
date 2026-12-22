@@ -419,7 +419,7 @@ pub(crate) fn sheet(
         FormatId::GraphicEq => {
             let mut import = Step::new("Import the file into your app:");
             import.points = [
-                "**Wavelet (Android):** AutoEq -> Import -> choose the `.txt` file marked \"same EQ both speakers\" (Wavelet has one EQ for both speakers). Wavelet shows the file's name, and it evens out the loudness of what it imports, so keep its **Limiter** on.",
+                "**Wavelet (Android):** AutoEq -> Import -> choose the `.txt` file marked \"same EQ both speakers\" (Wavelet has one EQ for both speakers). Wavelet shows the file's name, and it evens out the loudness of what it imports.",
                 "**Poweramp Equalizer:** Equalizer -> Import -> choose the `.txt` file.",
                 "**Equalizer APO (Windows):** copy the file into `C:\\Program Files\\EqualizerAPO\\config\\` (as Administrator) and add an `Include:` line pointing to it. Equalizer APO has its own file with the left and right speakers kept apart; use that one when you can.",
             ]
