@@ -57,9 +57,12 @@ impl File {
         fs::File::create_new(path).map(Self)
     }
 
-    #[cfg(unix)]
     pub(super) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         fs::File::open(path).map(Self)
+    }
+
+    pub(super) fn try_lock(&self) -> Result<(), fs::TryLockError> {
+        self.0.try_lock()
     }
 
     pub(super) fn sync_all(&self) -> io::Result<()> {
@@ -171,6 +174,19 @@ fn prepare(path: &Path, repeat: bool) {
     }
 }
 
+fn other_mic() -> crate::CalibrationCopy {
+    crate::CalibrationCopy {
+        mic_model: "Other".into(),
+        serial: Some("B".into()),
+        active_orientation: crate::CalibrationOrientation::ZeroDeg,
+        zero_deg: Some(crate::CalibrationFile {
+            original_name: "b.txt".into(),
+            raw_text: "20 5\n".into(),
+        }),
+        ninety_deg: None,
+    }
+}
+
 fn record(path: &Path) -> Result<(), SessionError> {
     let mut auto = if path.exists() {
         AutosaveSession::resume(path)?.0
@@ -186,6 +202,8 @@ fn record(path: &Path) -> Result<(), SessionError> {
     }
     auto.complete_spot(1, new, json!({"revision": 2}), Some(0.5))?;
     step("published")?;
+    auto.set_calibration(Some(other_mic()))?;
+    step("calibrated")?;
     auto.set_decisions(json!({"revision": 2}))?;
     auto.finish()?;
     step("packed")?;
@@ -250,9 +268,14 @@ fn check_recovery(path: &Path, repeat: bool, calls: &[&str]) {
     let s = opened.unwrap().session;
     let (writer, _) = resumed.unwrap();
     assert_eq!(writer.session().captures, s.captures);
-    if repeat {
-        let cal = s.calibration.as_ref().unwrap();
-        assert!(cal.zero_deg.is_some() && cal.ninety_deg.is_some());
+    // One microphone's whole set of files: the old one's, or the new one's.
+    match &s.calibration {
+        Some(c) if c.serial.is_some() => assert_eq!(c, &other_mic()),
+        Some(c) => {
+            assert!(repeat && !calls.contains(&"calibrated"));
+            assert!(c.zero_deg.is_some() && c.ninety_deg == c.zero_deg);
+        }
+        None => assert!(!repeat && !calls.contains(&"calibrated")),
     }
     let new = s.decisions == json!({"revision": 2});
     let caps: Vec<_> = s
@@ -290,6 +313,9 @@ fn check_recovery(path: &Path, repeat: bool, calls: &[&str]) {
         assert_eq!(cap.entry.target_label, expected.entry.target_label);
         assert_eq!(cap.samples, expected.samples);
     }
+    // And it can be saved again.
+    let saved = writer.finish().unwrap();
+    assert_eq!(Session::open(saved).unwrap().session.captures, s.captures);
 }
 
 #[test]
@@ -343,6 +369,10 @@ fn every_save_step_survives_disk_full_and_process_death() {
                         "lost the full-disk error at {n} ({call}): {error:?}"
                     );
                     no_temps(&root);
+                    // A failed create leaves nothing behind.
+                    if !path.exists() && !work_dir_for(&path).join("manifest.json").exists() {
+                        assert!(!work_dir_for(&path).exists(), "operation {n}");
+                    }
                     failures += 1;
                 } else {
                     continue;

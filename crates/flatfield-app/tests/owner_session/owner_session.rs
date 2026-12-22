@@ -795,6 +795,9 @@ fn owner_session_export() {
         );
         let mut read = 0;
         let mut want = solved.primary.correction.clone();
+        if profile.takes_one_eq_only() {
+            want = flatfield_app::review::one_eq_for_save(&want, None);
+        }
         // Saved at the app's output gain, in place of the solver's preamp.
         let gain = saved.output_gain_db;
         println!(

@@ -53,7 +53,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[path = "connected.rs"]
@@ -298,7 +297,6 @@ const METER_MIN: f64 = 40.0;
 const METER_MAX: f64 = 100.0;
 
 /// Hand-over slot for a background device enumeration.
-type DeviceSlot = Arc<Mutex<Option<Result<Vec<DeviceInfo>, AudioError>>>>;
 
 type FilePickFuture = Pin<Box<dyn Future<Output = Option<(String, Vec<u8>)>>>>;
 
@@ -406,7 +404,23 @@ struct LoadedSession {
 /// recording takes seconds, so it never happens on the UI thread.
 struct Opening {
     path: PathBuf,
-    job: JoinHandle<(Packed, Result<LoadedSession, String>)>,
+    job: Worker<(Packed, Result<LoadedSession, String>)>,
+}
+
+/// A measurement being zipped in the background, and what to try again.
+struct Packing(Worker<Packed>, PackRequest);
+
+impl Packing {
+    fn wait(self) -> Packed {
+        let Packing(job, request) = self;
+        job.wait(None)?.unwrap_or_else(|()| lost(request))
+    }
+}
+
+/// A zip that stopped unexpectedly: the unpacked measurement is still whole.
+fn lost(request: PackRequest) -> Packed {
+    let e = std::io::Error::other("saving stopped unexpectedly");
+    Some(Err((e.into(), Retry::Pack(request))))
 }
 
 /// A finished autosave: the `.flatfield` file written and what it holds.
@@ -443,8 +457,8 @@ fn without_samples(session: &Session) -> Session {
 
 /// Free a replaced measurement's curves and impulse responses off the UI
 /// thread: handing tens of megabytes back takes longer than a frame.
-fn discard<T: Send + 'static>(old: T) {
-    std::thread::spawn(move || drop(old));
+fn discard<T: Send + 'static>(ctx: &egui::Context, old: T) {
+    Worker::start(ctx, move || drop(old));
 }
 
 /// Read the session at `path` (resuming its autosave if unfinished) and rebuild
@@ -736,7 +750,7 @@ pub struct FlatfieldApp {
     /// Latest room-noise silence capture from Level, written into the autosave session.
     noise_capture: Option<Capture>,
     /// Result slot of a device enumeration running on a background thread.
-    pending_devices: Option<DeviceSlot>,
+    pending_devices: Option<Worker<Result<Vec<DeviceInfo>, AudioError>>>,
     /// Set by the hotplug watcher (or [`Self::notify_devices_changed`]) when
     /// USB audio devices appear or go away.
     devices_changed: Arc<AtomicBool>,
@@ -788,7 +802,7 @@ pub struct FlatfieldApp {
     /// Active incremental autosave session while measuring.
     autosave: Option<Arc<Mutex<AutosaveSession>>>,
     /// An autosave being zipped into its `.flatfield` file in the background.
-    packing: Option<JoinHandle<Packed>>,
+    packing: Option<Packing>,
     /// A saved session being read in the background.
     opening: Option<Opening>,
     /// Currently open or active session file path.
@@ -805,6 +819,8 @@ enum Retry {
     Save,
     Pack(PackRequest),
     Devices,
+    /// Open this saved measurement.
+    Open(PathBuf),
     Level,
     Measure,
     /// The close-mic sweep that failed: the next speaker without one, never a spot.
@@ -813,7 +829,7 @@ enum Retry {
 
 /// Watch sound cards on Linux and native endpoints on macOS and Windows.
 fn spawn_device_watcher(changed: Arc<AtomicBool>, ctx: egui::Context) {
-    std::thread::spawn(move || {
+    Worker::start(&ctx.clone(), move || {
         #[cfg(target_os = "linux")]
         let snapshot = || std::fs::read_to_string("/proc/asound/cards").ok();
         #[cfg(not(target_os = "linux"))]
@@ -1164,11 +1180,11 @@ impl FlatfieldApp {
     }
 
     fn pack_file(&mut self, active: Option<AutosaveSession>, request: PackRequest) {
+        let again = request.clone();
         let (path, sub, settings) = request;
         let earlier = self.packing.take();
-        let ctx = self.repaint_ctx.clone();
-        self.packing = Some(std::thread::spawn(move || {
-            let earlier = earlier.and_then(|h| h.join().ok().flatten());
+        let job = Worker::start(&self.repaint_ctx, move || {
+            let earlier = earlier.and_then(Packing::wait);
             let packed = (|| {
                 let mut auto = match active {
                     Some(auto) => auto,
@@ -1181,10 +1197,10 @@ impl FlatfieldApp {
                 let session = without_samples(auto.session());
                 auto.finish().map(|p| (p, session))
             })();
-            ctx.request_repaint();
             let result = packed.map_err(|e| (e, Retry::Pack((path, sub, settings))));
             earlier.filter(Result::is_err).or(Some(result))
-        }));
+        });
+        self.packing = Some(Packing(job, again));
     }
 
     /// Current screen.
@@ -1264,10 +1280,10 @@ impl FlatfieldApp {
             self.spot_labels.clear();
             self.spot_weights = spot_weights(&LAPTOP_SPOTS, LAPTOP_SPOTS.len());
         }
-        discard(std::mem::replace(
-            &mut self.spots,
-            vec![None; self.spot_weights.len()],
-        ));
+        discard(
+            &self.repaint_ctx,
+            std::mem::replace(&mut self.spots, vec![None; self.spot_weights.len()]),
+        );
         self.close_mic.clear();
         self.spot_status = None;
         self.overall.clear();
@@ -1365,7 +1381,7 @@ impl FlatfieldApp {
         let Some(path) = self.prepare_open(path.as_ref()) else {
             return;
         };
-        self.wait_for_packing();
+        self.wait_for_packing(None);
         let loaded = read_session(path);
         self.show_session(loaded);
     }
@@ -1380,13 +1396,10 @@ impl FlatfieldApp {
         self.start_packing();
         // The file being opened may be the one still being written.
         let packing = self.packing.take();
-        let ctx = self.repaint_ctx.clone();
         let target = path.clone();
-        let job = std::thread::spawn(move || {
-            let packed = packing.and_then(|h| h.join().ok().flatten());
-            let loaded = read_session(target);
-            ctx.request_repaint();
-            (packed, loaded)
+        let job = Worker::start(&self.repaint_ctx, move || {
+            let packed = packing.and_then(Packing::wait);
+            (packed, read_session(target))
         });
         self.opening = Some(Opening { path, job });
     }
@@ -1488,7 +1501,10 @@ impl FlatfieldApp {
             .collect();
         self.spot_table = spot_table_for(&labels).unwrap_or(&[]);
         self.spot_labels = labels;
-        discard(std::mem::replace(&mut self.spots, loaded.spots));
+        discard(
+            &self.repaint_ctx,
+            std::mem::replace(&mut self.spots, loaded.spots),
+        );
         self.close_mic = loaded.close_mic;
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
         // Older files use the recognized placement table, or equal weights for
@@ -1533,31 +1549,26 @@ impl FlatfieldApp {
     }
 
     fn poll_session_files(&mut self, ctx: &egui::Context) {
-        if let Some(handle) = &self.packing {
-            if handle.is_finished() {
-                self.wait_for_packing();
-            } else {
+        if !self.wait_for_packing(Some(Instant::now())) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        let Some(done) = self.opening.as_ref().and_then(|o| o.job.poll()) else {
+            if self.opening.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
-        }
-        let Some(opening) = &self.opening else {
             return;
         };
-        if !opening.job.is_finished() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-            return;
-        }
         let Some(opening) = self.opening.take() else {
             return;
         };
-        match opening.job.join() {
+        match done {
             Ok((packed, loaded)) => {
                 self.show_session(loaded);
                 self.note_packed(packed);
             }
-            Err(_) => self.show_error(
-                "Opening that measurement stopped unexpectedly. Please try again.".to_string(),
-                None,
+            Err(()) => self.show_error(
+                "Opening that measurement stopped unexpectedly. Press Try again.".to_string(),
+                Some(Retry::Open(opening.path)),
             ),
         }
         ctx.request_repaint();
@@ -1567,7 +1578,7 @@ impl FlatfieldApp {
     /// zip, and return once it is written (closing the app).
     pub fn finish_autosave(&mut self) {
         self.start_packing();
-        self.wait_for_packing();
+        self.wait_for_packing(None);
     }
 
     /// Start zipping the active autosave in the background (leaving Review):
@@ -1576,7 +1587,7 @@ impl FlatfieldApp {
         if self.autosave.is_none() {
             return;
         }
-        self.wait_for_packing();
+        self.wait_for_packing(None);
         let Some(arc) = self.autosave.take() else {
             return;
         };
@@ -1595,13 +1606,19 @@ impl FlatfieldApp {
         self.pack_file(Some(auto), (path, self.stored_sub_answer(), settings));
     }
 
-    /// Block until a background zip is written (needed before the file is read
-    /// or measured into again).
-    fn wait_for_packing(&mut self) {
-        if let Some(handle) = self.packing.take() {
-            let packed = handle.join().ok().flatten();
-            self.note_packed(packed);
+    /// Wait until a background zip is written (needed before the file is read
+    /// or measured into again), or `deadline` passes: false while it still writes.
+    fn wait_for_packing(&mut self, deadline: Option<Instant>) -> bool {
+        let Some(packing) = &self.packing else {
+            return true;
+        };
+        let Some(done) = packing.0.wait(deadline) else {
+            return false;
+        };
+        if let Some(Packing(_, request)) = self.packing.take() {
+            self.note_packed(done.unwrap_or_else(|()| lost(request)));
         }
+        true
     }
 
     fn note_packed(&mut self, packed: Packed) {
@@ -1702,7 +1719,7 @@ impl FlatfieldApp {
     }
 
     fn ensure_autosave(&mut self) -> Result<(), SessionError> {
-        self.wait_for_packing();
+        self.wait_for_packing(None);
         if let Some(auto) = &self.autosave {
             if let Ok(mut g) = auto.lock() {
                 g.set_calibration(self.build_calibration_copy())?;
@@ -1893,6 +1910,7 @@ impl FlatfieldApp {
         self.error_message = None;
         match retry {
             Retry::Devices => self.refresh_devices(),
+            Retry::Open(path) => self.begin_open_session(path),
             Retry::Pack(request) => self.pack_file(None, request),
             Retry::Save => match self.ensure_autosave() {
                 Ok(()) => self.start_packing(),
@@ -2027,25 +2045,13 @@ impl FlatfieldApp {
             self.devices_refresh_again = true;
             return;
         }
-        let slot = Arc::new(Mutex::new(None));
-        self.pending_devices = Some(Arc::clone(&slot));
         let backend = Arc::clone(&self.backend);
-        let ctx = self.repaint_ctx.clone();
-        std::thread::spawn(move || {
-            let res = backend.devices();
-            if let Ok(mut g) = slot.lock() {
-                *g = Some(res);
-            }
-            ctx.request_repaint();
-        });
+        let job = Worker::start(&self.repaint_ctx, move || backend.devices());
+        self.pending_devices = Some(job);
     }
 
     fn poll_devices(&mut self) {
-        let Some(slot) = &self.pending_devices else {
-            return;
-        };
-        let done = slot.lock().ok().and_then(|mut g| g.take());
-        let Some(res) = done else {
+        let Some(res) = self.pending_devices.as_ref().and_then(Worker::audio_result) else {
             return;
         };
         self.pending_devices = None;
@@ -5487,10 +5493,21 @@ impl eframe::App for FlatfieldApp {
     }
 
     fn on_exit(&mut self) {
+        // Stop the sound and wait until it is silent, then zip the autosave
+        // into its `.flatfield` file: at most a second in all, then the app
+        // ends whatever happens (the unpacked autosave still resumes).
         self.trigger_stop();
-        // Zip the autosave into its `.flatfield` file; if this does not
-        // run (crash, power loss) the unpacked autosave still resumes.
-        self.finish_autosave();
+        let deadline = Some(Instant::now() + Duration::from_secs(1));
+        if let Some(run) = self.spot_run.take() {
+            run.outcome.wait(deadline);
+        }
+        if let Some(level) = self.active_level.take() {
+            level.done.wait(deadline);
+        }
+        if self.wait_for_packing(deadline) {
+            self.start_packing();
+            self.wait_for_packing(deadline);
+        }
     }
 }
 
@@ -5853,8 +5870,120 @@ mod tests {
     use flatfield_audio::level::{BandReading, LevelJudge};
     use flatfield_dsp::curves::HouseCurve;
 
+    /// A fake whose device listing can crash once and whose sweeps play until
+    /// stopped, then take 150 ms to fall silent.
+    struct Stubborn {
+        fake: flatfield_audio::FakeBackend,
+        crash_listing: AtomicBool,
+        playing: Arc<AtomicBool>,
+    }
+
+    impl Backend for Stubborn {
+        fn devices(&self) -> flatfield_audio::Result<Vec<DeviceInfo>> {
+            let crash = self.crash_listing.swap(false, Ordering::SeqCst);
+            assert!(!crash, "forced device listing failure");
+            self.fake.devices()
+        }
+        fn play_record(
+            &self,
+            _: &str,
+            _: &str,
+            req: flatfield_audio::PlayRecordRequest,
+        ) -> flatfield_audio::Result<Capture> {
+            self.playing.store(true, Ordering::SeqCst);
+            while !req.stop.is_stopped() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            self.playing.store(false, Ordering::SeqCst);
+            Ok(Capture {
+                samples: Vec::new(),
+                input_sample_rate: req.sample_rate,
+                output_sample_rate: req.sample_rate,
+                playback_start: 0,
+                stopped: true,
+            })
+        }
+        fn record(
+            &self,
+            input: &str,
+            req: flatfield_audio::RecordRequest,
+        ) -> flatfield_audio::Result<Capture> {
+            self.fake.record(input, req)
+        }
+        fn play_loop(
+            &self,
+            output: &str,
+            input: &str,
+            req: flatfield_audio::LoopStreamRequest,
+            on_chunk: &mut dyn FnMut(&[f64]),
+        ) -> flatfield_audio::Result<()> {
+            self.fake.play_loop(output, input, req, on_chunk)
+        }
+    }
+
+    fn stubborn(crash_listing: bool) -> (Stubborn, Arc<AtomicBool>) {
+        let playing = Arc::new(AtomicBool::new(false));
+        let fake = flatfield_audio::FakeBackend::delay_gain(240, 0.1);
+        let crash_listing = AtomicBool::new(crash_listing);
+        let playing2 = Arc::clone(&playing);
+        let backend = Stubborn {
+            fake,
+            crash_listing,
+            playing: playing2,
+        };
+        (backend, playing)
+    }
+
+    /// Review 2.5-F2: a device search that crashes says so and offers Try again.
+    #[test]
+    fn a_crashed_device_search_offers_try_again() {
+        let (backend, _) = stubborn(true);
+        let mut h = egui_kittest::Harness::builder()
+            .build_eframe(move |cc| FlatfieldApp::new(cc, Arc::new(backend), true));
+        let start = Instant::now();
+        while h.state().devices_loading() {
+            assert!(start.elapsed() < Duration::from_secs(5), "stuck looking");
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+        }
+        assert!(h.state().error_message().is_some());
+        assert_eq!(h.state().retry, Some(Retry::Devices));
+        let ctx = h.state().repaint_ctx.clone();
+        h.state_mut().try_again(&ctx);
+        while h.state().devices_loading() {
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+        }
+        assert!(h.state().error_message().is_none() && !h.state().devices.is_empty());
+    }
+
+    /// Review 2.5-F3: closing the window mid-sweep waits until the sound has
+    /// stopped and the measurement is saved, at most a second.
+    #[test]
+    fn closing_the_window_mid_sweep_waits_for_silence_and_the_save() {
+        let root = std::env::temp_dir().join(format!("flatfield-close-{}", std::process::id()));
+        let (backend, playing) = stubborn(false);
+        let mut h = fake_measurement(backend, &root);
+        let app = h.state_mut();
+        app.ensure_autosave().unwrap();
+        let path = app.active_session_path.clone().unwrap();
+        let ctx = app.repaint_ctx.clone();
+        app.start_spot(&ctx);
+        while !playing.load(Ordering::SeqCst) {
+            app.poll_spot(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let closing = Instant::now();
+        eframe::App::on_exit(app);
+        assert!(closing.elapsed() < Duration::from_millis(1100));
+        assert!(!playing.load(Ordering::SeqCst), "still playing");
+        assert!(path.is_file() && !work_dir_for(&path).exists(), "not saved");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn fake_measurement(
-        backend: flatfield_audio::FakeBackend,
+        backend: impl Backend + 'static,
         root: &Path,
     ) -> egui_kittest::Harness<'static, FlatfieldApp> {
         use crate::safe_level::{Ceiling, HeldBy};
@@ -5983,6 +6112,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_sweep_save_never_counts_as_measured() {
         let root = std::env::temp_dir().join(format!("flatfield-sweep-{}", std::process::id()));
@@ -5991,14 +6121,17 @@ mod tests {
         let app = h.state_mut();
         app.ensure_autosave().unwrap();
         let path = app.active_session_path.clone().unwrap();
-        let block = work_dir_for(&path).join("captures/spot01-left-take1.flac.tmp");
-        std::fs::create_dir(&block).unwrap();
+        // No new file can be made in a read-only folder.
+        use std::os::unix::fs::PermissionsExt as _;
+        let captures = work_dir_for(&path).join("captures");
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&captures, mode(0o555)).unwrap();
         run_measurement(app);
         assert_eq!(app.measured_spots(), 0);
         assert!(app.error_message().unwrap().contains("save"));
         assert_eq!(app.retry, Some(Retry::Measure));
         assert!(Session::open(&path).unwrap().session.captures.is_empty());
-        std::fs::remove_dir(&block).unwrap();
+        std::fs::set_permissions(&captures, mode(0o755)).unwrap();
         app.finish_autosave();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6137,13 +6270,13 @@ mod tests {
         app.start_packing();
         // The worker can finish after the person has already started another measurement.
         app.start_new_measurement();
-        app.wait_for_packing();
+        app.wait_for_packing(None);
         assert!(app.error_message().unwrap().contains("save"));
         assert!(app.retry.is_some());
         assert!(Session::open(work_dir_for(&path)).is_ok());
         std::fs::remove_dir(&path).unwrap();
         app.try_again(&app.repaint_ctx.clone());
-        app.wait_for_packing();
+        app.wait_for_packing(None);
         assert!(path.is_file());
         assert!(app.active_session_path.is_none());
         assert!(!work_dir_for(&path).exists());
