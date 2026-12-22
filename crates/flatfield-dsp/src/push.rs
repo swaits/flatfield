@@ -102,6 +102,9 @@ pub struct Band {
     /// [`Limits::set_ceiling`] holds it (the safe-level probe, whose tries are levels
     /// over the plain sweep).
     pub max_db: f64,
+    /// A `NoRise` failure seen once, waiting for one retest before `bad_db` is kept
+    /// (`None` when none is pending). Distortion stops at once without waiting.
+    pub suspect_db: Option<f64>,
 }
 
 /// One speaker's measured boost limits, one [`Band`] per 1/3-octave band 20 Hz–20 kHz.
@@ -130,6 +133,7 @@ impl Limits {
                     why: Why::Open,
                     stalled: false,
                     max_db: CEILING_DB,
+                    suspect_db: None,
                 })
                 .collect(),
         }
@@ -145,10 +149,11 @@ impl Limits {
     #[must_use]
     pub fn try_db(&self, b: usize) -> f64 {
         let x = &self.bands[b];
-        let t = match x.bad_db {
-            None => CEILING_DB,
-            Some(bad) if bad - x.clean_db > RESOLUTION_DB => 0.5 * (x.clean_db + bad),
-            Some(_) => x.clean_db,
+        let t = match (x.suspect_db, x.bad_db) {
+            (Some(s), _) => s,
+            (None, None) => CEILING_DB,
+            (None, Some(bad)) if bad - x.clean_db > RESOLUTION_DB => 0.5 * (x.clean_db + bad),
+            (None, Some(_)) => x.clean_db,
         };
         t.min(x.max_db)
     }
@@ -222,13 +227,31 @@ impl Limits {
                 drive_db[b] >= SURE_RISE_DB
             };
             let distorts = thd[b] > thd_limit(x.hz) && rose;
-            if no_rise || distorts {
+            if distorts {
                 if x.bad_db.is_none_or(|bad| d < bad) {
                     x.bad_db = Some(d);
                 }
-                x.why = if distorts { Why::Distorts } else { Why::NoRise };
+                x.suspect_db = None;
+                x.why = Why::Distorts;
+            } else if no_rise {
+                if let Some(prev) = x.suspect_db {
+                    let bad = d.min(prev);
+                    if x.bad_db.is_none_or(|b| bad < b) {
+                        x.bad_db = Some(bad);
+                    }
+                    x.suspect_db = None;
+                    x.why = Why::NoRise;
+                } else {
+                    // Retest once before locking a NoRise limit so one noisy round does
+                    // not permanently cap the band.
+                    x.suspect_db = Some(d);
+                    x.stalled = false;
+                }
             } else {
-                x.clean_db = d.min(CEILING_DB);
+                if x.suspect_db.is_some_and(|s| d >= s - NEW_DB) {
+                    x.suspect_db = None;
+                }
+                x.clean_db = x.clean_db.max(d).min(CEILING_DB);
                 if x.clean_db >= CEILING_DB - NEW_DB {
                     x.why = Why::Ceiling;
                 }
@@ -429,8 +452,15 @@ mod tests {
         played[b] = 6.0;
         let mut short = vec![0.0; n];
         short[b] = 3.0;
+        // First failure schedules one retest before keeping the limit.
+        l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
+        assert_eq!(l.bands[b].bad_db, None);
+        assert_eq!(l.bands[b].suspect_db, Some(6.0));
+        assert_eq!(l.try_db(b), 6.0);
+        // Second failure confirms the limit and bisects.
         l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
         assert_eq!(l.bands[b].bad_db, Some(6.0));
+        assert_eq!(l.bands[b].suspect_db, None);
         assert_eq!(l.bands[b].why, Why::NoRise);
         assert_eq!(l.try_db(b), 3.0);
         // 1.5 dB short of 6 is within the allowance (a third of 6 = 2 dB).
@@ -587,5 +617,131 @@ mod tests {
             x.bad_db = Some(5.5);
         }
         assert!(!l.pending(&vec![3.0; n]));
+    }
+
+    #[test]
+    fn one_noisy_no_rise_is_retested_before_keeping() {
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let nan = vec![f64::NAN; n];
+        let mut played = vec![0.0; n];
+        let mut short = vec![0.0; n];
+        played[10] = 3.0;
+        short[10] = 1.6; // one noisy reading: 1.6 dB short of a 3 dB lift
+        l.learn(&played, &short, &nan, &nan);
+        assert_eq!(
+            l.bands[10].bad_db, None,
+            "one noisy no-rise must not immediately lock bad_db"
+        );
+        // Retest comes back clean: band is cleared and learned clean at 3.0 dB.
+        short[10] = 0.0;
+        l.learn(&played, &short, &nan, &nan);
+        assert_eq!(l.bands[10].bad_db, None);
+        assert_eq!(l.bands[10].clean_db, 3.0);
+    }
+
+    #[test]
+    fn false_limits_under_half_db_noise_stay_below_two_percent() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn unit(&mut self) -> f64 {
+                (self.next() >> 11) as f64 / (1u64 << 53) as f64
+            }
+            fn normal(&mut self) -> f64 {
+                let (a, b) = (self.unit().max(1e-300), self.unit());
+                (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+            }
+        }
+        let mut rng = Rng(0x5EED_1234_ABCD_0001);
+        let sessions = 4000usize;
+        let sigma = 0.56f64;
+        let mut hit = 0usize;
+        let mut extra_rounds = 0usize;
+        for _ in 0..sessions {
+            let mut l = Limits::new();
+            let n = l.bands.len();
+            let need: Vec<f64> = (0..n)
+                .map(|_| {
+                    if rng.unit() < 0.33 {
+                        0.0
+                    } else {
+                        12.0 * rng.unit()
+                    }
+                })
+                .collect();
+            let mut retest_rounds = 0usize;
+            for _round in 2..=MAX_ROUNDS {
+                let had_suspect = l.bands.iter().any(|b| b.suspect_db.is_some());
+                let played: Vec<f64> = (0..n).map(|b| need[b].min(l.try_db(b))).collect();
+                let short: Vec<f64> = (0..n)
+                    .map(|_| sigma * std::f64::consts::SQRT_2 * rng.normal())
+                    .collect();
+                let thd = vec![f64::NAN; n];
+                l.learn(&played, &short, &thd, &thd);
+                if had_suspect {
+                    retest_rounds += 1;
+                }
+            }
+            extra_rounds += retest_rounds;
+            if l.bands.iter().any(|b| b.bad_db.is_some()) {
+                hit += 1;
+            }
+        }
+        let rate = 100.0 * hit as f64 / sessions as f64;
+        let mean_extra_rounds = extra_rounds as f64 / sessions as f64;
+        // A stereo laptop spot plays 3 sweeps per round (L, R, Both), ~7.5 s per sweep (~22.5 s/round).
+        println!(
+            "false limit rate at sigma=0.56 dB: {rate:.2}% ({hit}/{sessions}); \
+             mean extra retest rounds/speaker: {mean_extra_rounds:.3} \
+             ({:.2} extra sweeps, {:.1} s/spot at 3 sweeps/round, 7.5 s/sweep)",
+            mean_extra_rounds * 3.0,
+            mean_extra_rounds * 3.0 * 7.5
+        );
+        assert!(rate < 2.0, "false limit rate {rate:.2}% must be < 2%");
+    }
+
+    #[test]
+    fn true_no_rise_limit_still_found_and_distortion_stops_immediately() {
+        // Distortion stops on the very first reading (no retest).
+        let mut l = Limits::new();
+        let n = l.bands.len();
+        let b = l.band_of(600.0);
+        let mut played = vec![0.0; n];
+        played[b] = 6.0;
+        let mut thd = vec![0.001; n];
+        thd[b] = 0.2;
+        l.learn(&played, &vec![0.0; n], &thd, &vec![0.001; n]);
+        assert_eq!(l.bands[b].bad_db, Some(6.0));
+        assert_eq!(l.bands[b].why, Why::Distorts);
+
+        // A true NoRise compression limit is still found within RESOLUTION_DB.
+        for limit in [2.0, 4.0, 6.5, 9.0] {
+            let mut l = Limits::new();
+            let mut rounds = 0;
+            while l.open(b) {
+                rounds += 1;
+                let t = l.try_db(b);
+                let mut played = vec![0.0; n];
+                played[b] = t;
+                let mut short = vec![0.0; n];
+                if t > limit {
+                    // Hard cap at `limit`: anything above fails the no-rise threshold.
+                    short[b] = (t - limit).max(NO_RISE_DB.max(t / 3.0) + 0.5);
+                }
+                l.learn(&played, &short, &vec![f64::NAN; n], &vec![f64::NAN; n]);
+                assert!(rounds <= 12, "limit {limit}: too many rounds ({rounds})");
+            }
+            let clean = l.bands[b].clean_db;
+            assert!(
+                clean <= limit + 1e-9 && clean >= limit - RESOLUTION_DB,
+                "limit {limit}: clean {clean:.2} after {rounds} rounds"
+            );
+        }
     }
 }
