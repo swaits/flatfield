@@ -22,7 +22,8 @@ use flatfield_audio::{
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
 use flatfield_session::{
-    AutosaveSession, RecentEntry, RecentSessions, ScenarioKind, SessionError, SubwooferQuestion,
+    AutosaveSession, RecentEntry, RecentSessions, ScenarioKind, SessionError, SessionLock,
+    SubwooferQuestion,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -305,6 +306,10 @@ pub struct FlatfieldApp {
     pub(crate) recent_list: Vec<RecentEntry>,
     /// Active incremental autosave session while measuring.
     pub(crate) autosave: Option<Arc<Mutex<AutosaveSession>>>,
+    /// Advisory writer lock on an opened packed `.flatfield` file.
+    pub(crate) session_lock: Option<SessionLock>,
+    /// True when the active session is opened read-only (locked by another copy or non-writable).
+    pub(crate) read_only_session: bool,
     /// An autosave being zipped into its `.flatfield` file in the background.
     pub(crate) packing: Option<Packing>,
     /// A saved session being read in the background.
@@ -415,6 +420,8 @@ impl FlatfieldApp {
             },
             recent_list: Vec::new(),
             autosave: None,
+            session_lock: None,
+            read_only_session: false,
             packing: None,
             opening: None,
             active_session_path: None,
@@ -532,6 +539,12 @@ impl FlatfieldApp {
         Scenario::from_session_kind(self.kind)
     }
 
+    /// Whether the active session was opened read-only (another copy holds the writer lock).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_session
+    }
+
     /// Whether a measurement session is active (started via "New measurement" or opened
     /// from disk). On cold Home this is `false` and all six calibration steps are locked.
     #[must_use]
@@ -588,6 +601,8 @@ impl FlatfieldApp {
         }
         self.start_packing();
         self.autosave = None;
+        self.session_lock = None;
+        self.read_only_session = false;
         self.active_session_path = None;
         self.has_active_session = true;
         self.opened_from_disk = false;

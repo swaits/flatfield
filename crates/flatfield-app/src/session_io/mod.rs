@@ -6,7 +6,8 @@ use crate::worker::Worker;
 use flatfield_session::{
     AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
     DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
-    SessionCapture, SessionDevices, SessionError, SpotSpec, SubwooferQuestion, work_dir_for,
+    SessionCapture, SessionDevices, SessionError, SessionLock, SpotSpec, SubwooferQuestion,
+    lock_path_for, work_dir_for,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -133,6 +134,9 @@ impl FlatfieldApp {
             return;
         }
         self.sub_count = Some(usize::from(answer));
+        if self.read_only_session {
+            return;
+        }
         let stored = self.stored_sub_answer();
         if let Some(auto) = self.autosave.clone() {
             if let Ok(mut g) = auto.lock()
@@ -230,6 +234,7 @@ impl FlatfieldApp {
         if let Some(active) = &self.active_level {
             active.stop.stop();
         }
+        self.session_lock = None;
         let path = path.to_path_buf();
         if path.is_dir()
             && path
@@ -261,6 +266,8 @@ impl FlatfieldApp {
         self.recovery_notice = loaded.recovery_notice;
         self.active_session_path = Some(path.clone());
         self.autosave = loaded.autosave.map(|a| Arc::new(Mutex::new(a)));
+        self.session_lock = loaded.session_lock;
+        self.read_only_session = loaded.read_only;
         self.has_active_session = true;
         self.opened_from_disk = true;
         self.kind = session.manifest.scenario;
@@ -386,7 +393,7 @@ impl FlatfieldApp {
     /// Start zipping the active autosave in the background (leaving Review):
     /// encoding every recording takes seconds.
     pub(crate) fn start_packing(&mut self) {
-        if self.autosave.is_none() {
+        if self.autosave.is_none() || self.read_only_session {
             return;
         }
         self.wait_for_packing(None);
@@ -429,6 +436,12 @@ impl FlatfieldApp {
         } else if let Some(Ok((path, session))) = packed {
             self.record_recent(&path, &session);
             self.refresh_recents();
+            if self.active_session_path.as_deref() == Some(path.as_path())
+                && self.session_lock.is_none()
+                && !self.read_only_session
+            {
+                self.session_lock = SessionLock::acquire(lock_path_for(&path)).ok();
+            }
         }
     }
 
@@ -521,6 +534,12 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn ensure_autosave(&mut self) -> Result<(), SessionError> {
+        if self.read_only_session {
+            return Err(SessionError::Locked(
+                "Another copy of Flatfield has this measurement open — opened to look at only."
+                    .into(),
+            ));
+        }
         self.wait_for_packing(None);
         if let Some(auto) = &self.autosave {
             if let Ok(mut g) = auto.lock() {
@@ -581,7 +600,10 @@ impl FlatfieldApp {
         let Some(e) = self.review.solved().map(|s| s.session_miss().1) else {
             return;
         };
-        if self.error_db_noted.is_some_and(|n| (n - e).abs() < 1e-9) || self.is_measuring() {
+        if self.read_only_session
+            || self.error_db_noted.is_some_and(|n| (n - e).abs() < 1e-9)
+            || self.is_measuring()
+        {
             return;
         }
         self.error_db_noted = Some(e);
@@ -644,6 +666,8 @@ pub(crate) struct LoadedSession {
     pub(crate) recovery_notice: Option<String>,
     /// Set when the measurement was unfinished and goes on being autosaved.
     pub(crate) autosave: Option<AutosaveSession>,
+    pub(crate) session_lock: Option<SessionLock>,
+    pub(crate) read_only: bool,
     /// The session's own calibration state (strictly isolated from connected mic).
     pub(crate) calibration: SessionCalibration,
     pub(crate) spots: Vec<Option<SpotMeasurement>>,
@@ -712,12 +736,53 @@ pub(crate) fn without_samples(session: &Session) -> Session {
 /// background thread. Uses strictly the session's own calibration, never the
 /// connected microphone's.
 pub(crate) fn read_session(path: PathBuf) -> Result<LoadedSession, String> {
-    let (opened, autosave) = if work_dir_for(&path).is_dir() {
-        let (auto, opened) = AutosaveSession::resume(&path).map_err(|e| e.plain_message())?;
-        (opened, Some(auto))
+    let (opened, autosave, session_lock, read_only) = if path.is_dir()
+        || work_dir_for(&path).is_dir()
+    {
+        match AutosaveSession::resume(&path) {
+            Ok((auto, opened)) => (opened, Some(auto), None, false),
+            Err(SessionError::Locked(notice)) => {
+                let mut opened = Session::open(&path).map_err(|e| e.plain_message())?;
+                let msg = match opened.recovery_notice.take() {
+                    Some(r) => format!("{notice} {r}"),
+                    None => notice,
+                };
+                opened.recovery_notice = Some(msg);
+                (opened, None, None, true)
+            }
+            Err(e) => return Err(e.plain_message()),
+        }
     } else {
-        let opened = Session::open(&path).map_err(|e| e.plain_message())?;
-        (opened, None)
+        if !path.is_file() {
+            return Err(Session::open(&path)
+                .expect_err("non-file session must fail")
+                .plain_message());
+        }
+        let (session_lock, read_only, notice) = match SessionLock::acquire(lock_path_for(&path)) {
+            Ok(lock) => (Some(lock), false, None),
+            Err(SessionError::Locked(msg)) => (None, true, Some(msg)),
+            Err(SessionError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                (
+                    None,
+                    true,
+                    Some(
+                        "This measurement is in a read-only folder — opened to look at only."
+                            .into(),
+                    ),
+                )
+            }
+            Err(e) => return Err(e.plain_message()),
+        };
+        let mut opened = Session::open(&path).map_err(|e| e.plain_message())?;
+        if let Some(msg) = notice {
+            opened.recovery_notice = Some(msg);
+        }
+        (opened, None, session_lock, read_only)
     };
     if opened.session.decisions != serde_json::json!({}) {
         serde_json::from_value::<Decisions>(opened.session.decisions.clone())
@@ -758,6 +823,8 @@ pub(crate) fn read_session(path: PathBuf) -> Result<LoadedSession, String> {
         session: without_samples(&opened.session),
         recovery_notice: opened.recovery_notice,
         autosave,
+        session_lock,
+        read_only,
         calibration,
         spots,
     })

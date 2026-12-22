@@ -604,3 +604,86 @@ fn the_device_watcher_ends_with_the_app() {
         "the watcher still runs after its app is gone"
     );
 }
+
+#[test]
+fn second_copy_opens_read_only_with_notice_and_killed_copy_frees_lock() {
+    if let Some(target) = std::env::var_os("FLATFIELD_LOCK_CHILD") {
+        let _lock = flatfield_session::SessionLock::acquire(flatfield_session::lock_path_for(
+            Path::new(&target),
+        ))
+        .unwrap();
+        println!("LOCKED");
+        std::thread::park_timeout(Duration::from_secs(60));
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("flatfield-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old_session_2spot.flatfield");
+    let packed = dir.join("packed.flatfield");
+    std::fs::copy(&fixture, &packed).unwrap();
+
+    // Two copies on a packed session: second copy opens read-only and says so.
+    let h1 = opened(&packed, &dir);
+    assert!(!h1.state().is_read_only());
+    let mut h2 = opened(&packed, &dir);
+    assert!(h2.state().is_read_only());
+    assert_eq!(h2.state().measured_spots(), 2);
+    let notice = h2.state().recovery_notice().unwrap_or("");
+    assert!(
+        notice.contains("look at only"),
+        "expected read-only notice on second copy, got {notice:?}"
+    );
+    assert!(h2.state_mut().ensure_autosave().is_err());
+    drop(h1);
+    drop(h2);
+
+    // Two copies on an active .work session: second copy still opens read-only.
+    let work_target = dir.join("working.flatfield");
+    std::fs::copy(&packed, &work_target).unwrap();
+    let (auto, _) = AutosaveSession::resume(&work_target).unwrap();
+    let h3 = opened(&work_target, &dir);
+    assert!(h3.state().is_read_only());
+    assert_eq!(h3.state().measured_spots(), 2);
+    assert!(
+        h3.state()
+            .recovery_notice()
+            .unwrap_or("")
+            .contains("look at only")
+    );
+    drop(h3);
+    drop(auto);
+
+    // A killed copy's lock is free again.
+    use std::io::BufRead as _;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::tests::second_copy_opens_read_only_with_notice_and_killed_copy_frees_lock",
+            "--nocapture",
+        ])
+        .env("FLATFIELD_LOCK_CHILD", &packed)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .any(|l| l.trim() == "LOCKED");
+    assert!(ready, "child never acquired lock");
+    let locked_view = opened(&packed, &dir);
+    assert!(locked_view.state().is_read_only());
+    drop(locked_view);
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let after_kill = opened(&packed, &dir);
+    assert!(
+        !after_kill.state().is_read_only(),
+        "killed copy's lock must be free again"
+    );
+    drop(after_kill);
+    let _ = std::fs::remove_dir_all(&dir);
+}

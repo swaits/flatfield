@@ -60,6 +60,10 @@ pub enum SessionError {
     /// Structural validation error (missing required entry, unsafe path, sample mismatch).
     #[error("{0}")]
     Corrupt(String),
+
+    /// Another copy of Flatfield holds the writer lock on this session.
+    #[error("{0}")]
+    Locked(String),
 }
 
 impl SessionError {

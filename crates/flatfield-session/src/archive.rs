@@ -41,6 +41,87 @@ pub fn work_dir_for(session_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Lock file path next to a packed `.flatfield` file (`<file>.lock`).
+#[must_use]
+pub fn lock_path_for(session_path: &Path) -> PathBuf {
+    let mut os = session_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Advisory writer lock for a packed `.flatfield` session file.
+/// The OS releases the lock immediately if the process crashes or is killed.
+#[derive(Debug)]
+pub struct SessionLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl SessionLock {
+    /// Try to acquire an exclusive writer lock at `path` without blocking.
+    pub fn acquire(path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let path = path.as_ref().to_path_buf();
+        for _ in 0..16 {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let fd_meta = file.metadata()?;
+                        if let Ok(path_meta) = std::fs::metadata(&path)
+                            && fd_meta.ino() == path_meta.ino()
+                            && fd_meta.dev() == path_meta.dev()
+                        {
+                            return Ok(Self {
+                                path,
+                                file: Some(file),
+                            });
+                        }
+                        continue;
+                    }
+                    #[cfg(not(unix))]
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(SessionError::Locked(
+                        "Another copy of Flatfield has this measurement open — opened to look at \
+                         only."
+                            .into(),
+                    ));
+                }
+                Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
+            }
+        }
+        Err(SessionError::Locked(
+            "Another copy of Flatfield has this measurement open — opened to look at only.".into(),
+        ))
+    }
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.path);
+            self.file.take();
+        }
+        #[cfg(not(unix))]
+        {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// A temporary name of this write's own (`<file>.<process>-<n>.tmp`), so two
 /// saves at once never share one.
 fn tmp_path_for(path: &Path) -> PathBuf {
@@ -675,7 +756,7 @@ pub struct AutosaveSession {
     target_path: PathBuf,
     work_dir: PathBuf,
     session: Session,
-    _lock: File,
+    _lock: Option<File>,
 }
 
 impl AutosaveSession {
@@ -691,7 +772,7 @@ impl AutosaveSession {
         // A failed create leaves nothing behind.
         let made = (|| {
             let mut me = Self {
-                _lock: Self::init_dirs(&work_dir)?,
+                _lock: Some(Self::init_dirs(&work_dir)?),
                 target_path,
                 work_dir: work_dir.clone(),
                 session: Session::new(manifest),
@@ -748,7 +829,7 @@ impl AutosaveSession {
             target_path,
             work_dir,
             session: opened.session.clone(),
-            _lock,
+            _lock: Some(_lock),
         };
         if unpack || me.session.manifest.schema_version == 1 {
             me.set_decisions(opened.session.decisions.clone())?;
@@ -760,9 +841,9 @@ impl AutosaveSession {
 
     fn init_dirs(work_dir: &Path) -> Result<File, SessionError> {
         let lock = fs::File::create(work_dir.join(".lock"))?;
-        let busy = "This measurement is already open. Close it and try again.";
+        let busy = "Another copy of Flatfield has this measurement open — opened to look at only.";
         lock.try_lock()
-            .map_err(|_| SessionError::Corrupt(busy.into()))?;
+            .map_err(|_| SessionError::Locked(busy.into()))?;
         for name in ["", "captures", "calibration"] {
             let dir = work_dir.join(name);
             fs::create_dir_all(&dir)?;
@@ -1012,10 +1093,11 @@ impl AutosaveSession {
     /// Pack every finished spot into the `.flatfield` file; sweeps of a run that
     /// did not finish are left out (that spot keeps what it had). After packing,
     /// retire the manifest first so interrupted cleanup can never shadow the archive.
-    pub fn finish(self) -> Result<PathBuf, SessionError> {
+    pub fn finish(mut self) -> Result<PathBuf, SessionError> {
         self.session.save(&self.target_path)?;
         fs::remove_file(self.work_dir.join("manifest.json"))?;
         sync_dir(&self.work_dir)?;
+        self._lock.take();
         fs::remove_dir_all(&self.work_dir)?;
         sync_dir(self.work_dir.parent().unwrap())?;
         Ok(self.target_path)
