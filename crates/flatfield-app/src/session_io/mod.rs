@@ -683,6 +683,7 @@ impl FlatfieldApp {
         }
         let missing = || SessionError::Corrupt("No save folder is available.".into());
         let dir = self.sessions_dir.as_ref().ok_or_else(missing)?;
+        std::fs::create_dir_all(dir)?;
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()) as i64;
@@ -697,10 +698,14 @@ impl FlatfieldApp {
             suffix += 1;
         }
         let manifest = self.build_session_manifest();
+        let mut attempt = 0u32;
         let mut auto = loop {
             match AutosaveSession::create(&target_path, manifest.clone()) {
                 Ok(a) => break a,
-                Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(SessionError::Io(e))
+                    if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 32 =>
+                {
+                    attempt += 1;
                     target_path = dir.join(format!("{stem} ({suffix}).flatfield"));
                     suffix += 1;
                 }
