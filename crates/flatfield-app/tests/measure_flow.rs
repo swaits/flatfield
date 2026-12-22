@@ -22,8 +22,13 @@ struct GatedFakeBackend {
 impl GatedFakeBackend {
     fn for_stop() -> (Arc<Self>, mpsc::Receiver<()>) {
         let (started_tx, started_rx) = mpsc::channel();
+        // A live mic hears faint room hiss: digital silence would end Level unplayed.
+        let mut inner = FakeBackend::delay_gain(480, 0.5);
+        inner.ambient = (0..48_000)
+            .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
+            .collect();
         let backend = Arc::new(Self {
-            inner: FakeBackend::delay_gain(480, 0.5),
+            inner,
             started_tx: Mutex::new(Some(started_tx)),
             release_rx: Mutex::new(None),
             wait_for_stop: true,
@@ -353,7 +358,9 @@ impl Paced {
         Arc::new(Self {
             inner: FakeBackend::with_closure(|played| {
                 let mut sys = SimSystem::flat(48_000.0);
-                sys.gain = 0.5;
+                // About the 70 dB the assumed Level reading says (0.5 read 92 dB at
+                // the ear: the sweep guard rightly stops that).
+                sys.gain = 0.05;
                 sys.latency_s = 0.004;
                 sys.snr_db = Some(50.0);
                 sys.run(played, 48_000)

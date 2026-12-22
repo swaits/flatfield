@@ -245,4 +245,34 @@ mod tests {
         assert_eq!(compare(-40.0, -52.0), Verdict::Quieter(12.0));
         assert_eq!(compare(f64::NAN, -10.0), Verdict::Same);
     }
+
+    /// With no Level reading to compare with, only the ear rule can stop a sweep: a
+    /// flat 0 dB transfer at −11 dBFS reads 98 dB on the nominal mic, over its 79.
+    #[test]
+    fn a_sweep_over_the_ear_limit_stops_without_any_jump() {
+        let delta = |a: f64| {
+            let mut samples = vec![0.0; 4096];
+            samples[0] = a;
+            Ir {
+                samples,
+                fs: 48_000.0,
+                t0: 0.0,
+            }
+        };
+        let mut g = Guard::new(None, None, -11.0, 2);
+        let quiet = g.check_irs("Left", &delta(1e-3), &delta(1e-3), -11.0);
+        assert!(
+            quiet.is_ok_and(|s| (s.at_ear - 38.0).abs() < 1.0),
+            "{quiet:?}"
+        );
+        let loud = g.check_irs("Right", &delta(1.0), &delta(1.0), -11.0);
+        let Err((why, seen)) = loud else {
+            panic!("{loud:?}")
+        };
+        assert_eq!(why, TOO_LOUD);
+        assert!(
+            (seen.at_ear - 98.0).abs() < 1.0 && seen.change_db.is_none(),
+            "{seen:?}"
+        );
+    }
 }

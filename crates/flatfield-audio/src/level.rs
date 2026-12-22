@@ -481,10 +481,9 @@ pub fn run_level(
     stream_req.set_quieter_db(START_QUIETER_DB);
     let level = stream_req.clone();
 
-    // A private stop: the person's Stop and the loop's own end both end it.
-    let stop = StopHandle::new();
-    let user_stop = req.stop.clone();
-    stream_req.stop = stop.clone();
+    // The person's Stop ends the stream even when no input arrives; the loop's own
+    // end stops it too, and `update.ended` tells the two apart.
+    let stop = req.stop.clone();
     let settle = (SETTLE_S * fs) as usize;
     let mut quiet = Step::new(START_QUIETER_DB, 0);
     let mut ahead_min = f64::INFINITY;
@@ -501,9 +500,6 @@ pub fn run_level(
         stream_req,
         &mut |chunk| {
             captured += chunk.len();
-            if user_stop.is_stopped() {
-                stop.stop();
-            }
             if stop.is_stopped() {
                 return;
             }
@@ -516,7 +512,7 @@ pub fn run_level(
             }
             let now = captured;
             frames.push(chunk, |frame, end| {
-                if stop.is_stopped() || user_stop.is_stopped() {
+                if stop.is_stopped() {
                     return;
                 }
                 update.t_s = req.noise_s + end as f64 / fs;
@@ -601,7 +597,7 @@ pub fn run_level(
         },
     )?;
     Ok(LevelOutcome {
-        stopped: user_stop.is_stopped() && update.ended.is_none(),
+        stopped: stop.is_stopped() && update.ended.is_none(),
         last: update,
         room_too_loud: false,
         noise_capture: silence,
@@ -1131,6 +1127,52 @@ mod tests {
         }
         let s = simulate(70.0, 1.0, 85.0, 1e-4, never, |r| r.wall_s = wall);
         assert_eq!(ended(&s), Some(LevelEnd::Paused), "{:?}", s.out.last.t_s);
+    }
+
+    /// Input stalls (no audio arrives) while the sound plays: Stop still ends it.
+    #[test]
+    fn stop_ends_the_sound_even_when_no_input_arrives() {
+        struct Stalled(FakeBackend);
+        impl Backend for Stalled {
+            fn devices(&self) -> crate::Result<Vec<crate::DeviceInfo>> {
+                self.0.devices()
+            }
+            fn play_record(
+                &self,
+                o: &str,
+                i: &str,
+                req: crate::PlayRecordRequest,
+            ) -> crate::Result<crate::Capture> {
+                self.0.play_record(o, i, req)
+            }
+            fn record(&self, i: &str, req: RecordRequest) -> crate::Result<crate::Capture> {
+                self.0.record(i, req)
+            }
+            fn play_loop(
+                &self,
+                _: &str,
+                _: &str,
+                req: LoopStreamRequest,
+                _: &mut dyn FnMut(&[f64]),
+            ) -> crate::Result<()> {
+                while !req.stop.is_stopped() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Ok(())
+            }
+        }
+        let mut be = FakeBackend::delay_gain(0, 0.1);
+        be.ambient = white(48_000, 1e-4);
+        let req = LevelRequest::new("o", "i");
+        let stop = req.stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_level(&Stalled(be), req, &mut |_| {}).map(|o| o.stopped));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        stop.stop();
+        let out = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(matches!(out, Ok(Ok(true))), "{out:?}");
     }
 
     fn req_noise() -> f64 {
