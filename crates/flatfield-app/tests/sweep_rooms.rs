@@ -69,7 +69,7 @@ impl Room {
         // Stereo: include BOTH nearfield desks (d=0.65..1.1 m) and living rooms (d=1.2..2.8 m)
         // Laptop: speakers at (-0.15, 0.55) and (+0.15, 0.55)
         let (half_w, dist_y) = if stereo {
-            if seed % 4 == 0 {
+            if seed.is_multiple_of(4) {
                 // Nearfield desk stereo: 0.7..1.3 m wide, 0.65..1.1 m away
                 (u(0.35, 0.65), u(0.65, 1.10))
             } else {
