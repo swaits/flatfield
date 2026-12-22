@@ -31,6 +31,9 @@ const SINE_RMS_DB: f64 = 3.010_299_956_639_812;
 /// Shown when a sweep came back louder than the one before it, or than Level heard.
 pub const LOUDER: &str = "The sound got louder since the volume was checked, so measuring \
      stopped. Go back to Level and check the volume again.";
+/// Shown when a sweep came back much quieter: earlier and later takes are not mixed.
+pub const QUIETER: &str = "The sound got quieter since the volume was checked, so measuring \
+     stopped. Go back to Level and check the volume again.";
 /// Shown when a sweep was itself too loud.
 pub const TOO_LOUD: &str = "That sweep was too loud for your ears, so measuring stopped. Go \
      back to Level, turn the volume down and check it again.";
@@ -183,7 +186,8 @@ impl Guard {
             })
             .fold(f64::NEG_INFINITY, f64::max);
         let now = mid_db(raw);
-        let before = match self.last.iter().position(|(l, _)| l == label) {
+        let earlier = self.last.iter().position(|(l, _)| l == label);
+        let before = match earlier {
             Some(i) => Some(std::mem::replace(&mut self.last[i].1, now)),
             None => {
                 self.last.push((label.to_string(), now));
@@ -205,6 +209,9 @@ impl Guard {
         }
         match before.map(|b| compare(b, now)) {
             Some(Verdict::Louder(_)) => Err((LOUDER, seen)),
+            // Not dangerous, but takes either side of it must not be combined (a
+            // speaker quieter than Level heard them all together is just weaker here).
+            Some(Verdict::Quieter(_)) if earlier.is_some() => Err((QUIETER, seen)),
             _ => Ok(seen),
         }
     }
@@ -223,7 +230,7 @@ pub struct Seen {
 /// True when a run ended because the volume changed since Level.
 #[must_use]
 pub fn is_volume_stop(err: &MeasureError) -> bool {
-    matches!(err, MeasureError::Audio(AudioError::NotDirect(m)) if m == LOUDER || m == TOO_LOUD)
+    matches!(err, MeasureError::Audio(AudioError::NotDirect(m)) if m == LOUDER || m == QUIETER || m == TOO_LOUD)
 }
 
 #[cfg(test)]

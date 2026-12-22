@@ -8,7 +8,7 @@
 use flatfield_app::Decisions;
 use flatfield_app::measure_loop::{LoopRequest, LoopView, run_spot};
 use flatfield_app::safe_level::{Ceiling, HeldBy, LevelReading};
-use flatfield_app::sweep_guard::{LOUDER, TOO_LOUD};
+use flatfield_app::sweep_guard::{LOUDER, QUIETER, TOO_LOUD};
 use flatfield_audio::level::{LevelRequest, run_level};
 use flatfield_audio::spot::SpotChannel;
 use flatfield_audio::{
@@ -178,6 +178,22 @@ fn amplifier_up_between_rounds_of_one_speaker_stops_at_once() {
 fn amplifier_up_before_a_weak_speaker() {
     assert_eq!(jump_case([0.006, 0.02], 0, 20.0), (true, 1));
     assert_eq!(jump_case([0.006, 0.02], 0, 12.0), (true, 2));
+}
+
+/// The amplifier turned down 12 dB between rounds: earlier and later takes are not
+/// mixed; the run ends with its own sentence before another sweep plays.
+#[test]
+fn amplifier_down_between_rounds_is_not_mixed() {
+    let room = Room::new([0.02, 0.02]);
+    let reading = level(&room);
+    *room.jump.lock().unwrap() = Some((3, -12.0));
+    room.sweeps.store(0, Ordering::SeqCst);
+    let r = measure(&room, reading);
+    assert!(
+        matches!(&r, Err(MeasureError::Audio(AudioError::NotDirect(m))) if m == QUIETER),
+        "{r:?}"
+    );
+    assert_eq!(room.sweeps.load(Ordering::SeqCst), 4);
 }
 
 /// A real spot move: Level at a spot where Left dominates, measured where Right does

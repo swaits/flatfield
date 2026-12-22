@@ -79,7 +79,8 @@ fn owner_sessions_never_stop() {
             // As played: round by round (take), each speaker then all together.
             takes.sort_by_key(|c| (c.entry.take, c.entry.kind == CaptureKind::TogetherSweep));
             let mut guard = Guard::new(Some(&reading), cal.as_ref(), level.digital_dbfs, speakers);
-            let (mut loudest, mut rise) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let (mut loudest, mut rise, mut fall) =
+                (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY);
             for c in takes {
                 let Some(stim) = c.entry.stimulus else {
                     continue;
@@ -137,6 +138,7 @@ fn owner_sessions_never_stop() {
                     Ok(seen) => {
                         loudest = loudest.max(seen.at_ear);
                         rise = rise.max(seen.change_db.unwrap_or(f64::NEG_INFINITY));
+                        fall = fall.min(seen.change_db.unwrap_or(f64::INFINITY));
                     }
                     Err((why, seen)) => {
                         println!(
@@ -148,7 +150,7 @@ fn owner_sessions_never_stop() {
                 }
             }
             println!(
-                "  spot {spot}: loudest at the ear {loudest:.1} dB, largest rise {rise:+.1} dB"
+                "  spot {spot}: loudest at the ear {loudest:.1} dB, largest rise {rise:+.1} dB, largest drop {fall:+.1} dB"
             );
         }
     }
