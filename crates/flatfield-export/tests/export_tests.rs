@@ -570,6 +570,11 @@ fn round_trip_and_golden_graphic_eq() {
 fn round_trip_linked_hf_across_all_writers() {
     let corr = sample_linked_hf_correction();
     for profile in builtin_profiles() {
+        // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+        // tests (tests/soundsource_format.rs) cover it.
+        if !profile.constraints.per_channel {
+            continue;
+        }
         let out = temp_dir(&format!("linked-{}", profile.id));
         let paths = export(&corr, &profile, &out)
             .unwrap_or_else(|e| panic!("export failed for {}: {e}", profile.id));
@@ -588,6 +593,11 @@ fn round_trip_linked_hf_across_all_writers() {
 fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
     let corr = sample_per_channel_correction();
     for profile in builtin_profiles() {
+        // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+        // tests (tests/soundsource_format.rs) cover it.
+        if !profile.constraints.per_channel {
+            continue;
+        }
         let out = temp_dir(&format!("inst-{}", profile.id));
         let corr = if profile.id == "easyeffects" {
             no_trim_per_channel()
@@ -645,6 +655,7 @@ fn instruction_sheets_cover_paths_preamp_latency_and_no_stacking_warning() {
                     assert!(md.contains(place), "convolver steps lack {place}: {md}");
                 }
             }
+            FormatId::SoundSource => assert!(md.contains("SoundSource"), "{md}"),
             FormatId::GenericPeq | FormatId::GraphicEq => {
                 assert!(
                     md.to_lowercase().contains("delay"),
@@ -822,6 +833,11 @@ fn fix5_equalizer_apo_file_and_include_sheet() {
 fn fix6_latency_lines_are_per_format_and_honest() {
     let corr = sample_per_channel_correction();
     for profile in builtin_profiles() {
+        // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+        // tests (tests/soundsource_format.rs) cover it.
+        if !profile.constraints.per_channel {
+            continue;
+        }
         // EasyEffects uses the no-trim variant, which also has a delay.
         let c = if profile.id == "easyeffects" {
             no_trim_per_channel()
@@ -974,6 +990,11 @@ fn round_trip_global_residual_and_global_with_trim_delay() {
         ("global-trim", global_with_trim),
     ] {
         for profile in builtin_profiles() {
+            // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+            // tests (tests/soundsource_format.rs) cover it.
+            if !profile.constraints.per_channel {
+                continue;
+            }
             let out = temp_dir(&format!("{label}-{}", profile.id));
             let paths = export(&corr, &profile, &out).expect("export");
             let report = verify(&corr, &profile, &paths).expect("verify");
@@ -1016,6 +1037,11 @@ fn named_exports_sit_side_by_side_and_each_round_trips() {
         sample_linked_hf_correction(),
     ] {
         for profile in builtin_profiles() {
+            // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+            // tests (tests/soundsource_format.rs) cover it.
+            if !profile.constraints.per_channel {
+                continue;
+            }
             let out = temp_dir(&format!("named-{}", profile.id));
             let mut all: Vec<PathBuf> = Vec::new();
             for name in names {
