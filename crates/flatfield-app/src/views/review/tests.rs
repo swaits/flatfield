@@ -768,6 +768,7 @@ fn invalid_decisions_bounds_are_rejected() {
 
 #[test]
 fn review_verdict_empty_range_scored_points_and_asymmetry() {
+    let _pool_guard = pool_test_read();
     use crate::chart::{Line, hz_edge};
     assert_eq!(Line::After.names().1, "After (predicted)");
     let (freqs, base) = (grid(), db_curve(75.0, 800.0, 0.7, 5.0));

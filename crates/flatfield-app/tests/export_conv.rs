@@ -880,6 +880,8 @@ context.modules = [
     {{ name = libpipewire-module-spa-node-factory }}
     {{ name = libpipewire-module-client-node }}
     {{ name = libpipewire-module-access }}
+    # Real-time like the desktop's server: without it a busy core starves this one and it drops buffers.
+    {{ name = libpipewire-module-rt args = {{ nice.level = -11 rt.prio = 88 rtportal.enabled = false rtkit.enabled = false }} flags = [ ifexists nofail ] }}
     {{ name = libpipewire-module-adapter }}
     {{ name = libpipewire-module-link-factory }}
     {{ name = libpipewire-module-session-manager }}
