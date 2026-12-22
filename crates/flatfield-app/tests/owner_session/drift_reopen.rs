@@ -79,3 +79,337 @@ fn sweep_whose_end_reference_was_cut_off_still_loads() {
         "3 takes vs the 2 whole ones: {worst:.2} dB apart"
     );
 }
+
+/// Acceptance check for 3.1 (DSP-2) and 3.4 (DSP-8) on copies of the three owner sessions.
+/// Set `FLATFIELD_OWNER_SESSIONS_DIR` to a temp directory holding copies of the sessions
+/// (never the originals in `~/.local/share/flatfield/sessions`).
+#[test]
+#[ignore = "needs copies of owner sessions in FLATFIELD_OWNER_SESSIONS_DIR"]
+fn owner_sessions_shared_clock_and_plain_before() {
+    use flatfield_app::plot::MeasuredCurve;
+    use flatfield_app::review::{Decisions, build_channel_measurements, compute_solve};
+    use flatfield_audio::spot::TOGETHER_LABEL;
+    use flatfield_dsp::biquad::FilterSpec;
+    use flatfield_dsp::refine::remove;
+    use flatfield_dsp::repeats::{CombineConfig, Verdict, combine_played, played_level_db};
+    use flatfield_dsp::timing::{self, TimingConfig};
+    use flatfield_session::{CaptureKind, ScenarioKind, Session};
+
+    let dir = std::env::var("FLATFIELD_OWNER_SESSIONS_DIR")
+        .expect("set FLATFIELD_OWNER_SESSIONS_DIR to a temp copy dir");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("flatfield"))
+        .collect();
+    paths.sort();
+    assert_eq!(paths.len(), 3, "expected 3 owner sessions in {dir}");
+
+    let at = |c: &MeasuredCurve, f: f64| {
+        let i = c
+            .freqs_hz
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 / f).ln().abs().total_cmp(&(b.1 / f).ln().abs()))
+            .unwrap()
+            .0;
+        c.uncalibrated_db[i]
+    };
+
+    let mut worst_speaker = 0.0f64;
+    let mut worst_all = 0.0f64;
+    let mut worst_verify_a = 0.0f64;
+    let mut drift_outliers = 0usize;
+    let mut total_takes = 0usize;
+    for path in &paths {
+        let opened = Session::open(path).expect("open session");
+        let s = &opened.session;
+        let name = path.file_name().unwrap().to_string_lossy();
+        println!("=== {name} ===");
+
+        let drifts: Vec<f64> = s
+            .captures
+            .iter()
+            .filter(|c| {
+                !c.entry.close_mic
+                    && matches!(
+                        c.entry.kind,
+                        CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                    )
+            })
+            .filter_map(|c| {
+                let st = c.entry.stimulus?;
+                let sw = Sweep::new(SweepParams::from(st.sweep));
+                let rp = RefParams::from(st.timing_ref);
+                let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, st.tail_s);
+                let i0 = c.entry.playback_start_sample.min(c.samples.len());
+                let x: Vec<f64> = c.samples[i0..].iter().map(|&v| f64::from(v)).collect();
+                timing::estimate_drift(
+                    &x,
+                    &plan,
+                    &rp.signal(),
+                    sw.params.fs,
+                    &TimingConfig::default(),
+                )
+                .ok()
+            })
+            .collect();
+        let session_ppm = timing::median_drift(drifts.iter().copied());
+        let d_min = drifts.iter().copied().fold(f64::INFINITY, f64::min);
+        let d_max = drifts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let outliers = drifts
+            .iter()
+            .filter(|&&d| (d - session_ppm).abs() > 2.0)
+            .count();
+        drift_outliers += outliers;
+        total_takes += drifts.len();
+        println!(
+            "  session median drift = {session_ppm:+.3} ppm (n={}, range [{d_min:+.2}, {d_max:+.2}], >2ppm outliers={outliers})",
+            drifts.len()
+        );
+
+        // Check every spot via SpotMeasurement::from_captures (reused for DSP-8 check below)
+        let mut loaded_spots: Vec<Option<SpotMeasurement>> = Vec::new();
+        for spot in 1..=3 {
+            let m = SpotMeasurement::from_captures(spot, &s.captures, None)
+                .expect("spot loads")
+                .for_scenario(ScenarioKind::Laptop, &[], None);
+            for sc in &m.curves {
+                let mut caps: Vec<_> = s
+                    .captures
+                    .iter()
+                    .filter(|c| {
+                        c.entry.spot_index == Some(spot)
+                            && c.entry.target_label == sc.label
+                            && !c.entry.close_mic
+                            && matches!(
+                                c.entry.kind,
+                                CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                            )
+                    })
+                    .collect();
+                caps.sort_by_key(|c| c.entry.take);
+                let mut single_irs = Vec::new();
+                let mut single_levels = Vec::new();
+                for c in &caps {
+                    let Some(st) = c.entry.stimulus else {
+                        continue;
+                    };
+                    let sw = Sweep::new(SweepParams::from(st.sweep));
+                    let rp = RefParams::from(st.timing_ref);
+                    let reference = rp.signal();
+                    let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, st.tail_s);
+                    let i0 = c.entry.playback_start_sample.min(c.samples.len());
+                    let x: Vec<f64> = c.samples[i0..].iter().map(|&v| f64::from(v)).collect();
+                    let Ok(a) = timing::analyze_with_drift(
+                        &x,
+                        &plan,
+                        &sw,
+                        &reference,
+                        &TimingConfig::default(),
+                        session_ppm,
+                    ) else {
+                        continue;
+                    };
+                    let (ir, lv) = match &c.entry.played_through {
+                        Some(p) => {
+                            let f: Vec<FilterSpec> =
+                                p.filters.iter().map(|&z| FilterSpec::from(z)).collect();
+                            (
+                                remove(&a.ir, &f, p.gain_db),
+                                played_level_db(
+                                    &f,
+                                    p.gain_db,
+                                    a.ir.fs,
+                                    CombineConfig::default().band_hz,
+                                ),
+                            )
+                        }
+                        None => (a.ir, 0.0),
+                    };
+                    single_irs.push(ir);
+                    single_levels.push(lv);
+                }
+                let comb_self =
+                    combine_played(&single_irs, &single_levels, &CombineConfig::default());
+                let kept_curves: Vec<MeasuredCurve> = single_irs
+                    .iter()
+                    .zip(&comb_self.takes)
+                    .filter(|(_, r)| r.verdict == Verdict::Kept)
+                    .map(|(ir, _)| MeasuredCurve::from_ir_room_free(ir, None, 20.0))
+                    .collect();
+                if kept_curves.is_empty() {
+                    continue;
+                }
+                let mean_at = |f: f64| {
+                    kept_curves.iter().map(|c| at(c, f)).sum::<f64>() / kept_curves.len() as f64
+                };
+                let med_at = |f: f64| {
+                    let mut v: Vec<f64> = kept_curves.iter().map(|c| at(c, f)).collect();
+                    v.sort_by(f64::total_cmp);
+                    let k = v.len();
+                    if k % 2 == 1 {
+                        v[k / 2]
+                    } else {
+                        0.5 * (v[k / 2 - 1] + v[k / 2])
+                    }
+                };
+                let combined_plain =
+                    MeasuredCurve::from_ir_room_free(sc.ir.as_ref().expect("ir"), None, 20.0);
+                let diffs: Vec<(f64, f64)> = [5_000.0, 10_000.0, 12_500.0, 16_000.0, 19_000.0]
+                    .into_iter()
+                    .map(|f| (f, at(&combined_plain, f) - mean_at(f)))
+                    .collect();
+                let med_diffs: Vec<f64> = [10_000.0, 12_500.0, 16_000.0, 19_000.0]
+                    .into_iter()
+                    .map(|f| at(&combined_plain, f) - med_at(f))
+                    .collect();
+                let max_hi = diffs
+                    .iter()
+                    .filter(|(f, _)| *f >= 10_000.0)
+                    .map(|(_, d)| d.abs())
+                    .fold(0.0f64, f64::max);
+                worst_all = worst_all.max(max_hi);
+                if sc.label != TOGETHER_LABEL {
+                    worst_speaker = worst_speaker.max(max_hi);
+                }
+                if name.contains("16-04")
+                    && ((spot == 1 && sc.label == "Left") || (spot == 2 && sc.label == "Right"))
+                {
+                    worst_verify_a = worst_verify_a.max(max_hi);
+                }
+                let adj_10k = at(&sc.curve, 10_000.0) - at(&combined_plain, 10_000.0);
+                println!(
+                    "  spot {spot} {:12} (k={}) comb-mean: 5k {:+.2} 10k {:+.2} 12k5 {:+.2} 16k {:+.2} 19k {:+.2} | comb-med(16k/19k): {:+.2}/{:+.2} | curve-plain@10k={:+.2}",
+                    sc.label,
+                    kept_curves.len(),
+                    diffs[0].1,
+                    diffs[1].1,
+                    diffs[2].1,
+                    diffs[3].1,
+                    diffs[4].1,
+                    med_diffs[2],
+                    med_diffs[3],
+                    adj_10k,
+                );
+                if max_hi > 0.04 {
+                    let per16: Vec<String> = kept_curves
+                        .iter()
+                        .map(|c| format!("{:+.2}", at(c, 16_000.0)))
+                        .collect();
+                    let per19: Vec<String> = kept_curves
+                        .iter()
+                        .map(|c| format!("{:+.2}", at(c, 19_000.0)))
+                        .collect();
+                    let arrs: Vec<String> = comb_self
+                        .takes
+                        .iter()
+                        .filter(|r| r.verdict == Verdict::Kept)
+                        .map(|r| format!("{:+.2}", r.arrival))
+                        .collect();
+                    println!(
+                        "    takes @16k=[{}] @19k=[{}] arrivals=[{}]",
+                        per16.join(", "),
+                        per19.join(", "),
+                        arrs.join(", "),
+                    );
+                }
+            }
+            loaded_spots.push(Some(m));
+        }
+
+        // Check Review before curve vs plain measurement on 12-08 16-04 spot 3 Left
+        if name.contains("16-04") {
+            let spots = loaded_spots;
+            let s3_left = spots[2]
+                .as_ref()
+                .unwrap()
+                .curves
+                .iter()
+                .find(|c| c.label == "Left")
+                .unwrap();
+            let plain_10k = at(
+                &MeasuredCurve::from_ir_room_free(s3_left.ir.as_ref().unwrap(), None, 20.0),
+                10_000.0,
+            );
+            let shown_10k = at(&s3_left.curve, 10_000.0);
+            println!(
+                "  DSP-8 check 16-04 spot 3 Left @10k: shown={shown_10k:.3} plain={plain_10k:.3} diff={:+.3}",
+                shown_10k - plain_10k
+            );
+            let ch = build_channel_measurements(&spots, &[1.0, 1.0, 0.5], None);
+            let solver_ch = flatfield_app::review::build_solver_channel_measurements(
+                &spots,
+                &[1.0, 1.0, 0.5],
+                None,
+            );
+            let solved_with_model = flatfield_app::review::compute_solve_with_solver_until(
+                &Decisions::for_scenario(ScenarioKind::Laptop),
+                &ch,
+                &solver_ch,
+                None,
+                flatfield_dsp::optimize::REPEAT_FLOOR_DB,
+                &|| false,
+            )
+            .expect("solved with model");
+            let solved_plain = compute_solve(&Decisions::for_scenario(ScenarioKind::Laptop), &ch);
+            let left_before_model = solved_with_model
+                .speaker_plots
+                .iter()
+                .find(|p| p.name == "Left")
+                .unwrap();
+            let left_before_plain = solved_plain
+                .speaker_plots
+                .iter()
+                .find(|p| p.name == "Left")
+                .unwrap();
+            let before_diff = left_before_model
+                .overall_measured
+                .iter()
+                .zip(&left_before_plain.overall_measured)
+                .map(|(a, b)| (a.y - b.y).abs())
+                .fold(0.0f64, f64::max);
+            let freqs = flatfield_dsp::target::grid();
+            let i10k = freqs.partition_point(|&f| f < 10_000.0);
+            let corr_model = solved_with_model
+                .primary
+                .correction
+                .response_db(0, 48_000.0, &freqs)[i10k]
+                - solved_with_model.primary.correction.preamp_db;
+            let corr_plain = solved_plain
+                .primary
+                .correction
+                .response_db(0, 48_000.0, &freqs)[i10k]
+                - solved_plain.primary.correction.preamp_db;
+            println!(
+                "  Review Left before@10k={:.3} (max |with_model - plain| = {before_diff:.6} dB); corr@10k with_model={corr_model:+.2} vs plain={corr_plain:+.2}",
+                left_before_model
+                    .overall_measured
+                    .iter()
+                    .min_by(|a, b| (a.x - 4.0).abs().total_cmp(&(b.x - 4.0).abs()))
+                    .unwrap()
+                    .y
+            );
+            assert!(
+                (shown_10k - plain_10k).abs() < 1e-6,
+                "DSP-8: spot 3 Left @10k differs from plain by {:+.3} dB",
+                shown_10k - plain_10k
+            );
+            assert!(
+                before_diff < 1e-9,
+                "DSP-8: Review before curve changed by {before_diff:.6} dB under model_adjust_db"
+            );
+        }
+    }
+    println!(
+        "SUMMARY: drift_outliers={drift_outliers}/{total_takes}, verify_a_table_worst(10-19k)={worst_verify_a:.3} dB, worst_speaker_mean(10-19k)={worst_speaker:.3} dB, worst_all_mean(10-19k)={worst_all:.3} dB"
+    );
+    assert_eq!(
+        drift_outliers, 0,
+        "DSP-2: found {drift_outliers} >2 ppm cycle-slip drift outliers across {total_takes} takes"
+    );
+    assert!(
+        worst_verify_a <= 0.05,
+        "DSP-2: verify-a table worst combined-minus-mean 10-19k = {worst_verify_a:.3} dB > 0.05"
+    );
+}

@@ -1347,10 +1347,20 @@ fn solve_of(view: &LoopView, base: &Decisions, pushing: bool) -> flatfield_app::
     let spots = [Some(m), None, None];
     let channels =
         flatfield_app::review::build_channel_measurements(&spots, &[1.0, 1.0, 0.5], None);
+    let solver_channels =
+        flatfield_app::review::build_solver_channel_measurements(&spots, &[1.0, 1.0, 0.5], None);
     let mut d = base.clone();
     d.room_free_from_hz = flatfield_app::review::room_free_from_hz(&spots);
     d.set_proven(&view.proven, pushing);
-    flatfield_app::review::compute_solve(&d, &channels)
+    flatfield_app::review::compute_solve_with_solver_until(
+        &d,
+        &channels,
+        &solver_channels,
+        None,
+        flatfield_dsp::optimize::REPEAT_FLOOR_DB,
+        &|| false,
+    )
+    .expect("solve finishes")
 }
 
 /// The Measure screen's per-round errors, the session list's error and Review's loudness

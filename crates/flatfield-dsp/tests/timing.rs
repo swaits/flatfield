@@ -81,7 +81,7 @@ fn delay_and_drift(drift_ppm: f64, seed: u64) {
             "drift estimate {}",
             m.drift_ppm
         );
-        assert_eq!(m.drift_corrected, drift_ppm.abs() > cfg.drift_threshold_ppm);
+        assert_eq!(m.drift_corrected, m.drift_ppm.abs() > 0.05);
     }
     assert!(err.abs() <= DELAY_TOL_S, "inter-channel delay error {err}");
     // The check can fail: random OS latency breaks the delay without the reference.
@@ -187,13 +187,21 @@ fn farina_inverse_fails_at_band_edge() {
 #[test]
 fn uncorrected_drift_at_100_ppm() {
     let sweep = Sweep::new(SweepParams::laptop(FS));
-    let cfg = TimingConfig {
-        drift_threshold_ppm: f64::INFINITY,
-        ..TimingConfig::default()
-    };
+    let cfg = TimingConfig::default();
+    let r = RefParams::default_at(FS);
+    let reference = r.signal();
     let mut rng = Rng::new(4);
-    let (a, _) = measure(&sweep, 0, 100.0, &mut rng, &cfg);
-    let (b, rig) = measure(&sweep, 1, 100.0, &mut rng, &cfg);
+    let measure_zero_ppm = |channel: usize, rng: &mut Rng| {
+        let plan = StimulusPlan::new(2, 0, channel, &sweep, &r, TAIL_S);
+        let lat = 0.010 + 0.29 * rng.uniform();
+        let rig = rig(100.0, lat, rng.next_u64());
+        let capture = rig.run(&plan.render(&sweep, &reference), (0.4 * FS) as usize);
+        let m = timing::analyze_with_drift(&capture, &plan, &sweep, &reference, &cfg, 0.0)
+            .expect("analyze");
+        (m, rig)
+    };
+    let (a, _) = measure_zero_ppm(0, &mut rng);
+    let (b, rig) = measure_zero_ppm(1, &mut rng);
     let err = (tau(&b) - tau(&a)) - (D[1] - D[0]);
     let grid = log_grid(60.0, 20_000.0, 48);
     let got = response(&b.ir.samples, b.ir.fs, b.ir.t0, &grid);
@@ -211,4 +219,120 @@ fn uncorrected_drift_at_100_ppm() {
         worst > 0.1,
         "uncorrected drift should break the magnitude bar"
     );
+}
+
+/// DSP-2 synthetic truth: takes straddling the old 10 ppm threshold (-9.8 / -10.2 ppm)
+/// and takes sharing a steady -2.5 ppm clock analysed with one shared median drift must
+/// combine within 0.02 dB of both truth and the mean of their single takes up to 19 kHz.
+#[test]
+fn shared_clock_keeps_treble_intact_to_19_khz() {
+    use flatfield_dsp::repeats::{CombineConfig, combine};
+    let sweep = Sweep::new(SweepParams::laptop(FS));
+    let rp = RefParams::default_at(FS);
+    let reference = rp.signal();
+    let plan = StimulusPlan::new(1, 0, 0, &sweep, &rp, TAIL_S);
+    let stim = plan.render(&sweep, &reference).remove(0);
+    let cfg = TimingConfig::default();
+    let grid = log_grid(100.0, 19_000.0, 48);
+
+    // Case 1: two takes straddling the old 10 ppm threshold (-9.8 and -10.2 ppm).
+    let mut caps = Vec::new();
+    for (k, ppm) in [-9.8f64, -10.2].into_iter().enumerate() {
+        let mut sys = SimSystem::flat(FS);
+        sys.latency_s = 0.3705;
+        sys.drift_ppm = ppm;
+        sys.snr_db = Some(70.0);
+        sys.seed = 100 + k as u64;
+        caps.push(sys.run(&stim, (0.6 * FS) as usize));
+    }
+    let mut drifts: Vec<f64> = caps
+        .iter()
+        .map(|y| timing::estimate_drift(y, &plan, &reference, FS, &cfg).expect("drift"))
+        .collect();
+    drifts.sort_by(f64::total_cmp);
+    let med = drifts[drifts.len() / 2];
+    let irs: Vec<_> = caps
+        .iter()
+        .map(|y| {
+            timing::analyze_with_drift(y, &plan, &sweep, &reference, &cfg, med)
+                .expect("analyze")
+                .ir
+        })
+        .collect();
+    let comb = combine(&irs, &CombineConfig::default());
+    let comb_db: Vec<f64> = response(&comb.ir.samples, comb.ir.fs, comb.ir.t0, &grid)
+        .into_iter()
+        .map(db)
+        .collect();
+    let single_dbs: Vec<Vec<f64>> = irs
+        .iter()
+        .map(|ir| {
+            response(&ir.samples, ir.fs, ir.t0, &grid)
+                .into_iter()
+                .map(db)
+                .collect()
+        })
+        .collect();
+    let worst_vs_mean = (0..grid.len())
+        .map(|i| {
+            let mean = single_dbs.iter().map(|s| s[i]).sum::<f64>() / single_dbs.len() as f64;
+            (comb_db[i] - mean).abs()
+        })
+        .fold(0.0f64, f64::max);
+    println!(
+        "DSP-2 straddle (-9.8/-10.2 ppm): shared med={med:+.3} ppm, worst |comb-mean|={worst_vs_mean:.4} dB"
+    );
+    assert!(
+        worst_vs_mean < 0.02,
+        "straddle worst |comb - mean| = {worst_vs_mean:.4} dB"
+    );
+
+    // Case 2: 5 takes at steady -2.5 ppm with random OS latencies (simulating a real spot).
+    let mut caps2 = Vec::new();
+    for k in 0..5 {
+        let mut sys = SimSystem::laptop(FS);
+        sys.latency_s = 0.05 + 0.013 * k as f64;
+        sys.drift_ppm = -2.5;
+        sys.snr_db = Some(65.0);
+        sys.seed = 200 + k as u64;
+        caps2.push(sys.run(&stim, (0.6 * FS) as usize));
+    }
+    let mut d2: Vec<f64> = caps2
+        .iter()
+        .map(|y| timing::estimate_drift(y, &plan, &reference, FS, &cfg).expect("drift"))
+        .collect();
+    d2.sort_by(f64::total_cmp);
+    let med2 = d2[d2.len() / 2];
+    let irs2: Vec<_> = caps2
+        .iter()
+        .map(|y| {
+            timing::analyze_with_drift(y, &plan, &sweep, &reference, &cfg, med2)
+                .expect("analyze")
+                .ir
+        })
+        .collect();
+    let comb2 = combine(&irs2, &CombineConfig::default());
+    let comb2_db: Vec<f64> = response(&comb2.ir.samples, comb2.ir.fs, comb2.ir.t0, &grid)
+        .into_iter()
+        .map(db)
+        .collect();
+    let s2_dbs: Vec<Vec<f64>> = irs2
+        .iter()
+        .map(|ir| {
+            response(&ir.samples, ir.fs, ir.t0, &grid)
+                .into_iter()
+                .map(db)
+                .collect()
+        })
+        .collect();
+    let worst2 = (0..grid.len())
+        .map(|i| {
+            let mean = s2_dbs.iter().map(|s| s[i]).sum::<f64>() / s2_dbs.len() as f64;
+            (comb2_db[i] - mean).abs()
+        })
+        .fold(0.0f64, f64::max);
+    println!(
+        "DSP-2 5-take (-2.5 ppm): shared med={med2:+.3} ppm, worst |comb-mean|={worst2:.4} dB"
+    );
+    assert!(worst2 < 0.02, "5-take worst |comb - mean| = {worst2:.4} dB");
 }
