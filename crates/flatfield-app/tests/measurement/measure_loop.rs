@@ -1790,3 +1790,101 @@ fn owner_ir_loop_replay() {
         );
     }
 }
+
+#[test]
+fn two_clipped_sweeps_drop_level_with_note_and_finish() {
+    // Gain 120x causes -30 dBFS and -40 dBFS to clip (>= 0.999) and -50 dBFS to succeed cleanly.
+    let spy = Spy::with(
+        0.0,
+        false,
+        Some(Box::new(|_, _, _, samples| {
+            for v in samples {
+                *v *= 120.0;
+            }
+        })),
+    );
+    let (_, took, _, _, seen) = run_spy(spy).expect("recovers by dropping level");
+    assert!(
+        seen.notes
+            .iter()
+            .any(|n| n.contains("That sweep was too loud for the microphone, so it is being repeated quieter")),
+        "missing clip retake note: {:?}",
+        seen.notes
+    );
+    assert!(
+        took.iter()
+            .filter(|t| t.1 == 1)
+            .all(|(_, _, _, _, lvl)| (*lvl - -50.0).abs() < 1e-6),
+        "round 1 takes should reflect backed-off -50 dBFS level: {:?}",
+        took.iter().map(|t| (&t.0, t.1, t.4)).collect::<Vec<_>>()
+    );
+
+    // When every retry clips even at -60 dBFS, return Clipped within bounded retries.
+    let always = Spy::with(
+        0.0,
+        false,
+        Some(Box::new(|_, _, _, samples| {
+            for v in samples {
+                *v *= 10_000.0;
+            }
+        })),
+    );
+    let Err(err) = run_spy(always.clone()) else {
+        panic!("expected Clipped when all retries clip");
+    };
+    assert!(
+        matches!(err, flatfield_audio::MeasureError::Clipped),
+        "expected Clipped, got {err:?}"
+    );
+    assert!(always.calls.lock().unwrap().len() <= 4);
+}
+
+#[test]
+fn reopened_spot_with_sweep_lift_keeps_quiet_rounds() {
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+    use flatfield_dsp::timing::{RefParams, StimulusPlan};
+    use flatfield_session::{CaptureEntry, SessionCapture, StimulusParams};
+
+    let fs = 48_000.0;
+    let sim = SimSystem::laptop(fs);
+    let mut caps = Vec::new();
+    for (idx, level_db) in [(-30.0f64, 1usize), (-22.0, 2), (-22.0, 3)]
+        .into_iter()
+        .map(|(lvl, tk)| (tk, lvl))
+    {
+        let amp = flatfield_audio::dbfs_to_linear(level_db);
+        let sw_p = SweepParams::laptop(fs);
+        let mut play_p = sw_p;
+        play_p.amplitude = amp;
+        let sw = Sweep::new(play_p);
+        let mut rp = RefParams::default_at(fs);
+        rp.amplitude = amp;
+        let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, 1.0);
+        let played = plan.render(&sw, &rp.signal())[0].clone();
+        let mut s = sim.clone();
+        s.snr_db = None;
+        let mut cap = s.run(&played, (fs * 0.5) as usize);
+        let mut rng = Rng::new(100 + idx as u64);
+        for v in &mut cap {
+            *v += 1e-4 * rng.gaussian();
+        }
+        let stim = StimulusParams::standard(play_p, rp, 1.0, level_db, -10.0);
+        let mut entry = CaptureEntry::sweep(1, "Left", vec![0], idx, 48_000, stim);
+        entry.playback_start_sample = 0;
+        caps.push(SessionCapture {
+            entry,
+            samples: cap.into_iter().map(|v| v as f32).collect(),
+        });
+    }
+    let m = flatfield_app::SpotMeasurement::from_captures(1, &caps, None).expect("reopens spot");
+    let target = m.targets.iter().find(|t| t.label == "Left").expect("Left");
+    assert_eq!(target.dots.len(), 3);
+    assert!(
+        target
+            .dots
+            .iter()
+            .all(|&d| d == flatfield_app::Dot::Kept),
+        "expected all 3 takes Kept with +8 dB sweep lift: {:?}",
+        target.dots
+    );
+}

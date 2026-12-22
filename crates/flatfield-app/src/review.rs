@@ -293,6 +293,9 @@ pub struct Decisions {
     /// measured; every band may be lifted to [`push::CEILING_DB`]). `max_boost_db` turns
     /// them down.
     pub proven: Vec<ProvenSpeaker>,
+    /// True after a close-mic failure when the user chose "Continue without it".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_mic_skipped: bool,
     /// The Measure loop is solving: each band may boost to its next try, not only to
     /// what is proven.
     #[serde(skip)]
@@ -434,6 +437,8 @@ impl<'de> Deserialize<'de> for Decisions {
             channel_mode: ChannelModeChoice,
             #[serde(default)]
             proven: Vec<ProvenSpeaker>,
+            #[serde(default)]
+            close_mic_skipped: bool,
         }
 
         let raw = RawDecisions::deserialize(deserializer)?;
@@ -472,6 +477,7 @@ impl<'de> Deserialize<'de> for Decisions {
                 .into_iter()
                 .filter(|p| p.version >= PROVEN_VERSION)
                 .collect(),
+            close_mic_skipped: raw.close_mic_skipped,
             pushing: false,
             swept_from_hz: 0.0,
             room_free_from_hz: None,
@@ -502,6 +508,7 @@ impl Decisions {
             correct_up_to_hz: FULL_RANGE_HZ,
             channel_mode: ChannelModeChoice::Linked,
             proven: Vec::new(),
+            close_mic_skipped: false,
             pushing: false,
             swept_from_hz: 0.0,
             room_free_from_hz: None,
