@@ -43,6 +43,7 @@ pub struct PwNode {
     pub volume: Option<f64>,
     pub mute: Option<bool>,
     pub channel_volumes: Vec<f64>,
+    pub soft_volumes: Vec<f64>,
     /// The rate the node runs at right now (its negotiated `Format`), if it
     /// is running.
     pub rate: Option<u32>,
@@ -177,6 +178,7 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                     volume: None,
                     mute: None,
                     channel_volumes: Vec::new(),
+                    soft_volumes: Vec::new(),
                     rate: info["params"]["Format"]
                         .as_array()
                         .and_then(|f| f.first())
@@ -191,12 +193,18 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                             node.volume = Some(v);
                         }
                         if let Some(m) = pr.get("mute").and_then(Value::as_bool) {
-                            node.mute = Some(m);
+                            node.mute = Some(m || node.mute == Some(true));
                         }
-                        if let Some(cv) = pr.get("channelVolumes").and_then(Value::as_array)
-                            && !cv.is_empty()
-                        {
-                            node.channel_volumes = cv.iter().filter_map(Value::as_f64).collect();
+                        if pr["softMute"] == true {
+                            node.mute = Some(true);
+                        }
+                        for (key, levels) in [
+                            ("channelVolumes", &mut node.channel_volumes),
+                            ("softVolumes", &mut node.soft_volumes),
+                        ] {
+                            if let Some(cv) = pr[key].as_array() {
+                                *levels = cv.iter().filter_map(Value::as_f64).collect();
+                            }
                         }
                     }
                 }
@@ -381,7 +389,7 @@ impl PwGraph {
             expect
                 .iter()
                 .filter(|&&(_, capture)| capture)
-                .filter_map(|&(id, _)| Some((id, source_level(self.node_by_id(id)?)?)))
+                .filter_map(|&(id, _)| self.node_by_id(id).cloned())
                 .collect(),
         )
     }
@@ -1271,7 +1279,7 @@ impl Drop for GraphMonitor {
 /// [`source_level`]), so a volume that moves during a run is told from one that
 /// was already low.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct CardRoutes(pub Vec<(u64, Option<String>)>, pub Vec<(u64, f64)>);
+pub struct CardRoutes(pub Vec<(u64, Option<String>)>, pub Vec<PwNode>);
 
 /// A card's profile and routes without their volumes, to tell a port or
 /// profile switch from the person turning the volume.
@@ -1301,6 +1309,7 @@ fn card_layout(params: &Value) -> Option<String> {
 struct Seen {
     pid: u32,
     hw: Vec<u64>,
+    microphones: std::collections::HashSet<u64>,
     /// Ids that matter when they change or go: our streams, our links and
     /// the hardware nodes.
     watched: std::collections::HashSet<u64>,
@@ -1324,6 +1333,7 @@ impl Seen {
     fn new(pid: u32, hw: Vec<u64>) -> Self {
         Self {
             pid,
+            microphones: Default::default(),
             watched: hw.iter().copied().collect(),
             hw,
             ignored: std::collections::HashSet::new(),
@@ -1370,10 +1380,18 @@ impl Seen {
                     if let Some(card) = s(p, "device.id").and_then(|c| c.parse::<u64>().ok()) {
                         self.hw_cards.insert(card);
                     }
-                    // Their volume is the person's to turn; only their
-                    // properties (what kind of device it is) matter.
-                    let mask = info["change-mask"].as_array();
-                    return mask.is_none_or(|m| m.iter().any(|v| v.as_str() == Some("props")));
+                    // Later params-only events can omit the media class.
+                    if p["media.class"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("Audio/Source"))
+                    {
+                        self.microphones.insert(id);
+                    }
+                    return info["change-mask"].as_array().is_none_or(|m| {
+                        m.iter().any(|v| {
+                            v == "props" || (v == "params" && self.microphones.contains(&id))
+                        })
+                    });
                 }
                 if ours || self.ours.contains(&id) {
                     self.ours.insert(id);
@@ -1522,6 +1540,8 @@ pub enum Refusal {
     },
     /// The chosen microphone is muted in the person's sound settings.
     SourceMuted { id: u64 },
+    /// The microphone gain or mute is missing.
+    SourceUnknown { id: u64 },
     /// The chosen microphone's own volume is not at 100 % (`level` is the
     /// linear factor the server reports).
     SourceNotFull { id: u64, level: f64 },
@@ -1569,6 +1589,8 @@ impl Refusal {
             Self::NotHardware { capture, name, .. } => wrong_route(name, *capture),
             Self::VolumeNotUnity { .. } | Self::VolumeUnknown { .. } => CANNOT_SET_VOLUME.into(),
             Self::SourceMuted { .. } => MIC_MUTED.into(),
+            Self::SourceUnknown { .. } => "Flatfield couldn't check your microphone's volume. Press Try again.".into(),
+            Self::SourceNotFull { level, .. } if *level > 1.0 => "Your microphone's volume is turned up above 100 %. Set it to 100 %, then press Try again.".into(),
             Self::SourceNotFull { .. } => MIC_TURNED_DOWN.into(),
             Self::SourceChanged(_) => MIC_CHANGED.into(),
             Self::UnreadableDuringRun => CHECK_FAILED.into(),
@@ -1639,6 +1661,9 @@ impl std::fmt::Display for Refusal {
                 was.as_deref().unwrap_or("no card"),
                 now.as_deref().unwrap_or("no card")
             ),
+            Self::SourceUnknown { id } => {
+                write!(f, "microphone node {id} did not report its volume or mute")
+            }
             Self::SourceMuted { id } => write!(f, "microphone node {id} is muted"),
             Self::SourceNotFull { id, level } => write!(
                 f,
@@ -1721,9 +1746,7 @@ pub const MIC_TURNED_DOWN: &str = "Your microphone's volume is turned down in yo
      Try again. Flatfield never changes your volume.";
 
 /// Plain message when the microphone was muted or turned down during a run.
-pub const MIC_CHANGED: &str = "The microphone's volume or mute changed during the measurement, \
-     so the result was thrown away. Leave the microphone's volume at 100 % while it measures, \
-     then press Try again.";
+pub const MIC_CHANGED: &str = "Your microphone's volume changed. Unmute it and leave its volume at 100 %, then press Try again.";
 
 /// Plain message when the route changed during a run.
 pub const ROUTE_CHANGED: &str = "Another app moved Flatfield's sound during the measurement, \
@@ -1824,7 +1847,10 @@ pub enum Gain {
 pub fn gain(n: &PwNode) -> Gain {
     let reported_off = n.volume.is_some_and(|v| v != 1.0)
         || n.mute == Some(true)
-        || n.channel_volumes.iter().any(|&c| c != 1.0);
+        || n.channel_volumes
+            .iter()
+            .chain(&n.soft_volumes)
+            .any(|&c| c != 1.0);
     if reported_off {
         return Gain::NotUnity;
     }
@@ -1843,27 +1869,22 @@ pub enum SourceGain {
     Muted,
     /// Reported below (or above) 100 %: the linear factor.
     NotFull(f64),
-    /// Neither volume nor channel volumes reported: not judged either way.
+    /// The system did not report enough to verify the gain.
     Unknown,
 }
 
 /// A source at a factor within this many dB of 1 counts as full.
 const SOURCE_FULL_TOLERANCE_DB: f64 = 0.5;
 
-/// The microphone node's linear level: the quietest channel times the node volume.
-/// The volume on a node with a hardware slider shows in `channelVolumes` too. `None`
-/// when neither is reported.
+/// PipeWire can mirror the hardware setting in software. Take the lower
+/// channel reading once, then apply the independent node volume.
 #[must_use]
 pub fn source_level(n: &PwNode) -> Option<f64> {
-    if n.volume.is_none() && n.channel_volumes.is_empty() {
-        return None;
+    let channels = n.channel_volumes.iter().chain(&n.soft_volumes);
+    match channels.copied().reduce(f64::min) {
+        Some(v) => Some(n.volume.unwrap_or(1.0) * v),
+        None => n.volume,
     }
-    let quietest = n
-        .channel_volumes
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    Some(n.volume.unwrap_or(1.0) * if quietest.is_finite() { quietest } else { 1.0 })
 }
 
 /// Whether two linear levels differ by more than [`SOURCE_FULL_TOLERANCE_DB`].
@@ -1877,38 +1898,74 @@ pub fn source_gain(n: &PwNode) -> SourceGain {
     if n.mute == Some(true) {
         return SourceGain::Muted;
     }
-    match source_level(n) {
-        None => SourceGain::Unknown,
-        Some(level) if levels_differ(level, 1.0) => SourceGain::NotFull(level),
-        Some(_) => SourceGain::Full,
+    if !n.gain_reported() {
+        return SourceGain::Unknown;
+    }
+    let level = source_level(n).unwrap();
+    if levels_differ(level, 1.0) {
+        return SourceGain::NotFull(level);
+    }
+    // A quiet channel must not hide a boosted one, or cancel a node boost.
+    n.volume
+        .iter()
+        .chain(&n.channel_volumes)
+        .chain(&n.soft_volumes)
+        .copied()
+        .find(|&v| levels_differ(v, 1.0))
+        .map_or(SourceGain::Full, SourceGain::NotFull)
+}
+
+impl PwNode {
+    pub(crate) fn gain_reported(&self) -> bool {
+        self.mute.is_some()
+            && self.volume.is_some()
+            && !self.channel_volumes.is_empty()
+            && self.channel_volumes.len() == usize::from(self.channels)
+            && (self.soft_volumes.is_empty()
+                || self.soft_volumes.len() == self.channel_volumes.len())
     }
 }
 
-/// The refusal for a chosen microphone, if any: muted always; not at 100 % only when
-/// `full_mic` (the app is about to rely on calibrated loudness). `was` holds each
-/// microphone's level when the run began: a level that has moved since is refused
-/// whatever `full_mic` says.
+/// Reserve this much headroom for an uncalibrated microphone. Any further
+/// attenuation could hide a dangerously loud reading.
+pub const UNCALIBRATED_MARGIN_DB: f64 = 6.0;
+
 fn source_refusal(
     g: &PwGraph,
     expect: &[(u64, bool)],
     full_mic: bool,
-    was: &[(u64, f64)],
+    was: &[PwNode],
 ) -> Option<Refusal> {
     expect
         .iter()
         .filter(|&&(_, capture)| capture)
         .find_map(|&(id, _)| {
             let n = g.node_by_id(id)?;
+            if n.mute == Some(true) {
+                return Some(Refusal::SourceMuted { id });
+            }
+            if let Some(old) = was.iter().find(|w| w.id == id)
+                && (old.volume != n.volume
+                    || old.mute != n.mute
+                    || old.channel_volumes != n.channel_volumes
+                    || old.soft_volumes != n.soft_volumes)
+            {
+                return Some(match source_level(n) {
+                    Some(level) => Refusal::SourceNotFull { id, level },
+                    None => Refusal::SourceUnknown { id },
+                });
+            }
+            if let Some(level) = source_level(n)
+                && level < crate::dbfs_to_linear(-UNCALIBRATED_MARGIN_DB)
+            {
+                return Some(Refusal::SourceNotFull { id, level });
+            }
             match source_gain(n) {
-                SourceGain::Muted => Some(Refusal::SourceMuted { id }),
+                SourceGain::Unknown if full_mic => Some(Refusal::SourceUnknown { id }),
                 SourceGain::NotFull(level) if full_mic => {
                     Some(Refusal::SourceNotFull { id, level })
                 }
-                _ => {
-                    let (_, before) = was.iter().find(|(w, _)| *w == id)?;
-                    let now = source_level(n)?;
-                    levels_differ(now, *before).then_some(Refusal::SourceNotFull { id, level: now })
-                }
+                _ => None,
             }
         })
 }
@@ -2185,6 +2242,7 @@ mod tests {
             volume: None,
             mute: None,
             channel_volumes: vec![],
+            soft_volumes: vec![],
             rate: None,
         });
         g.default_sink = Some("filter-chain-eq".into());
@@ -2368,13 +2426,29 @@ mod tests {
         }
     }
 
-    /// The microphone's own volume (the person's sound settings, never ours to
-    /// change). Muted: refused for every microphone. Not at 100 %: refused only when
-    /// the app relies on calibrated loudness (`full_mic`, today a UMIK-2); any other
-    /// microphone is allowed, since it takes the stricter uncalibrated path. A level
-    /// that moves during a run spoils the take for every microphone.
     #[test]
-    fn a_microphone_volume_is_refused_only_when_calibrated_loudness_needs_it() {
+    fn software_gain_and_mute_are_checked_alongside_hardware() {
+        let read = |props: &str| {
+            let json = format!(
+                r#"[{{"id":10,"type":"PipeWire:Interface:Node","info":{{"props":{{"node.name":"mic","media.class":"Audio/Source"}},"params":{{"Props":[{{"volume":1.0,{props}}}]}}}}}}]"#
+            );
+            source_gain(&parse_dump(&json).unwrap().nodes[0])
+        };
+        let muted =
+            r#""mute":false,"softMute":true,"channelVolumes":[1,1],"softVolumes":[0.1,0.1]"#;
+        assert_eq!(read(muted), SourceGain::Muted);
+        for (a, b) in [(0.1, 1.0), (1.0, 0.1), (0.1, 0.1)] {
+            let props =
+                format!(r#""mute":false,"channelVolumes":[{a},{a}],"softVolumes":[{b},{b}]"#);
+            assert_eq!(read(&props), SourceGain::NotFull(0.1));
+        }
+        assert_eq!(read(r#""channelVolumes":[1,1]"#), SourceGain::Unknown);
+        let boost = Refusal::SourceNotFull { id: 10, level: 2.0 };
+        assert!(boost.message().contains("turned up"));
+    }
+
+    #[test]
+    fn microphone_volume_must_be_stable_and_within_the_margin() {
         let g = parse_dump(FRESH).unwrap();
         let pid = pid_of(&g, "Stream/Input/Audio");
         let mic = hw(&g, MIC);
@@ -2389,98 +2463,29 @@ mod tests {
             }
             q
         };
+        let full = vec![1.0; 2];
+        let half = vec![0.5; 2];
+        let boost = vec![2.0; 2];
+        let down = Some(0.5);
+        let low = vec![0.125; 2];
+        let unity = Some(1.0);
         // (what it is, full_mic, source volume, channels, mute, passes)
         let cases = [
-            (
-                "UMIK-2 at 100 %",
-                true,
-                Some(1.0),
-                vec![1.0, 1.0],
-                false,
-                true,
-            ),
-            (
-                "UMIK-2 within half a dB",
-                true,
-                Some(1.0),
-                vec![0.97, 0.97],
-                false,
-                true,
-            ),
-            (
-                "UMIK-2 at 0.5",
-                true,
-                Some(1.0),
-                vec![0.5, 0.5],
-                false,
-                false,
-            ),
-            (
-                "UMIK-2 at 0.125",
-                true,
-                Some(1.0),
-                vec![0.125, 0.125],
-                false,
-                false,
-            ),
-            (
-                "UMIK-2 one channel low",
-                true,
-                Some(1.0),
-                vec![1.0, 0.5],
-                false,
-                false,
-            ),
-            (
-                "UMIK-2 node volume low",
-                true,
-                Some(0.5),
-                vec![1.0, 1.0],
-                false,
-                false,
-            ),
-            ("UMIK-2 muted", true, Some(1.0), vec![1.0, 1.0], true, false),
-            (
-                "UMIK-1 at 0.125",
-                false,
-                Some(1.0),
-                vec![0.125, 0.125],
-                false,
-                true,
-            ),
-            (
-                "UMIK-1 at 0.5",
-                false,
-                Some(1.0),
-                vec![0.5, 0.5],
-                false,
-                true,
-            ),
-            (
-                "UMIK-1 muted",
-                false,
-                Some(1.0),
-                vec![0.125, 0.125],
-                true,
-                false,
-            ),
-            (
-                "built-in at 0.125",
-                false,
-                Some(1.0),
-                vec![0.125, 0.125],
-                false,
-                true,
-            ),
-            (
-                "built-in muted",
-                false,
-                Some(1.0),
-                vec![1.0, 1.0],
-                true,
-                false,
-            ),
-            ("built-in not reported", true, None, vec![], false, true),
+            ("UMIK-2 at 100 %", true, unity, full.clone(), false, true),
+            ("UMIK-2 near full", true, unity, vec![0.97; 2], false, true),
+            ("UMIK-2 at 0.5", true, unity, half.clone(), false, false),
+            ("UMIK-2 at 0.125", true, unity, low.clone(), false, false),
+            ("one channel low", true, unity, vec![1.0, 0.5], false, false),
+            ("offsetting gains", true, down, boost, false, false),
+            ("node volume low", true, down, full.clone(), false, false),
+            ("UMIK-2 muted", true, unity, full.clone(), true, false),
+            ("UMIK-1 at 0.125", false, unity, low.clone(), false, false),
+            ("UMIK-1 at 0.5", false, unity, half, false, false),
+            ("UMIK-1 muted", false, unity, low.clone(), true, false),
+            ("built-in at 0.125", false, unity, low, false, false),
+            ("built-in muted", false, unity, full, true, false),
+            ("missing gain", true, None, vec![], false, false),
+            ("missing gain", false, None, vec![], false, true),
         ];
         for (what, full_mic, volume, channels, mute, passes) in cases {
             let q = set_mic(&g, volume, channels.clone(), mute);
@@ -2494,6 +2499,10 @@ mod tests {
                 let text = start.unwrap_err().message();
                 assert!(text.contains("microphone"), "{what}: {text}");
                 assert!(text.contains("Try again"), "{what}: {text}");
+                if volume.is_some() {
+                    let advice = if mute { "muted" } else { "100 %" };
+                    assert!(text.contains(advice), "{what}: {text}");
+                }
                 assert_eq!(during.unwrap_err().message(), MIC_CHANGED, "{what}");
             }
             let after = src.snapshot().graph().unwrap();
@@ -2504,63 +2513,23 @@ mod tests {
                 "never changes the person's volume: {what}"
             );
         }
-        // The refusals say which: muted is not turned down.
-        let muted = set_mic(&g, Some(1.0), vec![1.0, 1.0], true);
-        let r = verify_streams_for(
-            &Settable::new(Some(muted), true),
-            pid,
-            &expect,
-            false,
-            SHORT,
-        )
-        .unwrap_err();
-        assert!(r.message().contains("muted"), "{}", r.message());
-        let low = set_mic(&g, Some(1.0), vec![0.5, 0.5], false);
-        let r = verify_streams_for(&Settable::new(Some(low), true), pid, &expect, true, SHORT)
-            .unwrap_err();
-        assert!(r.message().contains("100 %"), "{}", r.message());
-
-        // A volume that moves during a run is thrown away for every microphone, a
-        // low one that stays put is not.
-        for full_mic in [false, true] {
-            let start = set_mic(&g, Some(1.0), vec![1.0, 1.0], false);
-            let routes = start.card_routes_of(&expect);
-            for (to, spoiled) in [(0.97, false), (0.5, true), (1.5, true)] {
-                let now = set_mic(&g, Some(1.0), vec![to, to], false);
-                let r = recheck_streams_for(
-                    &Settable::new(Some(now), true),
-                    pid,
-                    &expect,
-                    &routes,
-                    full_mic,
-                );
-                // At the start the volume was 100 %, so a lower one at full_mic is refused
-                // for that alone; the moved case is judged without it.
-                assert_eq!(
-                    r.is_err(),
-                    spoiled || (full_mic && to < 0.9),
-                    "{full_mic} {to}: {r:?}"
-                );
+        // Any movement, even within tolerance or just the louder channel.
+        for (full_mic, from, to) in [
+            (true, 1.0, &[0.97, 0.5, 1.5][..]),
+            (false, 1.0, &[0.97, 0.5, 1.5]),
+            (false, 0.75, &[0.25, 0.9]),
+        ] {
+            let mic = |a, b| set_mic(&g, unity, vec![a, b], false);
+            let routes = mic(from, from).card_routes_of(&expect);
+            let check = |a, b| {
+                let src = Settable::new(Some(mic(a, b)), true);
+                recheck_streams_for(&src, pid, &expect, &routes, full_mic)
+            };
+            assert!(check(from, from).is_ok());
+            for &v in to {
+                assert!(matches!(check(from, v), Err(Refusal::SourceChanged(_))));
+                assert!(matches!(check(v, v), Err(Refusal::SourceChanged(_))));
             }
-            let low = set_mic(&g, Some(1.0), vec![0.125, 0.125], false);
-            let routes = low.card_routes_of(&expect);
-            let r = recheck_streams_for(
-                &Settable::new(Some(low), true),
-                pid,
-                &expect,
-                &routes,
-                false,
-            );
-            assert!(r.is_ok(), "a low volume that stays put: {r:?}");
-            let moved = set_mic(&g, Some(1.0), vec![0.25, 0.25], false);
-            let r = recheck_streams_for(
-                &Settable::new(Some(moved), true),
-                pid,
-                &expect,
-                &routes,
-                false,
-            );
-            assert!(matches!(r, Err(Refusal::SourceChanged(_))), "{r:?}");
         }
     }
 
@@ -2720,6 +2689,7 @@ mod tests {
             volume: None,
             mute: None,
             channel_volumes: vec![],
+            soft_volumes: vec![],
             rate: None,
         };
         for first in [true, false] {
@@ -2839,6 +2809,7 @@ mod tests {
             volume: None,
             mute: None,
             channel_volumes: vec![],
+            soft_volumes: vec![],
             rate: None,
         };
         let g = PwGraph {
@@ -2855,7 +2826,7 @@ mod tests {
     /// Runs `lists` (one `pw-dump --monitor` output) through a monitor of
     /// pid 900 with hardware node 59; returns what it reported.
     fn monitored(lists: &str) -> Vec<Change> {
-        let m = GraphMonitor::from_reader(std::io::Cursor::new(lists.to_string()), 900, &[59]);
+        let m = GraphMonitor::from_reader(std::io::Cursor::new(lists.to_string()), 900, &[59, 60]);
         let mut out = Vec::new();
         while let Some(c) = m.next(std::time::Duration::from_secs(2)) {
             let end = matches!(c, Change::Ended(_));
@@ -2872,6 +2843,7 @@ mod tests {
 
     const INITIAL: &str = r#"[
       {"id": 49, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["props", "params"], "props": {"device.name": "alsa_card.x"}, "params": {"Profile": [{"index": 1, "name": "output:analog-stereo"}], "Route": [{"index": 2, "direction": "Output", "device": 7, "name": "analog-output-speaker", "props": {"volume": 0.5}}]}}},
+      {"id": 60, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source"}}},
       {"id": 59, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_output.x", "device.api": "alsa", "device.id": "49", "card.profile.device": "7"}}},
       {"id": 70, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_playback.ff", "application.process.id": "900"}}},
       {"id": 80, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "music", "application.process.id": "123"}}},
@@ -2902,6 +2874,7 @@ mod tests {
                [{"id": 48, "type": "PipeWire:Interface:Device", "info": {"change-mask": ["params"], "params": {"Route": [{"index": 5, "device": 1, "name": "b"}]}}}]"#,
         ];
         let loud = [
+            r#"[{"id":60,"type":"PipeWire:Interface:Node","info":{"change-mask":["params"]}}]"#,
             // Our stream's volume.
             r#"[{"id": 70, "type": "PipeWire:Interface:Node", "info": {"change-mask": ["params"], "params": {"Props": [{"volume": 0.5}]}}}]"#,
             // Our link goes; a new link to our stream appears.

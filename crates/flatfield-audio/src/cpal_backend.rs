@@ -98,6 +98,7 @@ pub struct CpalBackend {
     pw_open: PwOpen,
     recheck_every: Duration,
     note: Mutex<Option<String>>,
+    checked_mics: Mutex<Vec<String>>,
     /// Run the silent route probe behind the Devices-page note (off for
     /// stubbed backends, which must never open real devices).
     probe: bool,
@@ -125,6 +126,7 @@ impl CpalBackend {
             pw_open: real_pw_open,
             recheck_every: RECHECK_EVERY,
             note: Mutex::new(None),
+            checked_mics: Mutex::default(),
             probe: false,
         }
     }
@@ -1031,12 +1033,26 @@ impl Backend for CpalBackend {
     /// 100 % ([`pipewire::verify_streams`]). Raw ALSA, CoreAudio and WASAPI read
     /// no input volume, so a calibrated loudness is not trusted there.
     fn checks_mic_volume(&self, input_name: &str) -> bool {
-        pipewire::node_of(input_name).is_some()
+        self.checked_mics
+            .lock()
+            .is_ok_and(|names| names.iter().any(|n| n == input_name))
     }
 
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let server = self.source.snapshot();
         let problem = self.source.startup_problem(&server);
+        // Level asks on the UI thread. Reuse the device scan, then verify
+        // again on opening each stream before any sound can play.
+        if let Ok(mut names) = self.checked_mics.lock() {
+            names.clear();
+            if let Server::Graph(g) = &server {
+                for n in &g.nodes {
+                    if n.media_class == "Audio/Source" && n.is_hardware() && n.gain_reported() {
+                        names.push(pipewire::device_id(&n.name));
+                    }
+                }
+            }
+        }
         let (devs, note) = match (server, problem) {
             (_, Some(problem)) => (Err(AudioError::NotDirect(problem)), None),
             (Server::Graph(g), None) => {
@@ -1628,6 +1644,7 @@ pub(crate) mod tests {
             volume: None,
             mute: None,
             channel_volumes: vec![],
+            soft_volumes: vec![],
             rate: None,
         }
     }
@@ -1662,6 +1679,7 @@ pub(crate) mod tests {
             volume: Some(volume),
             mute: Some(false),
             channel_volumes: vec![1.0, 1.0],
+            soft_volumes: vec![],
             rate: None,
         }
     }
@@ -2124,7 +2142,18 @@ pub(crate) mod tests {
         let be = CpalBackend::with_detection(Arc::new(Steady(none)), raw_alsa);
         assert!(!be.checks_mic_volume("front:CARD=UMIK2,DEV=0"));
         assert!(!be.checks_mic_volume("hw:CARD=UMIK2,DEV=0"));
-        assert!(be.checks_mic_volume("pipewire:NODE=alsa_input.usb-miniDSP_UMIK-2"));
+        assert!(!be.checks_mic_volume(MIC));
+        let be = CpalBackend::with_detection(FakeServer::steady(Shows::Direct), raw_never);
+        be.devices().unwrap();
+        assert!(!be.checks_mic_volume(MIC));
+        let fresh = Steady(|| {
+            let dump = include_str!("../tests/fixtures/pw-dump-streams-fresh.json");
+            Server::Graph(pipewire::parse_dump(dump).unwrap())
+        });
+        let be = CpalBackend::with_detection(Arc::new(fresh), raw_never);
+        let devices = be.devices().unwrap();
+        let mic = devices.iter().find(|d| d.is_measurement_mic).unwrap();
+        assert!(be.checks_mic_volume(&mic.name));
     }
 
     /// PipeWire running: only its hardware nodes are listed, raw ALSA is
