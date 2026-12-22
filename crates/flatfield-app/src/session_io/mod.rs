@@ -50,6 +50,9 @@ impl FlatfieldApp {
         }
 
         if let Some(dir) = &self.sessions_dir {
+            if let Some(note) = trash::finish_interrupted_restore(dir) {
+                self.recovery_notice = Some(note);
+            }
             trash::prune_expired_trash(dir);
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for item in rd.flatten() {
@@ -99,27 +102,23 @@ impl FlatfieldApp {
             self.has_active_session = false;
             self.opened_from_disk = false;
         }
-        let inside_sessions_dir =
-            matches!(&self.sessions_dir, Some(dir) if trash::is_in_sessions_dir(path, dir));
-        let moved = if inside_sessions_dir {
-            let dir = self.sessions_dir.as_ref().expect("checked");
-            match trash::move_to_trash(path, dir) {
-                Ok(m) => m,
-                Err(e) => {
-                    return self.show_error(save_error(&SessionError::Io(e)), None);
+        let (moved, left) = match &self.sessions_dir {
+            Some(dir) if trash::is_in_sessions_dir(path, dir) => {
+                match trash::move_to_trash(&entry, dir) {
+                    Ok(m) => m,
+                    Err(message) => return self.show_error(message, None),
                 }
             }
-        } else {
-            Vec::new()
+            _ => (Vec::new(), None),
         };
         if let Some(r) = &self.recent_sessions {
             let _ = r.remove(path);
         }
-        self.removed_notice = None;
+        self.removed_notice = left;
         self.removed_undo = Some(RemovedRecent {
             entry,
+            inside_sessions_dir: !moved.is_empty(),
             moved,
-            inside_sessions_dir,
         });
         self.refresh_recents();
     }
@@ -221,24 +220,32 @@ impl FlatfieldApp {
         let saved_decisions = request
             .2
             .as_deref()
-            .cloned()
+            .map(|(d, _)| d.clone())
             .or_else(|| Some(self.decisions().clone()));
         let again = request.clone();
         let (path, sub, settings) = request;
+        // The writer that resumes takes over this copy's hold on the file.
+        let held = (active.is_none() && self.active_session_path.as_ref() == Some(&path))
+            .then(|| self.session_lock.take())
+            .flatten();
         let earlier = self.packing.take();
         let job = Worker::start(&self.repaint_ctx, move || {
             let earlier = earlier.and_then(Packing::wait);
             let packed = (|| {
                 let mut auto = match active {
                     Some(auto) => auto,
-                    None => AutosaveSession::resume(&path)?.0,
+                    None => AutosaveSession::resume_holding(&path, held)?.0,
                 };
                 store_sub_answer(&mut auto, sub)?;
-                if let Some(d) = &settings {
-                    auto.set_decisions(serde_json::to_value(d)?)?;
+                if let Some((d, score)) = settings.as_deref() {
+                    let d = serde_json::to_value(d)?;
+                    // The score saved is the one of the solve these settings made.
+                    if auto.session().decisions != d || score.is_some() {
+                        auto.set_scored_decisions(d, *score)?;
+                    }
                 }
                 let session = without_samples(auto.session());
-                auto.finish().map(|p| (p, session))
+                auto.finish().map(|p| (path.clone(), p, session))
             })();
             let result = packed.map_err(|e| (e, Retry::Pack((path, sub, settings))));
             earlier.filter(Result::is_err).or(Some(result))
@@ -482,11 +489,8 @@ impl FlatfieldApp {
         if !path.is_file() {
             return;
         }
-        self.last_saved_decisions = Some(current.clone());
-        self.pack_file(
-            None,
-            (path, self.stored_sub_answer(), Some(Box::new(current))),
-        );
+        self.last_saved_decisions = Some(current);
+        self.pack_file(None, (path, self.stored_sub_answer(), Some(self.scored())));
     }
 
     pub(crate) fn poll_session_files(&mut self, ctx: &egui::Context) {
@@ -543,7 +547,7 @@ impl FlatfieldApp {
             }
         };
         let path = auto.target_path().to_owned();
-        let settings = Some(Box::new(self.decisions().clone()));
+        let settings = Some(self.scored());
         self.pack_file(Some(auto), (path, self.stored_sub_answer(), settings));
     }
 
@@ -562,10 +566,35 @@ impl FlatfieldApp {
         true
     }
 
+    /// Review's settings with the score of the solve that used exactly them, if it is done.
+    fn scored(&self) -> Box<(Decisions, Option<f64>)> {
+        let d = self.decisions().clone();
+        let score = (self.review.solved())
+            .filter(|s| s.decisions == d)
+            .map(|s| s.session_miss().1)
+            .filter(|e| e.is_finite());
+        Box::new((d, score))
+    }
+
     pub(crate) fn note_packed(&mut self, packed: Packed) {
         if let Some(Err((e, retry))) = packed {
             self.show_error(save_error(&e), Some(retry));
-        } else if let Some(Ok((path, session))) = packed {
+        } else if let Some(Ok((asked, path, session))) = packed {
+            // Another file took the name meanwhile: this one went next to it.
+            if asked != path {
+                if self.active_session_path.as_ref() == Some(&asked) {
+                    self.active_session_path = Some(path.clone());
+                }
+                if let Some(r) = &self.recent_sessions {
+                    let _ = r.remove(&asked);
+                }
+                let name = |p: &Path| p.file_name().unwrap_or_default().display().to_string();
+                self.recovery_notice = Some(format!(
+                    "Another file took the name {}, so this measurement was saved as {}.",
+                    name(&asked),
+                    name(&path)
+                ));
+            }
             self.record_recent(&path, &session);
             self.refresh_recents();
             if self.active_session_path.as_deref() == Some(path.as_path())
@@ -698,7 +727,7 @@ impl FlatfieldApp {
         if let Some(path) = self.active_session_path.clone()
             && (path.is_file() || work_dir_for(&path).is_dir())
         {
-            let (auto, _) = AutosaveSession::resume(&path)?;
+            let (auto, _) = AutosaveSession::resume_holding(&path, self.session_lock.take())?;
             self.autosave = Some(Arc::new(Mutex::new(auto)));
             return self.ensure_autosave();
         }
@@ -856,9 +885,10 @@ pub(crate) fn lost(request: PackRequest) -> Packed {
 }
 
 /// A finished autosave: the `.flatfield` file written and what it holds.
-pub(crate) type Packed = Option<Result<(PathBuf, Session), (SessionError, Retry)>>;
+pub(crate) type Packed = Option<Result<(PathBuf, PathBuf, Session), (SessionError, Retry)>>;
 
-pub(crate) type PackRequest = (PathBuf, Option<bool>, Option<Box<Decisions>>);
+/// The session file, the subwoofer answer, and Review's settings with their score.
+pub(crate) type PackRequest = (PathBuf, Option<bool>, Option<Box<(Decisions, Option<f64>)>>);
 
 pub(crate) fn save_error(e: &SessionError) -> String {
     match e {

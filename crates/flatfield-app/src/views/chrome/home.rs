@@ -91,7 +91,8 @@ impl FlatfieldApp {
                     undo = true;
                 }
             });
-        } else if let Some(note) = &self.removed_notice {
+        }
+        if let Some(note) = &self.removed_notice {
             ui.add_space(SPACE_XS);
             ui.add(
                 egui::Label::new(

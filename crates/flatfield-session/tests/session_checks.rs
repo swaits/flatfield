@@ -1595,3 +1595,80 @@ fn fuzz_10000_damaged_files_under_300mb() {
     let hwm = peak_rss_mb();
     assert!(hwm < 300.0, "RSS exceeded 300 MB reach: {hwm:.1} MB");
 }
+
+#[cfg(unix)]
+#[test]
+fn review_save_leaves_unrelated_neighbor_alone() {
+    let dir = TempDir::new("neighbor");
+    let note = dir.path().join("Desk.flatfield.notes.tmp");
+    fs::write(&note, b"draft").unwrap();
+    Session::new(rich_manifest())
+        .save(dir.path().join("Desk.flatfield"))
+        .unwrap();
+    assert_eq!(fs::read(note).unwrap(), b"draft");
+}
+
+#[test]
+fn review_invalid_work_folder_is_untouched() {
+    let dir = TempDir::new("foreign");
+    let path = dir.path().join("Desk.flatfield");
+    let work = work_dir_for(&path);
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("draft.tmp"), b"draft").unwrap();
+    assert!(AutosaveSession::resume(path).is_err());
+    assert_eq!(fs::read(work.join("draft.tmp")).unwrap(), b"draft");
+}
+
+#[test]
+fn review_recovery_preserves_unrelated_recordings() {
+    let dir = TempDir::new("recordings");
+    let path = dir.path().join("Desk.flatfield");
+    drop(AutosaveSession::create(&path, rich_manifest()).unwrap());
+    let song = work_dir_for(&path).join("captures/original.wav");
+    fs::write(&song, b"song").unwrap();
+    let (_writer, _) = AutosaveSession::resume(path).unwrap();
+    assert_eq!(fs::read(song).unwrap(), b"song");
+}
+
+#[test]
+fn review_finish_preserves_added_files() {
+    let dir = TempDir::new("notes");
+    let path = dir.path().join("Desk.flatfield");
+    let writer = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    let notes = writer.work_dir().join("notes.txt");
+    fs::write(&notes, b"mic placement").unwrap();
+    let _ = writer.finish();
+    assert_eq!(fs::read(notes).unwrap(), b"mic placement");
+}
+
+#[test]
+fn review_finish_preserves_new_occupant() {
+    let dir = TempDir::new("occupant");
+    let path = dir.path().join("Desk.flatfield");
+    let writer = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    fs::write(&path, b"unrelated").unwrap();
+    let _ = writer.finish();
+    assert!(fs::read(&path).unwrap() == b"unrelated");
+}
+
+#[test]
+fn review_drop_preserves_existing_nonempty_lock_file() {
+    let dir = TempDir::new("lock");
+    let lock = dir.path().join("Desk.flatfield.lock");
+    fs::write(&lock, b"notes").unwrap();
+    drop(flatfield_session::SessionLock::acquire(&lock));
+    assert_eq!(fs::read(lock).unwrap(), b"notes");
+}
+
+#[test]
+fn review_resume_respects_packed_writer() {
+    let dir = TempDir::new("writers");
+    let path = dir.path().join("Desk.flatfield");
+    Session::new(rich_manifest()).save(&path).unwrap();
+    let _first =
+        flatfield_session::SessionLock::acquire(flatfield_session::lock_path_for(&path)).unwrap();
+    assert!(matches!(
+        AutosaveSession::resume(&path),
+        Err(SessionError::Locked(_))
+    ));
+}
