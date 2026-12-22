@@ -3041,3 +3041,123 @@ fn pair_balance_multichannel_5_1_keeps_center_and_sub_bit_identical() {
 }
 
 mod low_end_report;
+
+/// A speaker that plays to 20 Hz but falls away under 50 Hz, solved for an output with
+/// shelves: the fit's cheapest bass lift is a low shelf, which keeps lifting all the way
+/// to DC.
+fn deep_bass_solve() -> (Vec<f64>, Vec<ChannelRegion>, Realized) {
+    let freqs = grid();
+    let base = curve(&[FilterSpec::Highpass { f0: 30.0, q: 0.6 }], &freqs);
+    // Measured clean to 12 dB of lift everywhere, as the measure loop can prove.
+    let proven = vec![12.0; freqs.len()];
+    let rules = Rules {
+        boost_cap_db: 12.0,
+        boost_db: Some(vec![BoostLimits {
+            cap_db: proven.clone(),
+            reach_db: proven.clone(),
+            clean_db: proven,
+        }]),
+        ..plain_rules()
+    };
+    let regions = prepare(
+        &freqs,
+        &one_channel(positions(&freqs, &base, 3)),
+        &Target::flat(),
+        &rules,
+    );
+    let id = ideal(&freqs, &regions);
+    let c = Constraints {
+        max_filters: 32,
+        gain_max_db: 20.0,
+        sample_rate: 48_000.0,
+        ..typical()
+    };
+    let r = realize(&freqs, &regions, &id, &c, ChannelMode::PerChannel);
+    (freqs, regions, r)
+}
+
+/// SOLVER-1: under 20 Hz and over 20 kHz the correction stays under the edge's limit
+/// continued and tapered toward 0 dB ([`outside_hi_db`]), to DC and to Nyquist: no lift
+/// where nothing is heard, spending the headroom of the sound that is.
+#[test]
+fn lift_tapers_outside_the_grid() {
+    let (freqs, regions, r) = deep_bass_solve();
+    let (first, last) = (freqs[0], freqs[freqs.len() - 1]);
+    let (_, hi) = toward_limits(&freqs, &regions[0]);
+    let fs = 48_000.0;
+    let mut probe = vec![0.0];
+    probe.extend(log_grid(0.1, first, 96));
+    probe.extend(log_grid(last, 0.4999 * fs, 384));
+    probe.retain(|&f| f < first || f > last);
+    let off = r.correction.preamp_db + r.correction.channels[0].gain_db;
+    let resp = r.correction.response_db(0, fs, &probe);
+    let lift_at_20 = r.correction.response_db(0, fs, &[first])[0] - off;
+    let worst = probe
+        .iter()
+        .zip(&resp)
+        .map(|(&f, &x)| {
+            (
+                x - off - outside_hi_db(f, first, last, hi[0], hi[hi.len() - 1]),
+                f,
+            )
+        })
+        .fold(
+            (f64::NEG_INFINITY, 0.0),
+            |a, b| if b.0 > a.0 { b } else { a },
+        );
+    eprintln!(
+        "lift at 20 Hz {lift_at_20:.2} dB; worst over the tapered limit {:.3} dB at {:.2} Hz",
+        worst.0, worst.1
+    );
+    assert!(
+        lift_at_20 > 3.0,
+        "test lost its point: lift at 20 Hz {lift_at_20}"
+    );
+    assert!(
+        worst.0 <= 0.05,
+        "{:.3} dB over the limit at {:.2} Hz",
+        worst.0,
+        worst.1
+    );
+}
+
+/// SOLVER-3: a filter file states no rate and each host computes its filters at its
+/// own, so the headroom holds at every playback rate, not only the one solved at.
+#[test]
+fn headroom_holds_at_every_playback_rate() {
+    let freqs = grid();
+    let base = curve(&[pk(16_000.0, -9.0, 2.0), pk(18_500.0, -6.0, 3.0)], &freqs);
+    let rules = Rules {
+        boost_cap_db: 12.0,
+        ..plain_rules()
+    };
+    let regions = prepare(
+        &freqs,
+        &one_channel(positions(&freqs, &base, 3)),
+        &Target::flat(),
+        &rules,
+    );
+    let id = ideal(&freqs, &regions);
+    let c = Constraints {
+        max_filters: 32,
+        sample_rate: 48_000.0,
+        ..typical()
+    };
+    let r = realize(&freqs, &regions, &id, &c, ChannelMode::PerChannel);
+    let p = r.correction.preamp_db;
+    let at_48 = p + true_peak(&r.correction, 48_000.0);
+    for fs in PLAYBACK_RATES {
+        let peak = p + true_peak(&r.correction, fs);
+        eprintln!("{fs} Hz: preamp {p:.2} dB, peak {peak:.3} dB (48 kHz: {at_48:.3})");
+        assert!(peak <= -PREAMP_MARGIN_DB + 1e-6, "{peak:.3} dB at {fs} Hz");
+    }
+    // And the preamp is no deeper than the worst rate needs.
+    let worst = PLAYBACK_RATES
+        .iter()
+        .map(|&fs| p + true_peak(&r.correction, fs))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        worst > -PREAMP_MARGIN_DB - 0.01,
+        "preamp {p} deeper than needed ({worst})"
+    );
+}

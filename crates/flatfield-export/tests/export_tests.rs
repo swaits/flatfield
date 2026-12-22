@@ -1154,3 +1154,96 @@ fn named_export_verifies_when_channel_name_is_suffix_of_another() {
         }
     }
 }
+
+/// SOLVER-3: the gain a format without a limiter writes keeps the filters as written
+/// under full scale at every rate a host may compute them at (a convolver or GraphicEQ
+/// file at its own), DC to Nyquist. A treble peak a host at 96 kHz plays wider than at
+/// 48 kHz (example speaker 398: +3.2 dB over full scale) and a bass shelf are the case.
+#[test]
+fn written_gain_holds_full_scale_at_every_rate() {
+    use flatfield_dsp::optimize::PLAYBACK_RATES;
+    let correction = Correction {
+        mode: ChannelMode::PerChannel,
+        preamp_db: 0.0,
+        shared: vec![],
+        channels: ["Left", "Right"]
+            .iter()
+            .map(|name| ChannelCorrection {
+                name: (*name).into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![
+                    FilterSpec::Peaking {
+                        f0: 16_713.0,
+                        q: 2.0,
+                        gain_db: 6.0,
+                    },
+                    FilterSpec::Peaking {
+                        f0: 19_000.0,
+                        q: 3.0,
+                        gain_db: 4.0,
+                    },
+                    FilterSpec::LowShelf {
+                        f0: 30.0,
+                        q: 0.707,
+                        gain_db: 3.0,
+                    },
+                ],
+            })
+            .collect(),
+    };
+    for profile in builtin_profiles()
+        .into_iter()
+        .filter(|p| !flatfield_export::has_limiter(p.format))
+    {
+        let written = flatfield_export::quantize_correction(
+            &flatfield_export::with_output_gain(&correction, &profile, &[], None),
+            &profile.constraints,
+        );
+        let rates = match profile.format {
+            FormatId::Convolver | FormatId::GraphicEq => vec![profile.constraints.sample_rate],
+            _ => PLAYBACK_RATES.to_vec(),
+        };
+        for fs in rates {
+            let mut probe = vec![0.0];
+            probe.extend(flatfield_dsp::response::log_grid(1.0, 0.4999 * fs, 384));
+            let peak = (0..written.channels.len())
+                .flat_map(|ch| written.response_db(ch, fs, &probe))
+                .fold(f64::NEG_INFINITY, f64::max);
+            eprintln!(
+                "{} at {fs} Hz: gain {:.2} dB, peak {peak:+.3} dB",
+                profile.id, written.preamp_db
+            );
+            assert!(
+                peak <= 0.0,
+                "{} at {fs} Hz peaks at {peak:+.3} dB",
+                profile.id
+            );
+        }
+    }
+}
+
+/// EXPORTS-2: PipeWire 1.6's `bq_*` filters silently clamp Q to 10 and gain to +20 dB
+/// (measured on a real filter-chain: Q 18 played as 10, +23 dB as +20), so its profile
+/// never lets the solver write past them.
+#[test]
+fn pipewire_profile_stays_inside_what_pipewire_plays() {
+    // The convolver files are made from the same correction as PipeWire's.
+    for p in builtin_profiles()
+        .into_iter()
+        .filter(|p| matches!(p.format, FormatId::Pipewire | FormatId::Convolver))
+    {
+        assert!(
+            p.constraints.q_max <= 10.0,
+            "{} q_max {}",
+            p.id,
+            p.constraints.q_max
+        );
+        assert!(
+            p.constraints.gain_max_db <= 20.0,
+            "{} gain_max_db {}",
+            p.id,
+            p.constraints.gain_max_db
+        );
+    }
+}
