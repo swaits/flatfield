@@ -2137,17 +2137,17 @@ mod tests {
                 (
                     false,
                     "Built-in speakers".into(),
-                    "pipewire:NODE=alsa_output.pci-0000_00_1f.3.analog-stereo".into()
+                    "pipewire:NODE=alsa_output.pci-0001_00_1f.3.analog-stereo".into()
                 ),
                 (
                     true,
                     "Built-in microphone".into(),
-                    "pipewire:NODE=alsa_input.pci-0000_00_1f.3.analog-stereo".into()
+                    "pipewire:NODE=alsa_input.pci-0001_00_1f.3.analog-stereo".into()
                 ),
                 (
                     true,
                     "UMIK-2 measurement microphone".into(),
-                    "pipewire:NODE=alsa_input.usb-miniDSP_UMIK-2_00000-00.analog-stereo".into()
+                    "pipewire:NODE=alsa_input.usb-miniDSP_UMIK-2_8199999-00.analog-stereo".into()
                 ),
             ]
         );
@@ -2195,8 +2195,8 @@ mod tests {
         );
     }
 
-    const SPK: &str = "alsa_output.pci-0000_00_1f.3.analog-stereo";
-    const MIC: &str = "alsa_input.usb-miniDSP_UMIK-2_00000-00.analog-stereo";
+    const SPK: &str = "alsa_output.pci-0001_00_1f.3.analog-stereo";
+    const MIC: &str = "alsa_input.usb-miniDSP_UMIK-2_8199999-00.analog-stereo";
 
     /// The id of the one hardware node named `name`.
     fn hw(g: &PwGraph, name: &str) -> u64 {
@@ -2227,7 +2227,7 @@ mod tests {
             check_route(
                 &g,
                 inp,
-                &[(hw(&g, "alsa_input.pci-0000_00_1f.3.analog-stereo"), true)]
+                &[(hw(&g, "alsa_input.pci-0001_00_1f.3.analog-stereo"), true)]
             ),
             Route::Wrong(_)
         ));
@@ -2826,7 +2826,7 @@ mod tests {
     fn hdmi_and_other_cards_keep_labels() {
         let n = PwNode {
             id: 1,
-            name: "alsa_output.pci-0000_00_1f.3.hdmi-stereo-extra2".into(),
+            name: "alsa_output.pci-0001_00_1f.3.hdmi-stereo-extra2".into(),
             media_class: "Audio/Sink".into(),
             device_api: Some("alsa".into()),
             factory: Some("api.alsa.pcm.sink".into()),

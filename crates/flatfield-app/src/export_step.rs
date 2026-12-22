@@ -762,6 +762,9 @@ impl ExportState {
     /// app's own limits.
     #[must_use]
     pub fn closeness_text(&self, solved: &SolvedReview, profile: &Profile) -> String {
+        if profile.takes_one_eq_only() {
+            return "One EQ for both speakers: a compromise when they measure differently".into();
+        }
         let Some(realized) = self
             .realized
             .get(&profile.id)

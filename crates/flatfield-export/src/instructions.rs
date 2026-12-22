@@ -320,7 +320,7 @@ pub(crate) fn sheet(
     }
     if profile.format == FormatId::SoundSource {
         notes.push(
-            "**Left and right are not evened out:** this app does not match the levels of your left and right speakers for SoundSource. If the two speakers measure differently, use an app with its own EQ per speaker instead (PipeWire, Equalizer APO, EasyEffects or CamillaDSP).".to_string(),
+            "**Left and right are not evened out:** this app does not match the levels of your left and right speakers for SoundSource. If the two speakers measure differently, use CamillaDSP on the Mac instead: it has an EQ for each speaker.".to_string(),
         );
     }
     notes.extend(delay_summary(&q, profile));

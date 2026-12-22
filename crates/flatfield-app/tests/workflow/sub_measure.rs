@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 /// The fake speakers' low end with the subwoofer playing, and without it, Hz.
 const WITH_SUB_HZ: f64 = 35.0;
 const WITHOUT_SUB_HZ: f64 = 120.0;
@@ -205,7 +205,7 @@ fn app_sized(
         a
     });
     wait(&mut h, |s| !s.devices_loading());
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     h
 }
@@ -907,7 +907,11 @@ fn assert_stereo_exports(h: &Harness<'_, FlatfieldApp>) {
         .unwrap_or_else(|e| panic!("{}: {e}", profile.id));
         assert_eq!(db.len(), 2);
         // The left peak needs a deeper cut. Both speakers need the 3.2 kHz dip filled.
-        assert!(db[1][0] - db[0][0] > 3.0, "{} {db:?}", profile.id);
+        if profile.takes_one_eq_only() {
+            assert_eq!(db[0], db[1], "{}: one EQ for both", profile.id);
+        } else {
+            assert!(db[1][0] - db[0][0] > 3.0, "{} {db:?}", profile.id);
+        }
         assert!(
             db.iter().all(|v| v[1] > v[0] + 1.0),
             "{} {db:?}",

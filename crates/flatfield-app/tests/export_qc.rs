@@ -23,7 +23,7 @@
 //!   files; the measured response must match the correction within [`ENGINE_TOL_DB`]. Each
 //!   skips with a printed reason when its program is not installed.
 //!
-//! The committed fixture is a recorded two-spot laptop session's per-speaker curves
+//! The committed fixture holds per-speaker curves from a synthetic two-spot laptop session
 //! (`fixtures/export_qc/old_session_2spot.channels.txt`, made from
 //! `fixtures/old_session_2spot.flatfield` by `regenerate_fixture`). Other scenarios are
 //! generated from the simulator. `FLATFIELD_QC_FULL=1` runs every scenario through every
@@ -227,7 +227,7 @@ fn cases() -> Vec<Case> {
     };
     vec![
         case(
-            "recorded laptop (old_session_2spot)",
+            "legacy laptop (old_session_2spot)",
             ScenarioKind::Laptop,
             read_channels(&fixture_dir().join("export_qc/old_session_2spot.channels.txt")),
         ),
@@ -544,7 +544,7 @@ fn save_all(
 }
 
 /// Every case through its curves and every channel mode. By default each scenario gets
-/// its own default curve and the recorded laptop every curve it offers (with the car
+/// its own default curve and the legacy laptop every curve it offers (with the car
 /// case's Car curve, every curve is covered); `FLATFIELD_QC_FULL=1` gives every
 /// scenario every curve.
 fn matrix() -> &'static [Saved] {
@@ -1063,7 +1063,7 @@ fn unweighted_error_db(reg: &ChannelRegion, shape: &[f64]) -> f64 {
 /// speakers" made into one EQ (formats with fewer filters or points: of their own one-EQ
 /// fit, as their round-trip check), never rises above 0 dB, holds the same EQ on every
 /// speaker, and lowers every speaker's error against no correction (weighted, as the
-/// solver and Review count it; on the recorded session also unweighted).
+/// solver and Review count it; on the legacy session also unweighted).
 #[test]
 fn h_one_eq_files() {
     let dense = dense_grid();
@@ -1222,7 +1222,7 @@ fn h_one_eq_files() {
                     s.what, s.names[ci]
                 ));
             }
-            if s.case.starts_with("recorded") && after >= before {
+            if s.case.contains("old_session_2spot") && after >= before {
                 fails.push(format!(
                     "{} {}: one EQ leaves the error at {after:.3} dB (uncorrected {before:.3} dB)",
                     s.what, s.names[ci]
@@ -1323,7 +1323,7 @@ fn i_generic_list_meets_its_quality_bar() {
 
 // ---------------------------------------------------------------- fixtures
 
-/// Rebuild the committed fixture from the recorded session through the app's own
+/// Rebuild the committed fixture from the synthetic session through the app's own
 /// session opening and analysis:
 /// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
 /// Whether a format writes the whole bank Review shows (PipeWire, Equalizer APO,
@@ -1401,7 +1401,7 @@ fn g_full_formats_hold_reviews_correction() {
 
 // ---------------------------------------------------------------- fixtures
 
-/// Rebuild the committed fixture from the recorded session through the app's own
+/// Rebuild the committed fixture from the synthetic session through the app's own
 /// session opening and analysis:
 /// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
 #[test]
@@ -2586,7 +2586,7 @@ fn dsp_laptop_chans() -> Vec<ChannelMeasurements> {
         .collect()
 }
 
-/// What the one-EQ files cost the person on the recorded session, every curve: Export's
+/// What the one-EQ files cost the person on the legacy session, every curve: Export's
 /// fitting (one thread per curve, as `ExportState::poll`; with the one-EQ fits beside the
 /// per-app ones) and Save's writing and checking (as `run_save`), without and with them;
 /// the median of three runs each, alternating.

@@ -299,7 +299,7 @@ pub struct CalibrationManifest {
 /// One raw calibration text file copied byte-for-byte into `calibration/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalibrationFile {
-    /// Original file name as loaded by the user (e.g. `"8107550.txt"`).
+    /// Original file name as loaded by the user (e.g. `"8199999.txt"`).
     pub original_name: String,
     /// Unmodified file contents (UTF-8, BOM and CRLF preserved).
     pub raw_text: String,

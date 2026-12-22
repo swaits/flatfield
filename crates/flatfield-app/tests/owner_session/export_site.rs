@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 const SEPARATE: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED: &str =
@@ -173,7 +173,7 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
     h.step();
     click(&mut h, "New measurement");
     click(&mut h, "Next: Connect");
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level");
     h.state_mut()
@@ -538,6 +538,21 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
             );
             continue;
         }
+        if res.plain_name == "SoundSource (Mac)" {
+            // It takes one EQ for both speakers, so there is one file per sound and
+            // nothing to choose between.
+            let names: Vec<String> = ok
+                .written_files
+                .iter()
+                .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names.len(), SOUNDS.len(), "one file per sound: {names:?}");
+            assert!(names.iter().all(|n| n.contains(SAME_EQ)), "{names:?}");
+            let text = visible_text(&page);
+            assert!(!text.contains(WHICH_KIND), "{text}");
+            assert!(text.contains("Left and right are not evened out"), "{text}");
+            continue;
+        }
         let mut one_eq: Vec<String> = ok
             .written_files
             .iter()
@@ -727,6 +742,8 @@ const GOLDEN_TREE: &[&str] = &[
     "PipeWire/Framework 13 – Laptop sound – same EQ both speakers, for PipeWire.conf",
     "PipeWire/index.html",
     "README.md",
+    "SoundSource (Mac)/Framework 13 – Laptop sound – same EQ both speakers, SoundSource EQ list.txt",
+    "SoundSource (Mac)/index.html",
     "index.html",
 ];
 

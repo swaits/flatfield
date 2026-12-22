@@ -17,7 +17,7 @@ use flatfield_dsp::sim::{Rng, SimSystem};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's devices (after collapsing aliases), with fake audio behind
 /// them. The first `fail_first` mic opens fail as "not found"; play call
@@ -108,8 +108,8 @@ impl Backend for Laptop {
             dev("front:CARD=PCH,DEV=0", "HDA Intel PCH", true, true),
             dev("hdmi:CARD=PCH,DEV=0", "HDA Intel PCH", false, true),
             dev(
-                "front:CARD=HyUXGAB201Camer,DEV=0",
-                "Hy-UXGA(B201)-Camera",
+                "front:CARD=DemoCamera,DEV=0",
+                "Demo USB Camera",
                 true,
                 false,
             ),
@@ -209,7 +209,7 @@ fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
     click(h, "New measurement", true);
     click(h, "Next: Connect", true);
     if load_cal {
-        h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+        h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
         h.step();
     }
     click(h, "Next: Level", true);
@@ -594,10 +594,10 @@ fn whole_path_every_rail_item_and_primary_button() {
     step_until(&mut h, |s| !s.devices_loading());
     h.step();
     assert!(h.query_by_value("UMIK-2 measurement microphone").is_some());
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     assert!(
-        h.query_by_label("Using calibration file 8107550.txt")
+        h.query_by_label("Using calibration file 8199999.txt")
             .is_some()
     );
     assert!(
@@ -1156,7 +1156,7 @@ fn device_error_says_what_to_do_and_try_again_works() {
     let mut h = app(Laptop::new(1, None));
     click(&mut h, "New measurement", true);
     click(&mut h, "Next: Connect", true);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level", true);
     click(&mut h, "Start test sound", true);

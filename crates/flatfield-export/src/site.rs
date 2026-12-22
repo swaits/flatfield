@@ -257,7 +257,9 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
     } else {
         "<h2>Which file to pick</h2>\n"
     });
-    if files.iter().any(|f| is_same_eq(&f.to_string_lossy())) {
+    // Only where there is a choice: SoundSource has the one-EQ file alone.
+    if app.format != FormatId::SoundSource && files.iter().any(|f| is_same_eq(&f.to_string_lossy()))
+    {
         let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
     }
     let groups = group_files(&site.sounds, &saved.files, files);

@@ -597,7 +597,7 @@ fn harness_listing(
     h
 }
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("fixtures/umik2_8199999.txt");
 
 /// An unfinished laptop measurement as an older app saved it — eight spots in
 /// the manifest, one spot's recordings filed under all eight — with a mic
@@ -610,7 +610,7 @@ fn eight_spot_session(dir: &std::path::Path) -> std::path::PathBuf {
         h.state_mut()
             .set_session_store(Some(dir.join("first")), None);
         h.state_mut()
-            .load_cal_bytes("umik2_8107550.txt", CAL.as_bytes());
+            .load_cal_bytes("umik2_8199999.txt", CAL.as_bytes());
         go_to_measure(&mut h);
         click_button(&mut h, "Measure spot 1");
         h.step();

@@ -417,7 +417,7 @@ mod tests {
             };
             pre_ceiling(Some(&r), &base).0
         };
-        let umik2 = ceiling("Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550");
+        let umik2 = ceiling("Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999");
         let with_gain = ceiling("Sens Factor =4.758dB, AGain =18dB, SERNO: 7076138");
         let without = ceiling("Sens Factor =-23.07dB, SERNO: 7000461");
         assert_eq!(with_gain, without);
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn only_a_calibrated_umik2_needs_its_volume_at_full() {
         let parse = |h: &str| Calibration::parse(&format!("\"{h}\"\n20 0\n20000 0\n")).unwrap();
-        let umik2 = parse("Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550");
+        let umik2 = parse("Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999");
         let umik1 = parse("Sens Factor =-0.141dB, AGain =18dB, SERNO: 7076138");
         let plain = Calibration::parse("20 0\n20000 0\n").unwrap();
         let ask = |c: Option<&Calibration>| {

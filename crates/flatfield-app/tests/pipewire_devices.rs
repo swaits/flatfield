@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const GRAPH: &str = include_str!("../../flatfield-audio/tests/fixtures/pw-dump-easyeffects.json");
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("fixtures/umik2_8199999.txt");
 const NOTE: &str =
     "EasyEffects is on — Flatfield measures around it, so your effects don't change the result.";
 const REFUSAL: &str = "Your sound goes through EasyEffects right now, so a measurement would be \
@@ -136,7 +136,7 @@ fn effects_note_hidden_until_verified() {
 #[test]
 fn route_through_easyeffects_refuses_plainly() {
     let mut h = app(PwLaptop::new(true, 1));
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     click(&mut h, "Next: Level", true);
     click(&mut h, "Start test sound", true);
     step_until(&mut h, |s| {

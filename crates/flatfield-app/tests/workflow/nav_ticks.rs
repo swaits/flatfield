@@ -59,7 +59,7 @@ impl Backend for SettledLevel {
     }
 }
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 const CALIBRATION_STEPS: [Screen; 6] = [
     Screen::Scenario,
@@ -260,7 +260,7 @@ fn measure_and_review_are_ticked_only_after_measuring_is_finished() {
     assert_eq!(h.state().screen(), Screen::Connect);
 
     // Load calibration and advance to Step 3: Level.
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level");
     assert_eq!(h.state().screen(), Screen::Level);

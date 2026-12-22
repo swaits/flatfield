@@ -1,6 +1,6 @@
 # The owner's old curve files (~/Sync/Audio), checked against our six curves
 
-2026-12-03. Read-only survey of `/home/swaits/Sync/Audio` (55 files, 90 MB). Nothing there was
+2026-12-03. Read-only survey of `~/Sync/Audio` (55 files, 90 MB). Nothing there was
 changed. No source code of REW, CamillaDSP, Equalizer APO, EasyEffects or AutoEQ was opened;
 only data files.
 
@@ -20,9 +20,6 @@ only data files.
   curve, and the two files disagree with each other.
 - **Add no new curve.** The rtings and "Toole" curves add nothing a person can't already get from
   Harman room, B&K or Gentle tilt. The headphone curves don't apply to Flatfield.
-- **The UMIK-2 calibration files** (`8107550.txt`, `8107550_90deg.txt`) are good real-world test
-  data for the calibration import and cache. This is not a house-curve question.
-
 ## Values (dB relative to 1 kHz; log-frequency interpolation)
 
 `*` means the file stops short of that frequency, so the value shown is the file's last point
@@ -42,8 +39,6 @@ value at 1 kHz before normalising.
 | `Harman Curve - OE Headphones.csv` | 0 | +5.0 | +7.2 | +7.0 | +4.5 | +1.5 | 0 | -1.0 | -3.0 | -5.0 | -12.0 |
 | `Harman Curve - IE Headphones.csv` | 0 | +6.0 | +8.3 | +8.2 | +6.0 | +2.0 | 0 | 0 | -2.5 | -4.0 | -11.0 |
 | `Harman - In-Ear.csv` | 0 | +10.0 | +7.0 | +5.0 | +2.0 | 0 | 0 | +2.0 | +1.0 | -2.0 | -5.0 |
-| `UMIK-2 Calibration/8107550.txt` (mic, 0°) | 0.0 | -1.1 | -0.5 | -0.5 | -0.4 | -0.4 | 0 | +0.2 | +0.1 | -0.1 | -1.4 |
-| `UMIK-2 Calibration/8107550_90deg.txt` (mic, 90°) | 0.0 | -1.1 | -0.5 | -0.5 | -0.4 | -0.4 | 0 | -0.1 | -1.6 | -4.4 | -10.9 |
 | **Ours: Flat** | | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | **Ours: Gentle tilt** | | +5.6 | +4.0 | +3.3 | +2.3 | +1.0 | 0 | -1.0 | -2.3 | -3.3 | -4.3 |
 | **Ours: Laptop** | | +3.0 | +2.6 | +2.5 | +1.5 | +0.4 | 0 | -0.5 | -1.4 | -2.1 | -3.0 |
@@ -113,16 +108,6 @@ header and no source. None matches a published curve.
   has only a +2.5 dB rise, which is far too little for an eardrum target. All three are headphone
   curves, and Flatfield corrects speakers, so they are out of scope.
 
-### Microphone calibration
-
-- **UMIK-2 Calibration/8107550.txt and 8107550_90deg.txt** are the miniDSP calibration for the owner's
-  UMIK-2, serial 8107550. The header is `"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550"` and each
-  file has 615 points from 10 Hz to 20 kHz. The 0° file is within ±0.5 dB from 63 Hz to 10 kHz. The 90° file
-  (for a mic pointing at the ceiling) falls to -10.9 dB at 20 kHz. Both are valid mic
-  corrections, not targets. They are the owner's own device data, so they are a good real-world
-  fixture for the calibration import and the "remember the calibration by mic serial" rule in
-  `.sisi/rules.md`.
-
 ### Correction filters (not curves; can't recover a target from them)
 
 - `FW13-Flat/Harman/HarmanLaptop-48k.wav` are stereo float impulse responses, the owner's old
@@ -177,5 +162,4 @@ correction IRs, and a notification sound (`ding-short-fast.ogg`).
 4. **Licence:** None of these files can be shipped as data. The digitised curves are copies of
    third-party graphs (AES/Harman, rtings), and the hand-typed ones have unknown sources. Our curves stay
    "written from published descriptions" as `curves.rs` already says.
-5. **Side use:** Copy the UMIK-2 calibration files into the calibration import's tests as real-world
-   fixtures (0° and 90°, serial in the header). They are the owner's own device data, so there is no licence issue.
+5. **Side use:** Use synthetic UMIK-2 data to exercise calibration import and caching.
