@@ -178,3 +178,23 @@ fn dir_has_files(dir: &Path) -> bool {
         .map(|mut d| d.next().is_some())
         .unwrap_or(false)
 }
+
+/// Save's preamp keeps the one EQ under full scale at 44.1, 48, 96 and 192 kHz: the
+/// loudest gain the filters give at any of those rates, plus the preamp, is at most 0 dB.
+#[test]
+fn saved_preamp_keeps_the_one_eq_under_full_scale_at_every_rate() {
+    let mut corr = thirty_filter_correction();
+    corr.shared.push(FilterSpec::Peaking {
+        f0: 60.0,
+        q: 0.8,
+        gain_db: 12.0,
+    });
+    let saved = flatfield_export::with_output_gain(&corr, &soundsource(), &[150.0, 150.0], None);
+    for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        let freqs = flatfield_dsp::response::log_grid(1.0, fs * 0.49, 96);
+        let peak = (0..saved.channels.len())
+            .flat_map(|ch| saved.response_db(ch, fs, &freqs))
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(peak <= 0.0, "at {fs} Hz the one EQ peaks at {peak:+.3} dB");
+    }
+}
