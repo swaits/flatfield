@@ -797,7 +797,7 @@ fn owner_session_export() {
         let mut want = solved.primary.correction.clone();
         if profile.takes_one_eq_only() {
             // Saved from the joint fit for both speakers, as Save does.
-            let joint = realize_one_eq(&solved, std::slice::from_ref(profile));
+            let joint = realize_one_eq(solved, std::slice::from_ref(profile));
             want = one_eq_for_save(&want, joint.as_ref().and_then(|m| m.get(&profile.id)));
         }
         // Saved at the app's output gain, in place of the solver's preamp.
