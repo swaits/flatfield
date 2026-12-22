@@ -187,7 +187,7 @@ fn a_failed_second_take_keeps_the_whole_previous_run() {
 }
 
 #[test]
-fn interrupted_sweeps_survive_closing_until_the_spot_is_measured_again() {
+fn interrupted_sweeps_survive_a_crash_until_the_spot_is_measured_again() {
     let dir = TempDir::new("partial");
     let path = dir.path().join("partial.flatfield");
     let mut auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
@@ -195,7 +195,7 @@ fn interrupted_sweeps_survive_closing_until_the_spot_is_measured_again() {
     let mut cap = SessionCapture::new(entry.clone(), vec![0.25; 128]);
     cap.entry.output_sample_rate_hz = 44_100;
     auto.stage_sweep(&mut cap, true).unwrap();
-    auto.finish().unwrap();
+    drop(auto); // The app stops before the spot finishes.
     let (mut auto, interrupted) = AutosaveSession::resume(&path).unwrap();
     assert_eq!(
         auto.session()
@@ -412,7 +412,112 @@ fn a_failed_archive_save_removes_the_temporary_file() {
         vec![],
     ));
     assert!(session.save(&path).is_err());
-    assert!(!dir.path().join("failed.flatfield.tmp").exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Review 5.1-F1: a temporary file a crash left behind never blocks a later
+/// save, and saves of one file at once never collide.
+#[test]
+fn leftover_temporary_files_and_simultaneous_saves_do_not_block_saving() {
+    let dir = TempDir::new("leftover");
+    let path = dir.path().join("s.flatfield");
+    let mut session = Session::new(rich_manifest());
+    session.save(&path).unwrap();
+    let recents = RecentSessions::at(dir.path().join("recent.json"));
+    recents.record(&path, &session).unwrap();
+    for name in ["s.flatfield.tmp", "s.flatfield.7-0.tmp", "recent.json.tmp"] {
+        fs::write(dir.path().join(name), b"cut short").unwrap();
+    }
+    session.decisions = json!({"rev": 2});
+    session.save(&path).unwrap();
+    recents.record(&path, &session).unwrap();
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["recent.json", "s.flatfield"], "leftovers cleared");
+    std::thread::scope(|s| {
+        for rev in 0..8 {
+            let (mut copy, path) = (session.clone(), &path);
+            copy.decisions = json!({ "rev": rev });
+            s.spawn(move || copy.save(path).unwrap());
+        }
+    });
+    let saved = Session::open(&path).unwrap().session;
+    assert!(saved.decisions["rev"].as_u64().unwrap() < 8);
+}
+
+fn cal(serial: &str, db: f64, ninety: bool) -> CalibrationCopy {
+    let file = |deg: u32| CalibrationFile {
+        original_name: format!("{serial}_{deg}.txt"),
+        raw_text: format!(
+            "\"SERNO: {serial}\"\n20 {db}\n20000 {}\n",
+            db + f64::from(deg)
+        ),
+    };
+    CalibrationCopy {
+        mic_model: "UMIK-2".into(),
+        serial: Some(serial.into()),
+        active_orientation: CalibrationOrientation::ZeroDeg,
+        zero_deg: Some(file(0)),
+        ninety_deg: ninety.then(|| file(90)),
+    }
+}
+
+/// Review 5.1-F2: a new microphone never keeps the old one's 90° file, and
+/// removing the calibration removes its files.
+#[test]
+fn a_replaced_calibration_keeps_nothing_of_the_old_microphone() {
+    let dir = TempDir::new("calswap");
+    let path = dir.path().join("cal.flatfield");
+    let mut auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    auto.set_calibration(Some(cal("8100001", 1.0, true)))
+        .unwrap();
+    let b = cal("8199999", -2.0, false);
+    auto.set_calibration(Some(b.clone())).unwrap();
+    assert_eq!(Session::open(&path).unwrap().session.calibration, Some(b));
+    auto.set_calibration(None).unwrap();
+    assert_eq!(Session::open(&path).unwrap().session.calibration, None);
+    let cal_dir = work_dir_for(&path).join("calibration");
+    assert_eq!(fs::read_dir(cal_dir).unwrap().count(), 0);
+}
+
+/// Review 5.1-F3: a stopped repeat of a finished spot never keeps the rest of
+/// the work from being packed, and its sweeps leave no files behind.
+#[test]
+fn a_stopped_repeat_never_stops_the_finished_work_from_being_packed() {
+    let dir = TempDir::new("stopped-repeat");
+    let path = dir.path().join("r.flatfield");
+    let sweep = |spot, v| {
+        let e = CaptureEntry::sweep(spot, "Left", vec![0], 1, 48_000, sample_stimulus(48_000.0));
+        SessionCapture::new(e, vec![v; 128])
+    };
+    let mut auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    let mut first = sweep(1, 0.25);
+    auto.stage_sweep(&mut first, true).unwrap();
+    auto.complete_spot(1, vec![first.clone()], json!({"rev": 1}), None)
+        .unwrap();
+    auto.finish().unwrap();
+    let (mut auto, _) = AutosaveSession::resume(&path).unwrap();
+    let mut stopped = sweep(1, 0.5);
+    auto.stage_sweep(&mut stopped, true).unwrap();
+    let mut other = sweep(3, 0.75);
+    auto.stage_sweep(&mut other, true).unwrap();
+    let staged = auto.capture_path(&stopped.entry.file);
+    assert!(
+        !staged.exists(),
+        "a new run clears the stopped one's sweeps"
+    );
+    auto.complete_spot(3, vec![other.clone()], json!({"rev": 2}), None)
+        .unwrap();
+    let mut again = sweep(1, 0.5);
+    auto.stage_sweep(&mut again, true).unwrap();
+    auto.finish().unwrap();
+    assert!(!work_dir_for(&path).exists());
+    let saved = Session::open(&path).unwrap().session;
+    assert_eq!(saved.captures, [first, other]);
+    assert_eq!(saved.decisions, json!({"rev": 2}));
 }
 
 #[test]

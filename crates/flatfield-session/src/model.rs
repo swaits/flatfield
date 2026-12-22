@@ -294,6 +294,13 @@ pub struct CalibrationManifest {
     /// Original user-supplied file name for the 90° file (`calibration/cal-90deg.txt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ninety_deg_original_name: Option<String>,
+    /// Work folder only: the 0° file under `calibration/`, written under a new
+    /// name each time so it changes together with this manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_deg_file: Option<String>,
+    /// Work folder only: the 90° file under `calibration/`, as `zero_deg_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninety_deg_file: Option<String>,
 }
 
 /// One raw calibration text file copied byte-for-byte into `calibration/`.
@@ -398,6 +405,8 @@ impl CalibrationCopy {
             active_orientation: self.active_orientation,
             zero_deg_original_name: self.zero_deg.as_ref().map(|f| f.original_name.clone()),
             ninety_deg_original_name: self.ninety_deg.as_ref().map(|f| f.original_name.clone()),
+            zero_deg_file: None,
+            ninety_deg_file: None,
         }
     }
 }
