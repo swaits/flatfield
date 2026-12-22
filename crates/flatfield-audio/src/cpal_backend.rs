@@ -1089,7 +1089,12 @@ impl Backend for CpalBackend {
             output_name,
             req.sample_rate,
             &play_on,
-            flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone(), underruns.clone()),
+            flags.output_state(
+                out_cons,
+                req.ceiling_dbfs,
+                req.stop.clone(),
+                underruns.clone(),
+            ),
             flags.errored.clone(),
         )?;
         let (in_rate, out_rate) = (input.rate, output.rate);

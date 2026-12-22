@@ -273,7 +273,9 @@ pub enum MeasureError {
     /// One or more captured samples hit full scale (>= 0.999).
     Clipped,
     /// Close-mic measurement disagrees with the listening-spot curves (wrong speaker).
-    WrongSpeaker { expected: String },
+    WrongSpeaker {
+        expected: String,
+    },
 }
 
 impl MeasureError {

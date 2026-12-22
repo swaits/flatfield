@@ -1805,9 +1805,9 @@ fn two_clipped_sweeps_drop_level_with_note_and_finish() {
     );
     let (_, took, _, _, seen) = run_spy(spy).expect("recovers by dropping level");
     assert!(
-        seen.notes
-            .iter()
-            .any(|n| n.contains("That sweep was too loud for the microphone, so it is being repeated quieter")),
+        seen.notes.iter().any(|n| n.contains(
+            "That sweep was too loud for the microphone, so it is being repeated quieter"
+        )),
         "missing clip retake note: {:?}",
         seen.notes
     );
@@ -1880,10 +1880,7 @@ fn reopened_spot_with_sweep_lift_keeps_quiet_rounds() {
     let target = m.targets.iter().find(|t| t.label == "Left").expect("Left");
     assert_eq!(target.dots.len(), 3);
     assert!(
-        target
-            .dots
-            .iter()
-            .all(|&d| d == flatfield_app::Dot::Kept),
+        target.dots.iter().all(|&d| d == flatfield_app::Dot::Kept),
         "expected all 3 takes Kept with +8 dB sweep lift: {:?}",
         target.dots
     );

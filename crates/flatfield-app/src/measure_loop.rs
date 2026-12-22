@@ -948,17 +948,12 @@ pub fn run_spot(
                 let beeps = std::mem::take(&mut first);
                 let mut r_try = r.clone();
                 r_try.level_dbfs = r_try.level_dbfs.min(play_level);
-                let m = with_spoiled_retakes(
-                    req,
-                    &sh,
-                    &mut r_try,
-                    f.is_none(),
-                    |req_try, attempt| {
+                let m =
+                    with_spoiled_retakes(req, &sh, &mut r_try, f.is_none(), |req_try, attempt| {
                         let lead = beeps && attempt == 0;
                         let delay = if lead { req.countdown_s } else { 0.0 };
                         play_channel(backend, req_try, ch, f, delay, lead, 0.0, events)
-                    },
-                )?;
+                    })?;
                 if f.is_none() {
                     play_level = play_level.min(m.effective_level_dbfs);
                 }
@@ -1078,11 +1073,12 @@ pub fn run_spot(
                     None => base.clone(),
                 };
                 let before_play = played_base.level_dbfs.min(played_base.ceiling_dbfs);
-                let m = with_spoiled_retakes(req, &sh, &mut played_base, true, |req_try, attempt| {
-                    let first = !probed && round == 1 && i == 0 && attempt == 0;
-                    let delay = if first { req.countdown_s } else { 0.0 };
-                    play_channel(backend, req_try, ch, f, delay, first, extra, events)
-                })?;
+                let m =
+                    with_spoiled_retakes(req, &sh, &mut played_base, true, |req_try, attempt| {
+                        let first = !probed && round == 1 && i == 0 && attempt == 0;
+                        let delay = if first { req.countdown_s } else { 0.0 };
+                        play_channel(backend, req_try, ch, f, delay, first, extra, events)
+                    })?;
                 if m.effective_level_dbfs - before_play < -1e-6 {
                     play_level = play_level.min(m.effective_level_dbfs);
                     if f.is_none() {

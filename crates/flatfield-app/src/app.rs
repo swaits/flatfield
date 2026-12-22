@@ -2687,10 +2687,7 @@ impl FlatfieldApp {
             })
             .and_then(|(m, r)| {
                 let ear_refs: Vec<&crate::plot::MeasuredCurve> = ears.iter().collect();
-                let f1 = base
-                    .preset
-                    .params(f64::from(r.output_sample_rate), 1.0)
-                    .f1;
+                let f1 = base.preset.params(f64::from(r.output_sample_rate), 1.0).f1;
                 let close_curve = crate::plot::MeasuredCurve::from_ir_band(
                     &r.ir,
                     cal.as_ref(),

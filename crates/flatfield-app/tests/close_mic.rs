@@ -170,7 +170,8 @@ impl Backend for Laptop {
         if missed || self.probe.deaf.load(Ordering::SeqCst) {
             cap.samples.fill(0.0);
         } else if self.probe.zero_sweep_body.load(Ordering::SeqCst) {
-            let sw = flatfield_dsp::sweep::Sweep::new(flatfield_dsp::sweep::SweepParams::laptop(FS));
+            let sw =
+                flatfield_dsp::sweep::Sweep::new(flatfield_dsp::sweep::SweepParams::laptop(FS));
             let rp = flatfield_dsp::timing::RefParams::default_at(FS);
             let plan = flatfield_dsp::timing::StimulusPlan::new(
                 1,
@@ -1353,15 +1354,12 @@ fn close_mic_can_be_skipped_after_failure_and_restores_on_reopen() {
     // Reopen into a fresh instance and verify identical skipped state & correction.
     let probe2 = Arc::new(Probe::default());
     let (mut h2, _) = at_measure_probed(Vec2::new(1280.0, 800.0), false, &dir, probe2);
-    h2.state_mut().open_session(&path);
+    h2.state_mut().open_session(path);
     step_until(&mut h2, |s| s.solved_review().is_some());
     assert_eq!(h2.state().close_mic_next(), None);
     assert!(h2.state().step_ticked(Screen::Review));
     let after = h2.state().solved_review().expect("reopened solve");
-    assert_eq!(
-        before.primary.correction,
-        after.primary.correction
-    );
+    assert_eq!(before.primary.correction, after.primary.correction);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

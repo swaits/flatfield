@@ -738,10 +738,7 @@ pub fn close_mic_agrees(ears: &[&MeasuredCurve], close: &MeasuredCurve) -> bool 
     let hi = 2_000.0f64.max(fcs.iter().copied().fold(0.0f64, f64::max) * 2.0);
     let idx: Vec<usize> = (0..f.len())
         .filter(|&i| {
-            f[i] >= lo
-                && f[i] <= hi
-                && !close.is_quiet(i)
-                && ears.iter().any(|e| !e.is_quiet(i))
+            f[i] >= lo && f[i] <= hi && !close.is_quiet(i) && ears.iter().any(|e| !e.is_quiet(i))
         })
         .collect();
     if idx.is_empty() {
@@ -773,7 +770,11 @@ pub fn close_mic_agrees(ears: &[&MeasuredCurve], close: &MeasuredCurve) -> bool 
         .collect();
     let (mut sq_avg, mut sq_spread, mut n) = (0.0f64, 0.0f64, 0usize);
     for (k, &i) in idx.iter().enumerate() {
-        let vals: Vec<f64> = aligned.iter().map(|a| a[k]).filter(|v| v.is_finite()).collect();
+        let vals: Vec<f64> = aligned
+            .iter()
+            .map(|a| a[k])
+            .filter(|v| v.is_finite())
+            .collect();
         if vals.is_empty() {
             continue;
         }

@@ -254,7 +254,11 @@ fn zero_fill_gap_take_is_rejected() {
             .expect("analyze")
             .ir
     };
-    let clean = [take_gapped(101, 0), take_gapped(102, 0), take_gapped(103, 0)];
+    let clean = [
+        take_gapped(101, 0),
+        take_gapped(102, 0),
+        take_gapped(103, 0),
+    ];
     let c_clean = combine(&clean, &CombineConfig::default());
     assert!(
         c_clean.takes.iter().all(|t| t.verdict == Verdict::Kept),
@@ -263,7 +267,11 @@ fn zero_fill_gap_take_is_rejected() {
     );
 
     for gap in [512, 1024, 2048] {
-        let takes = [take_gapped(101, 0), take_gapped(102, 0), take_gapped(103, gap)];
+        let takes = [
+            take_gapped(101, 0),
+            take_gapped(102, 0),
+            take_gapped(103, gap),
+        ];
         let c = combine(&takes, &CombineConfig::default());
         assert!(
             matches!(c.takes[2].verdict, Verdict::Spoiled { .. }),
@@ -281,12 +289,18 @@ fn zero_fill_gap_take_is_rejected() {
         .collect();
     for gap in [32, 48, 64, 96, 128, 256, 512, 1024] {
         let g = take_gapped(103, gap);
-        let c = combine(&[clean[0].clone(), clean[1].clone(), g.clone()], &CombineConfig::default());
+        let c = combine(
+            &[clean[0].clone(), clean[1].clone(), g.clone()],
+            &CombineConfig::default(),
+        );
         let worst = response(&g.samples, g.fs, g.t0, &grid)
             .into_iter()
             .zip(&clean_db)
             .map(|(v, &ref_db)| (db(v) - ref_db).abs())
             .fold(0.0f64, f64::max);
-        println!("REACH zero-fill {gap} samples: {:?}, worst 1/12-oct error {worst:.2} dB", c.takes[2].verdict);
+        println!(
+            "REACH zero-fill {gap} samples: {:?}, worst 1/12-oct error {worst:.2} dB",
+            c.takes[2].verdict
+        );
     }
 }
