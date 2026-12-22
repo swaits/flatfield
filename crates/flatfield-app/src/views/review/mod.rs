@@ -685,6 +685,8 @@ pub struct ReviewState {
     advanced_open: bool,
     solved: Option<SolvedReview>,
     pending: Option<PendingSolve>,
+    /// The last solve died before it finished; Review offers Try again.
+    failed: bool,
     /// Increases every time a solve lands on screen.
     generation: u64,
     /// Background solves started (one per change of measurements, target, or knobs).

@@ -10,6 +10,7 @@ impl ReviewState {
             advanced_open: false,
             solved: None,
             pending: None,
+            failed: false,
             generation: 0,
             solves_started: 0,
             last_key: None,
@@ -114,7 +115,10 @@ impl ReviewState {
                     solved.generation = self.generation;
                     self.solved = Some(solved);
                 }
-                Err(()) => self.solved = None,
+                Err(()) => {
+                    self.solved = None;
+                    self.failed = true;
+                }
                 Ok(_) => {}
             }
         }
@@ -166,6 +170,7 @@ impl ReviewState {
         solver_channels: Vec<ChannelMeasurements>,
     ) {
         self.solves_started += 1;
+        self.failed = false;
         self.last_key = Some(key);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
@@ -273,6 +278,11 @@ impl ReviewState {
                         "This can take a few seconds."
                     };
                     working_label(ui, tokens, WORKING_TITLE, detail);
+                } else if self.failed {
+                    if crate::worker::retry(ui, "Couldn't work out your correction.") {
+                        // The next poll solves the same inputs again.
+                        self.last_key = None;
+                    }
                 } else {
                     let headline = match &self.solved {
                         Some(s) => s.summary_sentence.clone(),

@@ -713,3 +713,44 @@ fn set_scenario_before_set_decisions_preserves_scenario_and_decisions() {
     assert_eq!(rs.scenario(), ScenarioKind::StereoRoom);
     assert_eq!(rs.decisions(), &custom);
 }
+
+/// A solve that dies says so and offers Try again, which solves again; it never
+/// waits for ever.
+#[test]
+fn a_failed_solve_offers_try_again() {
+    use egui_kittest::{Harness, kittest::Queryable as _};
+    let _pool_guard = pool_test_read();
+    let ctx = egui::Context::default();
+    let cal = Some(flat_cal());
+    let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
+    let spots = two_spots(flat(), flat());
+    let mut rs = ReviewState::new();
+    rs.poll(&ctx, &spots, &[], cal.as_ref());
+    // The solve in flight dies.
+    rs.pending = Some(PendingSolve {
+        job: Worker::start(&ctx, || -> Option<SolvedReview> { panic!("solver died") }),
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    let began = Instant::now();
+    while rs.is_solving() {
+        assert!(began.elapsed() < Duration::from_secs(10), "still solving");
+        std::thread::sleep(Duration::from_millis(5));
+        rs.poll(&ctx, &spots, &[], cal.as_ref());
+    }
+    let mut h = Harness::builder()
+        .with_context_setup(crate::theme::install_fonts)
+        .build_ui_state(
+            |ui, (rs, spots): &mut (ReviewState, Vec<Option<SpotMeasurement>>)| {
+                let tokens = crate::theme::apply_theme_to_ui(ui, crate::theme::ThemeMode::Dark);
+                let ctx = ui.ctx().clone();
+                rs.draw(ui, &ctx, &tokens, spots, None, false);
+            },
+            (rs, spots),
+        );
+    h.get_by_label("Try again").click_accesskit();
+    h.step();
+    h.step();
+    let (rs, spots) = h.state_mut();
+    rs.poll(&ctx, spots, &[], cal.as_ref());
+    assert_eq!(rs.solves_started(), 2, "Try again starts a new solve");
+}
