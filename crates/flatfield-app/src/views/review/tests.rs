@@ -450,7 +450,10 @@ fn solve_from_the_last_correction_keeps_it_under_the_floor() {
 #[test]
 fn a_stopped_export_fit_ends_at_its_next_check() {
     let (d, channels) = stop_test_channels();
-    let solved = compute_solve(&d, &channels);
+    let solved = {
+        let _pool_guard = pool_test_read();
+        compute_solve(&d, &channels)
+    };
     let profiles = flatfield_export::builtin_profiles();
     assert_stops_at_once("one-EQ fit", &|stop| {
         realize_one_eq_until(&solved, &profiles, stop).is_some()
