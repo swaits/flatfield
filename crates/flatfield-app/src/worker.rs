@@ -1,7 +1,8 @@
 //! A single background result. An empty mailbox means "still running"
 //! only as long as the worker can still send.
 use flatfield_audio::AudioError;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
+use std::time::Instant;
 
 pub(crate) struct Worker<T>(Receiver<T>);
 
@@ -24,6 +25,21 @@ impl<T: Send + 'static> Worker<T> {
             Ok(value) => Some(Ok(value)),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(())),
+        }
+    }
+
+    /// As [`Self::poll`], waiting until `deadline` (with none, until it ends).
+    pub(crate) fn wait(&self, deadline: Option<Instant>) -> Option<Result<T, ()>> {
+        let got = match deadline {
+            Some(d) => self
+                .0
+                .recv_timeout(d.saturating_duration_since(Instant::now())),
+            None => self.0.recv().map_err(RecvTimeoutError::from),
+        };
+        match got {
+            Ok(value) => Some(Ok(value)),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Err(())),
         }
     }
 }
