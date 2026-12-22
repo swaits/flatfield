@@ -1,8 +1,7 @@
 //! Recent sessions list for the Home screen (`$XDG_DATA_HOME/flatfield/recent.json`).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -155,18 +154,9 @@ impl RecentSessions {
         {
             fs::create_dir_all(parent)?;
         }
-        let mut os = self.file_path.as_os_str().to_os_string();
-        os.push(".tmp");
-        let tmp = PathBuf::from(os);
         let mut bytes = serde_json::to_vec_pretty(entries)?;
         bytes.push(b'\n');
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &self.file_path)?;
-        Ok(())
+        crate::archive::write_bytes_atomic(&self.file_path, &bytes)
     }
 }
 

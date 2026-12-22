@@ -1,0 +1,411 @@
+//! Test-only stand-in for std::fs. Intercept the writes *below* BufWriter,
+//! including the FLAC header backpatches and the streamed ZIP contents.
+
+pub(super) use std::fs::read_dir;
+use std::io::{self, BufRead, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::{cell::RefCell, fs};
+
+use flatfield_dsp::{sweep::SweepParams, timing::RefParams};
+use serde_json::json;
+
+use crate::{
+    AutosaveSession, CaptureEntry, ChannelLayout, Manifest, ScenarioKind, Session, SessionCapture,
+    SessionError, StimulusParams, decode_flac_24bit, work_dir_for,
+};
+
+#[derive(Default)]
+struct Trace {
+    calls: Vec<&'static str>,
+    fail_at: usize,
+    kill_at: usize,
+}
+
+thread_local! {
+    static TRACE: RefCell<Trace> = RefCell::default();
+}
+
+fn step(call: &'static str) -> io::Result<()> {
+    TRACE.with_borrow_mut(|t| {
+        t.calls.push(call);
+        if t.calls.len() == t.fail_at {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if t.calls.len() == t.kill_at {
+            // The parent kills this process without giving Drop a chance to
+            // clean up. No timing assumption about how fast the writer is.
+            writeln!(io::stdout(), "KILL {call}")?;
+            io::stdout().flush()?;
+            std::thread::park_timeout(std::time::Duration::from_secs(60));
+            panic!("parent didn't kill writer");
+        }
+        Ok(())
+    })
+}
+
+pub(crate) struct File(fs::File);
+
+impl File {
+    pub(super) fn create(path: impl AsRef<Path>) -> io::Result<fs::File> {
+        step("create")?;
+        fs::File::create(path)
+    }
+
+    pub(super) fn create_new(path: impl AsRef<Path>) -> io::Result<Self> {
+        step("create")?;
+        fs::File::create_new(path).map(Self)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        fs::File::open(path).map(Self)
+    }
+
+    pub(super) fn sync_all(&self) -> io::Result<()> {
+        step("sync")?;
+        self.0.sync_all()
+    }
+}
+
+impl Write for File {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        step("write")?;
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Seek for File {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+pub(super) fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
+    step("mkdir")?;
+    fs::create_dir(path)
+}
+
+pub(super) fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+    step("mkdir")?;
+    fs::create_dir_all(path)
+}
+
+pub(super) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    step("rename")?;
+    fs::rename(from, to)
+}
+
+pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+    step("remove")?;
+    fs::remove_file(path)
+}
+
+pub(super) fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+    step("remove")?;
+    fs::remove_dir_all(path)
+}
+
+fn manifest() -> Manifest {
+    Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo())
+}
+
+fn round(level: f32) -> Vec<SessionCapture> {
+    let stim = StimulusParams::standard(
+        SweepParams::laptop(48_000.0),
+        RefParams::default_at(48_000.0),
+        1.5,
+        -11.0,
+        -10.0,
+    );
+    [
+        ("Left", vec![0]),
+        ("Right", vec![1]),
+        ("Together", vec![0, 1]),
+    ]
+    .into_iter()
+    .map(|(label, channels)| {
+        let entry = CaptureEntry::sweep(1, label, channels, 1, 48_000, stim);
+        // Cross the buffer boundary inside both encoders, including a write
+        // in the middle of an incompressible FLAC in the streamed archive.
+        let samples = if label == "Left" {
+            let mut state = 42u32;
+            (0..8192)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    level + (state >> 15) as f32 / 8_388_608.0
+                })
+                .collect()
+        } else {
+            vec![level; 64]
+        };
+        SessionCapture::new(entry, samples)
+    })
+    .collect()
+}
+
+fn prepare(path: &Path, repeat: bool) {
+    if repeat {
+        let mut old = Session::new(manifest());
+        old.manifest.error_db = Some(1.0);
+        old.captures = round(0.25);
+        old.decisions = json!({"revision": 1});
+        let cal = crate::CalibrationFile {
+            original_name: "mic.txt".into(),
+            raw_text: "20 0\n100 1\n".into(),
+        };
+        old.calibration = Some(crate::CalibrationCopy {
+            mic_model: "Mic".into(),
+            serial: None,
+            active_orientation: crate::CalibrationOrientation::ZeroDeg,
+            zero_deg: Some(cal.clone()),
+            ninety_deg: Some(cal),
+        });
+        old.exports.push(
+            serde_json::from_value(json!({
+                "id": "export", "exported_at": "", "target": "pipewire",
+                "profile_version": "1", "analysis_engine_version": "1", "channel_mode": "linked"
+            }))
+            .unwrap(),
+        );
+        old.verify_runs.push(crate::VerifyRun {
+            id: "verify".into(),
+            verified_at: String::new(),
+            export_id: Some("export".into()),
+            notes: String::new(),
+            summary: json!({}),
+            captures: vec![old.captures[1].clone()],
+        });
+        old.save(path).unwrap();
+    }
+}
+
+fn record(path: &Path) -> Result<(), SessionError> {
+    let mut auto = if path.exists() {
+        AutosaveSession::resume(path)?.0
+    } else {
+        let mut a = AutosaveSession::create(path, manifest())?;
+        a.record_capture(CaptureEntry::noise_floor(None, 1, 48_000), &[0.0; 64])?;
+        a
+    };
+    let mut new = round(0.5);
+    for (i, cap) in new.iter_mut().enumerate() {
+        auto.stage_sweep(cap, i == 0)?;
+        step("sweep")?;
+    }
+    auto.complete_spot(1, new, json!({"revision": 2}), Some(0.5))?;
+    step("published")?;
+    auto.set_decisions(json!({"revision": 2}))?;
+    auto.finish()?;
+    step("packed")?;
+    Ok(())
+}
+
+fn kill_writer(path: &Path, n: usize, call: &str) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "archive::fs::every_save_step_survives_disk_full_and_process_death",
+            "--nocapture",
+        ])
+        .env("FLATFIELD_TEST_SAVE_CHILD", path)
+        .env("FLATFIELD_TEST_KILL_AT", n.to_string())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let signal = io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .find(|l| l.contains("KILL "));
+    if signal.is_some() {
+        child.kill().unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        signal.is_some_and(|s| s.ends_with(&format!("KILL {call}"))),
+        "step {n} ({call}), {status}"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9)
+    );
+}
+
+fn no_temps(dir: &Path) {
+    for item in fs::read_dir(dir).unwrap() {
+        let path = item.unwrap().path();
+        assert!(
+            path.extension().is_none_or(|s| s != "tmp"),
+            "orphan {path:?}"
+        );
+        if path.is_dir() {
+            no_temps(&path);
+        }
+    }
+}
+
+fn check_recovery(path: &Path, repeat: bool, calls: &[&str]) {
+    let done = calls.iter().filter(|&&s| s == "sweep").count();
+    let work = work_dir_for(path);
+    let opened = Session::open(path);
+    let resumed = AutosaveSession::resume(path);
+    no_temps(path.parent().unwrap());
+    // A brand new session has no previous generation before the first manifest.
+    if !repeat && !work.join("manifest.json").exists() && !path.exists() {
+        assert!(opened.is_err() && resumed.is_err() && done == 0);
+        return;
+    }
+    let s = opened.unwrap().session;
+    let (writer, _) = resumed.unwrap();
+    assert_eq!(writer.session().captures, s.captures);
+    if repeat {
+        assert_eq!(s.exports[0].id, "export");
+        assert_eq!(s.verify_runs[0].captures[0].samples, vec![0.25; 64]);
+        let cal = s.calibration.as_ref().unwrap();
+        assert!(cal.zero_deg.is_some() && cal.ninety_deg.is_some());
+    }
+    let new = s.decisions == json!({"revision": 2});
+    let caps: Vec<_> = s
+        .captures
+        .iter()
+        .filter(|c| c.entry.spot_index == Some(1))
+        .collect();
+    if new {
+        assert_eq!(done, 3);
+        assert_eq!(s.manifest.error_db, Some(0.5));
+        assert!(s.manifest.unfinished.is_empty());
+    } else {
+        assert!(!calls.contains(&"published"));
+        assert_eq!(s.manifest.error_db, repeat.then_some(1.0));
+        assert_eq!(
+            s.decisions,
+            if repeat {
+                json!({"revision": 1})
+            } else {
+                json!({})
+            }
+        );
+        // A crash between the manifest rename and return from stage_sweep
+        // may have published exactly one more sweep than the caller saw.
+        assert!((done..=done + 1).contains(&s.manifest.unfinished.len()));
+        for (i, entry) in s.manifest.unfinished.iter().enumerate() {
+            let bytes = fs::read(writer.capture_path(&entry.file)).unwrap();
+            let expected = &round(0.5)[i];
+            assert_eq!(decode_flac_24bit(&bytes).unwrap().1, expected.samples);
+            assert_eq!(entry.target_label, expected.entry.target_label);
+        }
+    }
+    assert_eq!(caps.len(), if repeat || new { 3 } else { 0 });
+    for (cap, expected) in caps.iter().zip(round(if new { 0.5 } else { 0.25 })) {
+        assert_eq!(cap.entry.target_label, expected.entry.target_label);
+        assert_eq!(cap.samples, expected.samples);
+    }
+}
+
+#[test]
+fn every_save_step_survives_disk_full_and_process_death() {
+    if let Some(path) = std::env::var_os("FLATFIELD_TEST_SAVE_CHILD") {
+        let kill_at = std::env::var("FLATFIELD_TEST_KILL_AT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        TRACE.with_borrow_mut(|t| t.kill_at = kill_at);
+        record(Path::new(&path)).unwrap();
+        panic!("did not reach kill point {kill_at}");
+    }
+
+    // Use a private RAM-backed test filesystem on Linux when available.
+    // Replaying thousands of directory syncs on a shared build disk is slow.
+    let name = format!("flatfield-faults-{}", std::process::id());
+    let ram = Path::new("/dev/shm").join(&name);
+    let root = if cfg!(target_os = "linux") && fs::create_dir(&ram).is_ok() {
+        ram
+    } else {
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let path = root.join("test.flatfield");
+    for repeat in [false, true] {
+        prepare(&path, repeat);
+        TRACE.replace(Trace::default());
+        record(&path).unwrap();
+        let calls = TRACE.take().calls;
+        let mut failures = 0;
+        for (i, &call) in calls.iter().enumerate() {
+            let n = i + 1;
+            for crash in [false, true] {
+                fs::remove_dir_all(&root).unwrap();
+                fs::create_dir(&root).unwrap();
+                prepare(&path, repeat);
+                if crash {
+                    kill_writer(&path, n, call);
+                } else if matches!(call, "create" | "mkdir" | "write" | "rename" | "sync") {
+                    TRACE.replace(Trace {
+                        fail_at: n,
+                        ..Trace::default()
+                    });
+                    let result = record(&path);
+                    assert_eq!(TRACE.take().calls[..n], calls[..n], "operation {n}");
+                    assert!(result.is_err(), "lost the error at {n} ({call})");
+                    no_temps(&root);
+                    failures += 1;
+                } else {
+                    continue;
+                }
+                check_recovery(&path, repeat, &calls[..n]);
+            }
+        }
+        let count = |name| calls.iter().filter(|&&s| s == name).count();
+        eprintln!(
+            "repeat={repeat}: {failures} failures ({} creates, {} directory creates, {} writes, {} renames, {} syncs), {} kills including {} after sweeps",
+            count("create"),
+            count("mkdir"),
+            count("write"),
+            count("rename"),
+            count("sync"),
+            calls.len(),
+            count("sweep")
+        );
+        assert_eq!(count("sweep"), 3);
+        fs::remove_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+    }
+    fs::remove_dir(&root).unwrap();
+}
+
+#[test]
+fn read_limits_are_checked_before_consuming_the_data() {
+    struct NeverRead;
+    impl io::Read for NeverRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read beyond the file budget");
+        }
+    }
+    let mut left = 16 << 20;
+    assert!(super::bounded(NeverRead, (80 << 20) + 1, &mut left, true).is_err());
+    assert!(super::bounded(NeverRead, (4 << 20) + 1, &mut left, false).is_err());
+    for _ in 0..4 {
+        let size = 4 << 20;
+        let n = super::bounded(io::Read::take(io::repeat(0), size), size, &mut left, false)
+            .unwrap()
+            .len();
+        assert_eq!(n as u64, size);
+    }
+    assert_eq!(left, 0);
+    assert!(super::bounded(NeverRead, 1, &mut left, false).is_err());
+    assert!(super::bounded(&b"two"[..], 2, &mut left, true).is_err());
+    let mut bytes = io::Cursor::new(Vec::new());
+    crate::encode_flac_24bit(&mut bytes, 48_000, &[0.25; 128]).unwrap();
+    let mut left = 128;
+    crate::flac_io::decode_bounded(bytes.get_ref(), &mut left).unwrap();
+    assert_eq!(left, 0);
+    assert!(crate::flac_io::decode_bounded(bytes.get_ref(), &mut left).is_err());
+}

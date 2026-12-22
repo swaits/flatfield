@@ -154,6 +154,236 @@ fn rich_manifest() -> Manifest {
     m
 }
 
+#[test]
+fn a_failed_second_take_keeps_the_whole_previous_run() {
+    let dir = TempDir::new("retake");
+    let path = dir.path().join("retake.flatfield");
+    let mut auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    let takes = |level| {
+        (1..=2)
+            .map(|n| {
+                let entry =
+                    CaptureEntry::sweep(1, "Left", vec![0], n, 48_000, sample_stimulus(48_000.0));
+                (entry, vec![level; 4096])
+            })
+            .collect::<Vec<_>>()
+    };
+    auto.replace_spot_captures(1, takes(0.25)).unwrap();
+    let previous = auto.session().captures.clone();
+    let mut retake = takes(0.5);
+    retake[1].1.clear(); // Force an encoding failure after the first file was saved.
+    assert!(auto.replace_spot_captures(1, retake).is_err());
+    assert_eq!(auto.session().captures, previous);
+    let recovered = Session::open(&path).unwrap().session;
+    assert_eq!(
+        recovered
+            .captures
+            .iter()
+            .map(|c| c.samples[0])
+            .collect::<Vec<_>>(),
+        [0.25, 0.25]
+    );
+    assert_eq!(recovered.captures, previous);
+}
+
+#[test]
+fn interrupted_sweeps_survive_closing_until_the_spot_is_measured_again() {
+    let dir = TempDir::new("partial");
+    let path = dir.path().join("partial.flatfield");
+    let mut auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    let entry = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, sample_stimulus(48_000.0));
+    let mut cap = SessionCapture::new(entry.clone(), vec![0.25; 128]);
+    cap.entry.output_sample_rate_hz = 44_100;
+    auto.stage_sweep(&mut cap, true).unwrap();
+    auto.finish().unwrap();
+    let (mut auto, interrupted) = AutosaveSession::resume(&path).unwrap();
+    assert_eq!(
+        auto.session()
+            .manifest
+            .devices
+            .output
+            .as_ref()
+            .unwrap()
+            .actual_sample_rate_hz,
+        44_100
+    );
+    assert!(
+        interrupted
+            .recovery_notice
+            .unwrap()
+            .contains("Spot 1 was interrupted")
+    );
+    assert!(interrupted.session.captures.is_empty());
+    assert_eq!(interrupted.session.manifest.unfinished, [cap.entry.clone()]);
+    let bytes = fs::read(auto.capture_path(&cap.entry.file)).unwrap();
+    assert_eq!(decode_flac_24bit(&bytes).unwrap().1, cap.samples);
+    let mut retry = SessionCapture::new(entry, vec![0.5; 128]);
+    auto.stage_sweep(&mut retry, true).unwrap();
+    assert_ne!(retry.entry.file, cap.entry.file);
+    auto.complete_spot(1, vec![retry.clone()], json!({"bass_db": 2}), Some(0.5))
+        .unwrap();
+    auto.finish().unwrap();
+    assert!(!work_dir_for(&path).exists());
+    let saved = Session::open(&path).unwrap();
+    assert!(saved.recovery_notice.is_none());
+    assert!(saved.session.manifest.unfinished.is_empty());
+    assert_eq!(saved.session.captures, [retry]);
+    assert_eq!(saved.session.decisions, json!({"bass_db": 2}));
+}
+
+#[test]
+fn creating_or_resuming_cannot_steal_a_work_folder() {
+    let dir = TempDir::new("lock");
+    let path = dir.path().join("busy.flatfield");
+    let auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    assert!(Session::open(&path).is_ok(), "read-only access");
+    assert!(AutosaveSession::resume(&path).is_err(), "second writer");
+    assert!(AutosaveSession::create(&path, rich_manifest()).is_err());
+    drop(auto);
+    let (auto, _) = AutosaveSession::resume(&path).unwrap();
+    auto.finish().unwrap();
+    assert!(AutosaveSession::create(&path, rich_manifest()).is_err());
+    let (writer, _) = AutosaveSession::resume(&path).unwrap();
+    assert!(AutosaveSession::resume(&path).is_err());
+    drop(writer);
+}
+
+#[test]
+fn simultaneous_creates_and_resumes_have_one_writer() {
+    let dir = TempDir::new("race");
+    let path = dir.path().join("same-minute.flatfield");
+    for existing in [false, true] {
+        let start = std::sync::Barrier::new(2);
+        let open = || {
+            start.wait();
+            if existing {
+                AutosaveSession::resume(&path).map(|p| p.0)
+            } else {
+                AutosaveSession::create(&path, rich_manifest())
+            }
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let writer = s.spawn(open);
+            let other = open();
+            (writer.join().unwrap(), other)
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let mut writer = a.or(b).unwrap();
+        if !existing {
+            writer.set_decisions(json!({"bass_db": 3.0})).unwrap();
+        }
+        assert_eq!(writer.session().decisions, json!({"bass_db": 3.0}));
+        writer.finish().unwrap();
+    }
+    assert_eq!(
+        Session::open(path).unwrap().session.decisions,
+        json!({"bass_db": 3.0})
+    );
+}
+
+#[test]
+fn damaged_or_missing_settings_do_not_silently_reset() {
+    let dir = TempDir::new("settings");
+    let path = dir.path().join("settings.flatfield");
+    drop(AutosaveSession::create(&path, rich_manifest()).unwrap());
+    let file = work_dir_for(&path).join("decisions.json");
+    for invalid in [r#"{"bass_db":NaN}"#, "null", "[]"] {
+        fs::write(&file, invalid).unwrap();
+        let err = Session::open(&path).unwrap_err();
+        assert!(err.plain_message().contains("settings"));
+        assert!(AutosaveSession::resume(&path).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
+    }
+    fs::remove_file(&file).unwrap();
+    assert!(
+        Session::open(&path)
+            .unwrap_err()
+            .plain_message()
+            .contains("settings")
+    );
+    fs::write(&file, "{}").unwrap();
+    assert_eq!(Session::open(&path).unwrap().session.decisions, json!({}));
+}
+
+#[test]
+fn unreadable_spot_and_stimulus_sizes_are_rejected_before_analysis() {
+    let dir = TempDir::new("sizes");
+    let path = dir.path().join("sizes.flatfield");
+    let entry = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, sample_stimulus(48_000.0));
+    let mut session = Session::new(rich_manifest());
+    session.push_capture(SessionCapture::new(entry, vec![0.25; 4096]));
+    for index in [0, 2, 50_000_000] {
+        session.captures[0].entry.spot_index = Some(index);
+        session.save(&path).unwrap();
+        assert!(
+            Session::open(&path).is_err(),
+            "spot {index} outside the saved plan"
+        );
+    }
+    session.manifest.spots.clear(); // Unplanned legacy session.
+    for index in [999, 1_000] {
+        session.captures[0].entry.spot_index = Some(index);
+        session.save(&path).unwrap();
+        assert_eq!(Session::open(&path).is_ok(), index == 999);
+    }
+    session.captures[0].entry.spot_index = Some(1);
+    session.captures[0]
+        .entry
+        .stimulus
+        .as_mut()
+        .unwrap()
+        .sweep
+        .len_samples = usize::MAX;
+    session.save(&path).unwrap();
+    assert!(Session::open(&path).is_err());
+}
+
+#[test]
+fn bounded_metadata_in_work_folders_and_archives() {
+    let dir = TempDir::new("metadata");
+    let path = dir.path().join("oversized.flatfield");
+    let mut session = Session::new(rich_manifest());
+    session.decisions = json!({"comment": "X".repeat(16 * 1024 * 1024)});
+    session.save(&path).unwrap();
+    assert!(Session::open(&path).is_err());
+    let work = work_dir_for(&path);
+    fs::create_dir(&work).unwrap();
+    fs::write(
+        work.join("manifest.json"),
+        serde_json::to_vec(&session.manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        work.join("decisions.json"),
+        serde_json::to_vec(&session.decisions).unwrap(),
+    )
+    .unwrap();
+    assert!(Session::open(&path).is_err());
+}
+
+#[test]
+fn a_failed_archive_save_removes_the_temporary_file() {
+    let dir = TempDir::new("temporary");
+    let path = dir.path().join("failed.flatfield");
+    let mut session = Session::new(rich_manifest());
+    session.push_capture(SessionCapture::new(
+        CaptureEntry::noise_floor(None, 1, 48_000),
+        vec![],
+    ));
+    assert!(session.save(&path).is_err());
+    assert!(!dir.path().join("failed.flatfield.tmp").exists());
+}
+
+#[test]
+fn an_impossible_recording_length_is_rejected_from_the_header() {
+    let mut flac = std::io::Cursor::new(Vec::new());
+    encode_flac_24bit(&mut flac, 48_000, &[0.25; 128]).unwrap();
+    let mut bytes = flac.into_inner();
+    bytes[22..26].copy_from_slice(&(60_u32 * 48_000 + 1).to_be_bytes());
+    let error = decode_flac_24bit(&bytes).unwrap_err();
+    assert!(error.plain_message().contains("too long"), "{error}");
+}
+
 /// Check 1: Save -> open round-trip preserves manifest, decisions, calibration (0° & 90°),
 /// exports, verify history, readable zip paths, and bit-exact 24-bit `f32` samples.
 #[test]
