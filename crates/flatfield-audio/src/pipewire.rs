@@ -1926,6 +1926,19 @@ impl PwNode {
     }
 }
 
+/// Whether a microphone's volume or mute moved by more than the tolerance: hardware
+/// rounds what it reports, and that must not end a run.
+fn gain_moved(was: &PwNode, now: &PwNode) -> bool {
+    let levels = |n: &PwNode| {
+        let all = n.volume.iter().chain(&n.channel_volumes);
+        all.chain(&n.soft_volumes).copied().collect::<Vec<f64>>()
+    };
+    let (a, b) = (levels(was), levels(now));
+    was.mute != now.mute
+        || a.len() != b.len()
+        || a.iter().zip(&b).any(|(&a, &b)| levels_differ(a, b))
+}
+
 /// Reserve this much headroom for an uncalibrated microphone. Any further
 /// attenuation could hide a dangerously loud reading.
 pub const UNCALIBRATED_MARGIN_DB: f64 = 6.0;
@@ -1945,10 +1958,7 @@ fn source_refusal(
                 return Some(Refusal::SourceMuted { id });
             }
             if let Some(old) = was.iter().find(|w| w.id == id)
-                && (old.volume != n.volume
-                    || old.mute != n.mute
-                    || old.channel_volumes != n.channel_volumes
-                    || old.soft_volumes != n.soft_volumes)
+                && gain_moved(old, n)
             {
                 return Some(match source_level(n) {
                     Some(level) => Refusal::SourceNotFull { id, level },
@@ -2513,10 +2523,10 @@ mod tests {
                 "never changes the person's volume: {what}"
             );
         }
-        // Any movement, even within tolerance or just the louder channel.
+        // Any movement past half a dB, even of just the louder channel; less is rounding.
         for (full_mic, from, to) in [
-            (true, 1.0, &[0.97, 0.5, 1.5][..]),
-            (false, 1.0, &[0.97, 0.5, 1.5]),
+            (true, 1.0, &[0.5, 1.5][..]),
+            (false, 1.0, &[0.5, 1.5]),
             (false, 0.75, &[0.25, 0.9]),
         ] {
             let mic = |a, b| set_mic(&g, unity, vec![a, b], false);
@@ -2526,6 +2536,7 @@ mod tests {
                 recheck_streams_for(&src, pid, &expect, &routes, full_mic)
             };
             assert!(check(from, from).is_ok());
+            assert!(check(0.97 * from, from).is_ok());
             for &v in to {
                 assert!(matches!(check(from, v), Err(Refusal::SourceChanged(_))));
                 assert!(matches!(check(v, v), Err(Refusal::SourceChanged(_))));
