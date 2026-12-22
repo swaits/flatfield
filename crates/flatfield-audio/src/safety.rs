@@ -114,7 +114,11 @@ impl SafetyProcessor {
                 }
             };
             let v = *s * ramp * fade;
-            *s = v.clamp(-self.ceiling, self.ceiling);
+            *s = if v.is_finite() {
+                v.clamp(-self.ceiling, self.ceiling)
+            } else {
+                0.0
+            };
         }
     }
 
@@ -129,7 +133,7 @@ impl SafetyProcessor {
 pub fn apply_ceiling(samples: &mut [f64], ceiling_dbfs: f64) {
     let c = dbfs_to_linear(ceiling_dbfs.min(0.0));
     for s in samples.iter_mut() {
-        *s = s.clamp(-c, c);
+        *s = if s.is_finite() { s.clamp(-c, c) } else { 0.0 };
     }
 }
 
@@ -146,6 +150,17 @@ mod tests {
         p.process(&mut buf); // past ramp
         let c = dbfs_to_linear(-10.0) as f32;
         assert!(buf.iter().all(|s| s.abs() <= c + 1e-7), "{buf:?}");
+    }
+
+    #[test]
+    fn nonfinite_samples_are_silent_offline_and_live() {
+        let mut offline = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.1];
+        let mut live = offline.map(|x| x as f32);
+        let mut p = SafetyProcessor::with_ramps(-10.0, StopHandle::new(), 1, 4);
+        p.process(&mut live);
+        apply_ceiling(&mut offline, -10.0);
+        assert_eq!(live, [0.0, 0.0, 0.0, 0.1]);
+        assert_eq!(offline, [0.0, 0.0, 0.0, 0.1]);
     }
 
     #[test]
