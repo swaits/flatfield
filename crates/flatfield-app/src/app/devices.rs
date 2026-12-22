@@ -13,7 +13,85 @@ use std::time::{Duration, Instant};
 
 use crate::app::*;
 
+/// Where a microphone sits, told from the device's own identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicPlace {
+    /// Part of the computer: it cannot be moved to the listening spots.
+    BuiltIn,
+    /// Plugged in: it can be held at each spot.
+    External,
+    /// Its identity does not say.
+    Unknown,
+}
+
+/// Where the microphone `name` (with its card's description) sits.
+#[must_use]
+pub fn mic_place(name: &str, card_desc: Option<&str>) -> MicPlace {
+    let plain = flatfield_audio::device::plain_name(name, card_desc, true);
+    let lower = plain.to_ascii_lowercase();
+    if flatfield_audio::device::is_measurement_mic(name) || lower.contains("measurement microphone")
+    {
+        MicPlace::External
+    } else if lower.starts_with("built-in") || lower.contains("built-in audio") {
+        MicPlace::BuiltIn
+    } else if plain == name || lower.contains("system default") || lower.contains("webcam") {
+        MicPlace::Unknown
+    } else {
+        MicPlace::External
+    }
+}
+
+/// Whether a device is reached over Bluetooth.
+fn is_bluetooth(d: &flatfield_audio::DeviceInfo) -> bool {
+    let all = format!("{} {}", d.name, d.card_desc.as_deref().unwrap_or("")).to_ascii_lowercase();
+    all.contains("bluez") || all.contains("bluetooth")
+}
+
 impl FlatfieldApp {
+    /// What is wrong with the chosen devices for this setup: `(refused, words)`. A
+    /// laptop's own microphone is refused for the Laptop setup; a microphone whose place
+    /// cannot be told, and Bluetooth, get a warning.
+    #[must_use]
+    pub fn mic_problem(&self) -> Option<(bool, String)> {
+        let chosen = |name: Option<&str>, input: bool| {
+            self.devices.iter().find(|d| {
+                Some(d.name.as_str()) == name && if input { d.is_input } else { d.is_output }
+            })
+        };
+        let mic = chosen(self.connected.input_name(), true);
+        let out = chosen(self.connected.output_name(), false);
+        if mic.into_iter().chain(out).any(is_bluetooth) {
+            return Some((
+                false,
+                "Bluetooth adds its own delay and sound processing, so the result won't be \
+                 accurate. Use wired speakers and a USB microphone if you can."
+                    .to_string(),
+            ));
+        }
+        let mic = mic?;
+        if self.kind != ScenarioKind::Laptop {
+            return None;
+        }
+        match mic_place(&mic.name, mic.card_desc.as_deref()) {
+            MicPlace::BuiltIn => Some((
+                true,
+                "The laptop's own microphone can't be used: it is fixed next to the speakers, \
+                 so it can't go to your ears. Plug in a USB microphone, ideally a UMIK-1 or \
+                 UMIK-2 measurement microphone. It shows up here by itself."
+                    .to_string(),
+            )),
+            MicPlace::Unknown => Some((
+                false,
+                format!(
+                    "Flatfield can't tell whether the {} is part of the laptop. If it is, it \
+                     can't go to your ears: use a USB microphone instead.",
+                    mic.plain_name(true)
+                ),
+            )),
+            MicPlace::External => None,
+        }
+    }
+
     /// The plain name of a device, by its technical id.
     pub(crate) fn label_of(&self, name: &str, input: bool) -> String {
         self.devices
@@ -48,6 +126,9 @@ impl FlatfieldApp {
         }
         if self.connected.output_name().is_none() {
             return "Pick which speakers you're measuring.".to_string();
+        }
+        if let Some((_, why)) = self.mic_problem() {
+            return why;
         }
         let Some(input) = self.connected.input_name() else {
             return "No microphone found. Plug in your UMIK — it will show up here by itself."
@@ -107,10 +188,11 @@ impl FlatfieldApp {
                 )
             }
             MeasureError::Audio(AudioError::NotDirect(msg)) => msg.clone(),
-            MeasureError::Audio(AudioError::Backend(msg)) => format!(
-                "The sound device stopped working ({msg}). Press Try again. If it happens \
-                 again, unplug the microphone, plug it back in and press Try again."
-            ),
+            // The system's own words are no help to the person (UX-16).
+            MeasureError::Audio(AudioError::Backend(_)) => "The sound device stopped working. \
+                 Press Try again. If it happens again, unplug the microphone, plug it back in \
+                 and press Try again."
+                .to_string(),
             other => format!("{} Press Try again.", other.plain_message()),
         }
     }

@@ -279,6 +279,7 @@ impl FlatfieldApp {
             save_error: failure,
             louder,
             lost: false,
+            eta: Mutex::new(f64::INFINITY),
         });
         ctx.request_repaint();
     }
@@ -407,6 +408,7 @@ impl FlatfieldApp {
             save_error: failure,
             louder,
             lost: false,
+            eta: Mutex::new(f64::INFINITY),
         });
         ctx.request_repaint();
     }
@@ -537,7 +539,6 @@ impl FlatfieldApp {
             }
             Err(MeasureError::Stopped) => {
                 self.show_kept(spot);
-                self.error_message = Some("Measurement stopped.".to_string());
                 if let Some(s) = &mut self.spot_status {
                     s.headline = "Stopped".to_string();
                     s.countdown_s = None;

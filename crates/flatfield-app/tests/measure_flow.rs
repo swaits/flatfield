@@ -464,21 +464,12 @@ fn measure_status_follows_engine_events() {
             break;
         }
         let view = h.state().loop_view_of(0).unwrap_or_default();
-        let line = match s.countdown_s {
-            Some(left) => {
-                countdowns.push(left);
-                format!(
-                    "Starting in {}… step away from the mic.",
-                    left.ceil().max(1.0)
-                )
-            }
-            None => {
-                if let Some(f) = s.freq_hz {
-                    freqs.push(f);
-                }
-                flatfield_app::measure_loop::status_line(&view, Some(&s), "Spot 1 of 3")
-            }
-        };
+        if let Some(left) = s.countdown_s {
+            countdowns.push(left);
+        } else if let Some(f) = s.freq_hz {
+            freqs.push(f);
+        }
+        let line = flatfield_app::measure_loop::now_line(&view, Some(&s), true);
         if lines.last() != Some(&line) {
             // The state can move between the frame and this read; a line counts as
             // shown when it is on screen in this frame or the next.
@@ -506,25 +497,15 @@ fn measure_status_follows_engine_events() {
         distinct(&freqs),
     );
     for l in [
-        "Starting in 2… step away from the mic.",
-        "Starting in 1… step away from the mic.",
-        "Spot 1 of 3 · round 1 · Left speaker · timing chirp",
-        "Solving the correction: 2 speakers across 1 spot…",
+        "Getting ready",
+        "Pass 1 · Left speaker playing",
+        "Pass 1 · Right speaker playing",
+        "Pass 1 · All speakers together playing",
+        "Pass 1 · working out the correction",
+        "Pass 2 · Left speaker playing",
+        "Pass 2 · All speakers together playing",
     ] {
         assert!(lines.iter().any(|x| x == l), "{l} missing: {lines:?}");
-    }
-    for part in [
-        "Spot 1 of 3 · round 1 · Left speaker · sweep ",
-        "Spot 1 of 3 · round 1 · Right speaker · sweep ",
-        "Spot 1 of 3 · round 1 · All speakers together · sweep ",
-        "Spot 1 of 3 · round 2 · Left speaker · sweep ",
-        "Spot 1 of 3 · round 2 · Right speaker · sweep ",
-        "Spot 1 of 3 · round 2 · All speakers together · sweep ",
-    ] {
-        assert!(
-            lines.iter().any(|x| x.starts_with(part)),
-            "{part} missing: {lines:?}"
-        );
     }
     // Lines change faster than frames while a sweep plays; most must be seen as drawn.
     assert!(
@@ -544,9 +525,12 @@ fn measure_status_follows_engine_events() {
     );
     let view = h.state().loop_view_of(0).expect("loop view");
     assert!((2..=6).contains(&view.rounds), "{} rounds", view.rounds);
-    assert!(h.query_by_label("Spot 1 measured").is_some());
     assert!(
-        h.query_by_label_contains(&format!("{} rounds done", view.rounds))
+        h.query_by_label_contains("Spot 1 done. Next: move the mic to your right ear")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label_contains(&format!("{} passes done", view.rounds))
             .is_some()
     );
 }
@@ -584,7 +568,12 @@ fn stop_halts_within_100_ms() {
         step_until_now(&mut h, |s| !s.is_measuring());
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         h.step();
-        assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+        // A stop is no error: the instruction says to measure the spot again.
+        assert_eq!(h.state().error_message(), None);
+        assert!(
+            h.query_by_label_contains("Stopped. Put the mic at")
+                .is_some()
+        );
         assert!(h.state().spot_measurement(0).is_none());
         assert!(h.query_by_label("Stop sound").is_none());
         ms
@@ -617,7 +606,12 @@ fn stop_halts_within_100_ms() {
         step_until_now(&mut h, |s| !s.is_measuring());
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         h.step();
-        assert_eq!(h.state().error_message(), Some("Measurement stopped."));
+        // A stop is no error: the instruction says to measure the spot again.
+        assert_eq!(h.state().error_message(), None);
+        assert!(
+            h.query_by_label_contains("Stopped. Put the mic at")
+                .is_some()
+        );
         assert!(h.state().spot_measurement(0).is_none());
         ms
     });
@@ -783,7 +777,7 @@ fn rail_navigation_works_on_the_first_click_for_every_page() {
         (
             "Measure",
             Screen::Measure,
-            "Spot 3 of 3 — Mic where the middle of your head is, facing the screen",
+            "Spot 3 of 3 · the middle of your head",
         ),
         (
             "Review",
@@ -828,8 +822,7 @@ fn rail_and_screen_spot_wording_match_at_every_spot() {
         // Rail row (exact label) and the screen heading (starts with it).
         assert!(h.query_by_label(&words).is_some(), "rail lacks {words}");
         assert!(
-            h.query_by_label_contains(&format!("{words} — Mic"))
-                .is_some(),
+            h.query_by_label_contains(&format!("{words} · ")).is_some(),
             "screen lacks {words}"
         );
     }
@@ -872,7 +865,10 @@ fn fake_sweep_progress_moves_and_every_speaker_gets_a_sample_per_round() {
     for t in &view.dots {
         assert_eq!(t.dots.len(), view.rounds, "{}", t.label);
     }
-    assert!(h.query_by_label("Spot 1 measured").is_some());
+    assert!(
+        h.query_by_label_contains("Spot 1 done. Next: move the mic to your right ear")
+            .is_some()
+    );
 }
 
 /// While a spot is measured the status card shows how far the sweep playing now is and
@@ -893,7 +889,7 @@ fn sweep_progress_time_left_and_mic_level_show_and_update() {
         }
         let (frac, words, peak) =
             flatfield_app::measure_loop::sweep_progress_row(h.state().spot_status(), true);
-        if words.contains("left in this sweep") && h.query_by_label_contains(&words).is_some() {
+        if words.starts_with("Sweep ") && h.query_by_label_contains(&words).is_some() {
             if shown.last() != Some(&words) {
                 shown.push(words);
             }
@@ -925,12 +921,8 @@ fn sweep_progress_time_left_and_mic_level_show_and_update() {
         shown.len() >= 10,
         "progress words on screen and moving: {shown:?}"
     );
-    assert!(
-        shown
-            .iter()
-            .any(|s| s.starts_with("Sweep ") && s.contains(" s left in this sweep")),
-        "{shown:?}"
-    );
+    // The one time on the page is the instruction's: the sweep row carries none.
+    assert!(shown.iter().all(|s| !s.contains(" left")), "{shown:?}");
     assert!(fracs.len() >= 10, "bar moves: {fracs:?}");
     assert!(mic_seen, "mic level shown in plain words");
     assert!(

@@ -640,7 +640,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     // Measure spot 1.
     h.step();
     assert!(
-        h.query_by_label("Spot 1 of 3 — Mic at your left ear")
+        h.query_by_label("Put the mic at your left ear, then press Measure spot 1")
             .is_some()
     );
     assert!(h.query_by_label("Measure this spot again").is_none());
@@ -653,7 +653,12 @@ fn whole_path_every_rail_item_and_primary_button() {
     let m = h.state().spot_measurement(0).expect("spot 1 kept");
     assert_eq!(m.curves.len(), 3, "left, right, together");
     assert!(m.curves.iter().all(|c| c.curve.calibrated));
-    assert!(h.query_by_label("Spot 1 measured").is_some());
+    assert!(
+        h.query_by_label(
+            "Spot 1 done. Next: move the mic to your right ear (spot 2), then press Next spot"
+        )
+        .is_some()
+    );
     assert!(h.query_by_label("Measure this spot again").is_some());
 
     // Next spot, then measure spot 2: its second Left sweep is spoiled (each round plays
@@ -661,17 +666,13 @@ fn whole_path_every_rail_item_and_primary_button() {
     backend.bark_in(4);
     click(&mut h, "Next spot", true);
     assert_eq!(h.state().current_spot(), 1);
-    assert!(
-        h.query_by_label("Spot 2 of 3 — Mic at your right ear")
-            .is_some()
-    );
+    assert!(h.query_by_label("Spot 2 of 3 · your right ear").is_some());
     click(&mut h, "Measure spot 2", true);
     let mut saw_round_status = false;
     for _ in 0..FRAME_CAP {
         h.step();
-        if h.query_by_label_contains("round 2 · Left speaker")
-            .is_some()
-            || h.query_by_label_contains("Solving the correction:")
+        if h.query_by_label_contains("Pass 2 · Left speaker").is_some()
+            || h.query_by_label_contains("working out the correction")
                 .is_some()
         {
             saw_round_status = true;
@@ -1448,7 +1449,9 @@ fn measure_page_fits_the_width_at_phone_width() {
 /// chart comes: one line, whole, inside the card, over nothing else (fault 39).
 #[test]
 fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
-    let (w, hgt) = (420.0, 860.0);
+    // Tall enough that the first chart card's top is above the fold under the
+    // instruction's larger words.
+    let (w, hgt) = (420.0, 1100.0);
     let mut h = app_sized(Laptop::new(0, None), Vec2::new(w, hgt));
     go_to_measure(&mut h, false);
     h.step();
@@ -1469,7 +1472,7 @@ fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
         .collect();
     let notes: Vec<_> = words
         .iter()
-        .filter(|(t, ..)| t == "The chart appears after the first round.")
+        .filter(|(t, ..)| t == "The chart appears after the first pass.")
         .collect();
     // Stacked at phone width: the second card is below the fold (the page scrolls).
     assert!(!notes.is_empty(), "a note per card: {words:?}");
@@ -1754,8 +1757,7 @@ fn longest_measure_wordings_read_whole_on_a_phone() {
                 filters: 99,
                 ..m::LoopView::default()
             };
-            let sweep =
-                "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in this round";
+            let sweep = "Sweep 100%";
             let headline = m::LONGEST_HEADLINE.to_string();
             let short = headline.replacen("Spot 8 of 8 · ", "", 1);
             for (wordings, style, width) in [

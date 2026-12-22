@@ -223,7 +223,7 @@ pub fn speaker_cards(
                             .color(tokens.text),
                     );
                     ui.label(
-                        RichText::new("The chart appears after the first round.")
+                        RichText::new("The chart appears after the first pass.")
                             .text_style(egui::TextStyle::Small)
                             .color(tokens.text_muted),
                     );

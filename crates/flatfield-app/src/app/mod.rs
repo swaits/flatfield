@@ -193,6 +193,8 @@ pub(crate) struct SpotRun {
     pub(crate) louder: Louder,
     /// Its speakers or microphone vanished while it ran.
     pub(crate) lost: bool,
+    /// The seconds left last shown: the time never counts up.
+    pub(crate) eta: Mutex<f64>,
 }
 
 /// [`SpotRun::louder`].
@@ -980,6 +982,14 @@ impl eframe::App for FlatfieldApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     if let Some(msg) = self.error_message.clone() {
+                                        // On Level and Measure the page's instruction says
+                                        // what to do; the banner keeps what happened.
+                                        let msg = match self.screen {
+                                            Screen::Level | Screen::Measure => {
+                                                crate::views::measure::guide::split_error(&msg).0
+                                            }
+                                            _ => msg,
+                                        };
                                         let (again, skip) =
                                             self.draw_error_banner(ui, &tokens, &msg);
                                         if again {

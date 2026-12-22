@@ -7,7 +7,7 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
-use flatfield_app::measure_loop::{LoopView, status_line};
+use flatfield_app::measure_loop::{LoopView, now_line};
 use flatfield_app::sub::{DEEP_BASS_HZ, QUESTION, REMINDER};
 use flatfield_app::theme::BOTTOM_BAR_HEIGHT;
 use flatfield_app::{Decisions, FlatfieldApp, RecentSessions, Screen, TargetPreset};
@@ -1152,16 +1152,13 @@ fn the_subwoofer_words_fit_and_no_stray_dots_sit_by_next_export() {
 
 #[test]
 fn the_measure_headline_is_never_blank_while_measuring() {
-    let starting = status_line(&LoopView::default(), None, "Spot 1 of 3");
-    assert_eq!(starting, "Spot 1 of 3 · getting ready");
+    let starting = now_line(&LoopView::default(), None, true);
+    assert_eq!(starting, "Getting ready");
     let ending = LoopView {
         rounds: 2,
         ..LoopView::default()
     };
-    assert_eq!(
-        status_line(&ending, None, "Spot 1 of 3"),
-        "Spot 1 of 3 · finishing"
-    );
+    assert_eq!(now_line(&ending, None, true), "Finishing");
 }
 
 /// Offscreen wgpu renders (never a window): setup with the question at 420 px, and

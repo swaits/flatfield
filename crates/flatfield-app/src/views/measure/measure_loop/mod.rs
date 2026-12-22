@@ -531,7 +531,7 @@ impl Shared<'_> {
 
 /// Seconds one single-sweep stream takes (pre-roll, stimulus, capture tail), for the
 /// time-left estimate.
-fn sweep_seconds(base: &MeasureRequest) -> f64 {
+pub(crate) fn sweep_seconds(base: &MeasureRequest) -> f64 {
     let fs = f64::from(base.sample_rate);
     let p = base.preset.params(fs, 1.0);
     let plan = StimulusPlan::new(

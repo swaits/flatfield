@@ -310,17 +310,11 @@ fn new_session_measures_three_spots_and_autosaves_three() {
     let mut h = app(Laptop::new(), &dir);
     to_measure(&mut h);
     assert_eq!(h.state().spot_count(), 3, "the laptop measures three spots");
-    assert!(
-        h.query_by_label("Spot 1 of 3 — Mic at your left ear")
-            .is_some()
-    );
+    assert!(h.query_by_label("Spot 1 of 3 · your left ear").is_some());
 
     measure_current_spot(&mut h);
     click(&mut h, "Next spot", true);
-    assert!(
-        h.query_by_label("Spot 2 of 3 — Mic at your right ear")
-            .is_some()
-    );
+    assert!(h.query_by_label("Spot 2 of 3 · your right ear").is_some());
     measure_current_spot(&mut h);
     click(&mut h, "Next spot", true);
     assert!(
@@ -442,21 +436,20 @@ fn old_eight_spot_session_opens_shows_its_spots_and_solves() {
     click(&mut h, "Measure", false);
     assert_eq!(h.state().screen(), Screen::Measure);
     assert!(
-        h.query_by_label("Spot 1 of 8 — Mic at your left ear")
-            .is_some(),
+        h.query_by_label("Spot 1 of 8 · your left ear").is_some(),
         "spot 1 shows its legacy label"
     );
     click(&mut h, "Spot 2", true);
     h.step();
     assert!(
-        h.query_by_label("Spot 2 of 8 — Mic at your left ear, 10 cm forward")
+        h.query_by_label("Spot 2 of 8 · your left ear, 10 cm forward")
             .is_some(),
         "spot 2 shows its legacy nearby label"
     );
     click(&mut h, "Spot 8", true);
     h.step();
     assert!(
-        h.query_by_label("Spot 8 of 8 — Mic at your right ear, 10 cm out to the side")
+        h.query_by_label("Spot 8 of 8 · your right ear, 10 cm out to the side")
             .is_some(),
         "spot 8 shows its legacy nearby label"
     );
@@ -514,8 +507,7 @@ fn unmatched_session_uses_unit_weights_and_stored_labels() {
     click(&mut h, "Measure", false);
     assert_eq!(h.state().screen(), Screen::Measure);
     assert!(
-        h.query_by_label("Spot 1 of 2 — Mic at the desk left")
-            .is_some(),
+        h.query_by_label("Spot 1 of 2 · the desk left").is_some(),
         "Measure shows the session's stored spot label"
     );
     let _ = std::fs::remove_dir_all(&dir);
