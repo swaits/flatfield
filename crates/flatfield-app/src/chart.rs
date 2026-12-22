@@ -1622,7 +1622,7 @@ pub fn speaker_cards(
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         card.set_clip_rect(r.intersect(ui.clip_rect()));
-        crate::app::card_frame(tokens, pad).show(&mut card, |ui| {
+        crate::views::chrome::card_frame(tokens, pad).show(&mut card, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(card_h - 2.0 * f32::from(pad) - 2.0);
             match (plot, curve) {
@@ -1688,7 +1688,7 @@ fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> f32 {
             .sizing_pass()
             .invisible(),
     );
-    crate::app::card_frame(tokens, pad).show(&mut sizing, |ui| {
+    crate::views::chrome::card_frame(tokens, pad).show(&mut sizing, |ui| {
         ui.set_width(ui.available_width());
         speaker_card(ui, tokens, &sp, "Harman room", None);
     });

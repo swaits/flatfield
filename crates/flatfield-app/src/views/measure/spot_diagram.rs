@@ -465,7 +465,7 @@ pub(crate) fn stereo(
     } else {
         (h - 45.) * 0.45
     };
-    crate::setup::draw_head(&p, c, radius, t);
+    crate::views::chrome::setup::draw_head(&p, c, radius, t);
     if seats == 1 {
         for (i, x) in [-1., 0., 1.].iter().enumerate() {
             let pos = c + vec2(x * (radius + 3.), 0.);

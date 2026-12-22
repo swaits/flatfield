@@ -1,0 +1,589 @@
+use super::*;
+use crate::review::TargetPreset;
+use crate::session_io::*;
+use crate::views::measure::level::*;
+use flatfield_audio::level::band_centers;
+use flatfield_audio::{Instruction, MeasureRequest, NOMINAL_SENSITIVITY_DBFS};
+use flatfield_dsp::timing::RefParams;
+use flatfield_session::{ChannelLayout, Manifest, Session, work_dir_for};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 2.3's gap: a UMIK-2 whose volume nothing checks (raw ALSA) reads as uncalibrated
+/// with its margin; where it is checked (PipeWire) the request is exactly main's.
+#[test]
+fn umik2_is_trusted_only_where_its_volume_is_checked() {
+    let cal =
+        Calibration::parse_bytes(include_bytes!("../../tests/fixtures/umik2_8199999.txt")).unwrap();
+    let bands = band_centers(50.0, 20_000.0);
+    let req = |checked| {
+        level_request_in_bands(
+            "o".into(),
+            "pipewire:NODE=alsa_input.usb-miniDSP_UMIK-2".into(),
+            0,
+            Some(&cal),
+            bands.clone(),
+            checked,
+        )
+    };
+    let raw = req(false);
+    assert_eq!(raw.sensitivity_dbfs_at_94, NOMINAL_SENSITIVITY_DBFS);
+    assert!(!raw.needs_full_mic_volume);
+    assert_eq!(raw.ear_limit_spl, 79.0);
+    let pw = req(true);
+    // main (3183701): these two lines, unchanged.
+    let main_sens =
+        crate::safe_level::trusted_sensitivity(&cal).unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+    let main_full = crate::safe_level::needs_full_mic_volume(Some(&cal));
+    assert_eq!(pw.sensitivity_dbfs_at_94.to_bits(), main_sens.to_bits());
+    assert_eq!(pw.needs_full_mic_volume, main_full);
+    assert!(main_full, "a UMIK-2 is trusted on Linux");
+    assert_eq!(
+        pw.cal_db, raw.cal_db,
+        "per-band corrections apply either way"
+    );
+    assert_eq!(pw.ear_limit_spl, 85.0);
+}
+use flatfield_audio::level::{BandReading, LevelJudge};
+use flatfield_dsp::curves::HouseCurve;
+
+/// A fake whose device listing can crash once and whose sweeps play until
+/// stopped, then take 150 ms to fall silent.
+struct Stubborn {
+    fake: flatfield_audio::FakeBackend,
+    crash_listing: AtomicBool,
+    playing: Arc<AtomicBool>,
+}
+
+impl Backend for Stubborn {
+    fn devices(&self) -> flatfield_audio::Result<Vec<DeviceInfo>> {
+        let crash = self.crash_listing.swap(false, Ordering::SeqCst);
+        assert!(!crash, "forced device listing failure");
+        self.fake.devices()
+    }
+    fn play_record(
+        &self,
+        _: &str,
+        _: &str,
+        req: flatfield_audio::PlayRecordRequest,
+    ) -> flatfield_audio::Result<Capture> {
+        self.playing.store(true, Ordering::SeqCst);
+        while !req.stop.is_stopped() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        self.playing.store(false, Ordering::SeqCst);
+        Ok(Capture {
+            samples: Vec::new(),
+            input_sample_rate: req.sample_rate,
+            output_sample_rate: req.sample_rate,
+            playback_start: 0,
+            stopped: true,
+        })
+    }
+    fn record(
+        &self,
+        input: &str,
+        req: flatfield_audio::RecordRequest,
+    ) -> flatfield_audio::Result<Capture> {
+        self.fake.record(input, req)
+    }
+    fn play_loop(
+        &self,
+        output: &str,
+        input: &str,
+        req: flatfield_audio::LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> flatfield_audio::Result<()> {
+        self.fake.play_loop(output, input, req, on_chunk)
+    }
+}
+
+fn stubborn(crash_listing: bool) -> (Stubborn, Arc<AtomicBool>) {
+    let playing = Arc::new(AtomicBool::new(false));
+    let fake = flatfield_audio::FakeBackend::delay_gain(240, 0.1);
+    let crash_listing = AtomicBool::new(crash_listing);
+    let playing2 = Arc::clone(&playing);
+    let backend = Stubborn {
+        fake,
+        crash_listing,
+        playing: playing2,
+    };
+    (backend, playing)
+}
+
+/// Review 2.5-F2: a device search that crashes says so and offers Try again.
+#[test]
+fn a_crashed_device_search_offers_try_again() {
+    let (backend, _) = stubborn(true);
+    let mut h = egui_kittest::Harness::builder()
+        .build_eframe(move |cc| FlatfieldApp::new(cc, Arc::new(backend), true));
+    let start = Instant::now();
+    while h.state().devices_loading() {
+        assert!(start.elapsed() < Duration::from_secs(5), "stuck looking");
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
+    assert!(h.state().error_message().is_some());
+    assert_eq!(h.state().retry, Some(Retry::Devices));
+    let ctx = h.state().repaint_ctx.clone();
+    h.state_mut().try_again(&ctx);
+    while h.state().devices_loading() {
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
+    assert!(h.state().error_message().is_none() && !h.state().devices.is_empty());
+}
+
+/// Review 2.5-F3: closing the window mid-sweep waits until the sound has
+/// stopped and the measurement is saved, at most a second.
+#[test]
+fn closing_the_window_mid_sweep_waits_for_silence_and_the_save() {
+    let root = std::env::temp_dir().join(format!("flatfield-close-{}", std::process::id()));
+    let (backend, playing) = stubborn(false);
+    let mut h = fake_measurement(backend, &root);
+    let app = h.state_mut();
+    app.ensure_autosave().unwrap();
+    let path = app.active_session_path.clone().unwrap();
+    let ctx = app.repaint_ctx.clone();
+    app.start_spot(&ctx);
+    while !playing.load(Ordering::SeqCst) {
+        app.poll_spot(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let closing = Instant::now();
+    eframe::App::on_exit(app);
+    assert!(closing.elapsed() < Duration::from_millis(1100));
+    assert!(!playing.load(Ordering::SeqCst), "still playing");
+    assert!(path.is_file() && !work_dir_for(&path).exists(), "not saved");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn fake_measurement(
+    backend: impl Backend + 'static,
+    root: &Path,
+) -> egui_kittest::Harness<'static, FlatfieldApp> {
+    use crate::safe_level::{Ceiling, HeldBy};
+    use flatfield_dsp::push;
+    let mut h = egui_kittest::Harness::builder()
+        .build_eframe(move |cc| FlatfieldApp::new(cc, Arc::new(backend), true));
+    let app = h.state_mut();
+    app.start_new_measurement();
+    app.devices = app.backend.devices().unwrap();
+    let _ = app
+        .connected
+        .reconcile(&app.devices, &[], app.scenario(), false);
+    app.assume_level_reading(crate::safe_level::LevelReading {
+        bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+        calibrated: false,
+    });
+    app.set_countdown_s(0.0);
+    app.set_session_store(Some(root.to_path_buf()), None);
+    app.screen = Screen::Measure;
+    let n = push::centres().len();
+    app.set_safe_ceiling(
+        ["Left", "Right"]
+            .map(|name| Ceiling {
+                label: name.to_string(),
+                db: vec![push::CEILING_DB; n],
+                held_by: vec![HeldBy::Hard; n],
+                probe: push::Limits::new(),
+            })
+            .to_vec(),
+    );
+    h
+}
+
+fn run_measurement(app: &mut FlatfieldApp) {
+    let ctx = app.repaint_ctx.clone();
+    app.start_spot(&ctx);
+    let start = Instant::now();
+    while app.is_measuring() {
+        assert!(start.elapsed() < Duration::from_secs(120), "spot timed out");
+        app.poll_spot(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn full_disk_gives_a_plain_message() {
+    let err = SessionError::Io(std::io::ErrorKind::StorageFull.into());
+    let message = save_error(&err);
+    assert!(message.contains("disk is full") && message.contains("try again"));
+    assert!(!message.contains("error"));
+}
+
+#[test]
+fn saves_the_channel_mode_review_choices_and_each_changed_level() {
+    use crate::review::ChannelModeChoice;
+    let root = std::env::temp_dir().join(format!("flatfield-settings-{}", std::process::id()));
+    let mut h = fake_measurement(flatfield_audio::FakeBackend::delay_gain(240, 0.1), &root);
+    let app = h.state_mut();
+    let mut choices = app.decisions().clone();
+    choices.channel_mode = ChannelModeChoice::PerSpeaker;
+    choices.bass_db = 2.0;
+    choices.treble_tilt_db_per_oct = -0.5;
+    choices.correct_up_to_hz = 12_500.0;
+    app.review.set_decisions(choices);
+    for digital_dbfs in [-28., -25., -25., -22.] {
+        app.connected
+            .record_level(LevelUpdate {
+                bands: vec![1_000.],
+                noise_spl: vec![30.],
+                level_spl: vec![Some(65.)],
+                t_s: 3.,
+                assessment: Some(flatfield_dsp::level::LevelAssessment {
+                    instruction: Instruction::Good,
+                    reading_spl: Some(65.0),
+                    bands: vec![],
+                    usable: true,
+                }),
+                digital_dbfs,
+                quieter_db: 0.0,
+                ended: None,
+            })
+            .unwrap();
+        app.ensure_autosave().unwrap();
+    }
+    let path = app.active_session_path.clone().unwrap();
+    let checkpoint = Session::open(&path).unwrap().session;
+    assert_eq!(
+        checkpoint.decisions,
+        serde_json::to_value(app.decisions()).unwrap()
+    );
+    let mut changed = app.decisions().clone();
+    changed.max_boost_db = 3.0;
+    app.review.set_decisions(changed);
+    app.finish_autosave();
+    let packed = Session::open(&path).unwrap().session;
+    assert_eq!(
+        packed.decisions,
+        serde_json::to_value(app.decisions()).unwrap()
+    );
+    assert_eq!(packed.manifest.level.as_ref().unwrap().digital_dbfs, -22.);
+    assert_eq!(
+        packed
+            .manifest
+            .level_history
+            .iter()
+            .map(|l| l.digital_dbfs)
+            .collect::<Vec<_>>(),
+        [-28., -25.]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unreadable_saved_choices_do_not_open_with_defaults() {
+    let root = std::env::temp_dir().join(format!("flatfield-bad-settings-{}", std::process::id()));
+    let path = root.join("saved.flatfield");
+    let mut session = Session::new(Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo()));
+    session.decisions = serde_json::json!({"channel_mode":"unreadable"});
+    session.save(&path).unwrap();
+    let Err(message) = read_session(path) else {
+        panic!("opened damaged settings")
+    };
+    assert!(message.contains("settings"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_failed_sweep_save_never_counts_as_measured() {
+    let root = std::env::temp_dir().join(format!("flatfield-sweep-{}", std::process::id()));
+    let fake = flatfield_audio::FakeBackend::delay_gain(240, 0.1);
+    let mut h = fake_measurement(fake, &root);
+    let app = h.state_mut();
+    app.ensure_autosave().unwrap();
+    let path = app.active_session_path.clone().unwrap();
+    let block = work_dir_for(&path).join("captures/spot01-left-take1.flac.tmp");
+    std::fs::create_dir(&block).unwrap();
+    run_measurement(app);
+    assert_eq!(app.measured_spots(), 0);
+    assert!(app.error_message().unwrap().contains("save"));
+    assert_eq!(app.retry, Some(Retry::Measure));
+    assert!(Session::open(&path).unwrap().session.captures.is_empty());
+    std::fs::remove_dir(&block).unwrap();
+    app.finish_autosave();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_partial_round_is_saved_but_does_not_change_reopened_curves_or_limits() {
+    use flatfield_dsp::sim::Rng;
+    use flatfield_dsp::{sweep::Sweep, timing::StimulusPlan};
+    let _pool_guard = crate::review::pool_test_read();
+    let root = std::env::temp_dir().join(format!("flatfield-partial-{}", std::process::id()));
+    let saved = Arc::new(OnceLock::<PathBuf>::new());
+    let path_in_loop = Arc::clone(&saved);
+    let observed = Arc::new(OnceLock::new());
+    let seen = Arc::clone(&observed);
+    let count = AtomicUsize::new(0);
+    let fake = flatfield_audio::FakeBackend::with_closure(move |played| {
+        let k = count.fetch_add(1, Ordering::SeqCst);
+        // A delayed loopback. Make the extra Left sweep 3 dB quieter so
+        // including it in the saved curve would be easy to detect (6 dB is a
+        // volume change: the sweep guard ends the run there).
+        let gain = if k == 3 { 0.0708 } else { 0.1 };
+        let mut y = vec![0.0; 240];
+        y.extend(played.iter().map(|s| gain * s));
+        if k >= 4 {
+            if k == 4 {
+                let s = Session::open(path_in_loop.get().unwrap()).unwrap().session;
+                seen.set(s.manifest.unfinished).unwrap();
+            }
+            // The timing chirp is obscured on every retry of Right in round 2.
+            let base = MeasureRequest::new("out", "in");
+            let sweep = Sweep::new(base.preset.params(48_000.0, 1.0));
+            let plan = StimulusPlan::new(
+                1,
+                0,
+                0,
+                &sweep,
+                &RefParams::default_at(48_000.0),
+                base.tail_s,
+            );
+            let mut noise = Rng::new(k as u64);
+            for sample in y.iter_mut().take(plan.sweep_pos) {
+                *sample += noise.gaussian();
+            }
+        }
+        y
+    });
+    let mut h = fake_measurement(fake, &root);
+    let app = h.state_mut();
+    app.ensure_autosave().unwrap();
+    let path = app.active_session_path.clone().unwrap();
+    saved.set(path.clone()).unwrap();
+    run_measurement(app);
+    assert_eq!(app.error_message(), None);
+    let pending = observed.get().unwrap();
+    assert_eq!(pending.len(), 4);
+    assert_eq!(
+        (pending[3].target_label.as_str(), pending[3].take),
+        ("Left", 2)
+    );
+    assert_eq!(app.loop_view_of(0).unwrap().rounds, 1);
+    let live = app.spot_measurement(0).unwrap().clone();
+    let learned = app.decisions().proven.clone();
+    assert!(!learned.is_empty());
+    let checkpoint = Session::open(&path).unwrap().session;
+    assert_eq!(checkpoint.captures.len(), 3);
+    assert!(checkpoint.captures.iter().all(|c| c.entry.take == 1));
+    let d: Decisions = serde_json::from_value(checkpoint.decisions).unwrap();
+    assert_eq!(d.proven, learned);
+    app.finish_autosave();
+    app.open_session(&path);
+    assert_eq!(app.error_message(), None);
+    assert_eq!(app.decisions().proven, learned);
+    let after = app.spot_measurement(0).unwrap();
+    assert_eq!(after.curves.len(), live.curves.len());
+    for (a, b) in live.curves.iter().zip(&after.curves) {
+        assert_eq!(a.label, b.label);
+        assert_eq!(a.curve.uncalibrated_db.len(), b.curve.uncalibrated_db.len());
+        for (x, y) in a.curve.uncalibrated_db.iter().zip(&b.curve.uncalibrated_db) {
+            assert!(
+                (x - y).abs() < 0.1,
+                "{} differs by {} dB after reopening",
+                a.label,
+                x - y
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cannot_start_a_measurement_without_its_save_folder() {
+    let root = std::env::temp_dir().join(format!("flatfield-denied-{}", std::process::id()));
+    std::fs::write(&root, "not a folder").unwrap();
+    let mut h = egui_kittest::Harness::builder().build_eframe(|cc| {
+        FlatfieldApp::new(
+            cc,
+            Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+            true,
+        )
+    });
+    let app = h.state_mut();
+    app.start_new_measurement();
+    app.devices = app.backend.devices().unwrap();
+    let _ = app
+        .connected
+        .reconcile(&app.devices, &[], app.scenario(), false);
+    app.assume_level_reading(crate::safe_level::LevelReading {
+        bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+        calibrated: false,
+    });
+    app.set_session_store(Some(root.clone()), None);
+    app.start_spot(&app.repaint_ctx.clone());
+    std::fs::remove_file(&root).unwrap();
+    assert!(!app.is_measuring());
+    assert_eq!(app.measured_spots(), 0);
+    assert!(app.error_message().unwrap().contains("save"));
+    assert_eq!(app.retry, Some(Retry::Measure));
+}
+
+#[test]
+fn packing_failure_offers_retry_and_keeps_the_autosave() {
+    let root = std::env::temp_dir().join(format!("flatfield-retry-{}", std::process::id()));
+    let path = root.join("retry.flatfield");
+    let mut h = egui_kittest::Harness::builder().build_eframe(|cc| {
+        FlatfieldApp::new(
+            cc,
+            Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+            true,
+        )
+    });
+    let app = h.state_mut();
+    let auto = AutosaveSession::create(&path, app.build_session_manifest()).unwrap();
+    app.active_session_path = Some(path.clone());
+    app.autosave = Some(Arc::new(Mutex::new(auto)));
+    std::fs::create_dir(&path).unwrap(); // Prevent promotion of the packed file.
+    app.start_packing();
+    // The worker can finish after the person has already started another measurement.
+    app.start_new_measurement();
+    app.wait_for_packing(None);
+    assert!(app.error_message().unwrap().contains("save"));
+    assert!(app.retry.is_some());
+    assert!(Session::open(work_dir_for(&path)).is_ok());
+    std::fs::remove_dir(&path).unwrap();
+    app.try_again(&app.repaint_ctx.clone());
+    app.wait_for_packing(None);
+    assert!(path.is_file());
+    assert!(app.active_session_path.is_none());
+    assert!(!work_dir_for(&path).exists());
+    assert!(app.error_message().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stereo_requires_a_pair_even_when_the_sub_plays_with_it() {
+    let mut h = egui_kittest::Harness::builder().build_eframe(|cc| {
+        FlatfieldApp::new(
+            cc,
+            Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+            true,
+        )
+    });
+    let app = h.state_mut();
+    app.start_new_measurement();
+    app.kind = ScenarioKind::StereoRoom;
+    app.sub_count = Some(1);
+    app.screen = Screen::Connect;
+    app.devices = app.backend.devices().unwrap();
+    let sc = app.scenario();
+    app.connected.reconcile(&app.devices, &[], sc, false);
+    let output = app.devices.iter().position(|d| d.is_output).unwrap();
+    for channels in [2, 8, 1] {
+        app.devices[output].max_channels = channels;
+        assert_eq!(app.primary().unwrap().1, channels >= 2);
+        if channels >= 2 {
+            assert_eq!(
+                app.spot_channels()
+                    .iter()
+                    .map(|c| c.index)
+                    .collect::<Vec<_>>(),
+                [0, 1]
+            );
+        }
+    }
+    assert_eq!(app.level_bands().first(), Some(&31.5));
+    assert!(app.device_hint().contains("two channels"));
+}
+
+/// Flat speaker reading `level` dB SPL in every band over a quiet room.
+fn judge_flat(level: f64) -> Instruction {
+    let readings: Vec<BandReading> = band_centers(50.0, 20_000.0)
+        .into_iter()
+        .map(|fc| BandReading {
+            center_hz: fc,
+            level_spl: level,
+            noise_spl: 25.0,
+        })
+        .collect();
+    LevelJudge::new(LEVEL_TARGETS).assess(&readings).instruction
+}
+
+/// A session on disk of `kind`, opened in a fresh app with its own folders.
+fn opened(
+    path: &std::path::Path,
+    dir: &std::path::Path,
+) -> egui_kittest::Harness<'static, FlatfieldApp> {
+    let backend = Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1));
+    let sessions = dir.join("sessions");
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    let mut h = egui_kittest::Harness::builder().build_eframe(move |cc| {
+        let mut a = FlatfieldApp::new(cc, backend, true);
+        a.set_session_store(Some(sessions), Some(recents));
+        a
+    });
+    h.state_mut().open_session(path);
+    assert_eq!(h.state().error_message(), None);
+    h
+}
+
+/// Fault 38: a Stereo room session reopened and saved again is stored as Stereo
+/// room, and its export is named for a Stereo room even with the Harman room
+/// sound chosen.
+#[test]
+fn session_kind_survives_save_reopen_save() {
+    let dir =
+        std::env::temp_dir().join(format!("flatfield-app-session-kind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    for (kind, title) in [
+        (ScenarioKind::StereoRoom, "Stereo room"),
+        (ScenarioKind::Stereo, "Stereo"),
+    ] {
+        let first = dir.join(format!("{kind:?}-1.flatfield"));
+        Session::new(Manifest::new(kind, ChannelLayout::stereo()))
+            .save(&first)
+            .expect("save");
+        let mut path = first;
+        for round in 2..4 {
+            let mut h = opened(&path, &dir);
+            let app = h.state_mut();
+            let mut d = app.decisions().clone();
+            d.target = TargetPreset::from_curve(HouseCurve::HarmanRoom);
+            app.set_decisions(d);
+            assert_eq!(app.scenario(), Scenario::Stereo);
+            let name = app.export_state().name().to_string();
+            assert!(name.ends_with(title), "{kind:?}: export named {name:?}");
+            // Saved again as a new file, from what the app holds.
+            let manifest = app.build_session_manifest();
+            assert_eq!(manifest.scenario, kind, "round {round}");
+            path = dir.join(format!("{kind:?}-{round}.flatfield"));
+            Session::new(manifest).save(&path).expect("save again");
+            assert_eq!(
+                Session::open(&path)
+                    .expect("reopen")
+                    .session
+                    .manifest
+                    .scenario,
+                kind
+            );
+        }
+        // Starting afresh offers what the picker shows, and saves that.
+        let mut h = opened(&path, &dir);
+        h.state_mut().start_new_measurement();
+        assert_eq!(
+            h.state().build_session_manifest().scenario,
+            ScenarioKind::Stereo
+        );
+        assert!(h.state().export_state().name().ends_with("Stereo"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window drawn on the meter and the Good decision are the same
+/// thing: every reading inside it says Good, none outside does.
+#[test]
+fn drawn_target_window_is_exactly_the_good_range() {
+    let (lo, hi) = level_window();
+    assert!((hi - lo - 2.0 * LEVEL_GOOD_DB).abs() < 1e-9);
+    for k in 0..=200 {
+        let level = 60.03 + f64::from(k) * 0.1;
+        let good = judge_flat(level) == Instruction::Good;
+        let inside = level >= lo && level <= hi;
+        assert_eq!(good, inside, "{level} dB: good={good} inside={inside}");
+    }
+}
