@@ -41,10 +41,50 @@ pub fn work_dir_for(session_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// A temporary name of this write's own (`<file>.<process>-<n>.tmp`), so two
+/// saves at once never share one.
 fn tmp_path_for(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
+    os.push(format!(".{}-{n}.tmp", std::process::id()));
     PathBuf::from(os)
+}
+
+/// Remove temporary files of `path` that ended writes left behind (a crash or
+/// power loss). A write still going holds a lock on its file and is left alone.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn clear_leftovers(path: &Path) {
+    #[cfg(unix)]
+    clear_unlocked(path);
+}
+
+#[cfg(unix)]
+fn clear_unlocked(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(items) = fs::read_dir(dir) else {
+        return;
+    };
+    for item in items.flatten() {
+        let ours = item.file_name().to_str().is_some_and(|n| {
+            n.strip_prefix(name.to_str().unwrap_or("\0"))
+                .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".tmp"))
+        });
+        // Hold the lock while removing, so no writer can take the file over.
+        if ours
+            && let Ok(file) = fs::File::open(item.path())
+            && file.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(item.path());
+        }
+    }
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -57,12 +97,23 @@ pub(crate) fn atomic(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<fs::File>) -> Result<(), SessionError>,
 ) -> Result<(), SessionError> {
-    let tmp = tmp_path_for(path);
-    let mut file = BufWriter::new(fs::File::create_new(&tmp)?);
+    clear_leftovers(path);
+    // The lock tells others this write is going on. A cleaner that locked the
+    // file first has removed it or is about to: take another name.
+    let (tmp, file) = loop {
+        let tmp = tmp_path_for(path);
+        let file = fs::File::create_new(&tmp)?;
+        if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) && tmp.exists() {
+            break (tmp, file);
+        }
+    };
+    let mut file = BufWriter::new(file);
     let result = (|| {
         write(&mut file)?;
         file.flush()?;
         file.get_ref().sync_all()?;
+        // Unix renames an open file: hold the lock until it has its new name.
+        #[cfg(not(unix))]
         drop(file);
         fs::rename(&tmp, path)?;
         sync_dir(path.parent().unwrap())?;
@@ -480,9 +531,9 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
         .transpose()?;
     let decisions = decisions(raw, manifest.schema_version)?;
     let cal_dir = work_dir.join("calibration");
-    let mut cal = |name| String::from_utf8(read(&cal_dir.join(name)).ok()?).ok();
-    let zero_raw = cal(CAL_0DEG_FILE);
-    let ninety_raw = cal(CAL_90DEG_FILE);
+    let mut cal = |name: Option<String>| String::from_utf8(read(&cal_dir.join(name?)).ok()?).ok();
+    let [zero, ninety] = calibration_files(manifest.calibration.as_ref());
+    let (zero_raw, ninety_raw) = (cal(zero), cal(ninety));
     let calibration = build_calibration_copy(manifest.calibration.as_ref(), zero_raw, ninety_raw);
 
     let captures_dir = work_dir.join("captures");
@@ -565,6 +616,26 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
 
 const SETTINGS: [&str; 2] = ["decisions.json", "decisions-next.json"];
 
+/// The 0° and 90° files under a work folder's `calibration/` that belong to
+/// `meta`. Older work folders used fixed names, and a file there whose
+/// original name the manifest does not list belonged to an earlier microphone.
+fn calibration_files(meta: Option<&CalibrationManifest>) -> [Option<String>; 2] {
+    let Some(m) = meta else {
+        return [None, None];
+    };
+    if m.zero_deg_file.is_some() || m.ninety_deg_file.is_some() {
+        return [m.zero_deg_file.clone(), m.ninety_deg_file.clone()];
+    }
+    [
+        m.zero_deg_original_name
+            .as_ref()
+            .map(|_| CAL_0DEG_FILE.into()),
+        m.ninety_deg_original_name
+            .as_ref()
+            .map(|_| CAL_90DEG_FILE.into()),
+    ]
+}
+
 /// Crash-safe incremental writer used during live measurement (SPEC §5.5 Autosave).
 #[derive(Debug)]
 pub struct AutosaveSession {
@@ -584,20 +655,25 @@ impl AutosaveSession {
         let work_dir = work_dir_for(&target_path);
         fs::create_dir_all(work_dir.parent().unwrap())?;
         fs::create_dir(&work_dir)?;
-        let session = Session::new(manifest);
-        let mut me = Self {
-            target_path,
-            _lock: Self::init_dirs(&work_dir)?,
-            work_dir,
-            session,
-        };
-        if me.target_path.try_exists()? {
-            fs::remove_dir_all(&me.work_dir)?;
-            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        // A failed create leaves nothing behind.
+        let made = (|| {
+            let mut me = Self {
+                _lock: Self::init_dirs(&work_dir)?,
+                target_path,
+                work_dir: work_dir.clone(),
+                session: Session::new(manifest),
+            };
+            if me.target_path.try_exists()? {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+            me.set_decisions(serde_json::json!({}))?;
+            me.update_manifest(|_| {})?;
+            Ok(me)
+        })();
+        if made.is_err() {
+            let _ = fs::remove_dir_all(&work_dir);
         }
-        me.set_decisions(serde_json::json!({}))?;
-        me.update_manifest(|_| {})?;
-        Ok(me)
+        made
     }
 
     /// Resume an interrupted autosave directory (or unpack an existing `.flatfield` file)
@@ -607,7 +683,7 @@ impl AutosaveSession {
         let work_dir = work_dir_for(&target_path);
         fs::create_dir_all(&work_dir)?;
         let _lock = Self::init_dirs(&work_dir)?;
-        let _ = fs::remove_file(tmp_path_for(&target_path));
+        clear_leftovers(&target_path);
         let opened = Session::open(&target_path)?;
         let unpack = opened.recovery_notice.is_none();
         let captures_dir = work_dir.join("captures");
@@ -645,6 +721,7 @@ impl AutosaveSession {
             me.set_decisions(opened.session.decisions.clone())?;
             me.set_calibration(opened.session.calibration.clone())?;
         }
+        me.clear_other_calibrations();
         Ok((me, opened))
     }
 
@@ -689,27 +766,52 @@ impl AutosaveSession {
         self.work_dir.join("captures").join(file_name)
     }
 
-    /// Store calibration files durably in `<work_dir>/calibration/` and update `manifest.json`.
+    /// Store calibration files in `<work_dir>/calibration/` under new names, then
+    /// name them in `manifest.json`, then remove the old ones: at every step the
+    /// manifest names one microphone's whole set.
     pub fn set_calibration(
         &mut self,
         calibration: Option<CalibrationCopy>,
     ) -> Result<(), SessionError> {
         let cal_dir = self.work_dir.join("calibration");
-        let p0 = cal_dir.join(CAL_0DEG_FILE);
-        let p90 = cal_dir.join(CAL_90DEG_FILE);
-        if let Some(cal) = &calibration {
-            if let Some(z) = &cal.zero_deg {
-                write_bytes_atomic(&p0, z.raw_text.as_bytes())?;
-            }
-            if let Some(n) = &cal.ninety_deg {
-                write_bytes_atomic(&p90, n.raw_text.as_bytes())?;
+        let mut meta = calibration.as_ref().map(CalibrationCopy::to_manifest);
+        if let (Some(cal), Some(m)) = (&calibration, &mut meta) {
+            let files = [
+                (&cal.zero_deg, &mut m.zero_deg_file, "0deg"),
+                (&cal.ninety_deg, &mut m.ninety_deg_file, "90deg"),
+            ];
+            for (file, name, deg) in files {
+                let Some(file) = file else { continue };
+                let fresh = (1..)
+                    .map(|n| format!("cal-{deg}-{n}.txt"))
+                    .find(|f| !cal_dir.join(f).exists())
+                    .unwrap();
+                write_bytes_atomic(&cal_dir.join(&fresh), file.raw_text.as_bytes())?;
+                *name = Some(fresh);
             }
         }
-        self.update_manifest(|m| {
-            m.calibration = calibration.as_ref().map(CalibrationCopy::to_manifest)
-        })?;
+        // On a failure the files no manifest names are cleared later: the
+        // manifest may have been published before its folder sync failed.
+        self.update_manifest(|m| m.calibration = meta)?;
         self.session.calibration = calibration;
+        self.clear_other_calibrations();
         Ok(())
+    }
+
+    /// Remove calibration files the manifest does not name.
+    fn clear_other_calibrations(&self) {
+        let keep = calibration_files(self.session.manifest.calibration.as_ref());
+        if let Ok(items) = fs::read_dir(self.work_dir.join("calibration")) {
+            for item in items.flatten() {
+                if !keep
+                    .iter()
+                    .flatten()
+                    .any(|k| item.file_name() == k.as_str())
+                {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
+        }
     }
 
     /// Write settings on their own, for example on leaving Review.
@@ -792,12 +894,16 @@ impl AutosaveSession {
     }
 
     /// Durably record a sweep without counting it toward a completed spot.
+    /// The first sweep of a run drops the sweeps of any earlier run that did not
+    /// finish (one run at a time), so `unfinished` only ever holds the last run.
     pub fn stage_sweep(&mut self, q: &mut SessionCapture, first: bool) -> Result<(), SessionError> {
         self.write_fresh(&mut q.entry, &q.samples)?;
-        self.update_manifest(|m| {
-            if first {
-                m.unfinished.retain(|c| c.spot_index != q.entry.spot_index);
-            }
+        let ended = if first {
+            std::mem::take(&mut self.session.manifest.unfinished)
+        } else {
+            Vec::new()
+        };
+        let published = self.update_manifest(|m| {
             if let Some(input) = &mut m.devices.input {
                 input.actual_sample_rate_hz = q.entry.input_sample_rate_hz;
             }
@@ -805,7 +911,15 @@ impl AutosaveSession {
                 output.actual_sample_rate_hz = q.entry.output_sample_rate_hz;
             }
             m.unfinished.push(q.entry.clone());
-        })
+        });
+        if published.is_err() {
+            self.session.manifest.unfinished = ended;
+            return published;
+        }
+        for entry in ended {
+            let _ = fs::remove_file(self.capture_path(&entry.file));
+        }
+        Ok(())
     }
 
     /// Promote the finished rounds and their settings with a single manifest rename.
@@ -862,16 +976,15 @@ impl AutosaveSession {
         self.complete_spot(spot_index, new, settings, self.session.manifest.error_db)
     }
 
-    /// Keep incomplete sweeps in the resumable work folder. After packing, retire
-    /// the manifest first so interrupted cleanup can never shadow the archive.
+    /// Pack every finished spot into the `.flatfield` file; sweeps of a run that
+    /// did not finish are left out (that spot keeps what it had). After packing,
+    /// retire the manifest first so interrupted cleanup can never shadow the archive.
     pub fn finish(self) -> Result<PathBuf, SessionError> {
-        if self.session.manifest.unfinished.is_empty() {
-            self.session.save(&self.target_path)?;
-            fs::remove_file(self.work_dir.join("manifest.json"))?;
-            sync_dir(&self.work_dir)?;
-            fs::remove_dir_all(&self.work_dir)?;
-            sync_dir(self.work_dir.parent().unwrap())?;
-        }
+        self.session.save(&self.target_path)?;
+        fs::remove_file(self.work_dir.join("manifest.json"))?;
+        sync_dir(&self.work_dir)?;
+        fs::remove_dir_all(&self.work_dir)?;
+        sync_dir(self.work_dir.parent().unwrap())?;
         Ok(self.target_path)
     }
 }
