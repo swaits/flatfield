@@ -130,6 +130,7 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
     let all: Value = serde_json::from_str(text)
         .map_err(|e| AudioError::Backend(format!("cannot read the PipeWire graph: {e}")))?;
     let mut g = PwGraph::default();
+    let mut forced_rate = None;
     let mut clients: Vec<(u64, u32)> = Vec::new();
     // Node id -> (card device id, card.profile.device); card id -> params.
     let mut node_cards: Vec<(u64, u64, Option<u64>)> = Vec::new();
@@ -244,6 +245,9 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                         ("settings", "clock.rate") => {
                             g.clock_rate = parse_rate_list(val).first().copied().filter(|&r| r > 0);
                         }
+                        ("settings", "clock.force-rate") => {
+                            forced_rate = parse_rate_list(val).first().copied().filter(|&r| r > 0);
+                        }
                         ("settings", "clock.allowed-rates") => {
                             g.allowed_rates = parse_rate_list(val);
                         }
@@ -253,6 +257,10 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
             }
             _ => {}
         }
+    }
+    if let Some(rate) = forced_rate {
+        g.clock_rate = Some(rate);
+        g.allowed_rates.clear();
     }
     for (node, card, pd) in node_cards {
         let sig = cards.get(&card).map_or_else(
@@ -580,6 +588,23 @@ fn find_tool(path: &std::ffi::OsStr, tool: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+fn missing_tool(present: impl Fn(&str) -> bool) -> Option<String> {
+    for (tool, package) in [
+        ("pw-dump", "pipewire (pipewire-bin on Debian)"),
+        ("pw-cli", "pipewire (pipewire-bin on Debian)"),
+        ("pw-top", "pipewire (pipewire-bin on Debian)"),
+        ("stdbuf", "coreutils"),
+    ] {
+        if !present(tool) {
+            return Some(format!(
+                "Flatfield needs {tool} to check your sound. Install {package}, then press Try again."
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn find_setpriv(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
     let fallback = std::path::Path::new("/usr/bin/setpriv");
     path_var
@@ -769,17 +794,8 @@ impl GraphSource for LivePipeWire {
             return Some("Your sound is using PulseAudio. Install PipeWire with WirePlumber, log out and back in, then press Try again.".into());
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for (tool, package) in [
-            ("pw-dump", "pipewire (pipewire-bin on Debian)"),
-            ("pw-cli", "pipewire (pipewire-bin on Debian)"),
-            ("pw-top", "pipewire (pipewire-bin on Debian)"),
-            ("stdbuf", "coreutils"),
-        ] {
-            if find_tool(&path, tool).is_none() {
-                return Some(format!(
-                    "Flatfield needs {tool} to check your sound. Install {package}, then press Try again."
-                ));
-            }
+        if let Some(problem) = missing_tool(|tool| find_tool(&path, tool).is_some()) {
+            return Some(problem);
         }
         let batch = run_with_timeout("pw-top", &["--help"], TOOL_TIMEOUT)
             .is_some_and(|help| String::from_utf8_lossy(&help).contains("--batch-mode"));
@@ -2073,6 +2089,35 @@ mod tests {
     use super::*;
 
     const DUMP: &str = include_str!("../tests/fixtures/pw-dump-easyeffects.json");
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_names_the_missing_program_and_package() {
+        let problem = missing_tool(|tool| tool != "pw-top").unwrap();
+        assert!(problem.contains("pw-top") && problem.contains("pipewire-bin on Debian"));
+        assert!(missing_tool(|_| true).is_none());
+    }
+
+    #[test]
+    fn forced_graph_rate_wins_over_the_default_and_allowed_rates() {
+        let graph = |value| {
+            parse_dump(&format!(
+                r#"[{{"type":"PipeWire:Interface:Metadata",
+                "props":{{"metadata.name":"settings"}},"metadata":[
+                    {{"subject":0,"key":"clock.force-rate","value":{value}}},
+                    {{"subject":0,"key":"clock.rate","value":44100}},
+                    {{"subject":0,"key":"clock.allowed-rates","value":[44100,96000]}}
+                ]}}]"#
+            ))
+            .unwrap()
+        };
+        let forced = graph(48_000);
+        assert_eq!(forced.clock_rate, Some(48_000));
+        assert!(forced.allowed_rates.is_empty());
+        let unset = graph(0);
+        assert_eq!(unset.clock_rate, Some(44_100));
+        assert_eq!(unset.allowed_rates, [44_100, 96_000]);
+    }
 
     #[test]
     fn hardware_nodes_only_with_plain_labels() {

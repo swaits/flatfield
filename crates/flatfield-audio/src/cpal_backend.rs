@@ -963,24 +963,23 @@ impl CpalBackend {
 impl Backend for CpalBackend {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let server = self.source.snapshot();
-        if let Some(problem) = self.source.startup_problem(&server) {
-            return Err(AudioError::NotDirect(problem));
-        }
-        let (devs, note) = match server {
-            Server::Graph(g) => {
+        let problem = self.source.startup_problem(&server);
+        let (devs, note) = match (server, problem) {
+            (_, Some(problem)) => (Err(AudioError::NotDirect(problem)), None),
+            (Server::Graph(g), None) => {
                 let devs = g.devices();
                 let note = self.verified_note(&g, &devs);
                 (Ok(devs), note)
             }
             // A sound server we cannot read: list nothing, measure nothing.
-            Server::Unverifiable => (
+            (Server::Unverifiable, None) => (
                 Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
                 None,
             ),
-            Server::Native => ((self.raw_devices)(), None),
+            (Server::Native, None) => ((self.raw_devices)(), None),
             // No sound server: direct sound-card devices only, never the
             // system default or a mixing/plugin PCM.
-            Server::None => (
+            (Server::None, None) => (
                 (self.raw_devices)().map(|d| {
                     d.into_iter()
                         .filter(|d| crate::device::is_card_pcm(&d.name))
