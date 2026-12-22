@@ -6,7 +6,8 @@
 //! stream error, never hidden.
 //!
 //! Playback queues half a second to ride out a busy computer. Stop drops
-//! that queue at once: sound ends within one graph cycle. The cut is not
+//! that queue at once: the thread waits for room at most 4 ms at a time, so
+//! it sees Stop without finishing a whole transfer. The cut is not
 //! faded; the sound server reads ahead, and no fade written after a drop
 //! lines up with what was last heard (measured 2026-12-21).
 
@@ -114,8 +115,8 @@ impl AlsaStream {
         };
         let run = Arc::clone(&self.run);
         let errored = Arc::clone(&self.errored);
+        let mut buf = vec![0.0f32; self.period * self.channels];
         let channels = self.channels;
-        let mut buf = vec![0.0f32; self.period * channels];
         let handle = std::thread::Builder::new()
             .name("flatfield-pw".into())
             .spawn(move || {
@@ -129,9 +130,9 @@ impl AlsaStream {
                 }
                 while run.load(Ordering::Relaxed) {
                     if matches!(&cb, Cb::Output(_, stop) if stop.is_stopped()) {
+                        // Leave now; the drop below discards what is queued.
                         break;
                     }
-                    // Never wait for a whole transfer with a stalled server.
                     let res = match pcm.wait(Some(4)) {
                         Ok(false) => continue,
                         Err(e) => Err(e),
@@ -147,10 +148,13 @@ impl AlsaStream {
                             }
                         },
                     };
-                    if res.is_err() {
-                        // Samples were lost or late: never hide that.
+                    if let Err(e) = res {
+                        // Samples were lost or late: never hide that, and
+                        // keep the stream (and its node) alive as before.
                         errored.store(true, Ordering::Relaxed);
-                        break;
+                        if pcm.try_recover(e, true).is_err() {
+                            break;
+                        }
                     }
                 }
                 let _ = pcm.drop();

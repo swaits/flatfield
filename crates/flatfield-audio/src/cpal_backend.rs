@@ -1148,6 +1148,19 @@ impl Backend for CpalBackend {
             // a final route check, while both streams are still linked.
             let dropout = watch.finish();
             drop(watch);
+            if req.stop.is_stopped() {
+                // Stop pressed while waiting for those counts: the stream
+                // has already gone, so the run ends as stopped, unjudged.
+                out_stream.stop();
+                in_stream.stop();
+                return Ok(Capture {
+                    samples: Vec::new(),
+                    input_sample_rate: in_rate,
+                    output_sample_rate: out_rate,
+                    playback_start: 0,
+                    stopped: true,
+                });
+            }
             let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
             let result = dropout.map_or_else(|| self.recheck(&expect, &routes, &used), Err);
             out_stream.stop();
