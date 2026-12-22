@@ -55,8 +55,8 @@ fn review(size: Vec2, wgpu: bool, dir: &Path) -> Harness<'static, FlatfieldApp> 
     h.state_mut().open_session(&path);
     h.step();
     h.state_mut().set_screen(Screen::Review);
-    step_until(&mut h, "every curve", |a| {
-        !a.is_solving() && a.review_state().all_curves_ready()
+    step_until(&mut h, "saved target", |a| {
+        !a.is_solving() && a.solved_review().is_some()
     });
     assert_eq!(
         h.state().solved_review().unwrap().curve(),

@@ -48,9 +48,6 @@ pub use signal::{
     spl_from_dbfs,
 };
 
-/// Crate name, used as a trivial smoke value.
-pub const NAME: &str = "flatfield-audio";
-
 /// Watch for USB changes without opening streams or probing formats on every poll.
 #[cfg(not(target_os = "linux"))]
 pub fn endpoint_names() -> Option<Vec<String>> {
@@ -129,11 +126,6 @@ pub fn linear_to_dbfs(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn name_is_set() {
-        assert_eq!(NAME, "flatfield-audio");
-    }
 
     #[test]
     fn db_conversions() {

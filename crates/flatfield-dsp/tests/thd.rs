@@ -5,10 +5,13 @@
 //! observed error is under 0.17 dB: each harmonic window now spans its whole gap, so it
 //! also collects more of the 70 dB SNR noise).
 mod common;
+#[path = "common/measure.rs"]
+mod measure;
 
 use common::*;
 use flatfield_dsp::deconv::{harmonic_irs, thd_vs_freq};
 use flatfield_dsp::sim::{Nonlinearity, SimSystem};
+use measure::measure;
 
 #[test]
 fn second_and_third_harmonic_levels() {

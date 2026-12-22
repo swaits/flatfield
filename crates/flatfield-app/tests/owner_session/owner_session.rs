@@ -749,7 +749,7 @@ fn owner_session_export() {
     let solved = app.solved_review().expect("solved");
     let freqs = log_grid_48ppo(20.0, 20_000.0);
     let fs = 48_000.0;
-    let curves = [solved.curve()];
+    let curve = solved.curve();
     println!(
         "shown curve {}, {} spots in the correction; {}",
         solved.curve().name(),
@@ -794,252 +794,236 @@ fn owner_session_export() {
             FormatId::Pipewire | FormatId::EqualizerApo | FormatId::Camilladsp
         );
         let mut read = 0;
-        for &curve in &curves {
-            let mut want = solved
-                .for_curve(curve)
-                .expect("curve solved")
-                .primary
-                .correction;
-            // Saved at the sound's output gain for this app, in place of the preamp.
-            if let Some((_, gain)) = saved
-                .output_gains_db
-                .iter()
-                .find(|(c, _)| c == curve.name())
-            {
-                println!(
-                    "OUTPUT GAIN {} / {}: {gain:+.2} dB (the solver's preamp was {:+.2} dB)",
-                    profile.id,
-                    curve.name(),
-                    want.preamp_db
-                );
-                want.preamp_db = *gain;
-            }
-            // The file names this app gives this curve.
-            let name = flatfield_export::export_name(&device, curve.name());
-            let probe = dir.join("names").join(&profile.id).join(curve.file_stem());
-            let mine: Vec<PathBuf> = export_named(&want, profile, &probe, Some(&name))
-                .map(|w| {
-                    w.iter()
-                        .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
-                        .collect()
-                })
-                .unwrap_or_else(|_| {
-                    // Fewer filters than Review's bank: the names of an empty one.
-                    let mut empty = want.clone();
-                    empty.shared.clear();
-                    empty.channels.iter_mut().for_each(|c| c.filters.clear());
-                    export_named(&empty, profile, &probe, Some(&name))
-                        .expect("file names")
-                        .iter()
-                        .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
-                        .collect()
-                });
-            for f in &mine {
-                assert!(saved.written_files.contains(f), "missing {}", f.display());
-            }
-            read += mine.len();
-            // Beside them, where the speakers differ, one EQ for both: named as this
-            // app names its one-EQ file for the curve.
-            let one = one_eq(&want);
-            let probe = dir
-                .join("one-eq-names")
-                .join(&profile.id)
-                .join(curve.file_stem());
-            let one_files: Vec<PathBuf> = if !flatfield_export::has_one_eq_file(profile.format) {
-                Vec::new()
-            } else {
-                export_one_eq(&one, profile, &probe, Some(&name))
-                    .or_else(|_| {
-                        // As above: only the names matter here.
-                        let mut empty = one.clone();
-                        empty.shared.clear();
-                        export_one_eq(&empty, profile, &probe, Some(&name))
-                    })
-                    .expect("one-EQ file names")
+        let mut want = solved.primary.correction.clone();
+        // Saved at the app's output gain, in place of the solver's preamp.
+        let gain = saved.output_gain_db;
+        println!(
+            "OUTPUT GAIN {} / {}: {gain:+.2} dB (the solver's preamp was {:+.2} dB)",
+            profile.id,
+            curve.name(),
+            want.preamp_db
+        );
+        want.preamp_db = gain;
+        // The file names this app gives this curve.
+        let name = flatfield_export::export_name(&device, curve.name());
+        let probe = dir.join("names").join(&profile.id).join(curve.file_stem());
+        let mine: Vec<PathBuf> = export_named(&want, profile, &probe, Some(&name))
+            .map(|w| {
+                w.iter()
+                    .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                    .collect()
+            })
+            .unwrap_or_else(|_| {
+                // Fewer filters than Review's bank: the names of an empty one.
+                let mut empty = want.clone();
+                empty.shared.clear();
+                empty.channels.iter_mut().for_each(|c| c.filters.clear());
+                export_named(&empty, profile, &probe, Some(&name))
+                    .expect("file names")
                     .iter()
                     .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
-                    .filter(|f| saved.written_files.contains(f))
                     .collect()
-            };
-            if names.len() > 1
-                && !is_one_eq(&want)
-                && flatfield_export::has_one_eq_file(profile.format)
-            {
-                assert!(
-                    !one_files.is_empty(),
-                    "{} / {}: no one-EQ file",
-                    profile.id,
-                    curve.name()
-                );
-            }
-            for f in &one_files {
-                read += 1;
-                let got = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
-                    .expect("read back one EQ");
-                let peak = got.iter().flatten().copied().fold(f64::MIN, f64::max);
-                let apart = got
-                    .iter()
-                    .flat_map(|g| g.iter().zip(&got[0]).map(|(a, b)| (a - b).abs()))
-                    .fold(0.0, f64::max);
-                println!(
-                    "READ BACK {} / {} one EQ: peak {peak:.3} dB, speakers {apart:.3} dB apart",
-                    profile.id,
-                    curve.name()
-                );
-                if peak > 0.0 {
-                    failures.push(format!(
-                        "{} / {} one EQ: +{peak:.3} dB, over full scale",
-                        profile.id,
-                        curve.name()
-                    ));
-                }
-                if apart > 1e-9 {
-                    failures.push(format!(
-                        "{} / {} one EQ: speakers differ by {apart:.3} dB",
-                        profile.id,
-                        curve.name()
-                    ));
-                }
-            }
-            // The one EasyEffects preset per sound (the equalizer's, and the convolver
-            // files'): a limiter after the correction, nothing added to the level.
-            let mut written_hp: Option<f64> = None;
-            for f in mine.iter().filter(|f| {
-                matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
-                    && f.extension().is_some_and(|e| e == "json")
-            }) {
-                let v = flatfield_export::read_limiting(f)
-                    .expect("read the preset")
-                    .expect("a limiter after the correction");
-                println!(
-                    "{} / {}: high-pass {:?}, limiter input gain {:+.2} dB",
-                    profile.id,
-                    curve.name(),
-                    v.high_pass_hz,
-                    v.input_gain_db
-                );
-                if app.close_mic_curves().is_empty() {
-                    // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
-                    // nothing shows the speaker needs protecting: no high-pass.
-                    assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
-                }
-                written_hp = written_hp.or(v.high_pass_hz);
-                if profile.format == FormatId::Easyeffects {
-                    assert_eq!(v.input_gain_db, 0.0, "the preamp is the one knob: {v:?}");
-                } else {
-                    assert!(v.input_gain_db >= 0.0, "{v:?}");
-                }
-            }
-            if let Some(hp) = written_hp.or_else(|| {
-                let lows: Vec<f64> = solved
-                    .for_curve(curve)
-                    .map(|s| s.regions.iter().map(|r| r.playable_low_hz).collect())
-                    .unwrap_or_default();
-                (!app.close_mic_curves().is_empty())
-                    .then(|| flatfield_export::high_pass_for(&lows))
-                    .flatten()
-            }) {
-                want.shared.extend(flatfield_export::high_pass_specs(hp));
-            }
-            let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
-            let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
-            for (ci, g) in got.iter().enumerate() {
-                let w = want.response_db(ci, fs, &freqs);
-                for i in 0..freqs.len() {
-                    let e = (g[i] - w[i]).abs();
-                    if e > worst {
-                        worst = e;
-                        at = format!("{} at {:.0} Hz", names[ci], freqs[i]);
-                    }
-                    if freqs[i] >= 50.0 && freqs[i] <= 10_000.0 {
-                        mid = mid.max(e);
-                    }
-                    peak = peak.max(g[i]);
-                }
-            }
-            println!(
-                "READ BACK {} / {}: worst {worst:.3} dB ({at}), 50 Hz-10 kHz {mid:.3} dB, peak {peak:.3} dB",
+            });
+        for f in &mine {
+            assert!(saved.written_files.contains(f), "missing {}", f.display());
+        }
+        read += mine.len();
+        // Beside them, where the speakers differ, one EQ for both: named as this
+        // app names its one-EQ file for the curve.
+        let one = one_eq(&want);
+        let probe = dir
+            .join("one-eq-names")
+            .join(&profile.id)
+            .join(curve.file_stem());
+        let one_files: Vec<PathBuf> = if !flatfield_export::has_one_eq_file(profile.format) {
+            Vec::new()
+        } else {
+            export_one_eq(&one, profile, &probe, Some(&name))
+                .or_else(|_| {
+                    // As above: only the names matter here.
+                    let mut empty = one.clone();
+                    empty.shared.clear();
+                    export_one_eq(&empty, profile, &probe, Some(&name))
+                })
+                .expect("one-EQ file names")
+                .iter()
+                .map(|f| res.dir.join(Path::new(f.file_name().expect("file name"))))
+                .filter(|f| saved.written_files.contains(f))
+                .collect()
+        };
+        if names.len() > 1 && !is_one_eq(&want) && flatfield_export::has_one_eq_file(profile.format)
+        {
+            assert!(
+                !one_files.is_empty(),
+                "{} / {}: no one-EQ file",
                 profile.id,
                 curve.name()
             );
-            if full && worst > SAVED_TOL_DB {
+        }
+        for f in &one_files {
+            read += 1;
+            let got = read_back_response_db(profile, std::slice::from_ref(f), &names, &freqs)
+                .expect("read back one EQ");
+            let peak = got.iter().flatten().copied().fold(f64::MIN, f64::max);
+            let apart = got
+                .iter()
+                .flat_map(|g| g.iter().zip(&got[0]).map(|(a, b)| (a - b).abs()))
+                .fold(0.0, f64::max);
+            println!(
+                "READ BACK {} / {} one EQ: peak {peak:.3} dB, speakers {apart:.3} dB apart",
+                profile.id,
+                curve.name()
+            );
+            if peak > 0.0 {
                 failures.push(format!(
-                    "{} / {}: {worst:.3} dB from Review's correction",
+                    "{} / {} one EQ: +{peak:.3} dB, over full scale",
                     profile.id,
                     curve.name()
                 ));
             }
+            if apart > 1e-9 {
+                failures.push(format!(
+                    "{} / {} one EQ: speakers differ by {apart:.3} dB",
+                    profile.id,
+                    curve.name()
+                ));
+            }
+        }
+        // The one EasyEffects preset per sound (the equalizer's, and the convolver
+        // files'): a limiter after the correction, nothing added to the level.
+        let mut written_hp: Option<f64> = None;
+        for f in mine.iter().filter(|f| {
+            matches!(profile.format, FormatId::Easyeffects | FormatId::Convolver)
+                && f.extension().is_some_and(|e| e == "json")
+        }) {
+            let v = flatfield_export::read_limiting(f)
+                .expect("read the preset")
+                .expect("a limiter after the correction");
+            println!(
+                "{} / {}: high-pass {:?}, limiter input gain {:+.2} dB",
+                profile.id,
+                curve.name(),
+                v.high_pass_hz,
+                v.input_gain_db
+            );
+            if app.close_mic_curves().is_empty() {
+                // Owner 2026-12-05: no close-mic data and bass buried in room noise, so
+                // nothing shows the speaker needs protecting: no high-pass.
+                assert!(v.high_pass_hz.is_none(), "high-pass from noise: {v:?}");
+            }
+            written_hp = written_hp.or(v.high_pass_hz);
             if profile.format == FormatId::Easyeffects {
-                // EasyEffects optimizes for its own APO (DR) f32 engine rather than holding
-                // PipeWire's exact bank, so check Laptop matches Review within 0.5 dB
-                // (never dropping bands by 3-4 dB) and every curve stays within 1.0 dB.
-                let tol = if curve.name() == "Laptop" { 0.5 } else { 1.0 };
-                if worst > tol {
-                    failures.push(format!(
-                        "{} / {}: {worst:.3} dB from Review's correction (limit {tol:.2} dB)",
-                        profile.id,
-                        curve.name()
-                    ));
-                }
-                // The peak above is the preset's response before its limiter; what plays
-                // is after it: each test program's true peak there, at the written gain.
-                let s = solved.for_curve(curve).expect("curve solved");
-                let speaker = flatfield_app::export_step::measured_speaker(&s.freqs, &s.regions)
-                    .expect("measured spots");
-                let corr = flatfield_dsp::correction::Correction {
-                    preamp_db: 0.0,
-                    ..ex.realization(&profile.id)
-                        .expect("realized")
-                        .correction
-                        .clone()
-                };
-                let fq = flatfield_dsp::response::log_grid(10.0, 21_600.0, 48);
-                let eq = flatfield_dsp::volume::Eq {
-                    gain_db: (0..corr.channels.len())
-                        .map(|c| corr.response_db(c, 48_000.0, &fq))
-                        .collect(),
-                    freqs_hz: fq,
-                };
-                let g = flatfield_dsp::volume::output_gain(
-                    &eq,
-                    written_hp,
-                    &speaker,
-                    flatfield_export::LIMITER_THRESHOLD_DB,
-                    48_000.0,
-                );
-                let after = g
-                    .programs
-                    .iter()
-                    .map(|p| p.true_peak_db)
-                    .fold(f64::MIN, f64::max);
-                let busy = g
-                    .programs
-                    .iter()
-                    .map(|p| p.work.active_share)
-                    .fold(0.0, f64::max);
-                println!(
-                    "AFTER LIMITER {} / {}: gain {:+.2} dB, before the limiter {peak:+.3} dB, \
-                     after it {after:+.3} dBTP, limiting at most {:.3}% of samples",
-                    profile.id,
-                    curve.name(),
-                    g.limited_db,
-                    100.0 * busy
-                );
-                if after > 0.0 {
-                    failures.push(format!(
-                        "{} / {}: {after:+.3} dBTP after the limiter",
-                        profile.id,
-                        curve.name()
-                    ));
-                }
+                assert_eq!(v.input_gain_db, 0.0, "the preamp is the one knob: {v:?}");
+            } else {
+                assert!(v.input_gain_db >= 0.0, "{v:?}");
             }
-            if !flatfield_export::has_limiter(profile.format) && peak > 0.0 {
+        }
+        if let Some(hp) = written_hp.or_else(|| {
+            let lows: Vec<f64> = solved.regions.iter().map(|r| r.playable_low_hz).collect();
+            (!app.close_mic_curves().is_empty())
+                .then(|| flatfield_export::high_pass_for(&lows))
+                .flatten()
+        }) {
+            want.shared.extend(flatfield_export::high_pass_specs(hp));
+        }
+        let got = read_back_response_db(profile, &mine, &names, &freqs).expect("read back");
+        let (mut worst, mut at, mut mid, mut peak) = (0.0f64, String::new(), 0.0f64, f64::MIN);
+        for (ci, g) in got.iter().enumerate() {
+            let w = want.response_db(ci, fs, &freqs);
+            for i in 0..freqs.len() {
+                let e = (g[i] - w[i]).abs();
+                if e > worst {
+                    worst = e;
+                    at = format!("{} at {:.0} Hz", names[ci], freqs[i]);
+                }
+                if freqs[i] >= 50.0 && freqs[i] <= 10_000.0 {
+                    mid = mid.max(e);
+                }
+                peak = peak.max(g[i]);
+            }
+        }
+        println!(
+            "READ BACK {} / {}: worst {worst:.3} dB ({at}), 50 Hz-10 kHz {mid:.3} dB, peak {peak:.3} dB",
+            profile.id,
+            curve.name()
+        );
+        if full && worst > SAVED_TOL_DB {
+            failures.push(format!(
+                "{} / {}: {worst:.3} dB from Review's correction",
+                profile.id,
+                curve.name()
+            ));
+        }
+        if profile.format == FormatId::Easyeffects {
+            // EasyEffects optimizes for its own APO (DR) f32 engine rather than holding
+            // PipeWire's exact bank, so check Laptop matches Review within 0.5 dB
+            // (never dropping bands by 3-4 dB) and every curve stays within 1.0 dB.
+            let tol = if curve.name() == "Laptop" { 0.5 } else { 1.0 };
+            if worst > tol {
                 failures.push(format!(
-                    "{} / {}: +{peak:.3} dB, over full scale",
+                    "{} / {}: {worst:.3} dB from Review's correction (limit {tol:.2} dB)",
                     profile.id,
                     curve.name()
                 ));
             }
+            // The peak above is the preset's response before its limiter; what plays
+            // is after it: each test program's true peak there, at the written gain.
+            let speaker =
+                flatfield_app::export_step::measured_speaker(&solved.freqs, &solved.regions)
+                    .expect("measured spots");
+            let corr = flatfield_dsp::correction::Correction {
+                preamp_db: 0.0,
+                ..ex.realization(&profile.id)
+                    .expect("realized")
+                    .correction
+                    .clone()
+            };
+            let fq = flatfield_dsp::response::log_grid(10.0, 21_600.0, 48);
+            let eq = flatfield_dsp::volume::Eq {
+                gain_db: (0..corr.channels.len())
+                    .map(|c| corr.response_db(c, 48_000.0, &fq))
+                    .collect(),
+                freqs_hz: fq,
+            };
+            let g = flatfield_dsp::volume::output_gain(
+                &eq,
+                written_hp,
+                &speaker,
+                flatfield_export::LIMITER_THRESHOLD_DB,
+                48_000.0,
+            );
+            let after = g
+                .programs
+                .iter()
+                .map(|p| p.true_peak_db)
+                .fold(f64::MIN, f64::max);
+            let busy = g
+                .programs
+                .iter()
+                .map(|p| p.work.active_share)
+                .fold(0.0, f64::max);
+            println!(
+                "AFTER LIMITER {} / {}: gain {:+.2} dB, before the limiter {peak:+.3} dB, \
+                 after it {after:+.3} dBTP, limiting at most {:.3}% of samples",
+                profile.id,
+                curve.name(),
+                g.limited_db,
+                100.0 * busy
+            );
+            if after > 0.0 {
+                failures.push(format!(
+                    "{} / {}: {after:+.3} dBTP after the limiter",
+                    profile.id,
+                    curve.name()
+                ));
+            }
+        }
+        if !flatfield_export::has_limiter(profile.format) && peak > 0.0 {
+            failures.push(format!(
+                "{} / {}: +{peak:.3} dB, over full scale",
+                profile.id,
+                curve.name()
+            ));
         }
         assert_eq!(
             read,
@@ -1083,44 +1067,40 @@ fn owner_session_volume() {
     wait(&mut h, "solve", |a| {
         !a.is_solving() && a.solved_review().is_some()
     });
-    let solved = h.state().solved_review().expect("solved");
-    for curve in [solved.curve()] {
-        let Some(s) = solved.for_curve(curve) else {
-            continue;
-        };
-        let correction = &s.primary.correction;
-        let speaker = flatfield_app::export_step::measured_speaker(&s.freqs, &s.regions)
-            .expect("measured spots");
-        let t0 = std::time::Instant::now();
-        let g = flatfield_export::output_gain(correction, &[], Some(&speaker));
-        let took = t0.elapsed().as_secs_f64();
+    let s = h.state().solved_review().expect("solved");
+    let curve = s.curve();
+    let correction = &s.primary.correction;
+    let speaker =
+        flatfield_app::export_step::measured_speaker(&s.freqs, &s.regions).expect("measured spots");
+    let t0 = std::time::Instant::now();
+    let g = flatfield_export::output_gain(correction, &[], Some(&speaker));
+    let took = t0.elapsed().as_secs_f64();
+    println!(
+        "VOLUME {}: {} spots; solver's preamp {:.2} dB; output gain {:+.2} dB with the \
+         limiter (stopped by {}), {:+.2} dB without; ΔV {:+.2} LU (per speaker {:.2?}) / \
+         {:+.2} LU; computed in {took:.2} s",
+        curve.name(),
+        s.spot_count,
+        correction.preamp_db,
+        g.limited_db,
+        g.limited_by,
+        g.unlimited_db,
+        g.delta_v.sound_lu,
+        g.delta_v.per_speaker_lu,
+        g.unlimited_delta_v.sound_lu
+    );
+    for p in &g.programs {
         println!(
-            "VOLUME {}: {} spots; solver's preamp {:.2} dB; output gain {:+.2} dB with the \
-             limiter (stopped by {}), {:+.2} dB without; ΔV {:+.2} LU (per speaker {:.2?}) / \
-             {:+.2} LU; computed in {took:.2} s",
-            curve.name(),
-            s.spot_count,
-            correction.preamp_db,
-            g.limited_db,
-            g.limited_by,
-            g.unlimited_db,
-            g.delta_v.sound_lu,
-            g.delta_v.per_speaker_lu,
-            g.unlimited_delta_v.sound_lu
+            "    {}: limited {:.3}% of samples, at most {:.2} dB, out {:+.2} dBTP, ΔV \
+             {:+.2} LU | no limiter: {:+.2} dBTP, ΔV {:+.2} LU",
+            p.work.signal,
+            100.0 * p.work.active_share,
+            p.work.max_reduction_db,
+            p.true_peak_db,
+            p.delta_v.sound_lu,
+            p.unlimited_true_peak_db,
+            p.unlimited_delta_v.sound_lu
         );
-        for p in &g.programs {
-            println!(
-                "    {}: limited {:.3}% of samples, at most {:.2} dB, out {:+.2} dBTP, ΔV \
-                 {:+.2} LU | no limiter: {:+.2} dBTP, ΔV {:+.2} LU",
-                p.work.signal,
-                100.0 * p.work.active_share,
-                p.work.max_reduction_db,
-                p.true_peak_db,
-                p.delta_v.sound_lu,
-                p.unlimited_true_peak_db,
-                p.unlimited_delta_v.sound_lu
-            );
-        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

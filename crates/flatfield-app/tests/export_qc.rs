@@ -13,7 +13,7 @@
 //! - `e_each_channel_keeps_its_own_filters`: each speaker's file or section carries its
 //!   own correction, not another speaker's;
 //! - `f_same_limits_keep_the_fine_tuned_correction`: formats with PipeWire's exact limits
-//!   get Review's (possibly fine-tuned) correction, never a fresh one beside it;
+//!   get Review's exact correction, never a fresh one beside it;
 //! - `g_full_formats_hold_reviews_correction`: PipeWire, EasyEffects, Equalizer APO and
 //!   CamillaDSP files all play Review's correction within [`ONE_CORRECTION_TOL_DB`];
 //! - `easyeffects_level_trim`: the real EasyEffects plays its `balance` as the writer
@@ -190,13 +190,13 @@ fn room(fs: f64) -> SimSystem {
 }
 
 /// The committed recording plus one simulated setup per scenario. Trims differ per case
-/// (the −1.25 dB of the real laptop, a 4 dB car door, ...).
+/// (the −1.25 dB of the real laptop, a 4 dB difference for the resonant stereo pair).
 fn cases() -> Vec<Case> {
     let fs = 48_000.0;
     let laptop = SimSystem::laptop(fs);
     let room = room(fs);
-    let mut car = room.clone();
-    car.room_modes = flatfield_dsp::biquad::Cascade::from_specs(
+    let mut resonant = room.clone();
+    resonant.room_modes = flatfield_dsp::biquad::Cascade::from_specs(
         &[flatfield_dsp::biquad::FilterSpec::Peaking {
             f0: 70.0,
             q: 3.0,
@@ -236,12 +236,6 @@ fn cases() -> Vec<Case> {
             read_channels(&fixture_dir().join("export_qc/old_session_2spot.channels.txt")),
         ),
         case("laptop", ScenarioKind::Laptop, stereo(&laptop, -1.25, 3)),
-        case("desktop", ScenarioKind::Desktop, stereo(&room, 0.6, 3)),
-        case(
-            "desktop workstation",
-            ScenarioKind::DesktopWorkstation,
-            stereo(&room, -0.4, 2),
-        ),
         case(
             "stereo room",
             ScenarioKind::StereoRoom,
@@ -252,8 +246,11 @@ fn cases() -> Vec<Case> {
             ScenarioKind::HomeTheater,
             stereo(&room, -3.0, 3),
         ),
-        case("car", ScenarioKind::Car, stereo(&car, -4.0, 3)),
-        case("van", ScenarioKind::Van, stereo(&car, 2.5, 2)),
+        case(
+            "stereo with a strong bass mode",
+            ScenarioKind::Stereo,
+            stereo(&resonant, -4.0, 3),
+        ),
         case(
             "laptop, one speaker",
             ScenarioKind::Laptop,
@@ -548,8 +545,8 @@ fn save_all(
 }
 
 /// Every case through its curves and every channel mode. By default each scenario gets
-/// its own default curve and the legacy laptop every curve it offers (with the car
-/// case's Car curve, every curve is covered); `FLATFIELD_QC_FULL=1` gives every
+/// its own default curve and the legacy laptop every offered curve.
+/// `FLATFIELD_QC_FULL=1` gives every
 /// scenario every curve.
 fn matrix() -> &'static [Saved] {
     static M: OnceLock<Vec<Saved>> = OnceLock::new();
@@ -988,17 +985,14 @@ fn e_each_channel_keeps_its_own_filters() {
     report(&fails);
 }
 
-/// Refine fine-tunes the correction Review shows (PipeWire's); Export then realizes the
-/// other formats from that solve. A format with exactly PipeWire's limits (Equalizer APO,
-/// CamillaDSP) must get the fine-tuned correction too, not a fresh one: otherwise one
-/// export holds two different corrections (seen: PipeWire and APO 2.6 dB apart at 322 Hz).
+/// Formats with the same limits and engine share the exact correction shown in Review.
 #[test]
-fn f_same_limits_keep_the_fine_tuned_correction() {
+fn f_same_limits_keep_reviews_correction() {
     let case = cases().into_iter().find(|c| c.label == "laptop").unwrap();
     let mut d = Decisions::for_scenario(case.scenario);
     d.channel_mode = ChannelModeChoice::PerSpeaker;
     let mut solved = compute_solve(&d, &case.channels);
-    // A fine-tune: one filter moved by 1.5 dB, as Refine does from what it measured.
+    // Mark Review's correction so a fresh solve is distinguishable from reuse.
     let ch = &mut solved.primary.correction.channels[0];
     if let Some(flatfield_dsp::biquad::FilterSpec::Peaking { gain_db, .. }) = ch
         .filters
@@ -1007,7 +1001,7 @@ fn f_same_limits_keep_the_fine_tuned_correction() {
     {
         *gain_db -= 1.5;
     } else {
-        panic!("no peaking filter to fine-tune");
+        panic!("no peaking filter to mark");
     }
     let profiles = builtin_profiles();
     let primary = profiles.iter().find(|p| p.id == "pipewire").unwrap();
@@ -1018,7 +1012,7 @@ fn f_same_limits_keep_the_fine_tuned_correction() {
             let got = &realized[&p.id].correction;
             if *got != solved.primary.correction {
                 fails.push(format!(
-                    "{}: same limits as PipeWire but not the fine-tuned correction",
+                    "{}: did not reuse the exact Review correction",
                     p.id
                 ));
             }
@@ -1220,7 +1214,7 @@ fn h_one_eq_files() {
             ));
             // What the solver works on, for every case; the plain (unweighted) error on
             // the recordings. A simulated pair can differ more than one EQ can serve: the
-            // desktop workstation's right speaker alone has a 7 dB resonance at 180 Hz,
+            // simulated right speaker alone has a 7 dB resonance at 180 Hz,
             // and cutting it for both raises the left's unweighted error (3.98 → 4.12 dB)
             // while its weighted error still falls (2.90 → 2.54 dB).
             if w_after >= w_before {
@@ -2114,7 +2108,7 @@ fn pipewire_engine() {
     }
     let t0 = Instant::now();
     let s = engine_case("pipewire");
-    // Install every curve's file at once, as the README says: each is its own device.
+    // Install the files from several test cases at once to check that their device names coexist.
     let all: Vec<PathBuf> = engine_sets()
         .iter()
         .filter(|o| o.profile.id == "pipewire")

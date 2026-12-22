@@ -1,9 +1,12 @@
 //! SPEC §8.5: recovered magnitude within ±0.1 dB of the true response, 20 Hz–20 kHz.
 mod common;
+#[path = "common/measure.rs"]
+mod measure;
 
 use common::*;
 use flatfield_dsp::response::{db, log_grid, response};
 use flatfield_dsp::sim::SimSystem;
+use measure::measure;
 
 fn max_error_db(sim: &SimSystem, ir_len: usize) -> (f64, f64, f64) {
     let sw = sweep();

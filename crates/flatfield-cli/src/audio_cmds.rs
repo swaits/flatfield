@@ -24,7 +24,8 @@ usage:
                          [--out capture-prefix] [--sample-rate 48000]
                          [--ceiling-dbfs -10] [--allow-rate-mismatch]
     measures every output channel in turn (--repeats sweeps each, a spoiled sweep is
-    re-taken), then all channels together; --channel N measures only channel N.";
+    re-taken), then all channels together; --channel N measures only channel N.\n\
+    Both simulation presets use the same sweep band as measure; measure accepts laptop.";
 
 /// Minimal `--flag value` / `--bool-flag` parser shared by the subcommands.
 struct Args(Vec<String>);
@@ -387,8 +388,11 @@ pub fn measure(args: &[String]) -> ExitCode {
     req.together = m.together;
     req.start_delay_s = m.start_delay_s;
 
+    let sweep = req.base.preset.params(m.sample_rate.into(), 1.0);
     println!(
-        "playing ESS sweeps 50 Hz–20 kHz with timing ref at {level:.1} dBFS: {} channel(s) × {} sweep(s){}, recording from {:?} — Esc/Ctrl-C stops",
+        "playing ESS sweeps {:.0} Hz–{:.0} kHz with timing ref at {level:.1} dBFS: {} channel(s) × {} sweep(s){}, recording from {:?} — Esc/Ctrl-C stops",
+        sweep.f1,
+        sweep.f2 / 1_000.0,
         req.channels.len(),
         req.repeats,
         if req.channels.len() > 1 && req.together {

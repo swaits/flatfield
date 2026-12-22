@@ -16,8 +16,6 @@
 //! - `calibration/` — byte-identical copies of loaded `cal-0deg.txt` and/or `cal-90deg.txt`.
 //! - `decisions.json` — Review-screen target, boost cap, upper limit, latency budget,
 //!   channel mode, and Advanced settings (opaque JSON value).
-//! - `exports/*.json` — exact emitted parameters and hashes for each export.
-//! - `verify/` — verification history (`verify-001.json` + its `.flac` captures).
 //!
 //! # Crash-safe autosave mechanism
 //!
@@ -59,12 +57,9 @@ pub use flac_io::{
 pub use model::{
     APP_VERSION, CURRENT_SCHEMA_VERSION, CalibrationCopy, CalibrationFile, CalibrationManifest,
     CalibrationOrientation, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec, DeviceRecord,
-    ExportRecord, LevelRecord, Manifest, OpenedSession, PlayedCorrection, PlayedFilter, RefSpec,
-    ScenarioKind, Session, SessionCapture, SessionDevices, SessionError, SpotSpec, StimulusParams,
+    LevelRecord, Manifest, OpenedSession, PlayedCorrection, PlayedFilter, RefSpec, ScenarioKind,
+    Session, SessionCapture, SessionDevices, SessionError, SpotSpec, StimulusParams,
     SubwooferQuestion, SupportExportOptions, SupportSummary, SweepSpec, TimingObservation,
-    VerifyRun, capture_filename, format_utc_iso8601, now_utc_iso8601,
+    capture_filename, now_utc_iso8601,
 };
 pub use recents::{MAX_RECENT_SESSIONS, RecentEntry, RecentSessions};
-
-/// Crate name, retained as a constant.
-pub const NAME: &str = "flatfield-session";

@@ -13,7 +13,6 @@ pub mod spot_diagram;
 mod spots;
 pub mod sub;
 pub mod sweep_guard;
-mod theater;
 pub mod theme;
 mod worker;
 

@@ -209,7 +209,6 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
     click(&mut h, "Next: Review");
     assert_eq!(h.state().screen(), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
-    step_until(&mut h, |s| s.review_state().all_curves_ready());
     h.step();
     click(&mut h, "Next: Export");
     assert_eq!(h.state().screen(), Screen::Export);

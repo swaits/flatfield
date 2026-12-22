@@ -164,12 +164,6 @@ fn render_stereo_setup() {
         .unwrap()
         .save(out.join("stereo-phone.png"))
         .unwrap();
-    h.get_by_label("Home theater").click();
-    h.run_steps(4);
-    h.render()
-        .unwrap()
-        .save(out.join("theater-phone.png"))
-        .unwrap();
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
 }

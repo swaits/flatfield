@@ -1,11 +1,14 @@
 //! SPEC §8.5: inter-channel delay within ±0.05 ms, absolute delay vs known, channel level
 //! match within ±0.1 dB.
 mod common;
+#[path = "common/measure.rs"]
+mod measure;
 
 use common::*;
 use flatfield_dsp::onset::{DEFAULT_THRESHOLD_DB, arrival_s};
 use flatfield_dsp::response::band_level_db;
 use flatfield_dsp::sim::SimSystem;
+use measure::measure;
 
 const TOL_S: f64 = 0.05e-3;
 

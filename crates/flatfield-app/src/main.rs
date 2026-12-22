@@ -12,18 +12,27 @@ fn use_fake_audio() -> bool {
         .skip(1)
         .take_while(|arg| arg != "--")
         .any(|arg| arg == "--fake-audio")
-        || std::env::var("FLATFIELD_FAKE_AUDIO")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn main() -> eframe::Result {
-    if std::env::args_os()
+    match std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "--version")
+        .as_deref()
+        .and_then(|arg| arg.to_str())
     {
-        println!("Flatfield {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        Some("--version") => {
+            println!("Flatfield {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "Usage: flatfield [--fake-audio] [--] [SESSION.flatfield]\n\n\
+                 --fake-audio  Use simulated speakers and microphone.\n\
+                 --version     Show the Flatfield version."
+            );
+            return Ok(());
+        }
+        _ => {}
     }
     let fake = use_fake_audio();
     let backend: Arc<dyn Backend> = if fake {

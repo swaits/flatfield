@@ -572,7 +572,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert!(h.query_by_label("Back").is_none(), "no Back on Home");
     click(&mut h, "New measurement", true);
 
-    // What you're tuning: Laptop, Stereo, Home theater (no Car or separate Desktop).
+    // What you're tuning offers Laptop and Stereo.
     assert_eq!(st(&h), Screen::Scenario);
     assert!(h.query_by_label("What are you tuning?").is_some());
     assert!(h.query_by_label("Car").is_none(), "no Car card");
@@ -583,8 +583,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     click(&mut h, "Stereo", false);
     assert_eq!(h.state().scenario(), Scenario::Stereo);
     assert!(h.query_by_label_contains("isn't built yet").is_none());
-    click(&mut h, "Home theater", false);
-    assert!(h.query_by_label_contains("Home theater preview").is_some());
+    assert!(h.query_by_label("Home theater").is_none());
     click(&mut h, "Laptop", false);
     assert_eq!(h.state().scenario(), Scenario::Laptop);
     assert!(h.query_by_label_contains("isn't built yet").is_none());
@@ -1529,9 +1528,7 @@ fn leaving_export_stops_its_fitting() {
     d.correct_up_to_hz *= 0.8;
     h.state_mut().set_decisions(d);
     h.step();
-    step_until(&mut h, |s| {
-        !s.is_solving() && s.review_state().all_curves_ready()
-    });
+    step_until(&mut h, |s| !s.is_solving());
     h.step();
     click(&mut h, "Export", false);
     assert!(h.state().export_state().is_preparing(), "Export is fitting");

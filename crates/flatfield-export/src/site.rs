@@ -43,10 +43,9 @@ pub fn sheet(
 #[derive(Clone, Debug)]
 pub struct Site<'a> {
     /// The README's opening: its `# ` title, what was measured and how it came out, then
-    /// the "which sound to pick" part from the first `## ` on.
+    /// the measured target from the first `## ` on.
     pub readme_head: &'a str,
-    /// The sounds saved, the recommended one first.
-    pub sounds: Vec<Sound>,
+    pub sound: Sound,
     pub apps: Vec<App>,
 }
 
@@ -75,10 +74,8 @@ pub struct Saved {
     pub steps_note: String,
     /// Result of checking the saved files.
     pub check: String,
-    /// The file names written for each sound: `(sound name, file names)`.
-    pub files: Vec<(String, Vec<String>)>,
-    /// Sounds that could not be saved for this app: `(sound name, plain reason)`.
-    pub not_saved: Vec<(String, String)>,
+    /// The file names written for this app.
+    pub files: Vec<String>,
 }
 
 /// Where an app's page goes, relative to the export folder.
@@ -251,49 +248,26 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
         escape(&saved.check)
     );
 
-    let single = site.sounds.len() == 1;
-    body.push_str(if single {
-        "<h2>Files</h2>\n"
-    } else {
-        "<h2>Which file to pick</h2>\n"
-    });
+    body.push_str("<h2>Files</h2>\n");
     // Only where there is a choice: SoundSource has the one-EQ file alone.
     if app.format != FormatId::SoundSource && files.iter().any(|f| is_same_eq(&f.to_string_lossy()))
     {
         let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
     }
-    let groups = group_files(&site.sounds, &saved.files, files);
-    for (i, sound) in site.sounds.iter().enumerate() {
-        let recommended = i == 0;
-        if i == 1 {
-            body.push_str("<h2>Other sounds</h2>\n");
-        }
-        let reason = saved.not_saved.iter().find(|(n, _)| *n == sound.name);
-        if groups.by_sound[i].is_empty() && reason.is_none() {
-            continue;
-        }
-        let (class, tag) = if single {
-            ("sound rec", " <span class=\"tag\">Measured</span>")
-        } else if recommended {
-            ("sound rec", " <span class=\"tag\">Recommended</span>")
-        } else {
-            ("sound", "")
-        };
+    let (measured, other) = group_files(&site.sound, &saved.files, files);
+    if !measured.is_empty() {
         let _ = writeln!(
             body,
-            "<section class=\"{class}\">\n<h3>{}{tag}</h3>\n<p>{}.</p>",
-            escape(&sound.name),
-            escape(&capitalized(&sound.sounds_like))
+            "<section class=\"sound rec\">\n<h3>{} <span class=\"tag\">Measured</span></h3>\n<p>{}.</p>",
+            escape(&site.sound.name),
+            escape(&capitalized(&site.sound.sounds_like))
         );
-        if let Some((_, reason)) = reason {
-            let _ = writeln!(body, "<p class=\"warn\">Not saved: {}</p>", escape(reason));
-        }
-        file_list(&mut body, &groups.by_sound[i]);
+        file_list(&mut body, &measured);
         body.push_str("</section>\n");
     }
-    if !groups.rest.is_empty() {
+    if !other.is_empty() {
         body.push_str("<h2>Other files in this folder</h2>\n<section class=\"sound\">\n");
-        file_list(&mut body, &groups.rest);
+        file_list(&mut body, &other);
         body.push_str("</section>\n");
     }
 
@@ -333,59 +307,24 @@ struct Listed<'a> {
     combined: bool,
 }
 
-struct Groups<'a> {
-    /// One list per sound, in the sounds' order: separate files first.
-    by_sound: Vec<Vec<Listed<'a>>>,
-    rest: Vec<Listed<'a>>,
-}
-
 fn group_files<'a>(
-    sounds: &[Sound],
-    written: &[(String, Vec<String>)],
+    sound: &Sound,
+    written: &[String],
     files: &'a [OsString],
-) -> Groups<'a> {
-    let mut groups = Groups {
-        by_sound: sounds.iter().map(|_| Vec::new()).collect(),
-        rest: Vec::new(),
-    };
-    for file in files {
-        let name = file.to_string_lossy();
-        // The file saved for a sound; else the sound its name says.
-        let sound = sounds
-            .iter()
-            .position(|s| {
-                written
-                    .iter()
-                    .any(|(n, f)| *n == s.name && f.iter().any(|f| *f == name))
-            })
-            .or_else(|| sound_named_in(sounds, &name));
-        let listed = Listed {
-            file,
-            combined: is_same_eq(&name),
-        };
-        match sound {
-            Some(i) => groups.by_sound[i].push(listed),
-            None => groups.rest.push(listed),
-        }
-    }
-    for list in &mut groups.by_sound {
-        list.sort_by_key(|l| l.combined);
-    }
-    groups
-}
-
-/// The sound a file's name says ("… – Flat sound…"): the last one, since the device's
-/// own name comes first and may hold anything.
-fn sound_named_in(sounds: &[Sound], file: &str) -> Option<usize> {
-    sounds
+) -> (Vec<Listed<'a>>, Vec<Listed<'a>>) {
+    let marker = format!(" – {} sound", sound.name);
+    let (mut measured, other): (Vec<_>, Vec<_>) = files
         .iter()
-        .enumerate()
-        .filter_map(|(i, s)| {
-            file.rfind(&format!(" – {} sound", s.name))
-                .map(|at| (at, i))
+        .map(|file| Listed {
+            file,
+            combined: is_same_eq(&file.to_string_lossy()),
         })
-        .max()
-        .map(|(_, i)| i)
+        .partition(|entry| {
+            let name = entry.file.to_string_lossy();
+            written.iter().any(|file| *file == name) || name.contains(&marker)
+        });
+    measured.sort_by_key(|entry| entry.combined);
+    (measured, other)
 }
 
 fn file_list(body: &mut String, files: &[Listed<'_>]) {
@@ -578,32 +517,31 @@ a.card:hover, a.card:focus-visible { border-color: var(--accent); }
 mod tests {
     use super::*;
 
-    fn sounds() -> Vec<Sound> {
-        ["Laptop", "Flat", "Harman room", "B&K"]
-            .map(|n| Sound {
-                name: n.into(),
-                sounds_like: "x".into(),
-            })
-            .to_vec()
+    fn sound() -> Sound {
+        Sound {
+            name: "Laptop".into(),
+            sounds_like: "x".into(),
+        }
     }
 
-    /// A file no sound was saved as is grouped by the sound its name says, whatever the
-    /// device is called.
     #[test]
-    fn files_are_grouped_by_the_sound_their_name_says() {
-        let s = sounds();
-        for (name, want) in [
-            ("Framework 13 – Laptop sound.json", Some(0)),
-            ("Laptop – Flat sound – for PipeWire.conf", Some(1)),
-            (
-                "Flat – Harman room sound – left speaker, EQ filter list.txt",
-                Some(2),
-            ),
-            ("Desk – B&K sound – convolver.json", Some(3)),
-            ("my flat notes.txt", None),
-        ] {
-            assert_eq!(sound_named_in(&s, name), want, "{name}");
-        }
+    fn groups_written_and_named_corrections() {
+        let files = [
+            "Framework 13 – Laptop sound.json",
+            "Laptop – Flat sound – for PipeWire.conf",
+            "my flat notes.txt",
+            "custom name.irs",
+        ]
+        .map(OsString::from);
+        let (measured, other) = group_files(&sound(), &["custom name.irs".into()], &files);
+        assert_eq!(
+            measured.iter().map(|e| e.file).collect::<Vec<_>>(),
+            [&files[0], &files[3]]
+        );
+        assert_eq!(
+            other.iter().map(|e| e.file).collect::<Vec<_>>(),
+            [&files[1], &files[2]]
+        );
     }
 
     /// An app that saved nothing gets a card with the reason and no page or link.
@@ -615,7 +553,7 @@ mod tests {
             &root,
             &Site {
                 readme_head: "# Flatfield correction: A <b>\n",
-                sounds: sounds(),
+                sound: sound(),
                 apps: vec![App {
                     folder: "EasyEffects".into(),
                     format: FormatId::Easyeffects,

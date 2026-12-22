@@ -381,7 +381,7 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
     assert!(!shows(&h, QUESTION) && !shows(&h, "Subwoofer"));
     assert!(enabled(&h, "Next: Connect"));
 
-    for removed in ["Desktop speakers", "Stereo room", "Car"] {
+    for removed in ["Desktop speakers", "Stereo room", "Car", "Home theater"] {
         assert!(h.query_by_label(removed).is_none(), "{removed}");
     }
     click(&mut h, "Stereo");
@@ -396,42 +396,39 @@ fn setup_asks_about_a_subwoofer_where_there_may_be_one() {
     press(&mut h, "Remove subwoofer");
     press(&mut h, "Remove subwoofer");
     assert!(!h.state().has_subwoofer() && !h.state().needs_sub_answer());
-    click(&mut h, "Home theater");
-    assert!(!enabled(&h, "Next: Connect"));
-    assert!(shows(&h, "Home theater preview"));
-    assert!(shows(&h, "5.1"));
-    press(&mut h, "Soundbar");
-    assert!(shows(&h, "Count only speakers outside"));
-    press(&mut h, "Add extra speaker");
-    press(&mut h, "Add subwoofer");
-    press(&mut h, "Customize");
-    assert!(shows(&h, "Extras 1 · Subs 1"));
-    press(&mut h, "Done");
-    press(&mut h, "Speakers");
-    assert!(shows(&h, "5.1"));
-    press(&mut h, "Center");
-    assert!(shows(&h, "4.1"));
-    assert!(!enabled(&h, "Next: Connect"));
+    // A saved home theater can still be inspected before starting a new session.
+    let theater = dir.join("theater.flatfield");
+    Session::new(Manifest::new(
+        ScenarioKind::HomeTheater,
+        ChannelLayout::stereo(),
+    ))
+    .save(&theater)
+    .unwrap();
+    h.state_mut().open_session(&theater);
+    h.step();
+    click(&mut h, "What you're tuning");
+    assert!(shows(&h, "Saved setup · Home theater"));
+    assert!(enabled(&h, "Next: Connect"));
+    h.state_mut().set_screen(Screen::Home);
+    h.step();
+    press(&mut h, "New measurement");
+    assert_eq!(h.state().scenario(), flatfield_app::Scenario::Stereo);
+    assert!(enabled(&h, "Next: Connect"));
 
     // A saved file without an answer is asked on the setup page, never forced.
-    for kind in [
-        ScenarioKind::StereoRoom,
-        ScenarioKind::DesktopWorkstation,
-        ScenarioKind::Van,
-    ] {
-        let file = dir.join(format!("{kind:?}.flatfield"));
-        Session::new(Manifest::new(kind, ChannelLayout::stereo()))
-            .save(&file)
-            .expect("save");
-        h.state_mut().open_session(&file);
-        h.step();
-        h.step();
-        assert_eq!(h.state().screen(), Screen::Review);
-        assert!(!shows(&h, QUESTION), "{kind:?}: nothing asked on opening");
-        click(&mut h, "What you're tuning");
-        assert!(shows(&h, QUESTION), "{kind:?}");
-        assert!(enabled(&h, "Next: Connect"), "{kind:?}: not forced");
-    }
+    let kind = ScenarioKind::StereoRoom;
+    let file = dir.join(format!("{kind:?}.flatfield"));
+    Session::new(Manifest::new(kind, ChannelLayout::stereo()))
+        .save(&file)
+        .expect("save");
+    h.state_mut().open_session(&file);
+    h.step();
+    h.step();
+    assert_eq!(h.state().screen(), Screen::Review);
+    assert!(!shows(&h, QUESTION), "{kind:?}: nothing asked on opening");
+    click(&mut h, "What you're tuning");
+    assert!(shows(&h, QUESTION), "{kind:?}");
+    assert!(enabled(&h, "Next: Connect"), "{kind:?}: not forced");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -444,7 +441,7 @@ fn stereo_seats_allow_large_groups_and_three_spots_for_a_single_listener() {
     assert_eq!(h.state().spot_weights(), [1.0, 0.5, 1.0]);
     assert!(!enabled(&h, "Remove seat"));
     click(&mut h, "Flat");
-    for setup in ["Laptop", "Home theater", "Stereo"] {
+    for setup in ["Laptop", "Stereo"] {
         click(&mut h, setup);
         assert_eq!(h.state().decisions().target, TargetPreset::Flat);
     }
@@ -673,12 +670,10 @@ fn answering_on_an_opened_session_is_saved_without_measuring() {
     // A captured session keeps both its setup and the answer.
     click(&mut h, "What you're tuning");
     let setup = h.state().scenario();
-    for card in ["Laptop", "Home theater"] {
-        click(&mut h, card);
-        assert_eq!(h.state().scenario(), setup);
-        assert_eq!(h.state().measured_spots(), 1);
-        assert!(h.state().has_subwoofer(), "{card}: the answer is kept");
-    }
+    click(&mut h, "Laptop");
+    assert_eq!(h.state().scenario(), setup);
+    assert_eq!(h.state().measured_spots(), 1);
+    assert!(h.state().has_subwoofer());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -903,7 +898,12 @@ fn assert_stereo_exports(h: &Harness<'_, FlatfieldApp>) {
             .find(|r| r.profile_id == profile.id)
             .unwrap_or_else(|| panic!("missing {}", profile.id));
         let saved = result.outcome.as_ref().expect("saved");
-        assert_eq!(saved.steps_curve, "Harman room");
+        assert!(
+            saved
+                .written_files
+                .iter()
+                .any(|p| p.to_string_lossy().contains("Harman room sound"))
+        );
         let db = flatfield_export::read_back_response_db(
             &profile,
             &saved.written_files,

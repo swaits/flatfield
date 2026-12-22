@@ -167,21 +167,6 @@ fn prepare(path: &Path, repeat: bool) {
             zero_deg: Some(cal.clone()),
             ninety_deg: Some(cal),
         });
-        old.exports.push(
-            serde_json::from_value(json!({
-                "id": "export", "exported_at": "", "target": "pipewire",
-                "profile_version": "1", "analysis_engine_version": "1", "channel_mode": "linked"
-            }))
-            .unwrap(),
-        );
-        old.verify_runs.push(crate::VerifyRun {
-            id: "verify".into(),
-            verified_at: String::new(),
-            export_id: Some("export".into()),
-            notes: String::new(),
-            summary: json!({}),
-            captures: vec![old.captures[1].clone()],
-        });
         old.save(path).unwrap();
     }
 }
@@ -266,8 +251,6 @@ fn check_recovery(path: &Path, repeat: bool, calls: &[&str]) {
     let (writer, _) = resumed.unwrap();
     assert_eq!(writer.session().captures, s.captures);
     if repeat {
-        assert_eq!(s.exports[0].id, "export");
-        assert_eq!(s.verify_runs[0].captures[0].samples, vec![0.25; 64]);
         let cal = s.calibration.as_ref().unwrap();
         assert!(cal.zero_deg.is_some() && cal.ninety_deg.is_some());
     }
@@ -393,10 +376,11 @@ fn disk_full_while_writing_a_large_zip_directory_preserves_the_previous_file() {
     prepare(&path, true);
     let mut session = Session::open(&path).unwrap().session;
     // Force the ZIP directory itself to spill beyond the file buffer.
-    for i in 1..160 {
-        let mut export = session.exports[0].clone();
-        export.id = format!("export-{i}");
-        session.exports.push(export);
+    for i in 2..161 {
+        let mut cap = session.captures[1].clone();
+        cap.entry.file = format!("spot01-right-take{i}.flac");
+        cap.entry.take = i;
+        session.push_capture(cap);
     }
     TRACE.take();
     session.save(&path).unwrap();

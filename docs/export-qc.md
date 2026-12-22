@@ -1,7 +1,7 @@
 # Export QC: how exports are proven before they ship
 
-Flatfield's exports must just work on the person's machine, so every check here runs at
-build time, in `cargo test`, never at runtime. The harness is one file:
+These acceptance checks run in `cargo test`. Export also reads back the files it writes.
+The main test harness is
 `crates/flatfield-app/tests/export_qc.rs`.
 
 ## What goes in
@@ -12,9 +12,8 @@ build time, in `cargo test`, never at runtime. The harness is one file:
   opening and analysis (`regenerate_fixture`, which also checks the curves give the same
   level anchors as the app's own solve). It is run through every house curve its
   scenario offers.
-- **Simulated sessions**, including legacy scenario fixtures (laptop, desktop, desktop workstation,
-  stereo room, home theater, car, van), each with a different level difference between
-  the speakers (−1.25 dB like the real laptop, up to 4 dB for a car), plus one single
+- **Simulated sessions** (laptop, stereo room, home theater, and stereo with a strong bass mode), each with a different level difference between
+  the speakers (−1.25 dB like the real laptop, up to 4 dB for the strong bass mode case), plus one single
   speaker and one 5.1 layout (the app measures two speakers today; the exporters already
   take more). The fixtures exercise exports and session compatibility. They do not
   represent physical verification or the choices for a new setup.
@@ -33,7 +32,7 @@ build time, in `cargo test`, never at runtime. The harness is one file:
   `lf_cutoff_hz`), as Save does.
 
 By default each simulated scenario runs its default curve and the recording runs all of
-its curves (with the car's Car curve, every curve is covered). `FLATFIELD_QC_FULL=1` runs
+its curves, covering every curve available for new measurements. `FLATFIELD_QC_FULL=1` runs
 every scenario through every curve it offers.
 
 ## What is checked
@@ -45,7 +44,7 @@ every scenario through every curve it offers.
 | `c_trims_match_measured_levels` | the level difference the files apply between speakers is more than 0.1 dB from the measured mid-band level difference (500 Hz–2 kHz, position weighted) |
 | `d_every_format_reads_back_the_correction` | a format's files read back more than 0.1 dB from its solved correction (20 Hz–20 kHz), or two formats with the same limits (PipeWire, Equalizer APO, CamillaDSP) hold responses more than 0.1 dB apart; GraphicEQ is held to 0.1 dB at its own points by its round-trip check and to 1.5 dB between them (the players' linear-dB interpolation across a high-Q filter); it also prints how far each format's own fit sits from Review's |
 | `e_each_channel_keeps_its_own_filters` | a speaker's file or section holds another speaker's correction (the class of the per-channel split being lost) |
-| `f_same_limits_keep_the_fine_tuned_correction` | after Refine fine-tunes the correction Review shows, a format with exactly PipeWire's limits (EasyEffects, Equalizer APO, CamillaDSP) gets a fresh correction instead of the fine-tuned one (one export holding two corrections) |
+| `f_same_limits_keep_reviews_correction` | a format with PipeWire's limits and engine produces a different correction from the one shown in Review |
 | `g_full_formats_hold_reviews_correction` | a PipeWire, EasyEffects, Equalizer APO or CamillaDSP file reads back more than 0.05 dB (20 Hz–20 kHz) from the correction Review shows, or two of them for the same case are more than 0.05 dB apart (on `main` before EasyEffects moved its level into `balance`: 292 failures, all EasyEffects, worst 2.056 dB) |
 | `h_one_eq_files` | an EasyEffects folder holds a one-EQ file; a case with two or more speakers lacks its one-EQ file (every other format), or the file is not named as agreed beside the per-speaker file (the same name with " (one EQ for both speakers)" before the extension; generic PEQ and GraphicEQ: `<Curve>_ALL_…`); it fails its round-trip check or does not read back; a format that holds the whole bank is more than 0.05 dB from Review's "One correction for both speakers" made into one EQ (the others: from their own one-EQ fit; GraphicEQ by its round-trip check); it rises above 0 dB, gives the speakers different EQ, or does not lower every speaker's weighted error against no correction (on the recorded session the unweighted error too) |
 | `j_easyeffects_presets` | an EasyEffects case writes anything but its one preset "<Curve>.json" (limiter last, input gain 0), or another format writes a limiter preset; its equalizer (what it plays less the makeup and the high-pass) is more than 0.05 dB (20 Hz–20 kHz) from Review's correction; its high-pass is missing for a speaker whose low end is above 50 Hz, present for one at or below, at or above the lowest low end, or cuts more than 0.1 dB anywhere from the low end up; its makeup is below 0 or above the preamp's cut |
@@ -87,7 +86,7 @@ beside its per-speaker one (a second output device, named with the suffix), Cami
 running the one-EQ file.
 
 `save_time` (ignored; run it on its own) times what the one-EQ files cost the person on
-the recorded session with every curve: Export's fitting and Save's writing and checking,
+the recorded session with its locked curve: Export's fitting and Save's writing and checking,
 without and with them, the median of three alternating runs each.
 
 EasyEffects carries the left/right level difference in its equalizer's `balance`, which

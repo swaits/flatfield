@@ -17,9 +17,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::flac_io::{decode_cap, encode_flac_24bit, write_flac_file_sync};
 use crate::model::{
     CURRENT_SCHEMA_VERSION, CalibrationCopy, CalibrationFile, CalibrationManifest, CaptureEntry,
-    CaptureKind, ExportRecord, Manifest, OpenedSession, Session, SessionCapture, SessionError,
-    SupportExportOptions, SupportSummary, VerifyRun, VerifyRunMeta, capture_filename,
-    now_utc_iso8601,
+    CaptureKind, Manifest, OpenedSession, Session, SessionCapture, SessionError,
+    SupportExportOptions, SupportSummary, capture_filename, now_utc_iso8601,
 };
 
 const CAL_0DEG_FILE: &str = "cal-0deg.txt";
@@ -100,7 +99,7 @@ fn validate_flat_filename(name: &str, kind: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, SessionError> {
+fn parse_manifest_bytes(bytes: &[u8]) -> Result<(Manifest, BTreeSet<String>), SessionError> {
     let probe: ManifestVersionProbe = serde_json::from_slice(bytes)?;
     if probe.schema_version == 0 {
         return Err(SessionError::InvalidSchemaVersion { found: 0 });
@@ -112,7 +111,25 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, SessionError> {
             app_version: probe.app_version,
         });
     }
-    let manifest: Manifest = serde_json::from_slice(bytes)?;
+    // Drop unsupported recording kinds before interpreting their metadata or reading their
+    // audio. In an autosave, their files are accounted for so recovery does not report them
+    // as interrupted recordings.
+    let mut raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut ignored = BTreeSet::new();
+    for list in ["captures", "unfinished"] {
+        if let Some(entries) = raw.get_mut(list).and_then(serde_json::Value::as_array_mut) {
+            entries.retain(|entry| {
+                let kind = &entry["kind"];
+                let unknown = kind.is_string()
+                    && serde_json::from_value::<CaptureKind>(kind.clone()).is_err();
+                if unknown && let Some(file) = entry["file"].as_str() {
+                    ignored.insert(file.to_owned());
+                }
+                !unknown
+            });
+        }
+    }
+    let manifest: Manifest = serde_json::from_value(raw)?;
     // Setup allows 999 seats. Legacy plans may be absent or use sparse one-based IDs.
     let invalid = || SessionError::Corrupt("Invalid listening positions or sweep settings.".into());
     let spots: BTreeSet<_> = manifest.spots.iter().map(|s| s.index).collect();
@@ -143,7 +160,7 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, SessionError> {
             }
         }
     }
-    Ok(manifest)
+    Ok((manifest, ignored))
 }
 
 fn decisions(bytes: Option<Vec<u8>>, version: u32) -> Result<serde_json::Value, SessionError> {
@@ -211,17 +228,6 @@ impl Session {
                 )));
             }
         }
-        let mut seen_verify = BTreeSet::new();
-        for run in &self.verify_runs {
-            for cap in &run.captures {
-                if !seen_verify.insert(cap.entry.file.clone()) {
-                    return Err(SessionError::Corrupt(format!(
-                        "Two verify recordings use the same file name ({}); give each verify run its own name.",
-                        cap.entry.file
-                    )));
-                }
-            }
-        }
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -271,36 +277,6 @@ impl Session {
             }
         }
 
-        zip.add_directory("exports/", deflated)?;
-        for exp in &self.exports {
-            validate_flat_filename(&exp.id, "export id")?;
-            zip.start_file(format!("exports/{}.json", exp.id), deflated)?;
-            zip.write_all(&to_pretty_json_bytes(exp)?)?;
-        }
-
-        zip.add_directory("verify/", deflated)?;
-        for run in &self.verify_runs {
-            validate_flat_filename(&run.id, "verify id")?;
-            let meta = VerifyRunMeta {
-                id: run.id.clone(),
-                verified_at: run.verified_at.clone(),
-                export_id: run.export_id.clone(),
-                notes: run.notes.clone(),
-                summary: run.summary.clone(),
-                captures: run.captures.iter().map(|c| c.entry.clone()).collect(),
-            };
-            zip.start_file(format!("verify/{}.json", run.id), deflated)?;
-            zip.write_all(&to_pretty_json_bytes(&meta)?)?;
-
-            for cap in &run.captures {
-                validate_flat_filename(&cap.entry.file, "verify capture")?;
-                let mut flac_buf = Cursor::new(Vec::new());
-                encode_flac_24bit(&mut flac_buf, cap.entry.input_sample_rate_hz, &cap.samples)?;
-                zip.start_file(format!("verify/{}", cap.entry.file), stored)?;
-                zip.write_all(flac_buf.get_ref())?;
-            }
-        }
-
         zip.finish()?;
         Ok(())
     }
@@ -322,23 +298,12 @@ impl Session {
     /// Describe what [`Session::export_for_support`] will include and strip.
     #[must_use]
     pub fn describe_support_export(&self, opts: &SupportExportOptions) -> SupportSummary {
-        let main_noise = self
+        let noise_removed = self
             .captures
             .iter()
             .filter(|c| c.entry.kind == CaptureKind::NoiseFloor)
             .count();
-        let verify_noise: usize = self
-            .verify_runs
-            .iter()
-            .map(|r| {
-                r.captures
-                    .iter()
-                    .filter(|c| c.entry.kind == CaptureKind::NoiseFloor)
-                    .count()
-            })
-            .sum();
-        let noise_removed = main_noise + verify_noise;
-        let sweeps_kept = self.captures.len().saturating_sub(main_noise);
+        let sweeps_kept = self.captures.len().saturating_sub(noise_removed);
         let calibration_included = self.calibration.is_some();
 
         let mut lines = vec![
@@ -385,14 +350,6 @@ impl Session {
         copy.captures
             .retain(|c| c.entry.kind != CaptureKind::NoiseFloor);
         copy.manifest.captures = copy.captures.iter().map(|c| c.entry.clone()).collect();
-
-        for run in &mut copy.verify_runs {
-            run.captures
-                .retain(|c| c.entry.kind != CaptureKind::NoiseFloor);
-            if !opts.include_notes {
-                run.notes.clear();
-            }
-        }
 
         if !opts.include_device_names {
             if let Some(out) = &mut copy.manifest.devices.output {
@@ -454,7 +411,7 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
     let manifest_bytes = read_zip_bytes(&mut archive, "manifest.json")?.ok_or_else(|| {
         SessionError::Corrupt("This .flatfield file is missing manifest.json.".to_string())
     })?;
-    let manifest = parse_manifest_bytes(&manifest_bytes)?;
+    let (manifest, _) = parse_manifest_bytes(&manifest_bytes)?;
 
     let decisions = decisions(
         read_zip_bytes(&mut archive, "decisions.json")?,
@@ -495,76 +452,12 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
         });
     }
 
-    let all_names: Vec<String> = archive
-        .file_names()
-        .map(|r| r.map(|c| c.into_owned()))
-        .collect::<Result<_, _>>()?;
-
-    let mut export_names: Vec<String> = all_names
-        .iter()
-        .filter(|n| n.starts_with("exports/") && n.ends_with(".json"))
-        .cloned()
-        .collect();
-    export_names.sort();
-
-    let mut exports = Vec::with_capacity(export_names.len());
-    for name in export_names {
-        let rel = &name["exports/".len()..];
-        validate_flat_filename(rel, "export")?;
-        if let Some(bytes) = read_zip_bytes(&mut archive, &name)? {
-            exports.push(serde_json::from_slice::<ExportRecord>(&bytes)?);
-        }
-    }
-
-    let mut verify_json_names: Vec<String> = all_names
-        .iter()
-        .filter(|n| n.starts_with("verify/") && n.ends_with(".json"))
-        .cloned()
-        .collect();
-    verify_json_names.sort();
-
-    let mut verify_runs = Vec::with_capacity(verify_json_names.len());
-    for name in verify_json_names {
-        let rel = &name["verify/".len()..];
-        validate_flat_filename(rel, "verify metadata")?;
-        let Some(bytes) = read_zip_bytes(&mut archive, &name)? else {
-            continue;
-        };
-        let meta: VerifyRunMeta = serde_json::from_slice(&bytes)?;
-        let mut run_caps = Vec::with_capacity(meta.captures.len());
-        for entry in meta.captures {
-            validate_flat_filename(&entry.file, "verify capture")?;
-            let cap_path = format!("verify/{}", entry.file);
-            let flac_bytes = read_zip_bytes(&mut archive, &cap_path)?.ok_or_else(|| {
-                SessionError::Corrupt(format!("Missing verify capture in archive: {cap_path}"))
-            })?;
-            let (rate, samples) = decode_cap(&flac_bytes, &mut samples_left)?;
-            if rate != entry.input_sample_rate_hz {
-                return Err(SessionError::Corrupt(format!(
-                    "Verify capture sample rate mismatch in {cap_path}: {rate} vs {}",
-                    entry.input_sample_rate_hz
-                )));
-            }
-            run_caps.push(SessionCapture { entry, samples });
-        }
-        verify_runs.push(VerifyRun {
-            id: meta.id,
-            verified_at: meta.verified_at,
-            export_id: meta.export_id,
-            notes: meta.notes,
-            summary: meta.summary,
-            captures: run_caps,
-        });
-    }
-
     Ok(OpenedSession {
         session: Session {
             manifest,
             captures,
             calibration,
             decisions,
-            exports,
-            verify_runs,
         },
         recovery_notice: None,
     })
@@ -578,7 +471,8 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
         let audio = path.extension().is_some_and(|e| e == "flac");
         bounded(f, size, &mut left, audio)
     };
-    let mut manifest = parse_manifest_bytes(&read(&work_dir.join("manifest.json"))?)?;
+    let (mut manifest, mut referenced) =
+        parse_manifest_bytes(&read(&work_dir.join("manifest.json"))?)?;
     let settings = work_dir.join(SETTINGS[manifest.alternate_settings as usize]);
     let raw = settings
         .try_exists()?
@@ -592,7 +486,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
     let calibration = build_calibration_copy(manifest.calibration.as_ref(), zero_raw, ninety_raw);
 
     let captures_dir = work_dir.join("captures");
-    let mut referenced: BTreeSet<_> = manifest.unfinished.iter().map(|c| c.file.clone()).collect();
+    referenced.extend(manifest.unfinished.iter().map(|c| c.file.clone()));
     let mut kept_captures = Vec::with_capacity(manifest.captures.len());
     let mut unfinished = 0usize;
 
@@ -629,66 +523,6 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
 
     manifest.captures = kept_captures.iter().map(|c| c.entry.clone()).collect();
 
-    let mut exports = Vec::new();
-    if let Ok(rd) = fs::read_dir(work_dir.join("exports")) {
-        let mut paths: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-            .collect();
-        paths.sort();
-        for p in paths {
-            exports.push(serde_json::from_slice::<ExportRecord>(&read(&p)?)?);
-        }
-    }
-
-    let mut verify_runs = Vec::new();
-    let verify_dir = work_dir.join("verify");
-    if let Ok(rd) = fs::read_dir(&verify_dir) {
-        let mut paths: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-            .collect();
-        paths.sort();
-        for p in paths {
-            let bytes = read(&p)?;
-            let Ok(meta) = serde_json::from_slice::<VerifyRunMeta>(&bytes) else {
-                continue;
-            };
-            let mut run_caps = Vec::new();
-            let mut all_ok = true;
-            for entry in meta.captures {
-                if validate_flat_filename(&entry.file, "verify capture").is_err() {
-                    all_ok = false;
-                    break;
-                }
-                match read(&verify_dir.join(&entry.file))
-                    .and_then(|b| decode_cap(&b, &mut samples_left))
-                {
-                    Ok((rate, samples)) if rate == entry.input_sample_rate_hz => {
-                        run_caps.push(SessionCapture { entry, samples });
-                    }
-                    Err(e @ SessionError::Corrupt(_)) => return Err(e),
-                    _ => {
-                        all_ok = false;
-                        break;
-                    }
-                }
-            }
-            if all_ok {
-                verify_runs.push(VerifyRun {
-                    id: meta.id,
-                    verified_at: meta.verified_at,
-                    export_id: meta.export_id,
-                    notes: meta.notes,
-                    summary: meta.summary,
-                    captures: run_caps,
-                });
-            }
-        }
-    }
-
     let kept = kept_captures.len();
     let rec_word = if kept == 1 { "recording" } else { "recordings" };
     let notice = if let Some(take) = manifest.unfinished.first() {
@@ -724,8 +558,6 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
             captures: kept_captures,
             calibration,
             decisions,
-            exports,
-            verify_runs,
         },
         recovery_notice: Some(notice),
     })
@@ -810,7 +642,6 @@ impl AutosaveSession {
             _lock,
         };
         if unpack || me.session.manifest.schema_version == 1 {
-            me.persist_exports_and_verify()?;
             me.set_decisions(opened.session.decisions.clone())?;
             me.set_calibration(opened.session.calibration.clone())?;
         }
@@ -822,7 +653,7 @@ impl AutosaveSession {
         let busy = "This measurement is already open. Close it and try again.";
         lock.try_lock()
             .map_err(|_| SessionError::Corrupt(busy.into()))?;
-        for name in ["", "captures", "calibration", "exports", "verify"] {
+        for name in ["", "captures", "calibration"] {
             let dir = work_dir.join(name);
             fs::create_dir_all(&dir)?;
             for file in fs::read_dir(&dir)? {
@@ -835,49 +666,6 @@ impl AutosaveSession {
         sync_dir(work_dir)?;
         sync_dir(work_dir.parent().unwrap())?;
         Ok(lock)
-    }
-
-    /// Write export records and verify history into the work dir, so a second
-    /// crash after [`Self::resume`] cannot lose them (they otherwise live only
-    /// in memory until [`Self::finish`]).
-    fn persist_exports_and_verify(&self) -> Result<(), SessionError> {
-        for exp in &self.session.exports {
-            validate_flat_filename(&exp.id, "export id")?;
-            write_bytes_atomic(
-                &self
-                    .work_dir
-                    .join("exports")
-                    .join(format!("{}.json", exp.id)),
-                &to_pretty_json_bytes(exp)?,
-            )?;
-        }
-        for run in &self.session.verify_runs {
-            validate_flat_filename(&run.id, "verify id")?;
-            let meta = VerifyRunMeta {
-                id: run.id.clone(),
-                verified_at: run.verified_at.clone(),
-                export_id: run.export_id.clone(),
-                notes: run.notes.clone(),
-                summary: run.summary.clone(),
-                captures: run.captures.iter().map(|c| c.entry.clone()).collect(),
-            };
-            write_bytes_atomic(
-                &self
-                    .work_dir
-                    .join("verify")
-                    .join(format!("{}.json", run.id)),
-                &to_pretty_json_bytes(&meta)?,
-            )?;
-            for cap in &run.captures {
-                validate_flat_filename(&cap.entry.file, "verify capture")?;
-                write_flac_file_sync(
-                    &self.work_dir.join("verify").join(&cap.entry.file),
-                    cap.entry.input_sample_rate_hz,
-                    &cap.samples,
-                )?;
-            }
-        }
-        Ok(())
     }
 
     #[must_use]

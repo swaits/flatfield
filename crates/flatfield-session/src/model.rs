@@ -3,10 +3,8 @@
 //! Derived curves, impulse responses, spatial averages, and designed filters are
 //! never stored as the source of truth: a session keeps raw microphone captures,
 //! stimulus parameters (which regenerate the played signal bit-exactly), a copy
-//! of the microphone calibration files, user decisions, export records, and
-//! verification history.
+//! of the microphone calibration files and the saved correction settings.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,12 +77,15 @@ pub enum ScenarioKind {
     #[default]
     Laptop,
     Stereo,
-    Desktop,
-    DesktopWorkstation,
+    // The old fixed-location setups used the original room-inclusive reading.
+    #[serde(
+        alias = "desktop",
+        alias = "desktop_workstation",
+        alias = "car",
+        alias = "van"
+    )]
     StereoRoom,
     HomeTheater,
-    Car,
-    Van,
 }
 
 impl ScenarioKind {
@@ -94,12 +95,8 @@ impl ScenarioKind {
         match self {
             Self::Laptop => "Laptop",
             Self::Stereo => "Stereo",
-            Self::Desktop => "Desktop speakers",
-            Self::DesktopWorkstation => "Desktop workstation",
             Self::StereoRoom => "Stereo room",
             Self::HomeTheater => "Home theater",
-            Self::Car => "Car",
-            Self::Van => "Van",
         }
     }
 }
@@ -107,7 +104,7 @@ impl ScenarioKind {
 /// What setup does about a subwoofer for a [`ScenarioKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubwooferQuestion {
-    /// "Is there a subwoofer?" is asked (stereo, legacy desk, stereo room, car, van).
+    /// "Is there a subwoofer?" is asked (stereo and saved stereo rooms).
     Ask,
     /// A subwoofer is assumed and stated, not asked (home theater).
     Assumed,
@@ -122,12 +119,7 @@ impl ScenarioKind {
         match self {
             Self::Laptop => SubwooferQuestion::Skip,
             Self::HomeTheater => SubwooferQuestion::Assumed,
-            Self::Stereo
-            | Self::Desktop
-            | Self::DesktopWorkstation
-            | Self::StereoRoom
-            | Self::Car
-            | Self::Van => SubwooferQuestion::Ask,
+            Self::Stereo | Self::StereoRoom => SubwooferQuestion::Ask,
         }
     }
 
@@ -164,7 +156,7 @@ pub struct ChannelLayout {
 }
 
 impl ChannelLayout {
-    /// Standard two-channel Left / Right layout used by Laptop, Desktop, and Stereo room.
+    /// Standard two-channel Left / Right layout used by Laptop and Stereo.
     #[must_use]
     pub fn stereo() -> Self {
         Self {
@@ -567,11 +559,9 @@ pub enum CaptureKind {
     TogetherSweep,
     /// Ambient room silence recording (`noise-floor-take1.flac`), excluded by Share for support.
     NoiseFloor,
-    /// Pre-filtered empirical refinement sweep (SPEC §4 step 6b).
-    RefineSweep,
 }
 
-/// Metadata for one `.flac` recording inside `captures/` (or `verify/`).
+/// Metadata for one `.flac` recording inside `captures/`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaptureEntry {
     /// File name inside its folder (e.g. `"spot03-left-take2.flac"`).
@@ -782,59 +772,6 @@ impl SessionCapture {
     }
 }
 
-/// Record of one export written from this session (`exports/<id>.json`, SPEC §5.5).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExportRecord {
-    /// File stem inside `exports/` (e.g. `"export-001"`).
-    pub id: String,
-    pub exported_at: String,
-    /// Target identifier (e.g. `"pipewire"`, `"easyeffects"`, `"equalizer_apo"`).
-    pub target: String,
-    pub profile_version: String,
-    pub analysis_engine_version: String,
-    pub channel_mode: String,
-    #[serde(default)]
-    pub added_latency_ms: f64,
-    /// Exact quantized filter/gain/delay parameters emitted for this target.
-    #[serde(default)]
-    pub emitted_parameters: serde_json::Value,
-    /// Content hashes of any emitted FIR WAV files, keyed by file name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fir_hashes: BTreeMap<String, String>,
-    /// File names written during the export.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files_written: Vec<String>,
-}
-
-/// On-disk JSON metadata for one verification pass (`verify/<id>.json`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct VerifyRunMeta {
-    pub id: String,
-    pub verified_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_id: Option<String>,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub summary: serde_json::Value,
-    #[serde(default)]
-    pub captures: Vec<CaptureEntry>,
-}
-
-/// One post-installation verification pass kept in `verify/` (SPEC §4 step 8, §5.5).
-#[derive(Clone, Debug, PartialEq)]
-pub struct VerifyRun {
-    /// Identifier and file prefix inside `verify/` (e.g. `"verify-001"`).
-    pub id: String,
-    pub verified_at: String,
-    pub export_id: Option<String>,
-    pub notes: String,
-    /// Optional summary numbers (before/after/predicted error).
-    pub summary: serde_json::Value,
-    /// Recordings captured with the exported correction active.
-    pub captures: Vec<SessionCapture>,
-}
-
 /// Top-level `manifest.json` stored at the root of a `.flatfield` archive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -913,8 +850,6 @@ pub struct Session {
     pub calibration: Option<CalibrationCopy>,
     /// Review-screen settings (`decisions.json`): opaque JSON until Review owns its schema.
     pub decisions: serde_json::Value,
-    pub exports: Vec<ExportRecord>,
-    pub verify_runs: Vec<VerifyRun>,
 }
 
 impl Session {
@@ -926,8 +861,6 @@ impl Session {
             captures: Vec::new(),
             calibration: None,
             decisions: serde_json::json!({}),
-            exports: Vec::new(),
-            verify_runs: Vec::new(),
         }
     }
 
@@ -984,7 +917,6 @@ pub fn capture_filename(
         CaptureKind::NoiseFloor => "noise-floor".to_string(),
         CaptureKind::TogetherSweep => "together".to_string(),
         CaptureKind::ChannelSweep => slug(target_label),
-        CaptureKind::RefineSweep => format!("refine-{}", slug(target_label)),
     };
     match spot_index {
         Some(spot) => format!("spot{spot:02}-{role}-take{take}.flac"),
@@ -1025,7 +957,7 @@ pub fn now_utc_iso8601() -> String {
 
 /// Howard Hinnant's civil-from-days algorithm for exact proleptic Gregorian UTC timestamps.
 #[must_use]
-pub fn format_utc_iso8601(unix_secs: u64) -> String {
+fn format_utc_iso8601(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let rem = unix_secs % 86_400;
     let hour = rem / 3_600;
@@ -1052,7 +984,7 @@ mod tests {
 
     #[test]
     fn subwoofer_answer_is_optional_and_old_manifests_read_as_unasked() {
-        let m = Manifest::new(ScenarioKind::Desktop, ChannelLayout::stereo());
+        let m = Manifest::new(ScenarioKind::StereoRoom, ChannelLayout::stereo());
         let json = serde_json::to_string(&m).expect("serialize");
         assert!(!json.contains("has_subwoofer"), "unanswered is not written");
         let old: Manifest = serde_json::from_str(&json).expect("a manifest without it");
@@ -1072,11 +1004,7 @@ mod tests {
         for (kind, q) in [
             (K::Laptop, Q::Skip),
             (K::Stereo, Q::Ask),
-            (K::Desktop, Q::Ask),
-            (K::DesktopWorkstation, Q::Ask),
             (K::StereoRoom, Q::Ask),
-            (K::Car, Q::Ask),
-            (K::Van, Q::Ask),
             (K::HomeTheater, Q::Assumed),
         ] {
             assert_eq!(kind.subwoofer_question(), q, "{kind:?}");
@@ -1094,16 +1022,8 @@ mod tests {
         for (kind, wire, title) in [
             (K::Laptop, "\"laptop\"", "Laptop"),
             (K::Stereo, "\"stereo\"", "Stereo"),
-            (K::Desktop, "\"desktop\"", "Desktop speakers"),
-            (
-                K::DesktopWorkstation,
-                "\"desktop_workstation\"",
-                "Desktop workstation",
-            ),
             (K::StereoRoom, "\"stereo_room\"", "Stereo room"),
             (K::HomeTheater, "\"home_theater\"", "Home theater"),
-            (K::Car, "\"car\"", "Car"),
-            (K::Van, "\"van\"", "Van"),
         ] {
             assert_eq!(kind.title(), title);
             assert_eq!(serde_json::to_string(&kind).expect("ser"), wire);

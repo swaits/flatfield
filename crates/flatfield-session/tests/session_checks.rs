@@ -1,6 +1,5 @@
 //! Acceptance and regression checks for `flatfield-session` (SPEC §4, §5.1–§5.3, §5.5).
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,11 +9,11 @@ use flatfield_dsp::sweep::{Sweep, SweepParams};
 use flatfield_dsp::timing::{RefParams, StimulusPlan};
 use flatfield_session::{
     AutosaveSession, CURRENT_SCHEMA_VERSION, CalibrationCopy, CalibrationFile,
-    CalibrationOrientation, CaptureEntry, CaptureKind, ChannelLayout, DeviceRecord, ExportRecord,
-    I24_MAX, I24_MIN, I24_SCALE, LevelRecord, Manifest, RecentSessions, ScenarioKind, Session,
+    CalibrationOrientation, CaptureEntry, CaptureKind, ChannelLayout, DeviceRecord, I24_MAX,
+    I24_MIN, I24_SCALE, LevelRecord, Manifest, RecentSessions, ScenarioKind, Session,
     SessionCapture, SessionDevices, SessionError, SpotSpec, StimulusParams, SupportExportOptions,
-    TimingObservation, VerifyRun, capture_filename, decode_flac_24bit, encode_flac_24bit,
-    f32_to_i24, i24_to_f32, work_dir_for,
+    TimingObservation, capture_filename, decode_flac_24bit, encode_flac_24bit, f32_to_i24,
+    i24_to_f32, work_dir_for,
 };
 use serde_json::json;
 use zip::ZipArchive;
@@ -426,7 +425,7 @@ fn an_impossible_recording_length_is_rejected_from_the_header() {
 }
 
 /// Check 1: Save -> open round-trip preserves manifest, decisions, calibration (0° & 90°),
-/// exports, verify history, readable zip paths, and bit-exact 24-bit `f32` samples.
+/// readable zip paths, and bit-exact 24-bit `f32` samples.
 #[test]
 fn round_trip_save_and_open_is_bit_exact_and_preserves_metadata() {
     let dir = TempDir::new("roundtrip");
@@ -500,33 +499,6 @@ fn round_trip_save_and_open_is_bit_exact_and_preserves_metadata() {
     session.push_capture(SessionCapture::new(e_together, s3.clone()));
     session.push_capture(SessionCapture::new(e_noise, s4.clone()));
 
-    let mut fir_hashes = BTreeMap::new();
-    fir_hashes.insert("FL_48k.wav".to_string(), "sha256:deadbeef".to_string());
-    session.exports.push(ExportRecord {
-        id: "export-001".to_string(),
-        exported_at: "2026-12-02T11:10:00Z".to_string(),
-        target: "easyeffects".to_string(),
-        profile_version: "1.0".to_string(),
-        analysis_engine_version: "0.0.1".to_string(),
-        channel_mode: "linked_hf".to_string(),
-        added_latency_ms: 0.0,
-        emitted_parameters: json!({ "preamp_db": -5.5, "filters": [{ "fc": 420.0, "gain": -4.2, "q": 2.1 }] }),
-        fir_hashes,
-        files_written: vec!["flatfield-laptop.json".to_string()],
-    });
-
-    let verify_samples = exact_24bit_samples(99, 5_000);
-    let mut verify_entry = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
-    verify_entry.file = "verify-001-spot01-left-take1.flac".to_string();
-    session.verify_runs.push(VerifyRun {
-        id: "verify-001".to_string(),
-        verified_at: "2026-12-02T11:20:00Z".to_string(),
-        export_id: Some("export-001".to_string()),
-        notes: "After enabling EasyEffects preset.".to_string(),
-        summary: json!({ "max_error_db": 0.72 }),
-        captures: vec![SessionCapture::new(verify_entry, verify_samples.clone())],
-    });
-
     session.save(&path).expect("save .flatfield");
 
     let names = zip_entry_names(&path);
@@ -539,9 +511,6 @@ fn round_trip_save_and_open_is_bit_exact_and_preserves_metadata() {
     assert!(names.contains(&"captures/spot03-left-take2.flac".to_string()));
     assert!(names.contains(&"captures/spot03-together-take1.flac".to_string()));
     assert!(names.contains(&"captures/noise-floor-take1.flac".to_string()));
-    assert!(names.contains(&"exports/export-001.json".to_string()));
-    assert!(names.contains(&"verify/verify-001.json".to_string()));
-    assert!(names.contains(&"verify/verify-001-spot01-left-take1.flac".to_string()));
     assert!(
         !names.iter().any(|n| n.contains("stimulus")),
         "stimulus audio must never be stored in the archive"
@@ -552,23 +521,10 @@ fn round_trip_save_and_open_is_bit_exact_and_preserves_metadata() {
     assert_eq!(opened.session.manifest, session.manifest);
     assert_eq!(opened.session.decisions, session.decisions);
     assert_eq!(opened.session.calibration, session.calibration);
-    assert_eq!(opened.session.exports, session.exports);
-    assert_eq!(opened.session.verify_runs.len(), 1);
-    assert_eq!(
-        opened.session.verify_runs[0].summary,
-        session.verify_runs[0].summary
-    );
-
     assert_samples_bit_exact(&opened.session.captures[0].samples, &s1, "capture 0");
     assert_samples_bit_exact(&opened.session.captures[1].samples, &s2, "capture 1");
     assert_samples_bit_exact(&opened.session.captures[2].samples, &s3, "capture 2");
     assert_samples_bit_exact(&opened.session.captures[3].samples, &s4, "capture 3");
-    assert_samples_bit_exact(
-        &opened.session.verify_runs[0].captures[0].samples,
-        &verify_samples,
-        "verify capture",
-    );
-
     // Stored SweepSpec regenerates the exact same sweep samples bit-for-bit.
     let orig_sweep = Sweep::new(SweepParams::from(stim.sweep));
     let roundtrip_sweep = Sweep::new(SweepParams::from(
@@ -857,23 +813,6 @@ fn share_for_support_omits_noise_floor_and_makes_device_names_optional() {
         exact_24bit_samples(13, 4_800),
     ));
 
-    // Also include a noise-floor capture inside a verify run to prove verify/ is scrubbed too.
-    let mut verify_noise = CaptureEntry::noise_floor(Some(1), 1, 48_000);
-    verify_noise.file = "verify-001-noise-floor-take1.flac".to_string();
-    let mut verify_sweep = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
-    verify_sweep.file = "verify-001-spot01-left-take1.flac".to_string();
-    session.verify_runs.push(VerifyRun {
-        id: "verify-001".to_string(),
-        verified_at: "2026-12-02T11:30:00Z".to_string(),
-        export_id: None,
-        notes: "Private room note".to_string(),
-        summary: json!({}),
-        captures: vec![
-            SessionCapture::new(verify_noise, exact_24bit_samples(14, 2_400)),
-            SessionCapture::new(verify_sweep, exact_24bit_samples(15, 2_400)),
-        ],
-    });
-
     // Default privacy: strip noise-floor recordings, device names, host model ID, and notes.
     let scrubbed_path = dir.path().join("support-anon.flatfield");
     let opts_anon = SupportExportOptions::default();
@@ -881,7 +820,7 @@ fn share_for_support_omits_noise_floor_and_makes_device_names_optional() {
         .export_for_support(&scrubbed_path, &opts_anon)
         .expect("export support anon");
     assert_eq!(summary.sweep_captures_kept, 2);
-    assert_eq!(summary.noise_floor_captures_removed, 3);
+    assert_eq!(summary.noise_floor_captures_removed, 2);
     assert!(!summary.device_names_included);
     assert!(!summary.lines.is_empty());
 
@@ -893,7 +832,6 @@ fn share_for_support_omits_noise_floor_and_makes_device_names_optional() {
     );
     assert!(anon_entries.contains(&"captures/spot01-left-take1.flac".to_string()));
     assert!(anon_entries.contains(&"captures/spot01-right-take1.flac".to_string()));
-    assert!(anon_entries.contains(&"verify/verify-001-spot01-left-take1.flac".to_string()));
 
     let anon = Session::open(&scrubbed_path).unwrap().session;
     assert_eq!(anon.captures.len(), 2);
@@ -902,7 +840,6 @@ fn share_for_support_omits_noise_floor_and_makes_device_names_optional() {
             .iter()
             .all(|c| c.entry.kind != CaptureKind::NoiseFloor)
     );
-    assert_eq!(anon.verify_runs[0].captures.len(), 1);
     assert_eq!(anon.manifest.devices.host_model_id, None);
     assert_eq!(
         anon.manifest.devices.output.as_ref().unwrap().plain_name,
@@ -1157,7 +1094,7 @@ fn recent_sessions_add_reorder_on_reopen_and_drop_missing() {
 
     let (path_a, sess_a) = make_session("office-laptop", ScenarioKind::Laptop, 8);
     let (path_b, sess_b) = make_session("living-room", ScenarioKind::StereoRoom, 5);
-    let (path_c, sess_c) = make_session("desk-monitors", ScenarioKind::Desktop, 6);
+    let (path_c, sess_c) = make_session("desk-monitors", ScenarioKind::StereoRoom, 6);
 
     store.record(&path_a, &sess_a).unwrap();
     store.record(&path_b, &sess_b).unwrap();
@@ -1274,10 +1211,9 @@ fn calibration_copy_and_integrity_guards() {
 }
 
 /// Duplicate recording names are refused at save time instead of silently
-/// shadowing each other in the zip, and resuming a finished session keeps its
-/// export record and verify history durable in the work dir.
+/// shadowing each other in the zip. Resumed recordings survive a second crash.
 #[test]
-fn duplicate_names_refused_and_resume_keeps_exports_and_verify() {
+fn duplicate_names_refused_and_resumed_recording_survives_a_second_crash() {
     let dir = TempDir::new("dupes");
     let stim = sample_stimulus(48_000.0);
 
@@ -1298,36 +1234,12 @@ fn duplicate_names_refused_and_resume_keeps_exports_and_verify() {
     );
     assert!(!dup_path.exists(), "refused save must not create the file");
 
-    // A finished session with exports + verify, resumed and then "crashed"
-    // again (dropped without finish), still opens with all of them.
+    // A finished session, resumed and then "crashed" again (dropped without finish).
     let mut session = Session::new(rich_manifest());
     session.push_capture(SessionCapture::new(
         CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim),
         exact_24bit_samples(3, 512),
     ));
-    session.exports.push(ExportRecord {
-        id: "export-001".to_string(),
-        exported_at: "2026-12-02T11:10:00Z".to_string(),
-        target: "pipewire".to_string(),
-        profile_version: "1.0".to_string(),
-        analysis_engine_version: "0.0.1".to_string(),
-        channel_mode: "per_channel".to_string(),
-        added_latency_ms: 0.0,
-        emitted_parameters: json!({ "preamp_db": -3.0 }),
-        fir_hashes: BTreeMap::new(),
-        files_written: vec!["out.conf".to_string()],
-    });
-    let verify_samples = exact_24bit_samples(4, 512);
-    let mut ventry = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
-    ventry.file = "verify-001-spot01-left-take1.flac".to_string();
-    session.verify_runs.push(VerifyRun {
-        id: "verify-001".to_string(),
-        verified_at: "2026-12-02T11:20:00Z".to_string(),
-        export_id: Some("export-001".to_string()),
-        notes: String::new(),
-        summary: json!({ "max_error_db": 0.5 }),
-        captures: vec![SessionCapture::new(ventry, verify_samples.clone())],
-    });
     let path = dir.path().join("resume-aux.flatfield");
     session.save(&path).expect("save finished session");
 
@@ -1335,13 +1247,107 @@ fn duplicate_names_refused_and_resume_keeps_exports_and_verify() {
     drop(resumed); // second crash: no finish()
 
     let opened = Session::open(&path).expect("reopen after second crash");
-    assert_eq!(opened.session.captures.len(), 1);
-    assert_eq!(opened.session.exports.len(), 1);
-    assert_eq!(opened.session.verify_runs.len(), 1);
-    assert_samples_bit_exact(
-        &opened.session.verify_runs[0].captures[0].samples,
-        &verify_samples,
-        "verify after resume",
-    );
+    assert_eq!(opened.session.captures, session.captures);
     let _ = fs::remove_dir_all(work_dir_for(&path));
+}
+
+fn open_legacy_setup(name: &str) {
+    let dir = TempDir::new(name);
+    let path = dir.path().join("legacy.flatfield");
+    let mut manifest = serde_json::to_value(rich_manifest()).unwrap();
+    manifest["scenario"] = json!(name);
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    zip.start_file("manifest.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.start_file("decisions.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"{}").unwrap();
+    zip.finish().unwrap();
+
+    let opened = Session::open(&path).unwrap();
+    assert_eq!(opened.session.manifest.scenario, ScenarioKind::StereoRoom);
+    assert_eq!(
+        opened.session.manifest.channel_layout,
+        rich_manifest().channel_layout
+    );
+}
+
+#[test]
+fn legacy_desktop_opens() {
+    open_legacy_setup("desktop");
+}
+
+#[test]
+fn legacy_desktop_workstation_opens() {
+    open_legacy_setup("desktop_workstation");
+}
+
+#[test]
+fn legacy_car_opens() {
+    open_legacy_setup("car");
+}
+
+#[test]
+fn legacy_van_opens() {
+    open_legacy_setup("van");
+}
+
+#[test]
+fn retired_records_are_ignored_in_archives_and_autosaves() {
+    let dir = TempDir::new("retired-records");
+    let path = dir.path().join("legacy.flatfield");
+    let mut session = Session::new(rich_manifest());
+    session.push_capture(SessionCapture::new(
+        CaptureEntry::noise_floor(None, 1, 48_000),
+        exact_24bit_samples(1, 512),
+    ));
+    let mut manifest = serde_json::to_value(&session.manifest).unwrap();
+    manifest["captures"].as_array_mut().unwrap().extend([
+        json!({"kind": "refine_sweep", "file": "retired.flac"}),
+        json!({"kind": "future_record", "file": "future.flac"}),
+    ]);
+    manifest["unfinished"] = json!([{"kind": "refine_sweep", "file": "pending.flac"}]);
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let mut audio = std::io::Cursor::new(Vec::new());
+    encode_flac_24bit(&mut audio, 48_000, &session.captures[0].samples).unwrap();
+    let entries = [
+        ("manifest.json", manifest_bytes.as_slice()),
+        ("decisions.json", b"{}"),
+        (
+            "captures/noise-floor-take1.flac",
+            audio.get_ref().as_slice(),
+        ),
+        ("captures/retired.flac", b"unused"),
+        ("captures/future.flac", b"unused"),
+        ("captures/pending.flac", b"unused"),
+        ("verify/old.json", b"unused"),
+        ("verify/old.flac", b"unused"),
+        ("exports/old.json", b"unused"),
+    ];
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    for (name, bytes) in entries {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let check = |opened: &flatfield_session::OpenedSession| {
+        assert_eq!(opened.session.captures, session.captures);
+        assert_eq!(opened.session.manifest.captures, session.manifest.captures);
+        assert!(opened.session.manifest.unfinished.is_empty());
+    };
+    check(&Session::open(&path).unwrap());
+
+    let work = work_dir_for(&path);
+    for (name, bytes) in entries {
+        let path = work.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let recovered = Session::open(&path).unwrap();
+    check(&recovered);
+    let notice = recovered.recovery_notice.unwrap();
+    assert!(!notice.contains("skipped") && !notice.contains("interrupted"));
 }

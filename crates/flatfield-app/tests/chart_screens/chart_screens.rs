@@ -48,7 +48,7 @@ fn temp(tag: &str) -> PathBuf {
     d
 }
 
-/// Review on the recorded two-spot session, every curve solved, Laptop selected.
+/// Review on the recorded two-spot session, with its saved Laptop target.
 fn review_session(h: &mut Harness<'_, FlatfieldApp>, dir: &Path) {
     let path = dir.join("old.flatfield");
     let fixture =
@@ -57,8 +57,8 @@ fn review_session(h: &mut Harness<'_, FlatfieldApp>, dir: &Path) {
     h.state_mut().open_session(&path);
     h.step();
     h.state_mut().set_screen(Screen::Review);
-    step_until(h, "every curve", |a| {
-        !a.is_solving() && a.review_state().all_curves_ready()
+    step_until(h, "saved target", |a| {
+        !a.is_solving() && a.solved_review().is_some()
     });
     assert_eq!(
         h.state().solved_review().unwrap().curve(),

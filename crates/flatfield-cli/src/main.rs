@@ -217,6 +217,10 @@ fn simulate(a: &SimArgs) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Some("simulate") => match parse_sim_args(&args[1..]) {
             Ok(a) => match simulate(&a) {
                 Ok(()) => ExitCode::SUCCESS,

@@ -159,7 +159,7 @@ pub enum Scenario {
 }
 
 impl Scenario {
-    pub const ALL: [Self; 3] = [Self::Laptop, Self::Stereo, Self::HomeTheater];
+    pub const ALL: [Self; 2] = [Self::Laptop, Self::Stereo];
 
     #[must_use]
     pub const fn title(self) -> &'static str {
@@ -179,17 +179,6 @@ impl Scenario {
         }
     }
 
-    /// Plain words for what is not built yet, `None` when fully built.
-    #[must_use]
-    pub const fn not_built(self) -> Option<&'static str> {
-        match self {
-            Self::Laptop | Self::Stereo => None,
-            Self::HomeTheater => {
-                Some("Home theater preview. Choose Stereo to measure a two-channel system.")
-            }
-        }
-    }
-
     #[must_use]
     pub const fn to_session_kind(self) -> ScenarioKind {
         match self {
@@ -203,12 +192,7 @@ impl Scenario {
     pub const fn from_session_kind(k: ScenarioKind) -> Self {
         match k {
             ScenarioKind::Laptop => Self::Laptop,
-            ScenarioKind::Stereo
-            | ScenarioKind::Desktop
-            | ScenarioKind::DesktopWorkstation
-            | ScenarioKind::StereoRoom
-            | ScenarioKind::Car
-            | ScenarioKind::Van => Self::Stereo,
+            ScenarioKind::Stereo | ScenarioKind::StereoRoom => Self::Stereo,
             ScenarioKind::HomeTheater => Self::HomeTheater,
         }
     }
@@ -734,7 +718,6 @@ pub struct FlatfieldApp {
     sub_count: Option<usize>,
     seats: usize,
     target_chosen: bool,
-    theater: crate::theater::Theater,
     /// Each spot's measured low end, Hz, for the missing-subwoofer check
     /// (precomputed with `overall`).
     spot_low_ends: Vec<Option<f64>>,
@@ -885,7 +868,6 @@ impl FlatfieldApp {
             sub_count: Some(0),
             seats: 1,
             target_chosen: false,
-            theater: crate::theater::Theater::default(),
             spot_low_ends: Vec::new(),
             has_active_session: false,
             scenario_confirmed: false,
@@ -1335,11 +1317,13 @@ impl FlatfieldApp {
         self.seats = 1;
         self.sub_count = Some(0);
         self.target_chosen = false;
-        self.theater = crate::theater::Theater::default();
         self.review.notify_measurements_changed();
         self.loop_views.clear();
-        // A new measurement uses the current picker kind.
-        self.kind = self.scenario().to_session_kind();
+        // New measurements can start after opening a saved Home theater session.
+        self.kind = match self.scenario() {
+            Scenario::HomeTheater => ScenarioKind::Stereo,
+            scenario => scenario.to_session_kind(),
+        };
         self.prepare_spots();
         self.review.set_scenario(self.kind);
         self.review
@@ -2213,12 +2197,9 @@ impl FlatfieldApp {
     }
 
     /// Whether the 90° calibration fits the scenario (mic pointing at the
-    /// ceiling in rooms and cars; at the speaker for laptop and desk).
+    /// ceiling for a saved home theater measurement).
     fn wants_ninety_deg(&self) -> bool {
-        matches!(
-            self.kind,
-            ScenarioKind::HomeTheater | ScenarioKind::Car | ScenarioKind::Van
-        )
+        self.kind == ScenarioKind::HomeTheater
     }
 
     /// Load a stored calibration for the connected mic model when none is loaded yet.
@@ -3265,8 +3246,7 @@ impl FlatfieldApp {
             Screen::Scenario => Some((
                 next(Screen::Connect),
                 // A saved measurement is never made to answer just to look around.
-                self.opened_from_disk
-                    || (self.scenario() != Scenario::HomeTheater && !self.needs_sub_answer()),
+                self.opened_from_disk || !self.needs_sub_answer(),
                 Action::Advance(Screen::Connect),
             )),
             Screen::Connect => Some((
@@ -4009,16 +3989,6 @@ impl FlatfieldApp {
         let laptop = self.scenario() == Scenario::Laptop;
         if self.opened_from_disk && self.kind != ScenarioKind::Stereo && !laptop {
             ui.label(format!("Saved setup · {}", self.kind.title()));
-        } else if self.scenario() == Scenario::HomeTheater {
-            let dark = Tokens::dark();
-            let mut frame = card_frame(&dark, if compact { 8 } else { 14 });
-            frame.fill = dark.surface_rail;
-            frame.show(ui, |ui| {
-                *ui.visuals_mut() = egui::Visuals::dark();
-                ui.set_width(ui.available_width());
-                self.theater.draw(ui, &dark);
-            });
-            ui.label(RichText::new(self.scenario().not_built().unwrap()).color(tokens.warn));
         } else {
             let mut count = self.sub_count.unwrap_or_default();
             ui.add_enabled_ui(!locked, |ui| {
@@ -5771,20 +5741,6 @@ pub(crate) fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
         .inner_margin(Margin::same(pad))
 }
 
-/// The arrival readout, or `None` when it carries no meaning for a person.
-///
-/// `arrival_s` is the onset of the sweep's response measured against the
-/// timing-reference chirp, which plays through the same speaker and mic, so
-/// for a single speaker it is zero by construction: what is left is
-/// sub-millisecond alignment jitter of either sign ("-0.15 ms"), not a
-/// distance, and the real speaker-to-mic delay is not recoverable from it.
-/// It is shown only when the reference came from another channel and the
-/// difference exceeds 1 ms, as a signed delay of the measured channel.
-#[must_use]
-pub fn arrival_text(arrival_s: f64) -> Option<String> {
-    (arrival_s.abs() >= 1e-3).then(|| format!("{:+.1} ms", arrival_s * 1e3))
-}
-
 /// Segmented level meter: one segment per dB from `METER_MIN` to `METER_MAX`,
 /// the target window marked with an amber tint, a tick label every 10 dB.
 fn draw_level_meter(
@@ -5855,14 +5811,6 @@ fn draw_level_meter(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn arrival_is_hidden_unless_it_means_something() {
-        assert_eq!(super::arrival_text(-0.15e-3), None);
-        assert_eq!(super::arrival_text(0.0), None);
-        assert_eq!(super::arrival_text(0.4e-3), None);
-        assert_eq!(super::arrival_text(2.5e-3).as_deref(), Some("+2.5 ms"));
-        assert_eq!(super::arrival_text(-2.5e-3).as_deref(), Some("-2.5 ms"));
-    }
 
     use super::*;
     use crate::review::TargetPreset;
@@ -6270,8 +6218,7 @@ mod tests {
     }
 
     /// Fault 38: a Stereo room session reopened and saved again is stored as Stereo
-    /// room (not Desktop, which shares its measuring steps), and its export is named
-    /// for a Stereo room; a Desktop session stays Desktop even with the Harman room
+    /// room, and its export is named for a Stereo room even with the Harman room
     /// sound chosen.
     #[test]
     fn session_kind_survives_save_reopen_save() {
@@ -6281,11 +6228,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         for (kind, title) in [
             (ScenarioKind::StereoRoom, "Stereo room"),
-            (ScenarioKind::Desktop, "Desktop speakers"),
-            (ScenarioKind::DesktopWorkstation, "Desktop workstation"),
             (ScenarioKind::Stereo, "Stereo"),
-            (ScenarioKind::Car, "Car"),
-            (ScenarioKind::Van, "Van"),
         ] {
             let first = dir.join(format!("{kind:?}-1.flatfield"));
             Session::new(Manifest::new(kind, ChannelLayout::stereo()))
