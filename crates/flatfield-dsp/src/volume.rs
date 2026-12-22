@@ -887,8 +887,10 @@ fn shifted(d: &DeltaV, by: f64) -> DeltaV {
 /// cycle of any bass under 100 Hz. Shorter attacks only steepen the slope: with the
 /// limiter held under 1% of samples they buy no loudness worth their distortion.
 pub const ATTACK_MS: f64 = 5.0;
-/// The limiter's release setting, ms (the engine's longest; inert in "Herm Thin").
-pub const RELEASE_MS: f64 = 20.0;
+/// The limiter's release setting, ms: twice the lookahead, the most LSP's limiter runs
+/// (it silently holds a longer one to that), so the file says what plays; inert in
+/// "Herm Thin" anyway.
+pub const RELEASE_MS: f64 = 2.0 * ATTACK_MS;
 /// The output gain is found to this step, dB.
 pub const STEP_DB: f64 = 0.05;
 /// The rule: on every test program at full scale the limiter turns down fewer than this

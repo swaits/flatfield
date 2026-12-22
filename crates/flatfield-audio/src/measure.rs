@@ -333,7 +333,7 @@ impl MeasureError {
             }
             Self::Clipped => "That sweep was too loud for the microphone.".to_string(),
             Self::WrongSpeaker { expected } => format!(
-                "Close-mic take doesn't match the {expected} speaker. Make sure the microphone is close to the {expected} speaker."
+                "This recording doesn't match the {expected} speaker. Make sure the microphone is close to the {expected} speaker."
             ),
         }
     }

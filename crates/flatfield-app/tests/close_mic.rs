@@ -1337,7 +1337,7 @@ fn close_mic_can_be_skipped_after_failure_and_restores_on_reopen() {
         "expected Continue without it button after close-mic failure"
     );
     assert!(
-        h.query_by_label_contains("Weak bass below the join is left as the spots measured it.")
+        h.query_by_label_contains("If you continue, the deepest bass is left as it is.")
             .is_some(),
         "expected plain-language loss line"
     );

@@ -349,7 +349,19 @@ fn measure_two_spots_autosaves_and_reopens_with_same_curves() {
     );
     assert_eq!(noise, 1, "the room-noise recording");
     let spoiled: Vec<_> = caps.iter().filter(|c| c.entry.spoiled).collect();
-    assert_eq!(spoiled.len(), 1, "one spoiled take kept");
+    assert_eq!(
+        spoiled.len(),
+        1,
+        "one spoiled take kept: {:?}",
+        spoiled
+            .iter()
+            .map(|c| (
+                c.entry.spot_index,
+                &c.entry.channels_played,
+                &c.entry.spoiled_reason
+            ))
+            .collect::<Vec<_>>()
+    );
     assert!(
         spoiled[0].entry.spoiled_reason.is_some(),
         "spoiled take says why"

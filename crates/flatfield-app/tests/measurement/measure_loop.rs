@@ -1406,14 +1406,19 @@ fn every_shown_number_matches_the_drawn_data() {
             (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt()
         };
         // The preamp by its own rule: the largest gain any channel's correction gives
-        // anywhere, plus 0.5 dB.
+        // anywhere, at any rate it may be played at (44.1 to 192 kHz), plus 0.5 dB.
         let corr = &solve.primary.correction;
-        let freqs: Vec<f64> = (0..=2_800)
-            .map(|k| 2f64.powf(f64::from(k) / 192.0))
-            .filter(|f| *f < 23_999.0)
-            .collect();
-        let peak = (0..corr.channels.len())
-            .flat_map(|c| corr.response_db(c, 48_000.0, &freqs))
+        let peak = flatfield_dsp::optimize::PLAYBACK_RATES
+            .iter()
+            .flat_map(|&fs| {
+                let freqs: Vec<f64> = (0..=3_200)
+                    .map(|k| 2f64.powf(f64::from(k) / 192.0))
+                    .filter(|f| *f < fs / 2.0 - 1.0)
+                    .collect();
+                (0..corr.channels.len())
+                    .flat_map(|c| corr.response_db(c, fs, &freqs))
+                    .collect::<Vec<_>>()
+            })
             .map(|v| v - corr.preamp_db)
             .fold(0.0f64, f64::max);
         let numbers: Vec<f64> = sp

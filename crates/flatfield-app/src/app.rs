@@ -4949,7 +4949,7 @@ impl FlatfieldApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Weak bass below the join is left as the spots measured it.",
+                                        "If you continue, the deepest bass is left as it is.",
                                     )
                                     .color(tokens.text_muted),
                                 )

@@ -542,19 +542,17 @@ fn equalizer_on(correction: &Correction, freqs: Vec<f64>) -> volume::Eq {
 }
 
 /// The largest gain `correction`'s filters and level trims give any speaker at any
-/// frequency, dB, preamp left out: written at the output gain `g`, a file plays no
-/// frequency more than `g` plus this over the uncorrected signal.
-pub(crate) fn largest_boost_db(correction: &Correction) -> f64 {
-    // From 1 Hz to just under Nyquist: a shelf may still be rising under the test
-    // programs' range, and a format with no limiter must not clip there either.
-    equalizer_on(
-        correction,
-        flatfield_dsp::response::log_grid(1.0, 23_990.0, 96),
-    )
-    .gain_db
-    .iter()
-    .flatten()
-    .fold(f64::NEG_INFINITY, |a, g| a.max(*g))
+/// frequency, DC to Nyquist, at any of `rates` (each host computes the filters at its
+/// own), dB, preamp left out and never under 0: written at the output gain `g`, a file
+/// plays no frequency more than `g` plus this over the uncorrected signal.
+pub(crate) fn largest_boost_db(correction: &Correction, rates: &[f64]) -> f64 {
+    let eval = Correction {
+        preamp_db: 0.0,
+        channels: effective_channels(correction),
+        ..correction.clone()
+    };
+    -flatfield_dsp::optimize::playback_preamp_db(&eval, rates)
+        - flatfield_dsp::optimize::PREAMP_MARGIN_DB
 }
 
 /// The sound's one output gain ([`flatfield_dsp::volume::output_gain`]) for `correction`

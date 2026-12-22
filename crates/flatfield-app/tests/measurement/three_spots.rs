@@ -621,7 +621,12 @@ fn saved_laptop_session_with_a_level_trim_saves_under_every_shipped_profile() {
             let used = corr.shared.len();
             corr.shared.extend(filler(used));
         }
-        corr.channels[1].gain_db -= 6.0;
+        if profile.takes_one_eq_only() {
+            // Saved as one EQ, so it carries no level difference.
+            corr = flatfield_app::review::one_eq_for_save(&corr, None);
+        } else {
+            corr.channels[1].gain_db -= 6.0;
+        }
         flatfield_export::export(&corr, &profile, &dir.join(&profile.id))
             .unwrap_or_else(|e| panic!("{} with a full filter bank: {e}", profile.id));
     }
