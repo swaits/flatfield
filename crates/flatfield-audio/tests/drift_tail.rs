@@ -25,7 +25,7 @@ fn run(drift_ppm: f64) -> Vec<Result<f64, String>> {
         sys.snr_db = Some(70.0);
         sys.run(played, 48_000)
     });
-    let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+    let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
     req.preset = SweepPreset::Laptop;
     req.tail_latency_s = Some(HINT_S);
     let batch = play_takes(&backend, req.clone(), &[], SWEEPS, None).expect("plays");

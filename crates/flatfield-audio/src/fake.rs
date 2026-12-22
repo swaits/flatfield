@@ -107,7 +107,7 @@ impl Backend for FakeBackend {
                 card_desc: None,
             },
             DeviceInfo {
-                name: "Fake UMIK-1".into(),
+                name: "Fake UMIK-2".into(),
                 is_input: true,
                 is_output: false,
                 is_default_input: true,

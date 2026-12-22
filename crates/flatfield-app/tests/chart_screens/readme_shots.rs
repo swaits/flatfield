@@ -32,7 +32,7 @@ impl CleanNamesBackend {
 
     fn to_inner_input(name: &str) -> &str {
         if name == "miniDSP UMIK-2" {
-            "Fake UMIK-1"
+            "Fake UMIK-2"
         } else {
             name
         }
@@ -49,7 +49,7 @@ impl Backend for CleanNamesBackend {
         for d in &mut devs {
             if d.name == "Fake Output" {
                 d.name = "Built-in speakers".to_string();
-            } else if d.name == "Fake UMIK-1" {
+            } else if d.name == "Fake UMIK-2" {
                 d.name = "miniDSP UMIK-2".to_string();
             }
         }
