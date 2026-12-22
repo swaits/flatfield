@@ -14,10 +14,13 @@ case "$distro" in
         notice=/usr/share/licenses/flatfield/THIRD-PARTY.txt
         ;;
     deb)
+        export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
         apt-get install -y --no-install-recommends dbus libglib2.0-bin mesa-vulkan-drivers xauth xdotool xvfb
         package=/out/flatfield_"$version"_$(dpkg --print-architecture).deb
-        install_package=(apt-get install -y --no-install-recommends "$package")
+        # Debian's container image normally drops documentation at install.
+        install_package=(apt-get install -y --no-install-recommends
+            '-oDpkg::Options::=--path-include=/usr/share/doc/flatfield/*' "$package")
         remove_package=(apt-get purge -y flatfield)
         notice=/usr/share/doc/flatfield/THIRD-PARTY.txt
         ;;
