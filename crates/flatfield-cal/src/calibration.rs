@@ -240,7 +240,8 @@ impl Calibration {
     #[must_use]
     pub fn sensitivity_dbfs_at_94(&self) -> Option<f64> {
         match self.model()? {
-            MicModel::Umik2 => self.sens_factor_db,
+            // Reject implausible headers without losing the frequency curve.
+            MicModel::Umik2 => self.sens_factor_db.filter(|db| (-60.0..=-1.0).contains(db)),
             MicModel::Umik1 => None,
         }
     }
@@ -446,6 +447,12 @@ mod tests {
         let umik1 = cal("\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0\n20000 0\n");
         assert_eq!(umik1.model(), Some(MicModel::Umik1));
         assert_eq!(umik1.sensitivity_dbfs_at_94(), None);
+        for bad in [40.0, 0.0, -100.0] {
+            let c = cal(&format!(
+                "\"Sens Factor ={bad}dB, AGain =18dB, SERNO: 8199999\"\n20 0\n20000 0\n"
+            ));
+            assert_eq!(c.sensitivity_dbfs_at_94(), None);
+        }
         let generic = cal("20 0\n20000 0\n");
         assert_eq!(generic.sensitivity_dbfs_at_94(), None);
     }
