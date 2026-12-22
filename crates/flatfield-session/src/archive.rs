@@ -212,7 +212,11 @@ fn tmp_base(name: &str) -> Option<&str> {
     let rest = name.strip_suffix(".tmp")?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     match rest.rsplit_once('.') {
-        Some((base, id)) if id.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b)) => {
+        Some((base, id))
+            if id
+                .split_once('-')
+                .is_some_and(|(a, b)| digits(a) && digits(b)) =>
+        {
             Some(base)
         }
         _ => Some(rest),
@@ -236,7 +240,10 @@ fn made_here(sub: &str, name: &str) -> bool {
             .strip_prefix("cal-")
             .and_then(|s| s.strip_suffix(".txt"))
             .is_some_and(plain),
-        _ => matches!(name, "manifest.json" | "decisions.json" | "decisions-next.json"),
+        _ => matches!(
+            name,
+            "manifest.json" | "decisions.json" | "decisions-next.json"
+        ),
     }
 }
 
@@ -258,6 +265,16 @@ fn sweep(work: &Path, keep: impl Fn(&str, &str) -> bool) {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+/// Delete a work folder's files Flatfield made and its empty lock file, then
+/// the folder itself if nothing else is in it.
+pub fn remove_work_dir(work: &Path) {
+    sweep(work, |_, _| false);
+    if std::fs::metadata(work.join(".lock")).is_ok_and(|m| m.len() == 0) {
+        let _ = fs::remove_file(work.join(".lock"));
+    }
+    let _ = fs::remove_dir(work);
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -1006,7 +1023,9 @@ impl AutosaveSession {
             .transpose()?;
         if !recovering {
             // Temporary files of a create that stopped before its first manifest.
-            sweep(&work_dir, |_, name| name.is_empty() || tmp_base(name).is_none());
+            sweep(&work_dir, |_, name| {
+                name.is_empty() || tmp_base(name).is_none()
+            });
         }
         let opened = Session::open(&target_path)?;
         clear_leftovers(&target_path);
@@ -1046,8 +1065,7 @@ impl AutosaveSession {
             // Remove truncated or unreferenced recordings left by the crash.
             sweep(&work_dir, |sub, name| {
                 name.is_empty()
-                    || tmp_base(name).is_none()
-                        && (sub != "captures" || valid_names.contains(name))
+                    || tmp_base(name).is_none() && (sub != "captures" || valid_names.contains(name))
             });
             lock
         };

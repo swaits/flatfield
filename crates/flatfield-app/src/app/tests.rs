@@ -445,7 +445,10 @@ fn packing_failure_offers_retry_and_keeps_the_autosave() {
     let auto = AutosaveSession::create(&path, app.build_session_manifest()).unwrap();
     app.active_session_path = Some(path.clone());
     app.autosave = Some(Arc::new(Mutex::new(auto)));
-    std::fs::create_dir(&path).unwrap(); // Prevent promotion of the packed file.
+    // Prevent promotion of the packed file (a file in its way would only move it to a free name).
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
     app.start_packing();
     // The worker can finish after the person has already started another measurement.
     app.start_new_measurement();
@@ -453,7 +456,7 @@ fn packing_failure_offers_retry_and_keeps_the_autosave() {
     assert!(app.error_message().unwrap().contains("save"));
     assert!(app.retry.is_some());
     assert!(Session::open(work_dir_for(&path)).is_ok());
-    std::fs::remove_dir(&path).unwrap();
+    mode(0o755);
     app.try_again(&app.repaint_ctx.clone());
     app.wait_for_packing(None);
     assert!(path.is_file());
@@ -921,7 +924,10 @@ fn trash_pruning_rollback_safe_undo_and_remove_messages() {
     let expired_box = removed_dir.join("333-3");
     std::fs::create_dir_all(&expired_box).unwrap();
     let expired_session = expired_box.join("old.flatfield");
-    std::fs::write(&expired_session, b"zip").unwrap();
+    // Expiry removes only what reads as a Flatfield session.
+    Session::new(Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo()))
+        .save(&expired_session)
+        .unwrap();
 
     // Backdate everything to 35 days ago.
     #[cfg(unix)]
