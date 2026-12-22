@@ -878,6 +878,15 @@ fn find_retry(host: &cpal::Host, name: &str, input: bool) -> Result<cpal::Device
     }
 }
 
+/// Fill the output ring's free space from `samples`, handed over in one
+/// step. Pushed one by one, a callback landing inside the first fill would
+/// play the few samples there, run out, and count a dropout that never was.
+fn fill_ring(ring: &mut rtrb::Producer<f32>, samples: impl IntoIterator<Item = f32>) -> usize {
+    let free = ring.slots();
+    ring.write_chunk_uninit(free)
+        .map_or(0, |chunk| chunk.fill_from_iter(samples))
+}
+
 fn drain(consumer: &mut rtrb::Consumer<f32>, out: &mut Vec<f64>) {
     while let Ok(s) = consumer.pop() {
         out.push(s as f64);
@@ -1317,12 +1326,10 @@ impl Backend for CpalBackend {
                 reported = samples.len();
             }
             if let Some(start) = playback_start {
-                while fed < req.stimulus.len() && out_prod.push(req.stimulus[fed] as f32).is_ok() {
-                    fed += 1;
-                }
-                if fed >= req.stimulus.len() {
-                    while !out_prod.is_full() && out_prod.push(0.0).is_ok() {}
-                }
+                // The rest of the sweep, then silence.
+                let rest = req.stimulus[fed..].iter().map(|&v| v as f32);
+                let pushed = fill_ring(&mut out_prod, rest.chain(std::iter::repeat(0.0)));
+                fed = (fed + pushed).min(req.stimulus.len());
                 if fed >= req.stimulus.len() && samples.len() >= start + after_start {
                     break Ok(());
                 }
@@ -1435,13 +1442,11 @@ impl Backend for CpalBackend {
         }
         let (mut in_stream, mut out_stream) = (input.stream, output.stream);
         let loop_f32: Vec<f32> = req.loop_samples.iter().map(|&s| s as f32).collect();
-        let mut at = 0usize;
+        let mut around = loop_f32.iter().copied().cycle();
         let pw = in_stream.is_pw() || out_stream.is_pw();
         if !pw {
             // Prime the ring so the first callback never underruns.
-            while out_prod.push(loop_f32[at]).is_ok() {
-                at = (at + 1) % loop_f32.len();
-            }
+            fill_ring(&mut out_prod, &mut around);
         }
         // PipeWire streams play silence until the route is verified; the
         // loop is fed only afterwards.
@@ -1454,9 +1459,7 @@ impl Backend for CpalBackend {
             // Fill the ring now (the loop starts here), then count
             // underruns from this point only: the silence before it was
             // never an underrun.
-            while out_prod.push(loop_f32[at]).is_ok() {
-                at = (at + 1) % loop_f32.len();
-            }
+            fill_ring(&mut out_prod, &mut around);
         }
         req.underruns.store(0, Ordering::Relaxed);
 
@@ -1485,9 +1488,7 @@ impl Backend for CpalBackend {
             } else {
                 // Keep the loop topped up: gapless as long as we refill
                 // faster than the output drains.
-                while out_prod.push(loop_f32[at]).is_ok() {
-                    at = (at + 1) % loop_f32.len();
-                }
+                fill_ring(&mut out_prod, &mut around);
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
@@ -1636,6 +1637,21 @@ pub(crate) mod tests {
         flags2.overflowed.store(true, Ordering::Relaxed);
         let msg = flags2.check_overflow().unwrap_err().to_string();
         assert!(msg.contains(DROPOUT), "unexpected overflow msg: {msg}");
+    }
+
+    /// The card may ask for sound at any moment, also in the middle of a
+    /// fill: it sees all of the fill or none of it.
+    #[test]
+    fn the_card_never_sees_a_half_filled_ring() {
+        let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(64);
+        let sound = (0..).map(|n| {
+            assert_eq!(cons.slots(), 0, "sample {n}: a part of the fill is out");
+            n as f32
+        });
+        assert_eq!(fill_ring(&mut prod, sound), 64);
+        assert_eq!(fill_ring(&mut prod, std::iter::repeat(9.0)), 0);
+        let got: Vec<f32> = std::iter::from_fn(|| cons.pop().ok()).collect();
+        assert_eq!(got, (0..64).map(|n| n as f32).collect::<Vec<_>>());
     }
 
     const DUMP: &str = include_str!("../tests/fixtures/pw-dump-easyeffects.json");
