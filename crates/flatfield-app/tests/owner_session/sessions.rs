@@ -122,7 +122,8 @@ impl Laptop {
                         *v += 0.3 * rng.gaussian();
                     }
                 }
-                y
+                // As loud at the mic as the Level fake above, like the app's own laptop.
+                y.iter().map(|v| v * flatfield_app::SYNTH_GAIN).collect()
             }),
         })
     }
@@ -183,7 +184,18 @@ fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) ->
         }
         std::thread::sleep(WAIT_PAUSE);
     }
-    panic!("condition never held");
+    panic!("condition never held: {:?}", h.state().error_message());
+}
+
+/// As [`step_until`] while a spot is measured: a run that ends first fails at once,
+/// with its message, instead of waiting for a condition that can no longer hold.
+fn step_while_measuring(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) -> bool) {
+    step_until(h, |s| cond(s) || !s.is_measuring());
+    assert!(
+        cond(h.state()),
+        "the run ended first: {:?}",
+        h.state().error_message()
+    );
 }
 
 fn click(h: &mut Harness<'_, FlatfieldApp>, label: &str, button: bool) {
@@ -575,7 +587,7 @@ fn reopen(h: &mut Harness<'_, FlatfieldApp>) {
 
 /// Stop during the spot's second round (or later).
 fn stop_in_round_two(h: &mut Harness<'_, FlatfieldApp>, spot: usize) {
-    step_until(h, |s| {
+    step_while_measuring(h, |s| {
         s.loop_view_of(spot).is_some_and(|v| v.rounds >= 1)
             && s.spot_status().is_some_and(|st| st.freq_hz.is_some())
     });

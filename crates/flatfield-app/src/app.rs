@@ -5975,9 +5975,10 @@ mod tests {
         let count = AtomicUsize::new(0);
         let fake = flatfield_audio::FakeBackend::with_closure(move |played| {
             let k = count.fetch_add(1, Ordering::SeqCst);
-            // A delayed loopback. Make the extra Left sweep 6 dB quieter so
-            // including it in the saved curve would be easy to detect.
-            let gain = if k == 3 { 0.05 } else { 0.1 };
+            // A delayed loopback. Make the extra Left sweep 3 dB quieter so
+            // including it in the saved curve would be easy to detect (6 dB is a
+            // volume change: the sweep guard ends the run there).
+            let gain = if k == 3 { 0.0708 } else { 0.1 };
             let mut y = vec![0.0; 240];
             y.extend(played.iter().map(|s| gain * s));
             if k >= 4 {

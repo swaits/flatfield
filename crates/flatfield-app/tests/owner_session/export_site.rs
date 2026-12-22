@@ -86,8 +86,9 @@ impl Laptop {
                 sys.snr_db = None;
                 let mut y = sys.run(played, 48_000);
                 let mut room = Rng::new(1_000 + k as u64);
+                // As loud at the mic as the Level fake above, like the app's own laptop.
                 for v in &mut y {
-                    *v += 3e-5 * room.gaussian();
+                    *v = (*v + 3e-5 * room.gaussian()) * flatfield_app::SYNTH_GAIN;
                 }
                 y
             }),
