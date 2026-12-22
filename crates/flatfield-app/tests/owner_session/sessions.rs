@@ -800,7 +800,13 @@ fn stopped_first_measurement_stays_unmeasured_after_reopen() {
         spot1_captures(&path).is_empty(),
         "no takes from the stopped run"
     );
-    reopen(&mut h);
+    click(&mut h, "Home", false);
+    settle_files(&mut h);
+    assert!(
+        h.state().recent_entries().is_empty(),
+        "0-spot session hidden from Home"
+    );
+    h.state_mut().open_session(&path);
     assert_eq!(
         h.state().measured_spots(),
         0,
