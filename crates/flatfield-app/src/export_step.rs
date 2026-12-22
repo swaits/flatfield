@@ -1851,6 +1851,7 @@ pub fn plain_profile_name(profile: &Profile) -> &str {
         FormatId::Camilladsp => "CamillaDSP",
         FormatId::GenericPeq => "Other equalizer apps (text list)",
         FormatId::GraphicEq => "Graphic EQ (Wavelet, Poweramp)",
+        FormatId::SoundSource => "SoundSource (Mac)",
         FormatId::Convolver => "Convolver",
     }
 }
@@ -1865,6 +1866,7 @@ pub fn plain_profile_description(profile: &Profile) -> &'static str {
         FormatId::Camilladsp => "flexible audio processor for Linux, macOS, and Raspberry Pi",
         FormatId::GenericPeq => "numbered filter list for apps that import text filters",
         FormatId::GraphicEq => "127-band curve for Wavelet, Poweramp, and Equalizer APO",
+        FormatId::SoundSource => "one EQ for the Mac app SoundSource's Headphone Equalizer",
         FormatId::Convolver => "correction filter files (WAV) for convolvers and music-app plugins",
     }
 }
