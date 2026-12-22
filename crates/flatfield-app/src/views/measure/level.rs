@@ -270,9 +270,24 @@ impl FlatfieldApp {
             if running {
                 return "Listening to the room — keep it quiet for a moment…".to_string();
             }
-            return self.level_note.clone().unwrap_or_else(|| {
-                "Press Start test sound, then turn your volume control while it plays.".to_string()
-            });
+            if let Some(note) = &self.level_note {
+                return note.clone();
+            }
+            if let Some(lvl) = &self.saved_level {
+                return match lvl.measured_spl {
+                    Some(spl) => format!(
+                        "Previously checked at {spl:.1} dB SPL ({:.1} dBFS). Press Start test sound \
+                         to check again.",
+                        lvl.digital_dbfs
+                    ),
+                    None => format!(
+                        "Previously checked at {:.1} dBFS. Press Start test sound to check again.",
+                        lvl.digital_dbfs
+                    ),
+                };
+            }
+            return "Press Start test sound, then turn your volume control while it plays."
+                .to_string();
         };
         if !running && let Some(note) = &self.level_note {
             return note.clone();

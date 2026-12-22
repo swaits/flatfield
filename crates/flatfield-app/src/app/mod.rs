@@ -22,8 +22,8 @@ use flatfield_audio::{
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
 use flatfield_session::{
-    AutosaveSession, RecentEntry, RecentSessions, ScenarioKind, SessionError, SessionLock,
-    SubwooferQuestion,
+    AutosaveSession, ChannelLayout, LevelRecord, RecentEntry, RecentSessions, ScenarioKind,
+    SessionDevices, SessionError, SessionLock, SubwooferQuestion,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -308,8 +308,17 @@ pub struct FlatfieldApp {
     pub(crate) autosave: Option<Arc<Mutex<AutosaveSession>>>,
     /// Advisory writer lock on an opened packed `.flatfield` file.
     pub(crate) session_lock: Option<SessionLock>,
-    /// True when the active session is opened read-only (locked by another copy or non-writable).
+    /// True when the active session was opened read-only (locked by another copy or non-writable).
     pub(crate) read_only_session: bool,
+    /// True when the opened session came from an unpacked `.flatfield.work` folder.
+    pub(crate) from_work_dir: bool,
+    /// Historical level setting & history from a reopened session (context only; never authorizes sweeps).
+    pub(crate) saved_level: Option<LevelRecord>,
+    pub(crate) saved_level_history: Vec<LevelRecord>,
+    pub(crate) saved_devices: SessionDevices,
+    pub(crate) saved_channel_layout: Option<ChannelLayout>,
+    /// Last `Decisions` written to disk (avoids rewriting finished zips unnecessarily).
+    pub(crate) last_saved_decisions: Option<Decisions>,
     /// An autosave being zipped into its `.flatfield` file in the background.
     pub(crate) packing: Option<Packing>,
     /// A saved session being read in the background.
@@ -422,6 +431,12 @@ impl FlatfieldApp {
             autosave: None,
             session_lock: None,
             read_only_session: false,
+            from_work_dir: false,
+            saved_level: None,
+            saved_level_history: Vec::new(),
+            saved_devices: SessionDevices::default(),
+            saved_channel_layout: None,
+            last_saved_decisions: None,
             packing: None,
             opening: None,
             active_session_path: None,
@@ -545,6 +560,30 @@ impl FlatfieldApp {
         self.read_only_session
     }
 
+    /// Historical level setting from a reopened session (display context only; never authorizes sweeps).
+    #[must_use]
+    pub fn saved_level(&self) -> Option<&LevelRecord> {
+        self.saved_level.as_ref()
+    }
+
+    /// Earlier level readings recorded in a reopened session.
+    #[must_use]
+    pub fn saved_level_history(&self) -> &[LevelRecord] {
+        &self.saved_level_history
+    }
+
+    /// Saved audio device metadata from a reopened session.
+    #[must_use]
+    pub fn saved_devices(&self) -> &SessionDevices {
+        &self.saved_devices
+    }
+
+    /// Saved channel layout from a reopened session.
+    #[must_use]
+    pub fn saved_channel_layout(&self) -> Option<&ChannelLayout> {
+        self.saved_channel_layout.as_ref()
+    }
+
     /// Whether a measurement session is active (started via "New measurement" or opened
     /// from disk). On cold Home this is `false` and all six calibration steps are locked.
     #[must_use]
@@ -603,6 +642,13 @@ impl FlatfieldApp {
         self.autosave = None;
         self.session_lock = None;
         self.read_only_session = false;
+        self.from_work_dir = false;
+        self.saved_level = None;
+        self.saved_level_history.clear();
+        self.saved_devices = SessionDevices::default();
+        self.saved_channel_layout = None;
+        self.last_saved_decisions = None;
+        self.error_db_noted = None;
         self.active_session_path = None;
         self.has_active_session = true;
         self.opened_from_disk = false;
@@ -857,6 +903,9 @@ impl FlatfieldApp {
             self.connected.calibration()
         };
         self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
+        if !self.review.is_solving() {
+            self.sync_decisions_to_autosave();
+        }
         self.note_error_db();
         self.export.poll_save(ctx);
 
@@ -988,7 +1037,11 @@ impl eframe::App for FlatfieldApp {
             level.done.wait(deadline);
         }
         if self.wait_for_packing(deadline) {
-            self.start_packing();
+            if self.autosave.is_some() {
+                self.start_packing();
+            } else {
+                self.pack_changed_decisions();
+            }
             self.wait_for_packing(deadline);
         }
     }

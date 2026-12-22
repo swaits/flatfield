@@ -687,3 +687,132 @@ fn second_copy_opens_read_only_with_notice_and_killed_copy_frees_lock() {
     drop(after_kill);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reopen_restores_every_setting_and_opens_at_the_right_step() {
+    use crate::review::{ChannelModeChoice, TargetPreset};
+    use flatfield_dsp::{curves::HouseCurve, push};
+
+    let dir = std::env::temp_dir().join(format!("flatfield-reopen-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lvl = |digital_dbfs, spl| flatfield_session::LevelRecord {
+        digital_dbfs,
+        target_spl: 70.0,
+        measured_spl: Some(spl),
+        band_centers_hz: vec![1000.0],
+        noise_floor_spl: vec![30.0],
+    };
+    let (lvl_old, lvl_cur) = (lvl(-20.0, 65.0), lvl(-14.0, 70.2));
+
+    // 1. Unfinished Laptop .work opens at Measure on next spot with Review & level history restored.
+    let unfinished_path = {
+        let mut hm = fake_measurement(flatfield_audio::FakeBackend::delay_gain(240, 0.1), &dir);
+        let app = hm.state_mut();
+        app.ensure_autosave().unwrap();
+        let p = app.active_session_path.clone().unwrap();
+        run_measurement(app);
+        p
+    };
+    let mut d = Decisions::for_scenario(ScenarioKind::Laptop);
+    d.target = TargetPreset::HarmanRoom;
+    d.bass_db = 2.5;
+    d.treble_tilt_db_per_oct = -0.8;
+    d.max_boost_db = 5.0;
+    d.correct_up_to_hz = 8_000.0;
+    d.channel_mode = ChannelModeChoice::PerSpeaker;
+    d.close_mic_skipped = true;
+    d.set_proven(&[("Left".into(), push::Limits::new())], false);
+    {
+        let (mut auto, _) = AutosaveSession::resume(&unfinished_path).unwrap();
+        auto.update_manifest(|m| {
+            m.level = Some(lvl_cur.clone());
+            m.level_history = vec![lvl_old.clone()];
+        })
+        .unwrap();
+        auto.set_decisions(serde_json::to_value(&d).unwrap())
+            .unwrap();
+    }
+
+    let h = opened(&unfinished_path, &dir);
+    let st = h.state();
+    assert_eq!((st.screen(), st.current_spot()), (Screen::Measure, 1));
+    assert!(!st.step_unlocked(Screen::Review) && !st.step_unlocked(Screen::Export));
+    assert_eq!(st.decisions(), &d);
+    assert_eq!(st.saved_level(), Some(&lvl_cur));
+    assert_eq!(st.saved_level_history(), std::slice::from_ref(&lvl_old));
+    drop(h);
+
+    // 2. Finished Stereo (2 seats, 2 subs) opens at Review and persists Review edits across on_exit.
+    let stereo_path = dir.join("stereo.flatfield");
+    let mut sm = Manifest::new(ScenarioKind::Stereo, ChannelLayout::stereo());
+    sm.has_subwoofer = Some(true);
+    sm.subwoofer_count = Some(2);
+    sm.spots = crate::spots::stereo_plan(2);
+    sm.devices.output = Some(flatfield_session::DeviceRecord {
+        plain_name: Some("USB DAC".into()),
+        technical_id: Some("dac:0".into()),
+        actual_sample_rate_hz: 48_000,
+        channels: Some(2),
+    });
+    sm.level = Some(lvl_cur.clone());
+    sm.level_history = vec![lvl_old.clone()];
+    let mut sd = Decisions::for_scenario(ScenarioKind::Stereo);
+    sd.target = TargetPreset::from_curve(HouseCurve::Flat);
+    sd.bass_db = -3.0;
+    sd.treble_tilt_db_per_oct = 0.5;
+    sd.max_boost_db = 4.0;
+    sd.correct_up_to_hz = 12_500.0;
+    sd.channel_mode = ChannelModeChoice::SameForBoth;
+    let mut ss = Session::new(sm);
+    ss.decisions = serde_json::to_value(&sd).unwrap();
+    ss.save(&stereo_path).unwrap();
+
+    let mut h = opened(&stereo_path, &dir);
+    let st = h.state();
+    assert_eq!(st.screen(), Screen::Review);
+    assert!(st.step_unlocked(Screen::Export));
+    assert_eq!(
+        (st.scenario(), st.stereo_seats(), st.subwoofer_count()),
+        (Scenario::Stereo, 2, 2)
+    );
+    assert_eq!(st.decisions(), &sd);
+    assert_eq!(st.saved_level(), Some(&lvl_cur));
+    assert_eq!(st.saved_level_history(), std::slice::from_ref(&lvl_old));
+    assert_eq!(
+        st.saved_devices()
+            .output
+            .as_ref()
+            .and_then(|d| d.plain_name.as_deref()),
+        Some("USB DAC")
+    );
+    assert_eq!(st.saved_channel_layout(), Some(&ChannelLayout::stereo()));
+    let mut edited = st.decisions().clone();
+    edited.bass_db = 4.0;
+    h.state_mut().set_decisions(edited);
+    eframe::App::on_exit(h.state_mut());
+    drop(h);
+    let h2 = opened(&stereo_path, &dir);
+    assert_eq!(h2.state().decisions().bass_db, 4.0);
+    drop(h2);
+
+    // 3. StereoRoom preserves exact ScenarioKind and settings across reopen.
+    let room_path = dir.join("room.flatfield");
+    let mut rs = Session::new(Manifest::new(
+        ScenarioKind::StereoRoom,
+        ChannelLayout::stereo(),
+    ));
+    let mut rd = Decisions::for_scenario(ScenarioKind::StereoRoom);
+    rd.bass_db = 1.5;
+    rd.max_boost_db = 2.0;
+    rs.decisions = serde_json::to_value(&rd).unwrap();
+    rs.save(&room_path).unwrap();
+    let hr = opened(&room_path, &dir);
+    assert_eq!(
+        (hr.state().screen(), hr.state().kind),
+        (Screen::Review, ScenarioKind::StereoRoom)
+    );
+    assert_eq!(hr.state().decisions(), &rd);
+    drop(hr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
