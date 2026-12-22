@@ -72,7 +72,7 @@
     "key": "default.audio.sink",
     "type": "Spa:String:JSON",
     "value": {
-     "name": "alsa_output.pci-0000_00_1f.3.analog-stereo"
+     "name": "alsa_output.pci-0001_00_1f.3.analog-stereo"
     }
    },
    {
@@ -80,7 +80,7 @@
     "key": "default.audio.source",
     "type": "Spa:String:JSON",
     "value": {
-     "name": "alsa_input.pci-0000_00_1f.3.analog-stereo"
+     "name": "alsa_input.pci-0001_00_1f.3.analog-stereo"
     }
    }
   ]
@@ -126,7 +126,7 @@
   "type": "PipeWire:Interface:Node",
   "info": {
    "props": {
-    "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+    "node.name": "alsa_output.pci-0001_00_1f.3.analog-stereo",
     "media.class": "Audio/Sink",
     "device.api": "alsa",
     "factory.name": "api.alsa.pcm.sink",
@@ -142,7 +142,7 @@
   "type": "PipeWire:Interface:Node",
   "info": {
    "props": {
-    "node.name": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+    "node.name": "alsa_input.pci-0001_00_1f.3.analog-stereo",
     "media.class": "Audio/Source",
     "device.api": "alsa",
     "factory.name": "api.alsa.pcm.source",
@@ -158,7 +158,7 @@
   "type": "PipeWire:Interface:Node",
   "info": {
    "props": {
-    "node.name": "v4l2_input.pci-0000_00_14.0-usb-0_5_1.0",
+    "node.name": "v4l2_input.pci-0001_00_14.0-usb-0_5_1.0",
     "media.class": "Video/Source",
     "device.api": "v4l2",
     "factory.name": "api.v4l2.source",
@@ -337,7 +337,7 @@
   "type": "PipeWire:Interface:Node",
   "info": {
    "props": {
-    "node.name": "alsa_input.usb-miniDSP_UMIK-2_00000-00.analog-stereo",
+    "node.name": "alsa_input.usb-miniDSP_UMIK-2_8199999-00.analog-stereo",
     "media.class": "Audio/Source",
     "device.api": "alsa",
     "factory.name": "api.alsa.pcm.source",
@@ -400,7 +400,7 @@
     "node.name": "alsa_playback.aplay",
     "media.class": "Stream/Output/Audio",
     "client.id": 73,
-    "target.object": "alsa_output.pci-0000_00_1f.3.analog-stereo"
+    "target.object": "alsa_output.pci-0001_00_1f.3.analog-stereo"
    },
    "params": {
     "Props": [

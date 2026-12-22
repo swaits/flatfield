@@ -42,7 +42,7 @@ impl CalPoint {
 /// The miniDSP microphone a calibration file belongs to, read from its serial number.
 ///
 /// The serial's first digits are the only reliable sign: UMIK-1 serials start `70` or
-/// `71` (7000461, 7076138, 7103946), UMIK-2 serials start `81` (8107550). Whether the
+/// `71` (7000461, 7076138, 7103946), UMIK-2 serials start `81` (8199999). Whether the
 /// header carries an `AGain` field is no sign at all: public UMIK-1 files exist both
 /// with it (`Sens Factor =4.758dB, AGain =18dB, SERNO: 7076138`) and without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,8 +215,7 @@ impl Calibration {
     /// The mic's sensitivity: RMS dBFS at 94 dB SPL, 1 kHz, when the app can trust it.
     ///
     /// UMIK-2: `Sens Factor` is the sensitivity itself at the gain the file states
-    /// (miniDSP's UMIK-2 brief: -31.9 dBFS at 0 dB gain, so about -14 dBFS at 18 dB;
-    /// serial 8107550 says -10.73).
+    /// (miniDSP's UMIK-2 brief gives -31.9 dBFS at 0 dB gain, about -14 dBFS at 18 dB).
     ///
     /// UMIK-1 and anything unrecognised: `None`, so the level step takes the
     /// uncalibrated path with its stricter margin (frequency correction is unaffected).
@@ -438,11 +437,11 @@ mod tests {
     /// absolute level is unknown.
     #[test]
     fn sensitivity_follows_the_umik_model() {
-        let umik2 = cal("\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0\n20000 0\n");
+        let umik2 = cal("\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0\n20000 0\n");
         assert_eq!(umik2.model(), Some(MicModel::Umik2));
         assert_eq!(
             umik2.sensitivity_dbfs_at_94().unwrap().to_bits(),
-            (-10.73f64).to_bits()
+            (-10.75f64).to_bits()
         );
         let umik1 = cal("\"Sens Factor =-1.378dB, SERNO: 7103946\"\n20 0\n20000 0\n");
         assert_eq!(umik1.model(), Some(MicModel::Umik1));

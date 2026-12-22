@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 const SEPARATE: &str = "Separate EQ per speaker (best, if your app supports it)";
 const COMBINED: &str =
@@ -173,7 +173,7 @@ fn app_on_export() -> Harness<'static, FlatfieldApp> {
     h.step();
     click(&mut h, "New measurement");
     click(&mut h, "Next: Connect");
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level");
     click(&mut h, "Next: Measure");

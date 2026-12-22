@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's devices with fake audio behind them, as in
 /// `every_button.rs`; play call number `bark_on` (1-based over the whole
@@ -235,7 +235,7 @@ fn to_measure(h: &mut Harness<'_, FlatfieldApp>) {
     click(h, "New measurement", true);
     assert_eq!(h.state().screen(), Screen::Scenario);
     click(h, "Next: Connect", true);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(h, "Next: Level", true);
     click(h, "Start test sound", true);

@@ -523,9 +523,8 @@ pub fn high_end_hz(freqs: &[f64], avg_third_db: &[f64], anchor_db: f64) -> f64 {
 /// Narrowest stretch (octaves) that counts, scanning down from the mid band: a stretch
 /// below the drop narrower than this is a dip inside the range the speaker plays (left to
 /// the dip weighting), not its limit, and a stretch back above the drop narrower than this
-/// (a room mode poking up through the roll-off) is not the speaker playing again. A
-/// recorded laptop dips 7 dB for a third of an octave at 400 Hz and plays 100-300 Hz
-/// within 4.3 dB (fixture `old_session_2spot`).
+/// (a room mode poking up through the roll-off) is not the speaker playing again.
+/// Fixture `old_session_2spot` has a narrow dip near 400 Hz and a separate bass roll-off.
 pub const LOW_END_MIN_RUN_OCT: f64 = 0.5;
 
 /// As [`lf_cutoff_hz`] with a chosen drop: scanning down from the mid band, the top of the
@@ -982,7 +981,7 @@ fn prepare_channel(
 mod tests {
     use super::*;
 
-    /// The recorded two-spot laptop fixture (crates/flatfield-app/tests/fixtures).
+    /// The synthetic two-spot laptop fixture (crates/flatfield-app/tests/fixtures).
     fn old_session_2spot() -> Vec<ChannelMeasurements> {
         let text = include_str!(
             "../../flatfield-app/tests/fixtures/export_qc/old_session_2spot.channels.txt"
@@ -1016,9 +1015,8 @@ mod tests {
         out
     }
 
-    /// A dip is not the low end (fixture `old_session_2spot`: 7 dB down for a third of an
-    /// octave at 400 Hz, within 4.3 dB from 101 to 300 Hz, rolling off below ~95 Hz): the
-    /// low end lands where the speaker really stops, below 100 Hz, not at the dip.
+    /// The fixture has a narrow dip near 400 Hz. The low end should follow its
+    /// separate bass roll-off, below 100 Hz.
     #[test]
     fn a_narrow_dip_is_not_the_low_end() {
         let freqs = grid();

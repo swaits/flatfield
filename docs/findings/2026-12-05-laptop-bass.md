@@ -2,7 +2,7 @@
 
 Owner report: with the correction on, the laptop has less bass than without it, and maybe more bass than we detect.
 
-Inputs: the session `2026-12-03 16-10 Laptop` (a scratch copy), the exports `2026-12-04 Xplus Netbook v2` and `v3`, and the
+Inputs: the session `2026-12-03 16-10 Laptop` (a scratch copy), the exports `2026-12-04 Laptop v2` and `v3`, and the
 preset EasyEffects has installed and last loaded (`~/.local/share/easyeffects/output/Flatfield – Laptop.json`; all read-only).
 Code at 398770a. Nothing was played or recorded, and no audio setting was changed.
 
@@ -100,8 +100,6 @@ median over each spot's takes, averaged over spots 1 and 2.
   identified (the capture is too short to separate them).
 - **Takes agree only where the signal is real:** take-to-take spread is 1.1–8.5 dB at 50–125 Hz and 0.0–0.8 dB at 250 Hz
   and up.
-- **Mic calibration:** the UMIK-2 file (serial 8107550) covers 10 Hz upward. From 50 to 500 Hz it adds a flat +0.38 to
-  +0.50 dB against 1 kHz. It moves the low end by 6 Hz (450.7 → 444.2 Hz).
 - **Sweep:** 50 Hz to 20 kHz, 2^18 samples (5.46 s), −11 dBFS, 3 to 5 takes per speaker and spot. The 50 Hz start limits
   nothing: the speaker is lost in the noise up to 160 Hz.
 - **Where the response stops** (power average of spots 1 and 2, calibrated, against the 500 Hz–2 kHz mean):

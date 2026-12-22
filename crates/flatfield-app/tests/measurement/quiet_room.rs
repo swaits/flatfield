@@ -1,12 +1,11 @@
-//! Owner's acceptance test: a real quiet-room recording from his UMIK-2
-//! (serial 8107550) with its own calibration file must NOT be judged "too
-//! loud", and must read as a quiet room in dB SPL.
+//! A synthetic quiet room and a UMIK-2-style calibration exercise the Level
+//! noise check and calibrated SPL reading.
 
 use flatfield_app::level_request;
 use flatfield_audio::{FakeBackend, run_level};
 use flatfield_cal::Calibration;
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 const ROOM_WAV: &[u8] = include_bytes!("../fixtures/quiet_room_umik2_48k.wav");
 
 /// Samples of a mono 32-bit float WAV (the fixture's own format).

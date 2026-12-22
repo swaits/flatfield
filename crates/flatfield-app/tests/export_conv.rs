@@ -172,7 +172,7 @@ fn cases() -> Vec<Case> {
     );
     vec![
         Case {
-            label: "recorded laptop".into(),
+            label: "legacy laptop".into(),
             scenario: ScenarioKind::Laptop,
             channels: read_channels(
                 &fixture_dir().join("export_qc/old_session_2spot.channels.txt"),

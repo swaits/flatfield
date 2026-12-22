@@ -115,7 +115,7 @@ fn rich_manifest() -> Manifest {
     m.devices = SessionDevices {
         output: Some(DeviceRecord {
             plain_name: Some("Built-in speakers".to_string()),
-            technical_id: Some("pipewire:NODE=alsa_output.pci-0000_00_1f.3".to_string()),
+            technical_id: Some("pipewire:NODE=alsa_output.pci-0001_00_1f.3".to_string()),
             actual_sample_rate_hz: 48_000,
             channels: Some(2),
         }),
@@ -436,18 +436,18 @@ fn round_trip_save_and_open_is_bit_exact_and_preserves_metadata() {
     let mut session = Session::new(rich_manifest());
 
     // Both 0° (with UTF-8 BOM + CRLF) and 90° calibration files preserved byte-identically.
-    let cal_0 = "\u{feff}\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\r\n20\t0.15\r\n20000\t-0.85\r\n";
-    let cal_90 = "\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0.10\n20000 1.45\n";
+    let cal_0 = "\u{feff}\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\r\n20\t0.15\r\n20000\t-0.85\r\n";
+    let cal_90 = "\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0.10\n20000 1.45\n";
     session.set_calibration(Some(CalibrationCopy {
         mic_model: "UMIK-2".to_string(),
-        serial: Some("8107550".to_string()),
+        serial: Some("8199999".to_string()),
         active_orientation: CalibrationOrientation::ZeroDeg,
         zero_deg: Some(CalibrationFile {
-            original_name: "8107550.txt".to_string(),
+            original_name: "8199999.txt".to_string(),
             raw_text: cal_0.to_string(),
         }),
         ninety_deg: Some(CalibrationFile {
-            original_name: "8107550_90deg.txt".to_string(),
+            original_name: "8199999_90deg.txt".to_string(),
             raw_text: cal_90.to_string(),
         }),
     }));
@@ -1209,20 +1209,20 @@ fn recent_sessions_add_reorder_on_reopen_and_drop_missing() {
 fn calibration_copy_and_integrity_guards() {
     let dir = TempDir::new("guards");
     let store = flatfield_cal::CalStore::at(dir.path().join("cals"));
-    let cal_0_txt = "\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0.25\n20000 -1.0\n";
-    let cal_90_txt = "\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0.25\n20000 1.5\n";
+    let cal_0_txt = "\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0.25\n20000 -1.0\n";
+    let cal_90_txt = "\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0.25\n20000 1.5\n";
     let parsed_0 = flatfield_cal::Calibration::parse(cal_0_txt).unwrap();
     let parsed_90 = flatfield_cal::Calibration::parse(cal_90_txt).unwrap();
-    store.save("UMIK-2", "8107550.txt", &parsed_0).unwrap();
+    store.save("UMIK-2", "8199999.txt", &parsed_0).unwrap();
     let stored = store
-        .save("UMIK-2", "8107550_90deg.txt", &parsed_90)
+        .save("UMIK-2", "8199999_90deg.txt", &parsed_90)
         .unwrap();
 
     let copy_room = CalibrationCopy::from_stored(&stored, true).unwrap();
     let active_90 = copy_room.active_calibration().unwrap().unwrap();
     assert!((active_90.correction_db(20_000.0) - 1.5).abs() < 1e-12);
 
-    let single_0 = CalibrationCopy::from_single("UMIK-2", "8107550.txt", &parsed_0, true);
+    let single_0 = CalibrationCopy::from_single("UMIK-2", "8199999.txt", &parsed_0, true);
     // Asked for 90°, falls back to 0° when only 0° was loaded.
     let fallback = single_0.active_calibration().unwrap().unwrap();
     assert!((fallback.correction_db(20_000.0) + 1.0).abs() < 1e-12);

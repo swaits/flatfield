@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("fixtures/umik2_8199999.txt");
 const FS: f64 = 48_000.0;
 /// The ear position's gain on the sim (−12 dB).
 const EAR: f64 = 0.25;
@@ -281,7 +281,7 @@ fn at_measure_probed(
     step_until(&mut h, |s| !s.devices_loading());
     click(&mut h, "New measurement");
     click(&mut h, "Next: Connect");
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level");
     click(&mut h, "Start test sound");

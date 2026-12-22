@@ -636,8 +636,8 @@ mod tests {
         "sysdefault",
         "pipewire",
         "default",
-        "sysdefault:CARD=HyUXGAB201Camer",
-        "front:CARD=HyUXGAB201Camer,DEV=0",
+        "sysdefault:CARD=DemoCamera",
+        "front:CARD=DemoCamera,DEV=0",
         "sysdefault:CARD=PCH",
         "front:CARD=PCH,DEV=0",
         "surround40:CARD=PCH,DEV=0",
@@ -652,12 +652,12 @@ mod tests {
     ];
 
     /// This laptop's `/proc/asound/cards`.
-    const OWNER_CARDS: &str = " 0 [HyUXGAB201Camer]: USB-Audio - Hy-UXGA(B201)-Camera\n\
-        \x20                     HYGD-230224-H Hy-UXGA(B201)-Camera at usb-0000:00:14.0-5, high speed\n\
+    const OWNER_CARDS: &str = " 0 [DemoCamera]: USB-Audio - Demo USB Camera\n\
+        \x20                     DEMO-000000-A Demo USB Camera at usb-0001:00:14.0-5, high speed\n\
         \x201 [PCH            ]: HDA-Intel - HDA Intel PCH\n\
-        \x20                     HDA Intel PCH at 0x6001130000 irq 151\n\
+        \x20                     HDA Intel PCH at 0x0001000000 irq 200\n\
         \x202 [UMIK2          ]: USB-Audio - UMIK-2\n\
-        \x20                     miniDSP UMIK-2 at usb-0000:00:14.0-1.1, high speed\n";
+        \x20                     miniDSP UMIK-2 at usb-0001:00:14.0-1.1, high speed\n";
 
     fn info(name: &str) -> DeviceInfo {
         let (prefix, card, _) = alsa_parts(name);
@@ -665,7 +665,7 @@ mod tests {
         DeviceInfo {
             name: name.to_string(),
             is_input: input,
-            is_output: card != Some("UMIK2") && card != Some("HyUXGAB201Camer"),
+            is_output: card != Some("UMIK2") && card != Some("DemoCamera"),
             is_default_input: name == "default",
             is_default_output: name == "default",
             is_measurement_mic: input && is_measurement_mic(name),
@@ -710,7 +710,7 @@ mod tests {
             ins,
             vec![
                 pair("System default microphone", "default"),
-                pair("Webcam microphone", "front:CARD=HyUXGAB201Camer,DEV=0"),
+                pair("Webcam microphone", "front:CARD=DemoCamera,DEV=0"),
                 pair("Built-in microphone", "front:CARD=PCH,DEV=0"),
                 pair("UMIK-2 measurement microphone", "front:CARD=UMIK2,DEV=0"),
             ]
@@ -790,8 +790,8 @@ mod tests {
         // The camera has a plugin and a hardware PCM too; the hardware one
         // wins.
         assert_eq!(
-            resolve(OWNER_DEVICES, "HyUXGAB201Camer").unwrap(),
-            "front:CARD=HyUXGAB201Camer,DEV=0"
+            resolve(OWNER_DEVICES, "DemoCamera").unwrap(),
+            "front:CARD=DemoCamera,DEV=0"
         );
     }
 

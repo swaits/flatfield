@@ -2,7 +2,7 @@
 
 Session: `2026-12-06 06-28 Laptop.flatfield` (3 spots: left ear, right ear, middle; 6/4/6
 rounds; close-mic sweeps of both speakers; UMIK-2 cal). Export:
-`~/Documents/Flatfield/2026-12-05 Xplus Netbook/` (written 12-05 23:54). Both read only; all
+`~/Documents/Flatfield/2026-12-05 Laptop/` (written 12-05 23:54). Both read only; all
 numbers come from reopening the session through the app's own path (`open_session` → Review's
 solve) in throwaway tests that were not committed, on main at `85f8d31`.
 
