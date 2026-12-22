@@ -859,7 +859,25 @@ fn a_chirp_covered_every_time_keeps_the_complete_rounds() {
         "round 1, then 3 tries in round 2"
     );
     assert_eq!(view.rounds, 1);
-    assert!(took.iter().all(|t| t.1 == 1), "only round 1 is recorded");
+    assert_eq!(
+        took.iter().map(|t| (t.0.as_str(), t.1)).collect::<Vec<_>>(),
+        [("Left", 1), ("Right", 1), ("All together", 1), ("Left", 2)],
+        "the finished Left sweep survives even though Right never finished"
+    );
+    // Compare against stopping before even the Left sweep of round 2.
+    let earlier: Box<Hook> = Box::new(|k, _, _, y| {
+        if k >= 3 {
+            slam_chirp(y, k as u64);
+        }
+    });
+    let (_, _, before, _, _) = run_spy(Spy::with(0.0, false, Some(earlier))).unwrap();
+    assert_eq!(view.proven, before.proven);
+    for (after, prior) in view.charts.iter().zip(&before.charts) {
+        assert_eq!(
+            after.steady.as_ref().unwrap().uncalibrated_db,
+            prior.steady.as_ref().unwrap().uncalibrated_db
+        );
+    }
     assert_eq!(spy.calls.lock().unwrap().len(), 3 + 1 + 3);
     let last = view.notes.last().expect("a note");
     assert!(
