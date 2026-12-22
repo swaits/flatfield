@@ -66,6 +66,39 @@ pub fn stop_easyeffects(host: &mut Child, mut quit: Command) -> bool {
     true
 }
 
+/// The `dbus-run-session` arguments for a private bus in `dir` with nothing to start (no
+/// portals on it). Its daemon is killed with `dbus-run-session`, so a test killed from
+/// outside leaves no bus behind.
+pub fn private_bus_args(dir: &Path) -> Vec<String> {
+    let conf = dir.join("bus.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
+             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+             <busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
+            dir.join("run").display()
+        ),
+    )
+    .unwrap();
+    let daemon = dir.join("dbus-daemon.sh");
+    std::fs::write(
+        &daemon,
+        "#!/bin/sh\nexec setpriv --pdeathsig KILL dbus-daemon \"$@\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    vec![
+        format!("--config-file={}", conf.display()),
+        format!("--dbus-daemon={}", daemon.display()),
+    ]
+}
+
 pub fn camilladsp(test: &str) -> Option<PathBuf> {
     let bin = std::env::var_os("CAMILLADSP_BIN")
         .map(PathBuf::from)

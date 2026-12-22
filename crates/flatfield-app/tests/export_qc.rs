@@ -2192,24 +2192,10 @@ impl PrivateEe {
         let mut pw = PrivatePw::start(dir, 4096, &[]);
         std::fs::create_dir_all(dir.join("data/easyeffects/output")).unwrap();
         let log = dir.join("ee.log");
-        // A private bus with no services to start: nothing else (portals) comes up on it.
-        let bus = dir.join("bus.conf");
-        std::fs::write(
-            &bus,
-            format!(
-                "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
-                 \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
-                 <busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
-                 <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
-                dir.join("run").display()
-            ),
-        )
-        .unwrap();
         let ee = pw
             .cmd("setpriv")
             .args(["--pdeathsig", "KILL", "dbus-run-session"])
-            .arg(format!("--config-file={}", bus.display()))
+            .args(support::private_bus_args(&dir))
             .args([
                 "--",
                 "setpriv",
