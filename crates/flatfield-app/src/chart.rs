@@ -259,12 +259,12 @@ fn tick_label(f: f64) -> String {
 }
 
 /// How far a speaker is from its target, in the words every screen uses (Review's
-/// header, Measure's, the summary and the session list): `3.9 dB from your target ·
+/// header, Measure's, the summary and the session list): `3.9 dB from target on average ·
 /// was 5.6`. `after` and `before` are [`crate::review::SpeakerReviewPlot`]'s
 /// `miss_after_db` and `miss_before_db` (or their RMS over the speakers, for a session).
 #[must_use]
 pub fn miss_words(before: f64, after: f64) -> String {
-    format!("{after:.1} dB from your target · was {before:.1}")
+    format!("{after:.1} dB from target on average · was {before:.1}")
 }
 
 /// The y range: every drawn value, padded 2 dB, rounded out to 5 dB, at least 20 dB.

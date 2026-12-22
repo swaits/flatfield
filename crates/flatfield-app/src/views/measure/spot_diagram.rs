@@ -77,35 +77,32 @@ pub fn draw(
     let side = screen_word.x.max(forward_word.x) + 8.0;
     let block_w = width.max(keys_w + 2.0 * side);
     let block_h = head_y + r.max(back_reach + now_r).max(text_h / 2.0) + 2.0;
-    // The order, in words under the head: the numbers do not run left to right.
-    let order: Vec<String> = spots
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let at = match (s.ear, s.offset) {
-                (Ear::Left, "") => "left",
-                (Ear::Right, "") => "right",
-                (Ear::Centre, _) => "middle",
-                _ => "",
-            };
-            format!("{} {at}", i + 1)
-        })
-        .collect();
-    // Old eight-spot sessions keep their numbers alone.
-    let order = if spots.len() > 3 {
-        String::new()
-    } else {
-        order.join(" · ")
-    };
     let (block, _) = ui.allocate_exact_size(vec2(block_w, block_h + text_h + 4.0), Sense::hover());
     let p = ui.painter_at(block);
-    p.text(
-        block.center_bottom(),
-        Align2::CENTER_BOTTOM,
-        order,
-        small.clone(),
-        tokens.text_muted,
-    );
+    // The old eight-spot drawing has no caption. Painting empty text gives it invalid bounds.
+    if spots.len() <= 3 {
+        // The order, in words under the head: the numbers do not run left to right.
+        let order: Vec<String> = spots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let at = match (s.ear, s.offset) {
+                    (Ear::Left, "") => "left",
+                    (Ear::Right, "") => "right",
+                    (Ear::Centre, _) => "middle",
+                    _ => "",
+                };
+                format!("{} {at}", i + 1)
+            })
+            .collect();
+        p.text(
+            block.center_bottom(),
+            Align2::CENTER_BOTTOM,
+            order.join(" · "),
+            small.clone(),
+            tokens.text_muted,
+        );
+    }
     let origin = block.min;
     let mid = block.center().x;
 
@@ -585,8 +582,6 @@ mod tests {
                 let mut circles = Vec::new();
                 for s in &h.output().shapes {
                     match &s.shape {
-                        // An empty text (a control named only for screen readers) covers nothing.
-                        Shape::Text(t) if t.galley.text().is_empty() => {}
                         Shape::Text(t) => words.push((
                             t.galley.text().to_string(),
                             t.galley.mesh_bounds.translate(t.pos.to_vec2()),

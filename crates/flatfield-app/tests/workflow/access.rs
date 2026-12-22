@@ -401,6 +401,8 @@ fn every_page_is_accessible_and_locked_steps_say_locked() {
     click(&mut h, "Save all formats", true);
     wait_saved(&mut h);
     assert_accessible_screen(&mut h, "export-saved");
+    assert!(h.query_by_label("Ready to save.").is_none());
+    super::measure_screens::assert_primary(&h, "Done");
 
     click(&mut h, "Open folder", true);
     assert!(OPENED.load(Ordering::SeqCst));

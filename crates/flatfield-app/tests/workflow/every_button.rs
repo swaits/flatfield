@@ -749,7 +749,7 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert!(
         solved
             .summary_sentence
-            .starts_with(&format!("Within {after:.1} dB of "))
+            .starts_with(&format!("On average {after:.1} dB from "))
     );
     assert!(h.query_by_label(&solved.summary_sentence).is_some());
 
@@ -944,7 +944,7 @@ fn export_saves_every_format_with_one_readme_and_easyeffects_refusal_keeps_other
         let how_close = if res.plain_name == "SoundSource (Mac)" {
             "One EQ for both speakers: a compromise"
         } else {
-            "of the best possible correction"
+            "from the best possible correction on average"
         };
         for needed in [
             "What it is: ",
@@ -1384,7 +1384,7 @@ fn measured_spot_page_is_never_wider_than_the_window() {
                     failures.push(format!("{w}: no {speaker} speaker chart"));
                 }
             }
-            if h.query_all_by_label_contains("dB from your target · was")
+            if h.query_all_by_label_contains("dB from target on average · was")
                 .count()
                 != 2
             {

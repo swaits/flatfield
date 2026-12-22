@@ -140,7 +140,7 @@ impl FlatfieldApp {
                     format!("{} spots measured", entry.spots_measured)
                 };
                 if let Some(e) = entry.error_db {
-                    spots.push_str(&format!(" · {e:.1} dB from your target"));
+                    spots.push_str(&format!(" · {e:.1} dB from your target on average"));
                 }
                 let subtitle = format!(
                     "{} · {} · {}",

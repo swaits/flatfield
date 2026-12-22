@@ -345,7 +345,7 @@ impl ReviewState {
                 let (before, after) = s.session_miss();
                 let sub = (before.is_finite() && after.is_finite()).then(|| {
                     let v = gain_change_words(s.exported_gain_db, s.exported_gain_restored_db);
-                    format!("Was {before:.1} dB before correction · Volume: {v}")
+                    format!("Average before correction: {before:.1} dB. Volume: {v}")
                 });
                 let st = if compact {
                     TextStyle::Small
@@ -382,7 +382,7 @@ impl ReviewState {
             .as_ref()
             .map(SolvedReview::curve)
             .unwrap_or_else(|| self.decisions.target.curve());
-        let title = format!("Target: {} — measured & verified", active.name());
+        let title = format!("Target: {}", active.name());
         let desc = format!("{}: {}.", active.name(), active.sounds_like());
         let mut change_clicked = false;
         let narrow = compact || ui.available_width() < 640.0;

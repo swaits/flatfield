@@ -26,12 +26,9 @@ fn starts_in(s: f64) -> String {
     format!("Sound starts in {} s", s.ceil().max(1.0))
 }
 
-/// "About 2 minutes left", "About 25 s left", "Almost done": never 0, never counting up.
+/// Round the remaining time up to five seconds.
 #[must_use]
 pub fn about(s: f64, what: &str) -> String {
-    if s < 10.0 {
-        return "Almost done".to_string();
-    }
     if s < 60.0 {
         return format!("About {} s {what}", (s / 5.0).ceil() * 5.0);
     }
@@ -56,26 +53,43 @@ pub fn about_roughly(s: f64, what: &str) -> String {
     format!("About {m} minute{} {what}", if m > 1.0 { "s" } else { "" })
 }
 
-/// Passes a spot takes in all, from what the passes so far found: none more once every
-/// band is settled (after the loop's minimum), else at least [`USUAL_PASSES`].
-#[must_use]
-pub fn passes_in_all(view: &crate::measure_loop::LoopView) -> usize {
-    let min = flatfield_dsp::stopping::MIN_ROUNDS;
-    let settled = view.pushing == 0 && view.steady.iter().all(|s| *s);
-    if view.rounds >= min && settled {
-        view.rounds
+const LATE: &str = "A little longer: this speaker needs more passes";
+
+pub(crate) fn close_action(label: &str, narrow: bool) -> String {
+    let who = speaker_word(label).to_lowercase();
+    if narrow {
+        format!("{} speaker up close", speaker_word(label))
     } else {
-        USUAL_PASSES.max(min).max(view.rounds + 1)
+        format!("Measure {who} speaker up close")
     }
 }
 
-/// Passes a spot usually takes on a laptop (the loop stops at 2 at the soonest, 8 at most).
-pub const USUAL_PASSES: usize = 5;
+// Nearest-rank 90th percentile by spot in three recorded laptop sessions.
+// Use the loop limit beyond the measured spots.
+fn expected_passes(spot: usize) -> usize {
+    match spot {
+        0 => 5,
+        1 => 7,
+        _ => flatfield_dsp::push::MAX_ROUNDS,
+    }
+}
 
-/// Sweeps the first spot plays before its first pass to find how loud each speaker may go.
-pub const PROBE_SWEEPS: f64 = 11.0;
+fn passes_in_all(view: &crate::measure_loop::LoopView, spot: usize) -> usize {
+    let min = flatfield_dsp::stopping::MIN_ROUNDS;
+    if view.rounds >= min && view.pushing == 0 && view.steady.iter().all(|s| *s) {
+        view.rounds
+    } else {
+        expected_passes(spot).max(min).max(view.rounds + 1)
+    }
+}
 
 impl FlatfieldApp {
+    // With Back and Measure again beside it, the full close-mic label needs
+    // a 400-point window at the standard text size.
+    pub(crate) fn compact_close_action(&self, ui: &egui::Ui) -> bool {
+        ui.ctx().input(|i| i.viewport_rect().width()) < 400.0 * self.text_scale
+    }
+
     /// Where spot `i` is, by the name the picture uses: "your left ear", "seat 2".
     #[must_use]
     pub fn spot_place(&self, i: usize) -> String {
@@ -112,13 +126,15 @@ impl FlatfieldApp {
         self.spot_labels().len() as f64 * self.sweep_s() + WORK_S
     }
 
-    /// About how long one spot takes, seconds: the fewest passes the loop takes.
+    /// Seconds for this spot, including the first spot’s stepped volume check.
     #[must_use]
     pub fn spot_estimate_s(&self) -> f64 {
         let probe = self.spots.iter().all(Option::is_none) && self.safe_ceiling.is_none();
-        USUAL_PASSES as f64 * self.pass_s()
+        expected_passes(self.current_spot) as f64 * self.pass_s()
             + if probe {
-                PROBE_SWEEPS * self.sweep_s()
+                let steps =
+                    (flatfield_dsp::push::CEILING_DB / crate::safe_level::PROBE_STEP_DB).ceil();
+                self.spot_channels().len() as f64 * (1.0 + steps) * self.sweep_s()
             } else {
                 0.0
             }
@@ -149,7 +165,8 @@ impl FlatfieldApp {
                 Work::Sweeping if st.is_some_and(|s| s.events > 0) => playing + WORK_S,
                 _ => WORK_S + self.pass_s(),
             };
-            let after = passes_in_all(&view).saturating_sub(view.rounds + 1) as f64 * self.pass_s();
+            let after = passes_in_all(&view, run.spot).saturating_sub(view.rounds + 1) as f64
+                * self.pass_s();
             this + after
         };
         *shown = shown.min(now);
@@ -158,27 +175,43 @@ impl FlatfieldApp {
 
     /// The Measure page's instruction and time.
     #[must_use]
-    pub fn measure_guide(&self) -> Guide {
+    pub fn measure_guide(&self, narrow: bool) -> Guide {
         let cur = self.current_spot;
         let place = self.spot_place(cur);
         let counting = self.spot_status.as_ref().and_then(|s| s.countdown_s);
         let left = self.measure_left_s();
-        let first = self
+        let view = self
             .spot_run
             .as_ref()
             .filter(|r| r.close.is_none())
-            .and_then(|r| self.loop_view_of(r.spot))
-            .is_none_or(|v| v.rounds == 0);
+            .and_then(|r| self.loop_view_of(r.spot));
+        // Finishing the expected pass is not evidence of another sweep.
+        let extra_pass = view.as_ref().is_some_and(|v| {
+            let pass = match v.work {
+                Work::Idle => return false,
+                Work::Sweeping => v.rounds + 1,
+                Work::Combining { rounds } => rounds,
+                Work::Solving { .. } => v.rounds,
+            };
+            pass > expected_passes(cur)
+        });
         let time_now = || match (counting, left) {
             (Some(c), _) => starts_in(c),
-            (None, Some(l))
-                if first && self.spot_run.as_ref().is_some_and(|r| r.close.is_none()) =>
-            {
+            (None, Some(l)) if view.as_ref().is_some_and(|v| v.rounds == 0) => {
                 about_roughly(l, "left")
             }
-            (None, Some(l)) => about(l, "left"),
+            (None, Some(_)) if extra_pass => LATE.to_string(),
+            (None, Some(l)) => about(l.max(1.0), "left"),
             (None, None) => String::new(),
         };
+        if !self.is_measuring()
+            && let Some(msg) = &self.error_message
+        {
+            return Guide {
+                step: split_error(msg).1,
+                time: String::new(),
+            };
+        }
         if let Some(label) = self.close_mic_label() {
             let who = speaker_word(&label).to_lowercase();
             return if self.is_measuring() {
@@ -189,8 +222,8 @@ impl FlatfieldApp {
             } else {
                 Guide {
                     step: format!(
-                        "Hold the mic 2 cm from the {who} speaker, then press Measure {who} \
-                         speaker up close"
+                        "Hold the mic 2 cm from the {who} speaker, then press {}",
+                        close_action(&label, narrow)
                     ),
                     time: "Takes about 15 s".to_string(),
                 }
@@ -200,12 +233,6 @@ impl FlatfieldApp {
             return Guide {
                 step: format!("Hold still and keep quiet: mic at {place}"),
                 time: time_now(),
-            };
-        }
-        if let Some(msg) = &self.error_message {
-            return Guide {
-                step: split_error(msg).1,
-                time: String::new(),
             };
         }
         if self.needs_sub_answer() {
@@ -231,7 +258,13 @@ impl FlatfieldApp {
         }
         match self.next_unmeasured() {
             Some(i) => {
-                let left = self.spots.iter().filter(|s| s.is_none()).count();
+                let left: usize = self
+                    .spots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_none())
+                    .map(|(i, _)| expected_passes(i))
+                    .sum();
                 Guide {
                     step: format!(
                         "Spot {} done. Next: move the mic to {} (spot {}), then press Next spot",
@@ -239,7 +272,7 @@ impl FlatfieldApp {
                         self.spot_place(i),
                         i + 1
                     ),
-                    time: about_roughly(left as f64 * estimate, "to go"),
+                    time: about_roughly(left as f64 * self.pass_s(), "to go"),
                 }
             }
             None => Guide {
@@ -295,7 +328,7 @@ pub(crate) fn draw_guide(ui: &mut egui::Ui, tokens: &Tokens, g: &Guide, longest:
             egui::text::LayoutJob::simple(text.to_string(), font.clone(), tokens.accent_text, w);
         ui.painter().layout_job(job)
     };
-    let rows = lay(LONGEST_TIME).rows.len().max(1);
+    let rows = lay(LONGEST_TIME).rows.len().max(lay(LATE).rows.len());
     let galley = lay(&g.time);
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(w, rows as f32 * ui.text_style_height(&time)),
@@ -303,4 +336,33 @@ pub(crate) fn draw_guide(ui: &mut egui::Ui, tokens: &Tokens, g: &Guide, longest:
     );
     ui.painter().galley(rect.min, galley, tokens.accent_text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, g.time.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn estimate_covers_recorded_spots() {
+        let mut h = egui_kittest::Harness::builder()
+            .build_eframe(|cc| FlatfieldApp::new(cc, crate::synthetic_laptop_backend(), true));
+        let a = h.state_mut();
+        let sweep = a.sweep_s();
+        let pass = a.pass_s();
+        assert_eq!(a.spot_estimate_s(), 5.0 * pass + 10.0 * sweep);
+        for (spot, counts) in [[4, 5, 5], [6, 5, 7], [2, 6, 8]].into_iter().enumerate() {
+            assert_eq!(Some(expected_passes(spot)), counts.into_iter().max());
+            a.current_spot = spot;
+            let time = about_roughly(a.spot_estimate_s(), "at this spot");
+            println!("{counts:?}: {time}");
+            assert_eq!(
+                time,
+                [
+                    "About 4 minutes at this spot",
+                    "About 3.5 minutes at this spot",
+                    "About 4 minutes at this spot"
+                ][spot]
+            );
+            a.safe_ceiling = Some(vec![]);
+        }
+    }
 }

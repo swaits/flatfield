@@ -32,7 +32,7 @@ impl FlatfieldApp {
         self.level_view.as_ref()
     }
 
-    /// The level setting noted when the person pressed Next (for Verify).
+    /// The level setting noted when the person pressed Next.
     #[must_use]
     pub fn level_setting(&self) -> Option<&LevelUpdate> {
         self.connected.level_setting()
@@ -275,7 +275,7 @@ impl FlatfieldApp {
                 )
             ),
             _ if self.is_level_running() => "Test sound starts in a moment".to_string(),
-            _ => "The test sound plays for up to 2 minutes".to_string(),
+            _ => String::new(),
         }
     }
 
@@ -420,7 +420,12 @@ impl FlatfieldApp {
                 "Start test sound"
             };
             let btn_h = PRIMARY_BTN_HEIGHT.max(ui.text_style_height(&TextStyle::Button) + 12.0);
-            let btn = egui::Button::new(label).min_size(vec2(160.0, btn_h));
+            let btn = crate::views::chrome::action_button(
+                label,
+                !running && !self.can_continue_from_level() && self.retry.is_none(),
+                tokens,
+            )
+            .min_size(vec2(160.0, btn_h));
             ui.horizontal_wrapped(|ui| {
                 start = ui.add_enabled(!running, btn).clicked();
                 ui.add_space(SPACE_SM);
