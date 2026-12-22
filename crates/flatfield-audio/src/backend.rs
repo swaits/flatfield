@@ -140,13 +140,13 @@ pub struct LoopStreamRequest {
     pub stop: StopHandle,
     /// Live linear gain on the loop (f64 bits, 0..=1), read by every output
     /// callback, so the level can change while the loop plays.
-    pub gain: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) gain: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LoopStreamRequest {
     /// Play the loop `db` dB under its own level from the next output callback.
     pub fn set_quieter_db(&self, db: f64) {
-        let g = 10f64.powf(-db.max(0.0) / 20.0);
+        let g = crate::dbfs_to_linear(crate::safety::playback_dbfs(-db, 0.0));
         self.gain
             .store(g.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }

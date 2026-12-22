@@ -251,7 +251,7 @@ fn level_loop_for_bands(fs: f64, digital_dbfs: f64, bands: &[f64]) -> Vec<f64> {
     let mut x = irfft(&spec, LOOP_N);
     let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let g = if peak > 0.0 {
-        dbfs_to_linear(digital_dbfs) / peak
+        dbfs_to_linear(crate::safety::playback_dbfs(digital_dbfs, 0.0)) / peak
     } else {
         0.0
     };
@@ -378,6 +378,10 @@ pub fn run_level(
     req: LevelRequest,
     on_update: &mut dyn FnMut(&LevelUpdate),
 ) -> Result<LevelOutcome, AudioError> {
+    let digital = crate::safety::playback_dbfs(req.digital_dbfs, req.ceiling_dbfs);
+    if !digital.is_finite() {
+        return Err(AudioError::Backend("Invalid playback level.".into()));
+    }
     let fs = f64::from(req.sample_rate);
     let n = req.bands.len();
     let cal = |i: usize| req.cal_db.get(i).copied().unwrap_or(0.0);
@@ -402,7 +406,7 @@ pub fn run_level(
         .enumerate()
         .map(|(i, &m)| to_spl(m, i))
         .collect();
-    let digital = req.digital_dbfs.min(req.ceiling_dbfs);
+
     let mut update = LevelUpdate {
         bands: req.bands.clone(),
         noise_spl: noise_spl.clone(),

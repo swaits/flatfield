@@ -2,7 +2,7 @@
 //! ramp controller, RMS/peak meters, SPL conversion, and noise-floor
 //! measurement. All pure and unit-testable without hardware.
 
-use crate::{dbfs_to_linear, linear_to_dbfs};
+use crate::{dbfs_to_linear, linear_to_dbfs, safety::playback_dbfs};
 use std::f64::consts::PI;
 
 /// Deterministic PRNG (xorshift64*) so stimulus generation is reproducible.
@@ -176,8 +176,12 @@ pub struct LevelRamp {
 impl LevelRamp {
     /// Defaults: start at -60 dBFS, at most +6 dB per step.
     pub fn new(target_spl_db: f64, ceiling_dbfs: f64) -> Self {
+        let mut ceiling_dbfs = playback_dbfs(0.0, ceiling_dbfs);
+        if !target_spl_db.is_finite() {
+            ceiling_dbfs = f64::NEG_INFINITY;
+        }
         Self {
-            current_dbfs: (-60.0f64).min(ceiling_dbfs),
+            current_dbfs: playback_dbfs(-60.0, ceiling_dbfs),
             ceiling_dbfs,
             target_spl_db,
             max_step_db: 6.0,
@@ -185,7 +189,7 @@ impl LevelRamp {
     }
 
     pub fn with_start(mut self, start_dbfs: f64) -> Self {
-        self.current_dbfs = start_dbfs.min(self.ceiling_dbfs);
+        self.current_dbfs = playback_dbfs(start_dbfs, self.ceiling_dbfs);
         self
     }
 
@@ -208,19 +212,19 @@ impl LevelRamp {
         sensitivity_dbfs_at_94db_spl: f64,
     ) -> RampDecision {
         let spl = spl_from_dbfs(measured_rms_dbfs, sensitivity_dbfs_at_94db_spl);
-        if spl >= self.target_spl_db {
-            return RampDecision::Reached {
-                dbfs: self.current_dbfs,
-            };
+        if !spl.is_finite() {
+            self.current_dbfs = f64::NEG_INFINITY;
         }
-        if self.current_dbfs >= self.ceiling_dbfs {
-            return RampDecision::CeilingReached {
-                dbfs: self.current_dbfs,
-            };
+        let dbfs = self.current_dbfs;
+        if dbfs.is_finite() && spl >= self.target_spl_db {
+            return RampDecision::Reached { dbfs };
+        }
+        if !dbfs.is_finite() || dbfs >= self.ceiling_dbfs {
+            return RampDecision::CeilingReached { dbfs };
         }
         // Step toward the needed increase, capped for hearing safety.
         let need = (self.target_spl_db - spl).clamp(0.5, self.max_step_db);
-        self.current_dbfs = (self.current_dbfs + need).min(self.ceiling_dbfs);
+        self.current_dbfs = playback_dbfs(self.current_dbfs + need, self.ceiling_dbfs);
         RampDecision::Continue {
             next_dbfs: self.current_dbfs,
         }

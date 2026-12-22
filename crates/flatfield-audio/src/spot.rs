@@ -255,7 +255,9 @@ const BEEP_BELOW_SWEEP_DB: f64 = 6.0;
 /// louder than the sweep and under the same hard ceiling.
 fn beep_request(base: &MeasureRequest) -> PlayRecordRequest {
     let fs = f64::from(base.sample_rate);
-    let amp = crate::dbfs_to_linear(base.level_dbfs.min(base.ceiling_dbfs) - BEEP_BELOW_SWEEP_DB);
+    let amp = crate::dbfs_to_linear(
+        crate::safety::playback_dbfs(base.level_dbfs, base.ceiling_dbfs) - BEEP_BELOW_SWEEP_DB,
+    );
     let n = (BEEP_S * fs) as usize;
     let stimulus: Vec<f64> = (0..n)
         .map(|i| {
@@ -284,7 +286,7 @@ fn level_check_request(
     level_dbfs: f64,
 ) -> PlayRecordRequest {
     let fs = f64::from(base.sample_rate);
-    let amp = dbfs_to_linear(level_dbfs.min(base.ceiling_dbfs));
+    let amp = dbfs_to_linear(crate::safety::playback_dbfs(level_dbfs, base.ceiling_dbfs));
     let mut params = base.preset.params(fs, amp);
     params.len = LEVEL_CHECK_SWEEP_LEN;
     let mut chirp = RefParams::default_at(fs);
@@ -313,7 +315,7 @@ fn check_level(
     channel: usize,
     c: LevelCheck,
 ) -> Result<f64, MeasureError> {
-    let mut level = base.level_dbfs.min(base.ceiling_dbfs);
+    let mut level = base.playback_level()?;
     for _ in 0..3 {
         let cap = backend.play_record(
             &base.output_device,
@@ -325,9 +327,9 @@ fn check_level(
         }
         let heard = measure_meters(&cap.samples);
         if !heard.clipping {
-            return Ok((level + c.target_peak_dbfs - heard.peak_dbfs)
-                .min(c.max_level_dbfs.min(base.ceiling_dbfs))
-                .max(c.min_level_dbfs));
+            let next = (level + c.target_peak_dbfs - heard.peak_dbfs)
+                .clamp(c.min_level_dbfs, c.max_level_dbfs);
+            return Ok(crate::safety::playback_dbfs(next, base.ceiling_dbfs));
         }
         level = (level - LEVEL_CHECK_BACK_OFF_DB).max(c.min_level_dbfs);
     }
@@ -345,6 +347,17 @@ pub fn measure_spot(
     req: &SpotRequest,
     events: &Sender<SpotEvent>,
 ) -> Result<SpotResult, MeasureError> {
+    req.base.playback_level()?;
+    if let Some(c) = req.level_check
+        && (![c.target_peak_dbfs, c.min_level_dbfs, c.max_level_dbfs]
+            .into_iter()
+            .all(f64::is_finite)
+            || c.min_level_dbfs > c.max_level_dbfs)
+    {
+        return Err(AudioError::Backend("Invalid level check settings.".into()).into());
+    }
+    let delay = Duration::try_from_secs_f64(req.start_delay_s)
+        .map_err(|_| AudioError::Backend("Invalid start delay.".into()))?;
     let fs = req.base.sample_rate as f64;
     let sweep_params: SweepParams = req.base.preset.params(fs, 1.0);
     let sweep_len = sweep_params.len;
@@ -377,7 +390,7 @@ pub fn measure_spot(
         take_s,
         planned: targets * repeats,
         done: 0,
-        delay_left_s: req.start_delay_s.max(0.0),
+        delay_left_s: req.start_delay_s,
     }));
 
     let send = |target: &str, repeat: usize, of: usize, phase: Phase, peak: Option<f64>| {
@@ -407,7 +420,9 @@ pub fn measure_spot(
     // Start delay: a visible countdown, Stop checked every 20 ms.
     let first = req.channels.first().map_or("", |c| c.label.as_str());
     let mut beeped = [false; 3];
-    let delay_end = Instant::now() + Duration::from_secs_f64(req.start_delay_s.max(0.0));
+    let delay_end = Instant::now()
+        .checked_add(delay)
+        .ok_or_else(|| AudioError::Backend("Start delay is too long.".into()))?;
     loop {
         if req.base.stop.is_stopped() {
             return Err(MeasureError::Stopped);
@@ -832,6 +847,24 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[test]
+    fn bad_number_in_delay_or_level_check_never_plays() {
+        let be = FakeBackend::with_closure(|_| panic!("played"));
+        let mut req = request();
+        let tx = mpsc::channel().0;
+        for delay in [f64::INFINITY, f64::NAN, -1.0, f64::MAX] {
+            req.start_delay_s = delay;
+            assert!(measure_spot(&be, &req, &tx).is_err());
+        }
+        req.start_delay_s = 0.0;
+        req.level_check = Some(LevelCheck {
+            target_peak_dbfs: f64::NAN,
+            max_level_dbfs: -11.0,
+            min_level_dbfs: -60.0,
+        });
+        assert!(measure_spot(&be, &req, &tx).is_err());
     }
 
     #[test]
