@@ -5,16 +5,25 @@ set -euo pipefail
 
 distro=${1:-}
 action=${2:-build}
+case "$action" in
+    build|smoke|both) ;;
+    *) echo 'Expected build, smoke or both' >&2; exit 2 ;;
+esac
 case "$distro" in
+    all)
+        bash "$0" arch "$action" & arch_job=$!
+        bash "$0" deb "$action" & deb_job=$!
+        trap 'kill "$arch_job" "$deb_job" 2>/dev/null || true' INT TERM
+        status=0
+        wait "$arch_job" || status=1
+        wait "$deb_job" || status=1
+        exit "$status"
+        ;;
     arch) build_image=${FLATFIELD_ARCH_IMAGE:-docker.io/library/archlinux:base-devel}
           smoke_image=${FLATFIELD_ARCH_SMOKE_IMAGE:-docker.io/library/archlinux:base} ;;
     deb) build_image=${FLATFIELD_DEBIAN_BUILD_IMAGE:-docker.io/library/rust:1-trixie}
          smoke_image=${FLATFIELD_DEBIAN_IMAGE:-docker.io/library/debian:trixie-slim} ;;
-    *) echo 'Usage: packaging/containers.sh arch|deb [build|smoke|both]' >&2; exit 2 ;;
-esac
-case "$action" in
-    build|smoke|both) ;;
-    *) echo 'Expected build, smoke or both' >&2; exit 2 ;;
+    *) echo 'Usage: packaging/containers.sh arch|deb|all [build|smoke|both]' >&2; exit 2 ;;
 esac
 
 source_dir=$(pwd -P)

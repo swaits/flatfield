@@ -28,7 +28,7 @@ build_as_user() {
 cd /src
 if [[ $distro == deb ]]; then
     if ! command -v cargo-about >/dev/null; then
-        build_as_user cargo install --locked --version 0.9.3 cargo-about
+        build_as_user cargo install --locked --features cli --version 0.9.3 cargo-about
     fi
     build_as_user python3 packaging/linux.py deb /work/packages
     cp /work/packages/*.deb /out/

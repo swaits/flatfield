@@ -61,7 +61,7 @@ def deb(output):
         (root / "DEBIAN").mkdir()
         (root / "DEBIAN/control").write_text(
             f"Package: flatfield\nVersion: {version}\nArchitecture: {architecture}\n"
-            "Section: sound\nPriority: optional\nMaintainer: Flatfield <https://github.com/swaits/flatfield>\n"
+            "Section: sound\nPriority: optional\nMaintainer: Flatfield <swaits@users.noreply.github.com>\n"
             "Homepage: https://github.com/swaits/flatfield\n"
             f"Depends: {libraries}, coreutils, desktop-file-utils, libegl1, libvulkan1, "
             "libwayland-client0, libx11-xcb1, libxkbcommon-x11-0, pipewire-alsa, "

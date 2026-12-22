@@ -40,7 +40,7 @@ jobs:
       - name: Prepare native toolchain
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
-          cargo install --locked --version 0.9.3 cargo-about
+          cargo install --locked --features cli --version 0.9.3 cargo-about
       - name: Check microphone selection and Stereo through export
         run: cargo test --locked --release -p flatfield-app --test workflow -- stereo_ umik --test-threads=1
       - name: Check native audio routing

@@ -1,7 +1,6 @@
 """Prepare a local release or explicitly publish its verified tag to GitHub."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import platform
@@ -41,12 +40,12 @@ def changelog_entry(version):
     return f"## {version}\n\n{subjects or '- Packaging release.'}\n"
 
 
-def package_commands():
+def package_command():
     system = platform.system()
     if system == "Linux":
-        return [["bash", "packaging/containers.sh", distro, "both"] for distro in ("arch", "deb")]
+        return ["bash", "packaging/containers.sh", "all", "both"]
     if system in ("Darwin", "Windows"):
-        return [["bash", "packaging/native.sh"]]
+        return ["bash", "packaging/native.sh"]
     raise ValueError(f"Flatfield does not package on {system}.")
 
 
@@ -63,13 +62,12 @@ def prepare(version, dry_run):
     branch = output("git", "symbolic-ref", "--short", "HEAD")
     before = output("git", "rev-parse", "HEAD")
     entry = changelog_entry(version)
-    commands = package_commands()
+    command = package_command()
     if dry_run:
         print(f"Release {tag} on {branch} ({before[:12]})\n\n{entry}")
         print("Would update Cargo.toml, Cargo.lock, packaging/PKGBUILD and CHANGELOG.md.")
         print("Would run just check, then build and verify the native packages:")
-        for command in commands:
-            print(" ", " ".join(command))
+        print(" ", " ".join(command))
         print(f"Would create a local release commit and tag {tag}.")
         return
 
@@ -96,8 +94,7 @@ def prepare(version, dry_run):
             changelog.write_text(f"# Changelog\n\n{entry}\n{notes}", encoding="utf-8")
             run("cargo", "update", "--workspace", cwd=stage)
             run("just", "check", cwd=stage)
-            with ThreadPoolExecutor(max_workers=len(commands)) as pool:
-                list(pool.map(lambda command: run(*command, cwd=stage), commands))
+            run(*command, cwd=stage)
             run("git", "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", "packaging/PKGBUILD", cwd=stage)
             run("git", "commit", "-m", f"Release Flatfield {version}", cwd=stage)
             release = output("git", "rev-parse", "HEAD", cwd=stage)
