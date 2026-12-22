@@ -48,6 +48,7 @@ pub(crate) fn counter(
     ui: &mut Ui,
     rect: Rect,
     name: &str,
+    lbl_id: egui::Id,
     value: &mut usize,
     range: RangeInclusive<usize>,
 ) -> bool {
@@ -108,28 +109,57 @@ pub(crate) fn counter(
         }
     }
     let field = rect.shrink2(vec2(side, 2.));
-    ui.place(field, egui::DragValue::new(value).range(range).speed(0.1));
+    ui.place(field, egui::DragValue::new(value).range(range).speed(0.1))
+        .labelled_by(lbl_id);
     *value != before
 }
 
-fn description(ui: &Ui, area: Rect, title: &str, words: &str, t: &Tokens) {
+fn measure_description(ui: &Ui, width: f32, title: &str, words: &str, t: &Tokens) -> f32 {
+    let body_sz = egui::TextStyle::Body.resolve(ui.style()).size + 1.0;
+    let small_sz = egui::TextStyle::Small.resolve(ui.style()).size + 1.0;
+    let label = ui.painter().layout(
+        title.to_owned(),
+        FontId::proportional(body_sz),
+        t.text,
+        width.max(40.0),
+    );
+    let hint = ui.painter().layout(
+        words.to_owned(),
+        FontId::proportional(small_sz),
+        t.text_muted,
+        width.max(40.0),
+    );
+    label.size().y + hint.size().y + 3.0
+}
+
+fn description(ui: &mut Ui, area: Rect, title: &str, words: &str, t: &Tokens) -> egui::Id {
+    let body_sz = egui::TextStyle::Body.resolve(ui.style()).size + 1.0;
+    let small_sz = egui::TextStyle::Small.resolve(ui.style()).size + 1.0;
     let p = ui.painter_at(area);
     let label = p.layout(
         title.to_owned(),
-        FontId::proportional(15.),
+        FontId::proportional(body_sz),
         t.text,
-        area.width(),
+        area.width().max(40.0),
     );
     let hint = p.layout(
         words.to_owned(),
-        FontId::proportional(13.),
+        FontId::proportional(small_sz),
         t.text_muted,
-        area.width(),
+        area.width().max(40.0),
     );
     let top = area.center().y - (label.size().y + hint.size().y + 3.) / 2.;
     let y = top + label.size().y + 3.;
+    let lbl_rect = Rect::from_min_size(pos2(area.left(), top), label.size());
+    let resp = ui.interact(
+        lbl_rect,
+        ui.make_persistent_id(("setup_desc", title)),
+        Sense::hover(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
     p.galley(pos2(area.left(), top), label, t.text);
     p.galley(pos2(area.left(), y), hint, t.text_muted);
+    resp.id
 }
 
 fn row(
@@ -142,27 +172,60 @@ fn row(
     seat: bool,
 ) -> bool {
     let w = if area.width() < 380. { 102. } else { 132. };
-    let field = Rect::from_center_size(pos2(area.right() - w / 2., area.center().y), vec2(w, 38.));
+    let h = 38.0_f32.max(ui.text_style_height(&egui::TextStyle::Body) + 14.0);
+    let field = Rect::from_center_size(pos2(area.right() - w / 2., area.center().y), vec2(w, h));
     let mut label = area;
     label.max.x = field.left() - 8.;
-    description(ui, label, title, hint, t);
+    let lbl_id = description(ui, label, title, hint, t);
     counter(
         ui,
         field,
         if seat { "seat" } else { "subwoofer" },
+        lbl_id,
         value,
         usize::from(seat)..=999,
     )
 }
 
 /// Laptop and Stereo both use two playback channels even when bass is managed downstream.
-pub(crate) fn equipment(ui: &mut Ui, laptop: bool, subs: &mut usize) {
-    let t = Tokens::dark();
-    let narrow = ui.available_width() < 440.;
-    let (panel, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if narrow { 218. } else { 190. }),
-        Sense::hover(),
-    );
+pub(crate) fn equipment(ui: &mut Ui, t: &Tokens, laptop: bool, subs: &mut usize) {
+    let avail = ui.available_width();
+    let narrow = avail < 440.;
+    let pad = if narrow { 10. } else { 16. };
+    let inner_w = (avail - 2.0 * pad).max(80.0);
+    let icon_width = (inner_w * 0.38).min(200.);
+    let label_gap = if narrow { 6. } else { 20. };
+    let top_text_w = (inner_w - icon_width - label_gap).max(80.0);
+    let (top_title, top_hint) = if laptop {
+        ("Built-in speakers", "Keep your screen at its usual angle.")
+    } else {
+        (
+            "Left and right",
+            "On a desk or in a room. Keep your usual crossover settings.",
+        )
+    };
+    let top_h = (if narrow { 114.0_f32 } else { 96.0_f32 })
+        .max(measure_description(ui, top_text_w, top_title, top_hint, t) + 12.);
+    let counter_w = if inner_w < 380. { 102. } else { 132. };
+    let sub_words = match *subs {
+        0 => "Count subs anywhere in the room.",
+        1 => "Leave it on in its usual spot.",
+        _ => "Leave them on in their usual spots.",
+    };
+    let sub_text_w = if laptop {
+        inner_w
+    } else {
+        (inner_w - if inner_w > 300. { 64. } else { 0. } - counter_w - 8.).max(80.0)
+    };
+    let (sub_title, sub_hint) = if laptop {
+        ("One listener", "Use your usual sitting position.")
+    } else {
+        ("Subwoofers", sub_words)
+    };
+    let sub_h = (if narrow { 76.0_f32 } else { 62.0_f32 })
+        .max(measure_description(ui, sub_text_w, sub_title, sub_hint, t) + 14.);
+    let total_h = (if narrow { 218.0_f32 } else { 190.0_f32 }).max(top_h + sub_h + 2.0 * pad + 10.);
+    let (panel, _) = ui.allocate_exact_size(vec2(avail, total_h), Sense::hover());
     let p = ui.painter_at(panel);
     p.rect(
         panel,
@@ -171,40 +234,15 @@ pub(crate) fn equipment(ui: &mut Ui, laptop: bool, subs: &mut usize) {
         Stroke::new(1., t.border),
         egui::StrokeKind::Inside,
     );
-    let inner = panel.shrink(if narrow { 10. } else { 16. });
-    let (top, sub) = inner.split_top_bottom_at_y(inner.bottom() - if narrow { 76. } else { 62. });
-    let icon_width = (top.width() * 0.38).min(200.);
+    let inner = panel.shrink(pad);
+    let (top, sub) = inner.split_top_bottom_at_y(inner.bottom() - sub_h);
     let (pic, mut label) = top.split_left_right_at_x(top.left() + icon_width);
     paint_gear(&p, pic.shrink(4.), if laptop { "laptop" } else { "pair" });
-    label.min.x += if narrow { 6. } else { 20. };
-    let mut ink = t;
-    ink.text_muted = Color32::from_rgb(194, 192, 200);
-    if laptop {
-        description(
-            ui,
-            label,
-            "Built-in speakers",
-            "Keep your screen at its usual angle.",
-            &ink,
-        );
-    } else {
-        description(
-            ui,
-            label,
-            "Left and right",
-            "On a desk or in a room. Keep your usual crossover settings.",
-            &ink,
-        );
-    }
+    label.min.x += label_gap;
+    description(ui, label, top_title, top_hint, t);
     p.hline(inner.x_range(), sub.top(), Stroke::new(1., t.border));
     if laptop {
-        description(
-            ui,
-            sub,
-            "One listener",
-            "Use your usual sitting position.",
-            &ink,
-        );
+        description(ui, sub, sub_title, sub_hint, t);
     } else {
         let mut area = sub.translate(vec2(0., 4.));
         if area.width() > 300. {
@@ -213,25 +251,27 @@ pub(crate) fn equipment(ui: &mut Ui, laptop: bool, subs: &mut usize) {
             area = rest;
             area.min.x += 8.;
         }
-        let words = match *subs {
-            0 => "Count subs anywhere in the room.",
-            1 => "Leave it on in its usual spot.",
-            _ => "Leave them on in their usual spots.",
-        };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        *child.visuals_mut() = egui::Visuals::dark();
-        row(&mut child, area, &ink, "Subwoofers", words, subs, false);
+        row(&mut child, area, t, "Subwoofers", sub_words, subs, false);
     }
 }
 
 pub(crate) fn listening(ui: &mut Ui, t: &Tokens, seats: &mut usize, laptop: bool) -> bool {
-    let narrow = ui.available_width() < 440.;
+    let avail = ui.available_width();
+    let narrow = avail < 440.;
     let mut changed = false;
     if !laptop {
-        let (area, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), if narrow { 72. } else { 55. }),
-            Sense::hover(),
+        let counter_w = if avail < 380. { 102. } else { 132. };
+        let seat_h = (if narrow { 72.0_f32 } else { 55.0_f32 }).max(
+            measure_description(
+                ui,
+                (avail - counter_w - 8.).max(80.0),
+                "Seats to tune",
+                "Count the places you want to tune. Any layout works.",
+                t,
+            ) + 12.,
         );
+        let (area, _) = ui.allocate_exact_size(vec2(avail, seat_h), Sense::hover());
         changed = row(
             ui,
             area,
@@ -255,10 +295,10 @@ pub(crate) fn listening(ui: &mut Ui, t: &Tokens, seats: &mut usize, laptop: bool
     } else {
         "At ear height, centered on each seat. Any order."
     };
-    let (area, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if narrow { 85. } else { 67. }),
-        Sense::hover(),
-    );
+    let head_w = if narrow { 66. } else { 96. };
+    let card_h = (if narrow { 85.0_f32 } else { 67.0_f32 })
+        .max(measure_description(ui, (avail - head_w - 12.).max(80.0), &title, hint, t) + 16.);
+    let (area, _) = ui.allocate_exact_size(vec2(avail, card_h), Sense::hover());
     let p = ui.painter_at(area);
     p.rect(
         area,

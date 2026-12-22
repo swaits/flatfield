@@ -743,7 +743,7 @@ fn a_failed_solve_offers_try_again() {
             |ui, (rs, spots): &mut (ReviewState, Vec<Option<SpotMeasurement>>)| {
                 let tokens = crate::theme::apply_theme_to_ui(ui, crate::theme::ThemeMode::Dark);
                 let ctx = ui.ctx().clone();
-                rs.draw(ui, &ctx, &tokens, spots, None, false);
+                rs.draw(ui, &ctx, &tokens, spots, false, (None, None));
             },
             (rs, spots),
         );
@@ -763,5 +763,49 @@ fn invalid_decisions_bounds_are_rejected() {
         r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":10.0,"channel_mode":"linked"}"#,
     ] {
         assert!(serde_json::from_str::<Decisions>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn review_verdict_empty_range_scored_points_and_asymmetry() {
+    use crate::chart::{Line, hz_edge};
+    assert_eq!(Line::After.names().1, "After (predicted)");
+    let (freqs, base) = (grid(), db_curve(75.0, 800.0, 0.7, 5.0));
+    let mk = |name: &str, q: f64| {
+        let s0 = freqs
+            .iter()
+            .zip(&base)
+            .map(|(&f, &v)| if f < q { f64::NAN } else { v })
+            .collect();
+        ChannelMeasurements {
+            name: name.into(),
+            positions: vec![s0, base.clone()],
+            weights: vec![1.0, 1.0],
+        }
+    };
+    let mut d = Decisions::for_scenario(ScenarioKind::Stereo);
+    (d.target, d.correct_up_to_hz) = (TargetPreset::HarmanRoom, 500.0);
+    let e = compute_solve(&d, &[mk("Left", 550.0), mk("Right", 550.0)]);
+    let es = e.summary_sentence.to_lowercase();
+    assert!(es.contains("not enough was measured") && !es.contains("0.0 db"));
+    assert!(e.session_miss().1.is_nan());
+    let m = compute_solve(&d, &[mk("Left", 0.0), mk("Right", 550.0)]);
+    assert!(m.summary_sentence.contains("Right speaker did not"));
+    d.correct_up_to_hz = FULL_RANGE_HZ;
+    for (ql, qr, must) in [
+        (215.0, 215.0, "too quiet"),
+        (0.0, 150.0, "Only the left speaker plays below"),
+    ] {
+        let s = compute_solve(&d, &[mk("Left", ql), mk("Right", qr)]);
+        assert!(
+            s.summary_sentence.contains(must),
+            "{:?}",
+            s.summary_sentence
+        );
+        for sp in &s.speaker_plots {
+            let (lo, hi) = sp.scored_range.unwrap();
+            let (a, b) = (hz_edge(lo), hz_edge(hi));
+            assert!(s.summary_sentence.contains(&a) && s.summary_sentence.contains(&b));
+        }
     }
 }

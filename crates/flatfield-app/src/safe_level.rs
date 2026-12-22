@@ -38,19 +38,43 @@ pub const EAR_LIMIT_SPL: f64 = 85.0;
 /// figure, not this mic's.
 pub use flatfield_audio::pipewire::UNCALIBRATED_MARGIN_DB;
 
-/// Opaque device ids are inconclusive. Generic curves have no absolute reading.
+/// Whether `input` names the microphone model `cal` is for: `Some(true)` positively,
+/// `Some(false)` another miniDSP model, `None` unknown (any other name). A UMIK's
+/// name holds "umik" and its number in any spelling ("Umik-2", "UMIK 2", "umik_2",
+/// "UMIK2"); "U18dB" is a UMIK-1's card. A file with no model has no loudness to trust.
 pub(crate) fn mic_match(cal: &Calibration, input: &str) -> Option<bool> {
     use flatfield_cal::MicModel;
     let Some(model) = cal.model() else {
         return Some(true);
     };
-    let name = input.to_ascii_lowercase().replace("umik-", "umik");
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .find_map(|part| match part {
-            "umik1" => Some(model == MicModel::Umik1),
-            "umik2" => Some(model == MicModel::Umik2),
-            _ => None,
+    let name = input.to_ascii_lowercase();
+    let u18 = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|p| p == "u18db");
+    let named = u18.then_some(MicModel::Umik1).or_else(|| {
+        name.match_indices("umik").find_map(|(i, _)| {
+            match name[i + 4..]
+                .trim_start_matches(['-', '_', ' '])
+                .chars()
+                .next()
+            {
+                Some('1') => Some(MicModel::Umik1),
+                Some('2') => Some(MicModel::Umik2),
+                _ => None,
+            }
         })
+    })?;
+    Some(named == model)
+}
+
+/// The serial number in `input` when it differs from `cal`'s (C2-F2): the file may be
+/// another microphone of the same model.
+pub(crate) fn other_serial(cal: &Calibration, input: &str) -> Option<String> {
+    let want = cal.serial.as_deref()?.trim();
+    let shown = input
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|p| p.len() == 7 && (p.starts_with('7') || p.starts_with('8')))?;
+    (shown != want).then(|| shown.to_string())
 }
 
 /// The mic's sensitivity (RMS dBFS at 94 dB SPL) when the loudness it reads can be
@@ -102,12 +126,14 @@ impl LevelReading {
         }
     }
 
-    /// The reading nearest `f` (in octaves).
+    /// The reading nearest `f` (in octaves). A band that is not a number is no
+    /// reading (C3-F2).
     fn spl_at(&self, f: f64) -> Option<f64> {
         self.bands
             .iter()
             .min_by(|a, b| (a.0 / f).log2().abs().total_cmp(&(b.0 / f).log2().abs()))
             .map(|b| b.1)
+            .filter(|v| v.is_finite())
     }
 }
 
@@ -412,6 +438,20 @@ pub fn level_sentence(most_db: Option<f64>) -> String {
 mod tests {
     use super::*;
 
+    /// C3-F2: a band reading that is not a number is no reading, never room to rise.
+    #[test]
+    fn a_reading_that_is_not_a_number_is_no_reading() {
+        let base = MeasureRequest::new("o", "i");
+        let none = pre_ceiling(Some(&LevelReading::default()), &base);
+        for bad in [f64::NEG_INFINITY, f64::NAN, f64::INFINITY] {
+            let r = LevelReading {
+                bands: vec![(1_000.0, bad)],
+                calibrated: false,
+            };
+            assert_eq!(pre_ceiling(Some(&r), &base), none, "{bad}");
+        }
+    }
+
     #[test]
     fn ear_cap_holds_a_loud_calibrated_system() {
         let base = MeasureRequest::new("o", "i");
@@ -475,7 +515,30 @@ mod tests {
             assert_eq!(mic_match(&umik2, name), Some(true));
             assert!(ask(name, Some(&umik2)));
         }
-        assert!(ask("hw:CARD=U18dB", Some(&umik2)));
+        // C2-F1: only a microphone positively named a UMIK-2 is trusted for loudness.
+        for name in [
+            "UMIK 2",
+            "umik_2",
+            "alsa_input.usb-miniDSP_UMIK-2_8199999-00",
+        ] {
+            assert!(ask(name, Some(&umik2)), "{name}");
+        }
+        for name in [
+            "hw:CARD=U18dB",
+            "Built-in laptop mic",
+            "Dayton UMM-6",
+            "Focusrite Scarlett 2i2",
+            "UMIK_1",
+            "UMIK 1",
+            "i",
+        ] {
+            assert!(!ask(name, Some(&umik2)), "{name}");
+        }
+        assert_eq!(
+            other_serial(&umik2, "Umik-2_8100001-00"),
+            Some("8100001".into())
+        );
+        assert_eq!(other_serial(&umik2, "Umik-2_8199999-00"), None);
         for c in [Some(&umik1), Some(&plain), None] {
             assert!(!ask("UMIK-2", c));
         }

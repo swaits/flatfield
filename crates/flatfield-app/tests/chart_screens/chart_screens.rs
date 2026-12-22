@@ -419,11 +419,9 @@ fn measure_review_and_session_list_show_one_number() {
     }
     let (before, after) = s.session_miss();
     assert!(
-        s.summary_sentence.ends_with(&format!(
-            "{}.",
-            flatfield_app::chart::miss_words(before, after)
-        )),
-        "{}",
+        s.summary_sentence
+            .starts_with(&format!("Within {after:.1} dB of")),
+        "{} (before {before:.1})",
         s.summary_sentence
     );
     // The session list: the same number.
@@ -608,4 +606,106 @@ fn session_list_shows_each_sessions_error() {
         "{labels:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_verdict_range_volume_and_mic_notes() {
+    use flatfield_app::{chart::hz_edge, review::gain_change_words};
+    use flatfield_session::Session;
+    let save = |h: &mut Harness<'_, FlatfieldApp>, root: &Path| {
+        let (s, out, ctx) = (
+            h.state().solved_review().unwrap().clone(),
+            root.join("out"),
+            h.ctx.clone(),
+        );
+        h.state_mut().set_screen(Screen::Export);
+        let es = h.state_mut().export_state_mut();
+        es.set_parent_folder(&out);
+        es.set_name("check");
+        step_until(h, "export", |a| a.export_state().is_ready_for(&s));
+        assert!(h.state_mut().export_state_mut().save_all(&ctx, &s));
+        step_until(h, "save", |a| !a.export_state().is_saving());
+        out.join("check/README.md")
+    };
+    let open = |path: &Path, tag: &str| {
+        let dir = temp(tag);
+        let copy = dir.join(path.file_name().unwrap());
+        std::fs::copy(path, &copy).unwrap();
+        let mut h = harness(Vec2::new(1280.0, 800.0), false, &dir);
+        h.state_mut().open_session(&copy);
+        h.step();
+        h.state_mut().set_screen(Screen::Review);
+        step_until(&mut h, "solve", |a| a.solved_review().is_some());
+        (h, dir)
+    };
+    let fix =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old_session_2spot.flatfield");
+    let mut paths = vec![fix.clone()];
+    let sdir =
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/flatfield/sessions"));
+    for e in sdir
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if e.path().extension() == Some("flatfield".as_ref()) {
+            paths.push(e.path());
+        }
+    }
+    for (i, path) in paths.iter().enumerate() {
+        let (mut h, dir) = open(path, &format!("rv{i}"));
+        let s = h.state().solved_review().unwrap().clone();
+        for sp in &s.speaker_plots {
+            let (lo, hi) = sp.scored_range.unwrap();
+            let (a, b) = (hz_edge(lo), hz_edge(hi));
+            assert!(s.summary_sentence.contains(&a) && s.summary_sentence.contains(&b));
+        }
+        if i == 0 {
+            for sz in [(1280.0, 800.0), (960.0, 600.0), (390.0, 844.0)] {
+                h.set_size(Vec2::from(sz));
+                h.run_steps(3);
+                let v = h.get_by_label_contains("Within ").rect();
+                let spk = h.get_by_label("Left speaker").rect();
+                assert!(v.top() < spk.top() && v.bottom() < sz.1);
+            }
+            save(&mut h, &dir);
+            for r in h.state().export_state().results() {
+                let g = r.outcome.as_ref().unwrap().output_gain_db;
+                match r.profile_id.as_str() {
+                    "pipewire" | "equalizer-apo" | "camilladsp" => {
+                        assert!((s.exported_gain_db - g).abs() <= 0.05);
+                    }
+                    "easyeffects" => assert!((s.exported_gain_restored_db - g).abs() <= 0.05),
+                    _ => {}
+                }
+            }
+            let w = gain_change_words(s.exported_gain_db, s.exported_gain_restored_db);
+            assert!(s.speaker_plots.iter().all(|sp| sp.loudness.contains(&w)));
+        } else {
+            let cm = h.query_by_label_contains("Close-mic bass extended");
+            assert!(cm.is_some());
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    for (tag, bi, needle) in [
+        ("nocal", false, "no microphone calibration"),
+        ("builtin", true, "built-in microphone"),
+    ] {
+        let (d, mut s) = (temp(tag), Session::open(&fix).unwrap().session);
+        let f = d.join("m.flatfield");
+        (s.calibration, s.manifest.calibration) = (None, None);
+        if bi {
+            let inp = s.manifest.devices.input.as_mut().unwrap();
+            inp.plain_name = Some("Built-in microphone".into());
+        }
+        s.save(&f).unwrap();
+        let (mut h, d2) = open(&f, &format!("{tag}2"));
+        assert!(h.query_by_label_contains(needle).is_some());
+        let md = std::fs::read_to_string(save(&mut h, &d2)).unwrap();
+        assert!(md.contains(needle));
+        drop(h);
+        let _ = (std::fs::remove_dir_all(d2), std::fs::remove_dir_all(d));
+    }
 }
