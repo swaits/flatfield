@@ -4,7 +4,7 @@
 use egui::{Key, Vec2};
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::app::{Connected, ReadyToMeasure};
-use flatfield_app::listen::audio::{MAX_SONG_SECS, builtin_music, builtin_noise, decode_song};
+use flatfield_app::listen::song::{MAX_SONG_SECS, builtin_music, builtin_noise, decode_song};
 use flatfield_app::listen::{
     ListenSource, PreparedListen, apply_correction_stereo, export_correction_for_listen,
     prepare_program,
@@ -288,6 +288,125 @@ fn wav_bytes(rate: u32, ch: u16, bits: u16, float: bool, frames: usize) -> Vec<u
 }
 
 #[test]
+fn resampler_passband_flat_and_stopband_under_80db() {
+    let dir = std::env::temp_dir().join(format!("ff-listen-rs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_f32_wav = |name: &str, rate: u32, samples: &[f32]| -> PathBuf {
+        let p = dir.join(name);
+        let dl = samples.len() * 4;
+        let mut b = Vec::with_capacity(44 + dl);
+        for s in [
+            b"RIFF".as_slice(),
+            &((36 + dl) as u32).to_le_bytes(),
+            b"WAVEfmt ",
+            &16u32.to_le_bytes(),
+            &3u16.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &rate.to_le_bytes(),
+            &(rate * 4).to_le_bytes(),
+            &4u16.to_le_bytes(),
+            &32u16.to_le_bytes(),
+            b"data",
+            &(dl as u32).to_le_bytes(),
+        ] {
+            b.extend_from_slice(s);
+        }
+        for &v in samples {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&p, b).unwrap();
+        p
+    };
+
+    // Equal rates: samples pass untouched.
+    let eq_in: Vec<f32> = (0..24_000)
+        .map(|i| (0.4 * (TAU * 1_234.5 * i as f64 / 48_000.0).sin()) as f32)
+        .collect();
+    let eq_path = write_f32_wav("eq.wav", 48_000, &eq_in);
+    let eq_out = decode_song(&eq_path, 48_000).unwrap();
+    assert_eq!(eq_out.samples[0].len(), eq_in.len());
+    for (i, (&src, &dst)) in eq_in.iter().zip(&eq_out.samples[0]).enumerate() {
+        assert_eq!(dst, f64::from(src), "equal-rate sample {i} modified");
+    }
+
+    // 4-term Blackman-Harris window (sidelobes < -92 dB) for spectrum analysis.
+    let n_fft = 16_384usize;
+    let bh: Vec<f64> = (0..n_fft)
+        .map(|i| {
+            let x = TAU * i as f64 / n_fft as f64;
+            0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos() - 0.01168 * (3.0 * x).cos()
+        })
+        .collect();
+    let bh_sum: f64 = bh.iter().sum();
+
+    let pairs = [
+        (44_100u32, 48_000u32),
+        (48_000, 44_100),
+        (96_000, 48_000),
+        (192_000, 44_100),
+        (8_000, 48_000),
+    ];
+    let (mut worst_gain_db, mut worst_spur_db) = (0.0f64, f64::NEG_INFINITY);
+    for (src_fs, dst_fs) in pairs {
+        let f_low = f64::from(src_fs.min(dst_fs));
+        let n_in = (0.7 * f64::from(src_fs)).round() as usize;
+        for frac in [0.10, 0.30, 0.45] {
+            let bin = (frac * f_low * n_fft as f64 / f64::from(dst_fs)).round() as usize;
+            let freq = bin as f64 * f64::from(dst_fs) / n_fft as f64;
+            let amp = 0.5f64;
+            let sig: Vec<f32> = (0..n_in)
+                .map(|i| {
+                    let t = i as f64 / f64::from(src_fs);
+                    let mut v = amp * (TAU * freq * t).sin();
+                    // Add an out-of-band tone above dst Nyquist when downsampling.
+                    if src_fs > dst_fs && frac < 0.2 {
+                        let alias_hz = 0.65 * f64::from(dst_fs);
+                        if alias_hz < 0.48 * f64::from(src_fs) {
+                            v += amp * (TAU * alias_hz * t).sin();
+                        }
+                    }
+                    v as f32
+                })
+                .collect();
+            let path = write_f32_wav(&format!("t_{src_fs}_{dst_fs}_{bin}.wav"), src_fs, &sig);
+            let [out, _] = decode_song(&path, dst_fs).unwrap().samples;
+            let start = (out.len() - n_fft) / 2;
+            let win: Vec<f64> = out[start..start + n_fft]
+                .iter()
+                .zip(&bh)
+                .map(|(&x, &w)| x * w)
+                .collect();
+            let spec = flatfield_dsp::fft::rfft(&win, n_fft);
+            let mag = |k: usize| 2.0 * spec[k].norm() / bh_sum;
+            let tone_amp = mag(bin);
+            let err_db = 20.0 * (tone_amp / amp).max(1e-12).log10();
+            let mut worst_spur = 0.0f64;
+            for k in 1..spec.len() {
+                if k.abs_diff(bin) > 6 {
+                    worst_spur = worst_spur.max(mag(k));
+                }
+            }
+            let spur_db = 20.0 * (worst_spur / tone_amp.max(1e-12)).max(1e-12).log10();
+            worst_gain_db = worst_gain_db.max(err_db.abs());
+            worst_spur_db = worst_spur_db.max(spur_db);
+            assert!(
+                err_db.abs() <= 0.1,
+                "{src_fs}->{dst_fs} at {freq:.1} Hz ({frac}*f_low): gain {err_db:+.3} dB (>0.1 dB)"
+            );
+            assert!(
+                spur_db < -80.0,
+                "{src_fs}->{dst_fs} at {freq:.1} Hz ({frac}*f_low): spurious {spur_db:.1} dB (>=-80 dB)"
+            );
+        }
+    }
+    eprintln!(
+        "Kaiser resampler (5 rate pairs): max gain error {worst_gain_db:.4} dB (<=0.1 dB), worst spurious {worst_spur_db:.1} dB (<-80 dB)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn damaged_and_strange_song_files_bounded_memory() {
     let dir = std::env::temp_dir().join(format!("ff-listen-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -473,8 +592,40 @@ fn valid_level_gates_per_route_and_ui_switch_stop() {
     h.run_steps(2);
     click(&mut h, "Without correction");
     step_until(&mut h, "play 2", |s| s.listen_state().is_playing());
-    click(&mut h, "Stop");
+    // Only one Stop button (the header's "Stop sound") — never a duplicate inside the panel.
+    assert!(h.query_by_label("Stop").is_none());
+    click(&mut h, "Stop sound");
     step_until(&mut h, "stop btn", |s| !s.listen_state().is_playing());
+    // Song longer than 60 s shows "Playing the first minute".
+    let long_wav = dir.join("long.wav");
+    {
+        use std::io::Write as _;
+        let (mut f, n65) = (std::fs::File::create(&long_wav).unwrap(), 8_000usize * 65);
+        let mut hdr = wav_bytes(8_000, 1, 8, false, 0);
+        hdr[4..8].copy_from_slice(&((36 + n65) as u32).to_le_bytes());
+        hdr[40..44].copy_from_slice(&(n65 as u32).to_le_bytes());
+        f.write_all(&hdr).unwrap();
+        let sec: Vec<u8> = (0..8_000)
+            .map(|i| (0.3 * (TAU * 440.0 * i as f64 / 8_000.0).sin() * 127.0 + 128.0) as u8)
+            .collect();
+        for _ in 0..65 {
+            f.write_all(&sec).unwrap();
+        }
+    }
+    h.state_mut()
+        .listen_state_mut()
+        .set_source(ListenSource::Song {
+            name: "long.wav".into(),
+            path: long_wav,
+        });
+    click(&mut h, "With correction");
+    step_until(&mut h, "play long", |s| s.listen_state().is_playing());
+    assert!(
+        h.query_by_label_contains("Playing the first minute")
+            .is_some()
+    );
+    h.key_press(Key::Escape);
+    step_until(&mut h, "stop esc", |s| !s.listen_state().is_playing());
     let solved = h.state().solved_review().unwrap();
     assert_eq!(
         export_correction_for_listen(solved, false).0.channels.len(),
@@ -503,7 +654,7 @@ fn render_listen_panel_screenshots() {
         h.run_steps(2);
         click(&mut h, "With correction");
         step_until(&mut h, "shot play", |s| s.listen_state().is_playing());
-        h.get_all_by_label("Stop")
+        h.get_all_by_label("With correction")
             .find(|n| n.accesskit_node().role() == egui::Role::Button)
             .unwrap()
             .scroll_to_me();
@@ -513,4 +664,37 @@ fn render_listen_panel_screenshots() {
         step_until(&mut h, "shot stop", |s| !s.listen_state().is_playing());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+#[ignore = "benchmarks 60 s 192 kHz stereo decode + resample in release mode"]
+fn decode_60s_192khz_stereo_under_2s_release() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("ff-listen-perf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("60s_192k_stereo.wav");
+    {
+        let frames = 192_000usize * 60;
+        let dl = frames * 2 * 2;
+        let mut f = std::fs::File::create(&wav).unwrap();
+        let mut hdr = wav_bytes(192_000, 2, 16, false, 0);
+        hdr[4..8].copy_from_slice(&((36 + dl) as u32).to_le_bytes());
+        hdr[40..44].copy_from_slice(&(dl as u32).to_le_bytes());
+        f.write_all(&hdr).unwrap();
+        let sec = wav_bytes(192_000, 2, 16, false, 192_000);
+        for _ in 0..60 {
+            f.write_all(&sec[44..]).unwrap();
+        }
+    }
+    let t0 = Instant::now();
+    let decoded = decode_song(&wav, 44_100).unwrap();
+    let elapsed = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "60 s 192 kHz stereo -> 44.1 kHz decoded+resampled in {elapsed:.3} s ({} frames)",
+        decoded.samples[0].len()
+    );
+    assert!(decoded.samples[0].len() >= 44_100 * 59);
+    assert!(elapsed < 2.0, "took {elapsed:.3} s (>= 2.0 s)");
+    let _ = std::fs::remove_dir_all(&dir);
 }

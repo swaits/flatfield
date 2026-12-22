@@ -2,6 +2,7 @@
 //! and capped to the level checked on Level.
 
 mod panel;
+pub mod song;
 
 use crate::app::ReadyToMeasure;
 use crate::export_step::{high_pass_gate, measured_speaker, written_low_ends};
@@ -19,298 +20,135 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, atomic::Ordering};
 
-pub mod audio {
-    use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
-    use std::fs::File;
-    use std::path::Path;
-    use symphonia::core::errors::Error as SymError;
-    use symphonia::core::{audio::SampleBuffer, io::MediaSourceStream, probe::Hint};
-
-    pub const MAX_SONG_SECS: usize = 60;
-
-    #[must_use]
-    pub fn builtin_music(fs: u32) -> [Vec<f64>; 2] {
-        let rate = f64::from(fs.max(1));
-        let n = (6.0 * rate).round() as usize;
-        let ch = [
-            [65.41, 130.81, 196.0],
-            [55.0, 110.0, 164.81],
-            [87.31, 174.61, 220.0],
-            [98.0, 146.83, 196.0],
-        ];
-        let mel = [
-            523.25, 659.25, 783.99, 659.25, 587.33, 659.25, 523.25, 440.0,
-        ];
-        let (bar, beat, mut out) = ((n / 4).max(1), (n / 8).max(1), [vec![0.0; n], vec![0.0; n]]);
-        for i in 0..n {
-            let (t, c) = (i as f64 / rate, ch[(i / bar) & 3]);
-            let (bt, mt) = ((i % bar) as f64 / rate, (i % beat) as f64 / rate);
-            let s = |f: f64| (TAU * f * t).sin();
-            let pad = (1.0 - (-bt / 0.04).exp()) * (-bt / 1.8).exp();
-            let b = (0.45 * s(c[0]) + 0.22 * s(2.0 * c[0])) * pad;
-            let k = (0.2 * s(c[1]) + 0.16 * s(c[2]) + 0.1 * s(1.5 * c[2])) * pad;
-            let mf = mel[(i / beat) & 7];
-            let ld = (0.22 * s(mf) + 0.08 * s(2.0 * mf))
-                * (1.0 - (-mt / 0.01).exp())
-                * (-mt / 0.35).exp();
-            (out[0][i], out[1][i]) = (b + k + 0.65 * ld, b + 0.9 * k + 0.35 * ld);
-        }
-        finish_clip(&mut out, rate);
-        out
-    }
-
-    #[must_use]
-    pub fn builtin_noise(fs: u32) -> [Vec<f64>; 2] {
-        let rate = f64::from(fs.max(1));
-        let n = (5.0 * rate).round() as usize;
-        let pink = |mut s: u64| -> Vec<f64> {
-            let mut b = [0.0f64; 3];
-            (0..n)
-                .map(|_| {
-                    s ^= s << 13;
-                    s ^= s >> 7;
-                    s ^= s << 17;
-                    let w = (s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0;
-                    b = [
-                        0.997 * b[0] + 0.03 * w,
-                        0.985 * b[1] + 0.06 * w,
-                        0.95 * b[2] + 0.12 * w,
-                    ];
-                    b[0] + b[1] + b[2] + 0.18 * w
-                })
-                .collect()
-        };
-        let mut out = [pink(0xA1B2_C3D4_E5F6_0718), pink(0x9182_7364_5546_3728)];
-        finish_clip(&mut out, rate);
-        out
-    }
-
-    fn finish_clip(ch: &mut [Vec<f64>; 2], rate: f64) {
-        let pk = ch.iter().flatten().fold(0.0f64, |m, &x| m.max(x.abs()));
-        if pk > 1e-12 {
-            ch.iter_mut().flatten().for_each(|s| *s *= 0.707 / pk);
-        }
-        fade_edges(ch, (0.015 * rate).round() as usize);
-    }
-
-    pub(crate) fn fade_edges(ch: &mut [Vec<f64>; 2], fade: usize) {
-        let n = ch[0].len().min(ch[1].len());
-        let f = fade.min(n / 4);
-        for i in 0..f {
-            let w = 0.5 - 0.5 * (PI * (i as f64 + 0.5) / f as f64).cos();
-            for c in ch.iter_mut() {
-                (c[i], c[n - 1 - i]) = (c[i] * w, c[n - 1 - i] * w);
-            }
-        }
-    }
-
-    pub struct DecodedSong {
-        pub samples: [Vec<f64>; 2],
-        pub truncated: bool,
-    }
-
-    pub fn decode_song(path: &Path, target_fs: u32) -> Result<DecodedSong, String> {
-        let file = File::open(path).map_err(|e| format!("Couldn't open this song ({e})."))?;
-        if file.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
-            return Err("This song file is empty.".into());
-        }
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
-        }
-        let mut fmt = symphonia::default::get_probe()
-            .format(&hint, mss, &Default::default(), &Default::default())
-            .map_err(|_| "Couldn't read this file. Choose a WAV, FLAC, or MP3 file.".to_string())?
-            .format;
-        let tr = fmt
-            .default_track()
-            .ok_or("This file has no playable audio track.")?;
-        let (tid, params) = (tr.id, tr.codec_params.clone());
-        let mut dec = symphonia::default::get_codecs()
-            .make(&params, &Default::default())
-            .map_err(|_| "This format isn't supported. Choose a WAV, FLAC, or MP3 file.")?;
-        let max_out = MAX_SONG_SECS.saturating_mul(target_fs.max(1) as usize);
-        let (mut out, mut sb, mut trunc, mut errs) = (
-            [Vec::new(), Vec::new()],
-            None::<SampleBuffer<f32>>,
-            false,
-            0usize,
-        );
-        let (mut phase, mut prev, mut lp, mut lp_a, mut step) = (0.0, [0.0; 2], [0.0; 2], 1.0, 0.0);
-        while out[0].len() < max_out {
-            let pkt = match fmt.next_packet() {
-                Ok(p) => p,
-                Err(SymError::ResetRequired) => {
-                    dec.reset();
-                    continue;
-                }
-                Err(_) => break,
-            };
-            if pkt.track_id() != tid {
-                continue;
-            }
-            let audio = match dec.decode(&pkt) {
-                Ok(d) => d,
-                Err(SymError::DecodeError(_)) if errs < 32 => {
-                    errs += 1;
-                    continue;
-                }
-                Err(_) => break,
-            };
-            let (spec, ch) = (*audio.spec(), audio.spec().channels.count());
-            if ch == 0 || !(8_000..=192_000).contains(&spec.rate) {
-                return Err(format!("Unsupported format ({} Hz, {ch} ch).", spec.rate));
-            }
-            if step == 0.0 {
-                step = f64::from(spec.rate) / f64::from(target_fs.max(1));
-                if spec.rate > target_fs {
-                    lp_a =
-                        (0.44 * f64::from(target_fs) / f64::from(spec.rate) * TAU).clamp(0.05, 1.0);
-                }
-            }
-            let buf = sb.get_or_insert_with(|| SampleBuffer::new(audio.capacity() as u64, spec));
-            if buf.capacity() < audio.frames() * ch {
-                *buf = SampleBuffer::new(audio.capacity() as u64, spec);
-            }
-            buf.copy_interleaved_ref(audio);
-            for f in buf.samples().chunks_exact(ch) {
-                let g = |i| {
-                    let v = f64::from(f[i]);
-                    if v.is_finite() { v } else { 0.0 }
-                };
-                let [l, r] = match ch {
-                    1 => [g(0), g(0)],
-                    2 => [g(0), g(1)],
-                    6 => {
-                        let (c, s) = (FRAC_1_SQRT_2 * g(2) + 0.5 * g(3), 1.0 / (1.5 + SQRT_2));
-                        [
-                            (g(0) + c + FRAC_1_SQRT_2 * g(4)) * s,
-                            (g(1) + c + FRAC_1_SQRT_2 * g(5)) * s,
-                        ]
-                    }
-                    n => {
-                        let mut lr = [0.0; 2];
-                        for i in 0..n {
-                            lr[i & 1] += g(i);
-                        }
-                        let s = 1.0 / (n as f64 * 0.5).sqrt().max(1.0);
-                        [lr[0] * s, lr[1] * s]
-                    }
-                };
-                lp = [lp[0] + lp_a * (l - lp[0]), lp[1] + lp_a * (r - lp[1])];
-                while phase < 1.0 && out[0].len() < max_out {
-                    out[0].push(prev[0] + (lp[0] - prev[0]) * phase);
-                    out[1].push(prev[1] + (lp[1] - prev[1]) * phase);
-                    phase += step;
-                }
-                (phase, prev) = (phase - 1.0, lp);
-                if out[0].len() >= max_out {
-                    trunc = true;
-                    break;
-                }
-            }
-        }
-        if out[0].len() < (0.4 * f64::from(target_fs)).round() as usize {
-            return Err("This file is too short or damaged to play.".into());
-        }
-        Ok(DecodedSong {
-            samples: out,
-            truncated: trunc,
-        })
-    }
-}
-
+/// Sound source played by the Listen panel on Review.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ListenSource {
+    /// Built-in synthesized musical passage.
     #[default]
     Music,
+    /// Built-in shaped pink noise.
     Noise,
+    /// User-chosen WAV, FLAC, or MP3 file.
     Song {
+        /// File name displayed on the source chip.
         name: String,
+        /// Full path to the chosen audio file.
         path: PathBuf,
     },
 }
 
+/// Loudness-matched dry and corrected stereo buffers ready for playback.
 #[derive(Clone, Debug)]
 pub struct PreparedListen {
+    /// Uncorrected stereo audio (attenuated only if louder than `wet` or above safe cap).
     pub dry: Arc<[Vec<f32>; 2]>,
+    /// Corrected stereo audio (attenuated only if louder than `dry` or above safe cap).
     pub wet: Arc<[Vec<f32>; 2]>,
+    /// Device sample rate these buffers were prepared for.
     pub sample_rate: u32,
+    /// Hard digital peak ceiling matching the checked Level.
     pub ceiling_dbfs: f64,
+    /// Linear gain applied to the dry path (never above 1.0).
     pub dry_gain: f64,
+    /// Linear gain applied to the corrected path (never above 1.0).
     pub wet_gain: f64,
+    /// Whether the source song was longer than one minute and truncated.
     pub truncated: bool,
 }
 
+/// Exact correction and optional high-pass that Export writes for `solved`
+/// (PipeWire/Convolver profile).
 #[must_use]
-pub fn export_correction_for_listen(s: &SolvedReview, has_sub: bool) -> (Correction, Option<f64>) {
-    let prof = flatfield_export::builtin_profiles()
+pub fn export_correction_for_listen(
+    solved: &SolvedReview,
+    has_subwoofer: bool,
+) -> (Correction, Option<f64>) {
+    let profile = flatfield_export::builtin_profiles()
         .into_iter()
-        .find(|p| p.format == FormatId::Convolver)
-        .expect("convolver");
-    let spk = measured_speaker(&s.freqs, &s.regions);
-    let gates = (!has_sub).then(|| {
-        s.regions
+        .find(|profile| profile.format == FormatId::Convolver)
+        .expect("convolver profile");
+    let speaker = measured_speaker(&solved.freqs, &solved.regions);
+    let gates = (!has_subwoofer).then(|| {
+        solved
+            .regions
             .iter()
-            .map(|r| high_pass_gate(&s.freqs, r, &s.decisions.limits_for(&r.name)))
+            .map(|region| {
+                high_pass_gate(
+                    &solved.freqs,
+                    region,
+                    &solved.decisions.limits_for(&region.name),
+                )
+            })
             .collect::<Vec<_>>()
     });
-    let low = written_low_ends(gates.as_ref(), &s.primary.correction, spk.as_ref());
-    let g = flatfield_export::with_output_gain(&s.primary.correction, &prof, &low, spk.as_ref());
+    let low_ends = written_low_ends(gates.as_ref(), &solved.primary.correction, speaker.as_ref());
+    let gained = flatfield_export::with_output_gain(
+        &solved.primary.correction,
+        &profile,
+        &low_ends,
+        speaker.as_ref(),
+    );
     (
-        flatfield_export::quantize_correction(&g, &prof.constraints),
-        flatfield_export::high_pass_for(&low),
+        flatfield_export::quantize_correction(&gained, &profile.constraints),
+        flatfield_export::high_pass_for(&low_ends),
     )
 }
 
+/// Filter stereo `dry` through `correction` and optional `high_pass_hz` at `sample_rate`,
+/// reusing `flatfield_dsp::biquad::Cascade` identically to Export.
 #[must_use]
 pub fn apply_correction_stereo(
     dry: &[Vec<f64>; 2],
-    corr: &Correction,
-    hp: Option<f64>,
-    fs: u32,
+    correction: &Correction,
+    high_pass_hz: Option<f64>,
+    sample_rate: u32,
 ) -> [Vec<f64>; 2] {
-    let (rate, n_ch) = (f64::from(fs.max(1)), corr.channels.len());
-    std::array::from_fn(|ch| {
-        let mut y = dry[ch].clone();
-        if n_ch == 0 {
-            return y;
+    let rate = f64::from(sample_rate.max(1));
+    let channel_count = correction.channels.len();
+    std::array::from_fn(|channel| {
+        let mut filtered = dry[channel].clone();
+        if channel_count == 0 {
+            return filtered;
         }
-        let c = ch.min(n_ch - 1);
-        let mut specs = corr.filters_for(c);
-        if let Some(f0) = hp {
-            specs.extend(flatfield_export::high_pass_specs(f0));
+        let corr_idx = channel.min(channel_count - 1);
+        let mut specs = correction.filters_for(corr_idx);
+        if let Some(cutoff) = high_pass_hz {
+            specs.extend(flatfield_export::high_pass_specs(cutoff));
         }
-        Cascade::new(
-            specs
-                .into_iter()
-                .filter_map(|s| Biquad::try_new(s, rate).ok())
-                .collect(),
-        )
-        .process(&mut y);
-        let g = dbfs_to_linear(corr.preamp_db + corr.channels[c].gain_db);
-        y.iter_mut().for_each(|v| *v *= g);
-        let d = (corr.channels[c].delay_ms / 1000.0 * rate).round().max(0.0) as usize;
-        if d > 0 && d < y.len() {
-            y.rotate_right(d);
-            y[..d].fill(0.0);
-        } else if d >= y.len() {
-            y.fill(0.0);
+        let biquads = specs
+            .into_iter()
+            .filter_map(|spec| Biquad::try_new(spec, rate).ok())
+            .collect();
+        Cascade::new(biquads).process(&mut filtered);
+        let gain = dbfs_to_linear(correction.preamp_db + correction.channels[corr_idx].gain_db);
+        for sample in &mut filtered {
+            *sample *= gain;
         }
-        y
+        let delay_frames = (correction.channels[corr_idx].delay_ms / 1000.0 * rate)
+            .round()
+            .max(0.0) as usize;
+        if delay_frames > 0 && delay_frames < filtered.len() {
+            filtered.rotate_right(delay_frames);
+            filtered[..delay_frames].fill(0.0);
+        } else if delay_frames >= filtered.len() {
+            filtered.fill(0.0);
+        }
+        filtered
     })
 }
 
+/// Match ITU-R BS.1770 loudness (turning only the louder side down) and cap both peak
+/// and integrated loudness to the checked Level proof `ready`.
 pub fn prepare_program(
     mut dry: [Vec<f64>; 2],
-    fs: u32,
-    corr: &Correction,
-    hp: Option<f64>,
+    sample_rate: u32,
+    correction: &Correction,
+    high_pass_hz: Option<f64>,
     ready: &ReadyToMeasure,
 ) -> Result<PreparedListen, String> {
-    let base = flatfield_audio::safety::playback_dbfs(ready.digital_dbfs(), DEFAULT_CEILING_DBFS);
-    if !base.is_finite() {
+    let base_cap =
+        flatfield_audio::safety::playback_dbfs(ready.digital_dbfs(), DEFAULT_CEILING_DBFS);
+    if !base_cap.is_finite() {
         return Err("Check the volume on the Level page before listening.".into());
     }
     let margin = if ready.reading().calibrated {
@@ -318,60 +156,83 @@ pub fn prepare_program(
     } else {
         UNCALIBRATED_MARGIN_DB
     };
-    let hi = ready
+    let loudest_spl = ready
         .reading()
         .bands
         .iter()
-        .map(|b| b.1)
-        .filter(|v| v.is_finite())
+        .map(|band| band.1)
+        .filter(|spl| spl.is_finite())
         .fold(f64::NEG_INFINITY, f64::max);
-    let cap = base
-        + if hi.is_finite() {
-            (EAR_LIMIT_SPL - margin - hi).min(0.0)
+    let cap_dbfs = base_cap
+        + if loudest_spl.is_finite() {
+            (EAR_LIMIT_SPL - margin - loudest_spl).min(0.0)
         } else {
             0.0
         };
-    dry.iter_mut().flatten().for_each(|v| {
-        if !v.is_finite() {
-            *v = 0.0;
+    for sample in dry.iter_mut().flatten() {
+        if !sample.is_finite() {
+            *sample = 0.0;
         }
-    });
-    let pk = |ch: &[Vec<f64>; 2]| ch.iter().flatten().fold(0.0f64, |m, &x| m.max(x.abs()));
-    let raw_pk = pk(&dry);
-    if raw_pk > 1.0 {
-        dry.iter_mut().flatten().for_each(|v| *v /= raw_pk);
     }
-    let wet = apply_correction_stereo(&dry, corr, hp, fs);
-    let rate = f64::from(fs);
-    let ld =
+    let peak_of = |stereo: &[Vec<f64>; 2]| {
+        stereo
+            .iter()
+            .flatten()
+            .fold(0.0f64, |acc, &sample| acc.max(sample.abs()))
+    };
+    let raw_peak = peak_of(&dry);
+    if raw_peak > 1.0 {
+        for sample in dry.iter_mut().flatten() {
+            *sample /= raw_peak;
+        }
+    }
+    let wet = apply_correction_stereo(&dry, correction, high_pass_hz, sample_rate);
+    let rate = f64::from(sample_rate);
+    let dry_lufs =
         lufs::integrated(&[&dry[0], &dry[1]], rate).ok_or("This audio has no audible sound.")?;
-    let lw = lufs::integrated(&[&wet[0], &wet[1]], rate)
+    let wet_lufs = lufs::integrated(&[&wet[0], &wet[1]], rate)
         .ok_or("The corrected audio has no audible sound.")?;
-    let tgt = ld.min(lw);
-    let (md, mw) = (tgt - ld, tgt - lw);
-    let pk_both = (pk(&dry) * dbfs_to_linear(md)).max(pk(&wet) * dbfs_to_linear(mw));
-    let common = 0.0f64.min(cap - linear_to_dbfs(pk_both)).min(cap - tgt);
-    let (dry_gain, wet_gain) = (dbfs_to_linear(md + common), dbfs_to_linear(mw + common));
-    let fade = (0.005 * rate).round() as usize;
-    let pack = |mut buf: [Vec<f64>; 2], g: f64| -> Arc<[Vec<f32>; 2]> {
-        buf.iter_mut().flatten().for_each(|v| *v *= g);
-        audio::fade_edges(&mut buf, fade);
-        let [l, r] = buf;
-        let to32 = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect();
-        Arc::new([to32(l), to32(r)])
+    let matched_lufs = dry_lufs.min(wet_lufs);
+    let match_dry_db = matched_lufs - dry_lufs;
+    let match_wet_db = matched_lufs - wet_lufs;
+    let matched_peak = (peak_of(&dry) * dbfs_to_linear(match_dry_db))
+        .max(peak_of(&wet) * dbfs_to_linear(match_wet_db));
+    let common_db = 0.0f64
+        .min(cap_dbfs - linear_to_dbfs(matched_peak))
+        .min(cap_dbfs - matched_lufs);
+    let dry_gain = dbfs_to_linear(match_dry_db + common_db);
+    let wet_gain = dbfs_to_linear(match_wet_db + common_db);
+    let edge_fade = (0.005 * rate).round() as usize;
+    let pack = |mut stereo: [Vec<f64>; 2], gain: f64| -> Arc<[Vec<f32>; 2]> {
+        for sample in stereo.iter_mut().flatten() {
+            *sample *= gain;
+        }
+        song::fade_edges(&mut stereo, edge_fade);
+        let [left, right] = stereo;
+        Arc::new([
+            left.into_iter().map(|sample| sample as f32).collect(),
+            right.into_iter().map(|sample| sample as f32).collect(),
+        ])
     };
     Ok(PreparedListen {
         dry: pack(dry, dry_gain),
         wet: pack(wet, wet_gain),
-        sample_rate: fs,
-        ceiling_dbfs: cap,
+        sample_rate,
+        ceiling_dbfs: cap_dbfs,
         dry_gain,
         wet_gain,
         truncated: false,
     })
 }
 
-type CacheKey = (u64, ListenSource, u32, u64, bool);
+#[derive(Clone, PartialEq, Eq)]
+struct CacheKey {
+    generation: u64,
+    source: ListenSource,
+    sample_rate: u32,
+    digital_dbfs_bits: u64,
+    has_subwoofer: bool,
+}
 
 #[derive(Default)]
 enum Mode {
@@ -380,13 +241,14 @@ enum Mode {
     Preparing(Worker<Result<(CacheKey, PreparedListen), String>>),
     Playing {
         stop: StopHandle,
-        ctrl: Arc<ListenControls>,
-        total: usize,
-        rate: u32,
+        controls: Arc<ListenControls>,
+        total_frames: usize,
+        sample_rate: u32,
         done: Worker<Result<(), AudioError>>,
     },
 }
 
+/// Playback, preparation, and file-picker state for the Review Listen panel.
 #[derive(Default)]
 pub struct ListenState {
     source: ListenSource,
@@ -398,7 +260,9 @@ pub struct ListenState {
     pending_pick: Option<Pin<Box<dyn Future<Output = Option<PathBuf>>>>>,
     want_play: bool,
 }
+
 impl ListenState {
+    /// Create a fresh Listen state defaulting to "With correction" selected.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -406,14 +270,26 @@ impl ListenState {
             ..Self::default()
         }
     }
+
+    /// Whether Listen audio is currently playing.
     #[must_use]
     pub fn is_playing(&self) -> bool {
         matches!(self.mode, Mode::Playing { .. })
     }
+
+    /// Whether the "With correction" path is selected.
     #[must_use]
     pub fn is_corrected(&self) -> bool {
         self.corrected
     }
+
+    /// Plain-language status note shown on the panel (e.g. one-minute truncation notice).
+    #[must_use]
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// Stop playback and cancel any background audio preparation.
     pub fn stop(&mut self) {
         self.want_play = false;
         if matches!(self.mode, Mode::Preparing(_)) {
@@ -421,28 +297,39 @@ impl ListenState {
         }
         self.stop_now();
     }
+
+    /// Signal the active audio thread to stop immediately.
     pub fn stop_now(&self) {
         if let Mode::Playing { stop, .. } = &self.mode {
             stop.stop();
         }
     }
+
+    /// Stop playback and wait up to `deadline` for the audio thread to exit cleanly.
     pub fn stop_and_wait(&mut self, deadline: Option<std::time::Instant>) {
         self.stop();
         if let Mode::Playing { done, .. } = std::mem::take(&mut self.mode) {
             done.wait(deadline);
         }
     }
-    pub fn set_corrected(&mut self, on: bool) {
-        self.corrected = on;
-        if let Mode::Playing { ctrl, .. } = &self.mode {
-            ctrl.corrected.store(on, Ordering::SeqCst);
+
+    /// Switch between uncorrected (`false`) and corrected (`true`) sound.
+    pub fn set_corrected(&mut self, corrected: bool) {
+        self.corrected = corrected;
+        if let Mode::Playing { controls, .. } = &self.mode {
+            controls.corrected.store(corrected, Ordering::SeqCst);
         }
     }
+
+    /// Choose the sound source; restarts automatically if already playing.
     pub fn set_source(&mut self, source: ListenSource) {
         if self.source != source {
-            let was = self.is_playing();
+            let was_playing = self.is_playing();
             self.stop();
-            (self.source, self.error, self.note, self.want_play) = (source, None, None, was);
+            self.source = source;
+            self.error = None;
+            self.note = None;
+            self.want_play = was_playing;
         }
     }
 }
