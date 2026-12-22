@@ -221,23 +221,14 @@ fn volume_note(site: &Site<'_>) -> Option<String> {
         .filter_map(|a| a.saved.as_ref().ok())
         .filter_map(|s| s.sheet.volume_raise_db.as_deref())
         .collect();
-    let easyeffects = site
-        .apps
-        .iter()
-        .any(|a| a.format == FormatId::Easyeffects && a.saved.is_ok());
-    let already = if easyeffects {
-        " With EasyEffects, the preset to use already does this: leave your volume as it is."
-    } else {
-        ""
-    };
     let value = |s: &str| s.parse::<f64>().unwrap_or(0.0);
     amounts.sort_by(|a, b| value(a).total_cmp(&value(b)));
     let (low, high) = (*amounts.first()?, *amounts.last()?);
     Some(if low == high {
-        format!("{}{already}", inline(&raise_volume_note(low)))
+        inline(&raise_volume_note(low))
     } else {
         format!(
-            "{} The exact figure differs a little between apps: each app's page gives its own.{already}",
+            "{} The exact figure differs a little between apps: each app's page gives its own.",
             inline(&raise_volume_note(&format!("{low} to {high}")))
         )
     })
@@ -399,10 +390,16 @@ fn file_list(body: &mut String, files: &[Listed<'_>]) {
     let both_kinds = files.iter().any(|f| f.combined) && files.iter().any(|f| !f.combined);
     body.push_str("<ul class=\"files\">\n");
     for f in files {
+        // A sound file is saved, never played: a filter is a full-scale click.
+        let sound = matches!(
+            Path::new(f.file).extension().and_then(|e| e.to_str()),
+            Some("wav" | "irs")
+        );
         let _ = write!(
             body,
-            "<li><a href=\"{}\">{}</a>",
+            "<li><a href=\"{}\"{}>{}</a>",
             href(&[f.file.as_os_str()]),
+            if sound { " download" } else { "" },
             escape(&f.file.to_string_lossy())
         );
         let label = if both_kinds {

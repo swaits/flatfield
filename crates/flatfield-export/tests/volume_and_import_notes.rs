@@ -209,8 +209,11 @@ fn only_the_easyeffects_sheets_explain_the_limiter() {
                 continue;
             }
             let at = at.unwrap_or_else(|| panic!("{} {kind}: no section: {text}", profile.id));
-            let verify = text.find("run Verify").expect("Verify step");
-            assert!(verify < at, "{kind}: comes after the install steps: {text}");
+            let install = text.find("Import").expect("the import step");
+            assert!(
+                install < at,
+                "{kind}: comes after the install steps: {text}"
+            );
             let section = &text[at..];
             let preset = if profile.format == FormatId::Convolver {
                 "Flatfield – convolver"

@@ -331,9 +331,11 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
     let mut h = app_on_export();
     let tmp = std::env::temp_dir().join(format!("flatfield-site-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    // The session name is free text: it must be escaped on the pages.
+    // The session name is free text: it is made safe for a folder and escaped on the pages.
     let name = "Desk <b> & \"room\"";
-    let root = tmp.join(name);
+    // The folder (and the title) take what Windows allows of it.
+    assert_eq!(flatfield_export::folder_name(name), "Desk -b- & -room-");
+    let root = tmp.join(flatfield_export::folder_name(name));
     // A file the person's folder gains besides the ones saved now must be picked up by
     // looking in the folder.
     let planted = "Old desk – Harman room sound – same EQ both speakers, EQ filter list.txt";
@@ -364,7 +366,7 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
     let index_text = visible_text(&index);
 
     assert!(
-        index.contains("Desk &lt;b&gt; &amp; &quot;room&quot;"),
+        index.contains("Desk -b- &amp; -room-"),
         "session name, escaped"
     );
     assert!(!index.contains("<b>"), "unescaped name");
@@ -607,6 +609,51 @@ fn save_all_formats_makes_a_small_web_site_of_the_folder() {
             "{}: README section\n{section}",
             res.plain_name
         );
+    }
+
+    // The guides (README and every page): nothing sends the person to a screen that is
+    // gone or promises more than was checked, and every app's guide says the correction is
+    // for these speakers only and how to turn it off.
+    let mut guides = vec![("README".to_string(), readme.clone())];
+    guides.extend(
+        pages
+            .iter()
+            .map(|(p, h)| (p.display().to_string(), visible_text(h))),
+    );
+    for (what, text) in &guides {
+        let lower = text.to_lowercase();
+        for banned in [
+            "verify",
+            "never distort",
+            "measured & verified",
+            "leave your volume as it is",
+        ] {
+            assert!(!lower.contains(banned), "{what}: says {banned:?}");
+        }
+    }
+    for res in &results {
+        let page = std::fs::read_to_string(root.join(&res.plain_name).join("index.html")).unwrap();
+        let start = readme
+            .find(&format!("\n## {}\n", res.plain_name))
+            .expect("README section");
+        let section = &readme[start + 1..];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        for (what, text) in [
+            ("page", visible_text(&page)),
+            ("README", section.to_string()),
+        ] {
+            for says in [
+                "for these speakers only",
+                "headphones",
+                "To turn the correction off",
+            ] {
+                assert!(
+                    text.contains(says),
+                    "{} {what}: lacks {says:?}",
+                    res.plain_name
+                );
+            }
+        }
     }
 
     for (path, html) in &pages {
