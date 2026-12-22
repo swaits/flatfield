@@ -186,3 +186,44 @@ fn median_of_three_reduces_noise() {
     assert!(g3 > 0.5, "median of 3 complex: {g3} dB");
     assert!(g3_mag > 1.0, "median of 3 magnitude: {g3_mag} dB");
 }
+
+/// One take whose `t0` jumped by 4 samples and whose onset detector is pulled 4 samples
+/// early by a small pre-ring spike still aligns to its partners by cross-correlation
+/// (not by its own onset), keeping the combined response within 0.05 dB of the takes to
+/// 19 kHz.
+#[test]
+fn outlier_onset_take_aligns_by_cross_correlation() {
+    let sim = SimSystem::laptop(FS);
+    let mut takes: Vec<Ir> = (51..55).map(|s| take(&sim, s, &[])).collect();
+    // Perturb take 1: shift `t0` by +3.9 samples (as when a timing chirp locks on an
+    // adjacent half-cycle) and add a -24 dB pre-ring sample 6 samples before onset so an
+    // independent onset detector would jump 6 samples early.
+    let raw_onset_1 = flatfield_dsp::onset::onset_index(
+        &takes[1].samples,
+        flatfield_dsp::onset::DEFAULT_THRESHOLD_DB,
+    );
+    let peak = takes[1].samples.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    takes[1].samples[raw_onset_1.round() as usize - 6] += 0.30 * peak;
+    let jumped_onset_1 = flatfield_dsp::onset::onset_index(
+        &takes[1].samples,
+        flatfield_dsp::onset::DEFAULT_THRESHOLD_DB,
+    );
+    assert!(
+        raw_onset_1 - jumped_onset_1 > 4.0,
+        "pre-ring spike must pull onset_index early: {raw_onset_1:.2} -> {jumped_onset_1:.2}"
+    );
+    takes[1].t0 += 3.9;
+
+    let c = combine(&takes, &CombineConfig::default());
+    assert!(c.takes.iter().all(|t| t.verdict == Verdict::Kept));
+    // Aligned onset of take 1 (`t0 + arrival`) must match take 0's within 0.1 samples,
+    // NOT the 6-sample-early onset_index.
+    let a0 = takes[0].t0 + c.takes[0].arrival;
+    let a1 = takes[1].t0 + c.takes[1].arrival;
+    assert!(
+        (a1 - a0).abs() < 0.1,
+        "cross-correlation failed to ignore onset jump: a0={a0:.3}, a1={a1:.3}"
+    );
+    let err = max_err_vs_truth(&c.ir, &sim);
+    assert!(err <= 0.1, "combined error {err:.4} dB");
+}

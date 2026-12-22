@@ -554,40 +554,9 @@ fn noisy_spot_takes_more_rounds_never_more_than_the_limit() {
     );
 }
 
-/// A session saved by the build before the loop (plain sweeps from 50 Hz, 3 per speaker
-/// per spot, two spots) opens and solves as that build solved it (its numbers were
-/// written by that build, main at c1000fe, into `old_session_2spot.expected.txt`;
-/// re-written on gate-solver, whose Linked-HF untying and agreed-dip rule change the
-/// solve on purpose, docs/dsp-rationale.md, and on review-curves, where the target became
-/// the curve as defined; `FLATFIELD_REWRITE_EXPECTED=1` re-writes it). The captures keep
-/// their 24-bit FLAC format with the samples rounded to 14 bits, which keeps the file
-/// under 3 MB and moves that build's correction by under 0.00001 dB.
-///
-/// The 10 Hz sweep once moved these numbers by up to 1.96 dB (1.05 dB in 50-200 Hz,
-/// 1.15 dB in 200 Hz-1 kHz, 1.96 dB in 1-10 kHz): the solve corrected from 20 Hz even
-/// for these sweeps, which start at 50 Hz, so it chased 20-50 Hz that was never
-/// measured, and the fixed number of filters spread over it moved bands everywhere. The
-/// solve now starts where the measurements' sweep did ([`swept_from_hz`]).
-///
-///
-/// Re-written on weak-correction-lifts (2026-12-07), whose solve changes on purpose (a
-/// lift is no longer capped by the room to play louder, no counter-cuts, only narrow
-/// spot disagreement is held back): it moved these numbers by up to 4.24 dB. The
-/// Measure loop does not run here.
-///
-/// Re-written again for the fit-to-ideal optimizer (the realized filters now follow the
-/// ideal curve): up to 3.60 dB from the numbers before, the same on the commit before the
-/// Measure-loop fixes (b3a71ac) to the last digit. Review's own error went from 1.49 to
-/// 1.20 dB; both corrections scored alike (level free, weighted): 0.97 before, 0.63 now.
-///
-/// Re-written on app-join2 after `lowend`/`lowend2` moved the playable low edge from the
-/// LF cutoff (94.9 Hz) down to the 20 dB point (44.8 Hz, clamped by the 50 Hz sweep) and
-/// spanned the bank across `held`: up to 0.680 dB from the numbers before (Right
-/// 100.6 Hz, plus a -0.400 dB preamp shift), with level-free weighted RMSE over the
-/// playable range (50 Hz-20 kHz) unchanged (Left 4.784 -> 4.782 dB, Right 4.786 ->
-/// 4.796 dB).
-///
-/// [`swept_from_hz`]: flatfield_app::review::swept_from_hz
+/// A synthetic schema-1 session with plain 50 Hz sweeps from two measured spots.
+/// It must open and keep the 50 Hz sweep start through analysis, solving and plotting.
+/// The golden response is rebuilt only after a deliberate change to the fixture or solver.
 #[test]
 fn old_session_opens_and_solves_like_before() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -634,7 +603,7 @@ fn old_session_opens_and_solves_like_before() {
             worst = worst.max((v - g).abs());
         }
     }
-    eprintln!("old session: worst {worst:.4} dB from the earlier build");
+    eprintln!("old session: worst {worst:.4} dB from the expected response");
     // FLATFIELD_REWRITE_EXPECTED=1 re-writes the numbers after a deliberate solver change.
     if std::env::var_os("FLATFIELD_REWRITE_EXPECTED").is_some() {
         use std::fmt::Write as _;
@@ -1364,10 +1333,20 @@ fn solve_of(view: &LoopView, base: &Decisions, pushing: bool) -> flatfield_app::
     let spots = [Some(m), None, None];
     let channels =
         flatfield_app::review::build_channel_measurements(&spots, &[1.0, 1.0, 0.5], None);
+    let solver_channels =
+        flatfield_app::review::build_solver_channel_measurements(&spots, &[1.0, 1.0, 0.5], None);
     let mut d = base.clone();
     d.room_free_from_hz = flatfield_app::review::room_free_from_hz(&spots);
     d.set_proven(&view.proven, pushing);
-    flatfield_app::review::compute_solve(&d, &channels)
+    flatfield_app::review::compute_solve_with_solver_until(
+        &d,
+        &channels,
+        &solver_channels,
+        None,
+        flatfield_dsp::optimize::REPEAT_FLOOR_DB,
+        &|| false,
+    )
+    .expect("solve finishes")
 }
 
 /// The Measure screen's per-round errors, the session list's error and Review's loudness
@@ -1444,14 +1423,19 @@ fn every_shown_number_matches_the_drawn_data() {
             (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt()
         };
         // The preamp by its own rule: the largest gain any channel's correction gives
-        // anywhere, plus 0.5 dB.
+        // anywhere, at any rate it may be played at (44.1 to 192 kHz), plus 0.5 dB.
         let corr = &solve.primary.correction;
-        let freqs: Vec<f64> = (0..=2_800)
-            .map(|k| 2f64.powf(f64::from(k) / 192.0))
-            .filter(|f| *f < 23_999.0)
-            .collect();
-        let peak = (0..corr.channels.len())
-            .flat_map(|c| corr.response_db(c, 48_000.0, &freqs))
+        let peak = flatfield_dsp::optimize::PLAYBACK_RATES
+            .iter()
+            .flat_map(|&fs| {
+                let freqs: Vec<f64> = (0..=3_200)
+                    .map(|k| 2f64.powf(f64::from(k) / 192.0))
+                    .filter(|f| *f < fs / 2.0 - 1.0)
+                    .collect();
+                (0..corr.channels.len())
+                    .flat_map(|c| corr.response_db(c, fs, &freqs))
+                    .collect::<Vec<_>>()
+            })
             .map(|v| v - corr.preamp_db)
             .fold(0.0f64, f64::max);
         let numbers: Vec<f64> = sp

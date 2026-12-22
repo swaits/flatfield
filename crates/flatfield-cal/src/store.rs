@@ -26,7 +26,7 @@ use crate::{Calibration, Orientation, orientation_hint};
 pub struct StoredCal {
     /// Mic model, e.g. "UMIK-2".
     pub model: String,
-    /// Calibration serial, e.g. "8107550".
+    /// Calibration serial, e.g. "8199999".
     pub serial: String,
     /// Path of the 0° (or orientation-unknown) file, if stored.
     pub zero_deg: Option<PathBuf>,
@@ -200,7 +200,7 @@ mod tests {
         p
     }
 
-    const CAL: &str = "\"Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550\"\n20 0.5\n20000 -1\n";
+    const CAL: &str = "\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0.5\n20000 -1\n";
 
     #[test]
     fn explorer_store_survives_reopen_without_home() {
@@ -210,7 +210,7 @@ mod tests {
         let store = open();
         assert_eq!(store.root(), local.join("flatfield/calibrations"));
         let cal = Calibration::parse(CAL).unwrap();
-        let saved = store.save("UMIK-2", "8107550.txt", &cal).unwrap();
+        let saved = store.save("UMIK-2", "8199999.txt", &cal).unwrap();
         drop(store);
         let reopened = open().find("UMIK-2");
         assert_eq!(reopened, [saved]);
@@ -240,11 +240,11 @@ mod tests {
         let root = tmp("basic");
         let store = CalStore::at(&root);
         let cal = Calibration::parse(CAL).unwrap();
-        let e = store.save("UMIK-2", "8107550.txt", &cal).unwrap();
-        assert_eq!(e.serial, "8107550");
+        let e = store.save("UMIK-2", "8199999.txt", &cal).unwrap();
+        assert_eq!(e.serial, "8199999");
         let zero = e.zero_deg.clone().unwrap();
         assert_eq!(std::fs::read_to_string(&zero).unwrap(), CAL);
-        let e = store.save("UMIK-2", "8107550_90deg.txt", &cal).unwrap();
+        let e = store.save("UMIK-2", "8199999_90deg.txt", &cal).unwrap();
         assert!(e.ninety_deg.is_some() && e.zero_deg.is_some());
         assert_eq!(e.file_for(true), e.ninety_deg.as_deref());
         assert_eq!(e.file_for(false), e.zero_deg.as_deref());
@@ -258,14 +258,14 @@ mod tests {
         let root = tmp("order");
         let store = CalStore::at(&root);
         let a = Calibration::parse(CAL).unwrap();
-        let b = Calibration::parse(&CAL.replace("8107550", "8100001")).unwrap();
+        let b = Calibration::parse(&CAL.replace("8199999", "8100001")).unwrap();
         store.save("UMIK-2", "a.txt", &a).unwrap();
         let eb = store.save("UMIK-2", "b.txt", &b).unwrap();
         assert_eq!(store.find("UMIK-2")[0].serial, "8100001");
         let ea = store.find("UMIK-2")[1].clone();
         std::thread::sleep(std::time::Duration::from_millis(2));
         store.touch(&ea).unwrap();
-        assert_eq!(store.find("UMIK-2")[0].serial, "8107550");
+        assert_eq!(store.find("UMIK-2")[0].serial, "8199999");
         assert_ne!(eb.serial, ea.serial);
         // No serial: keyed by content hash; a hostile model name stays in the root.
         let c = Calibration::parse("20 0\n20000 0\n").unwrap();

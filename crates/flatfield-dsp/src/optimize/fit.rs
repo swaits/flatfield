@@ -301,7 +301,7 @@ impl Evaluator {
 /// [`LOW_BAND_HZ`], scaling down linearly with frequency below [`LOW_BAND_HZ`] (to 2.0
 /// at 20 Hz) so single-precision (`f32`) biquads keep pole radius away from the unit
 /// circle and avoid low-frequency quantization noise.
-fn low_band_q_max(f0: f64, fs: f64) -> f64 {
+pub(super) fn low_band_q_max(f0: f64, fs: f64) -> f64 {
     if fs > 96_000.0 {
         LOW_BAND_Q_MAX
     } else {
@@ -597,24 +597,29 @@ fn lower_priority() {
 #[cfg(not(target_os = "linux"))]
 fn lower_priority() {}
 
-/// Points between the top of the grid and the Nyquist frequency where the limits hold.
+/// Points between the top of the grid and the Nyquist frequency where the limits hold
+/// (and half as many to the octave under the grid, down to near DC).
 const GUARD_POINTS: usize = 16;
 
-/// `r` with `extra` unweighted points after its last, under the last point's limits.
-fn guarded(r: &Region, extra: usize) -> Region {
-    let ext = |v: &[f64], x: f64| -> Vec<f64> {
+/// `r` (from the grid's first frequency `first` to its last, `last`) with an unweighted
+/// point after its last for each of `guard`: a lift there held to the edge's limit
+/// tapered ([`super::outside_hi_db`]), a cut free.
+fn guarded(r: &Region, guard: &[f64], first: f64, last: f64) -> Region {
+    let ext = |v: &[f64], x: &dyn Fn(f64) -> f64| -> Vec<f64> {
         v.iter()
             .copied()
-            .chain(std::iter::repeat_n(x, extra))
+            .chain(guard.iter().map(|&f| x(f)))
             .collect()
     };
-    let last = r.lo.len() - 1;
+    let end = r.lo.len() - 1;
     Region {
-        a: ext(&r.a, 0.0),
-        b: ext(&r.b, 0.0),
-        v: ext(&r.v, 0.0),
-        lo: ext(&r.lo, r.lo[last]),
-        hi: ext(&r.hi, r.hi[last]),
+        a: ext(&r.a, &|_| 0.0),
+        b: ext(&r.b, &|_| 0.0),
+        v: ext(&r.v, &|_| 0.0),
+        lo: ext(&r.lo, &|_| f64::NEG_INFINITY),
+        hi: ext(&r.hi, &|f| {
+            super::outside_hi_db(f, first, last, r.hi[0], r.hi[end])
+        }),
     }
 }
 
@@ -927,11 +932,14 @@ pub(super) fn refine(
     // Past the top of the grid, up to the output's Nyquist frequency, nothing is
     // measured: the limits of the grid's last point hold there, so no filter stacks a
     // peak the preamp would then have to take off everything else.
-    let top = job.grid[job.grid.len() - 1];
-    let guard: Vec<f64> = (1..=GUARD_POINTS)
-        .map(|k| top * (0.499 * job.fs / top).powf(k as f64 / GUARD_POINTS as f64))
-        .filter(|&f| f > top)
-        .collect();
+    let (first, top) = (job.grid[0], job.grid[job.grid.len() - 1]);
+    let mut guard = super::below_grid(first, GUARD_POINTS as f64 / 8.0);
+    guard.extend(
+        (1..=GUARD_POINTS)
+            .map(|k| top * (0.499 * job.fs / top).powf(k as f64 / GUARD_POINTS as f64))
+            .filter(|&f| f > top),
+    );
+    let guarded = |r: &Region| guarded(r, &guard, first, top);
     let trace = std::env::var_os("FLATFIELD_FIT_TRACE").is_some();
     let bank: &[Filt] = fl;
     let one = |part: &Part| -> Option<(Vec<[f64; 3]>, bool)> {
@@ -969,25 +977,20 @@ pub(super) fn refine(
                 lo: d.lo.clone(),
                 hi: d.hi.clone(),
             };
-            guarded(&all, guard.len())
+            guarded(&all)
         };
         let smooth = job.engine != Engine::Textbook;
         let fit = Fit {
             job,
             f_range: part.f_range,
             slots: &slots,
-            aim: on(job.grid, each(&|r| guarded(&job.aims[r], guard.len()))),
+            aim: on(job.grid, each(&|r| guarded(&job.aims[r]))),
             aim_dense: on(job.dense, each(&aim_dense)),
-            aim_smooth: smooth.then(|| {
-                on_engine(
-                    Engine::Textbook,
-                    job.grid,
-                    each(&|r| guarded(&job.aims[r], guard.len())),
-                )
-            }),
+            aim_smooth: smooth
+                .then(|| on_engine(Engine::Textbook, job.grid, each(&|r| guarded(&job.aims[r])))),
             aim_dense_smooth: smooth
                 .then(|| on_engine(Engine::Textbook, job.dense, each(&aim_dense))),
-            dense: on(job.dense, each(&|r| guarded(&job.regions[r], guard.len()))),
+            dense: on(job.dense, each(&|r| guarded(&job.regions[r]))),
         };
         let previous = job
             .previous
@@ -1057,11 +1060,16 @@ pub(super) fn refine(
             let was = seed.params();
             let (before, after) = (fit.dense.rms(&was), fit.dense.rms(&x));
             let within = fit.dense.violation(&was) <= LIMIT_SLACK_DB + floor;
-            let low_ok = seed.vals.iter().zip(&slots).all(|(v, s)| {
-                s.kind != Kind::Peak
-                    || v[0] >= LOW_BAND_HZ
-                    || v[2] <= low_band_q_max(v[0], job.fs) + 1e-6
-            });
+            let low_ok = seed
+                .vals
+                .iter()
+                .zip(&seed.placed)
+                .zip(&slots)
+                .all(|((v, &pl), s)| {
+                    !pl || s.kind != Kind::Peak
+                        || v[0] >= LOW_BAND_HZ
+                        || v[2] <= low_band_q_max(v[0], job.fs) + 1e-6
+                });
             if trace {
                 eprintln!(
                     "fit: previous {before:.3} dB RMS, new {after:.3}, floor {floor:.3}, \

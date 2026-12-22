@@ -14,6 +14,7 @@ mod names;
 mod pipewire;
 mod profile;
 pub mod site;
+mod soundsource;
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,8 @@ pub enum FormatId {
     Camilladsp,
     GenericPeq,
     GraphicEq,
+    /// SoundSource's Headphone Equalizer text import (Mac).
+    SoundSource,
     /// Correction filters (impulse responses) for convolvers, with a file for each
     /// convolver app.
     Convolver,
@@ -47,6 +50,15 @@ pub struct Profile {
     pub name: String,
     pub format: FormatId,
     pub constraints: Constraints,
+}
+
+impl Profile {
+    /// Whether the program takes one EQ for both speakers and no per-speaker files
+    /// (SoundSource): its file is the one-EQ file, so Save writes only that.
+    #[must_use]
+    pub fn takes_one_eq_only(&self) -> bool {
+        !self.constraints.per_channel
+    }
 }
 
 /// Plain-language errors returned by profile loading, export, and round-trip verification.
@@ -233,6 +245,7 @@ fn write(
         FormatId::Camilladsp => camilladsp::write(correction, profile, out_dir, label, hp),
         FormatId::GenericPeq => generic_peq::write(correction, profile, out_dir, label, hp),
         FormatId::GraphicEq => graphic_eq::write(correction, profile, out_dir, label, hp),
+        FormatId::SoundSource => soundsource::write(correction, profile, out_dir, label, hp),
         FormatId::Convolver => {
             convolver::write(correction, profile, out_dir, label, low_end_hz, speaker)
         }
@@ -271,9 +284,16 @@ pub fn with_output_gain(
     let gain_db = if has_limiter(profile.format) {
         gain.limited_db
     } else {
-        // The whole band the file plays, under 10 Hz included ([`largest_boost_db`]).
+        // The filters as written, over the whole band they play ([`largest_boost_db`]):
+        // a filter list's host computes them at its own rate; a convolver or GraphicEQ
+        // file holds them computed at the profile's.
+        let rates = match profile.format {
+            FormatId::Convolver | FormatId::GraphicEq => &[profile.constraints.sample_rate][..],
+            _ => &flatfield_dsp::optimize::PLAYBACK_RATES[..],
+        };
+        let written = quantize_correction(correction, &profile.constraints);
         gain.unlimited_db
-            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(correction))
+            .min(-flatfield_dsp::volume::UNLIMITED_MARGIN_DB - largest_boost_db(&written, rates))
     };
     // Rounded down to what the format can write, so that the file plays at exactly
     // this gain and never above it.
@@ -347,6 +367,10 @@ pub fn has_high_pass(format: FormatId, written_paths: &[PathBuf]) -> bool {
         FormatId::GenericPeq => {
             !config_paths.is_empty()
                 && generic_peq::parse(&config_paths, &names).is_ok_and(|c| has_hp_spec(&c))
+        }
+        FormatId::SoundSource => {
+            !config_paths.is_empty()
+                && soundsource::parse(&config_paths, &names).is_ok_and(|c| has_hp_spec(&c))
         }
         FormatId::GraphicEq => false,
     }
@@ -470,7 +494,8 @@ pub fn verify_with_high_pass(
             FormatId::Pipewire
             | FormatId::Camilladsp
             | FormatId::EqualizerApo
-            | FormatId::GenericPeq => {
+            | FormatId::GenericPeq
+            | FormatId::SoundSource => {
                 for spec in high_pass_specs(hp_f0) {
                     let (f0, q) = spec.f0_q();
                     eval_quantized
@@ -527,6 +552,7 @@ pub fn verify_with_high_pass(
         FormatId::EqualizerApo => equalizer_apo::parse(&config_paths[0], &expected_names)?,
         FormatId::Camilladsp => camilladsp::parse(&config_paths[0], &expected_names)?,
         FormatId::GenericPeq => generic_peq::parse(&config_paths, &expected_names)?,
+        FormatId::SoundSource => soundsource::parse(&config_paths, &expected_names)?,
         FormatId::GraphicEq | FormatId::Convolver => unreachable!(),
     };
 
@@ -634,6 +660,7 @@ pub fn read_back_response_db(
         FormatId::EqualizerApo => equalizer_apo::parse(first, channel_names)?,
         FormatId::Camilladsp => camilladsp::parse(first, channel_names)?,
         FormatId::GenericPeq => generic_peq::parse(&config_paths, channel_names)?,
+        FormatId::SoundSource => soundsource::parse(&config_paths, channel_names)?,
         FormatId::Convolver => {
             // The first filter file (the standard size at 48 kHz, or the one an app file
             // names), as it plays.

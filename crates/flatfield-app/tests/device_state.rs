@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAL_UMIK2: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL_UMIK2: &str = include_str!("fixtures/umik2_8199999.txt");
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("flatfield-device-{tag}-{}", std::process::id()));
@@ -298,7 +298,7 @@ fn level_blocks_next_and_rail_unless_reading_is_valid() {
     click_button(&mut h, "New measurement");
     click_button(&mut h, "Next: Connect");
     h.state_mut()
-        .load_cal_bytes("8107550.txt", CAL_UMIK2.as_bytes());
+        .load_cal_bytes("8199999.txt", CAL_UMIK2.as_bytes());
     h.step();
     click_button(&mut h, "Next: Level");
     assert_eq!(h.state().screen(), Screen::Level);
@@ -459,7 +459,7 @@ fn vanished_devices_never_swap_and_reconnecting_same_devices_keeps_level() {
     click_button(&mut h, "New measurement");
     click_button(&mut h, "Next: Connect");
     h.state_mut()
-        .load_cal_bytes("8107550.txt", CAL_UMIK2.as_bytes());
+        .load_cal_bytes("8199999.txt", CAL_UMIK2.as_bytes());
     h.step();
     assert!(h.state().calibration_line().is_some());
     click_button(&mut h, "Next: Level");
@@ -607,7 +607,7 @@ fn changing_output_input_or_calibration_clears_level() {
     click_button(&mut h, "New measurement");
     click_button(&mut h, "Next: Connect");
     h.state_mut()
-        .load_cal_bytes("8107550.txt", CAL_UMIK2.as_bytes());
+        .load_cal_bytes("8199999.txt", CAL_UMIK2.as_bytes());
     h.step();
     click_button(&mut h, "Next: Level");
     settle_level_good(&mut h);
@@ -673,7 +673,7 @@ fn changing_output_input_or_calibration_clears_level() {
         && !s.is_level_running()));
     assert!(h.state().level_setting().is_some());
     h.state_mut()
-        .load_cal_bytes("8107550.txt", CAL_UMIK2.as_bytes());
+        .load_cal_bytes("8199999.txt", CAL_UMIK2.as_bytes());
     h.run_steps(2);
     assert!(
         h.state().level_setting().is_none(),
@@ -791,13 +791,13 @@ fn opened_session_calibration_never_changes_my_mic_store() {
     click_button(&mut h, "New measurement");
     click_button(&mut h, "Next: Connect");
 
-    let mine = CAL_UMIK2.replace("8107550", "7076138");
+    let mine = CAL_UMIK2.replace("8199999", "7076138");
     h.state_mut().load_cal_bytes("7076138.txt", mine.as_bytes());
     h.run_steps(2);
     let own_line = "Using calibration for UMIK-1 #7076138";
     assert_eq!(h.state().calibration_line().as_deref(), Some(own_line));
 
-    // Open a session recorded with a different microphone (#8107550).
+    // Open a session recorded with a different microphone (#8199999).
     h.state_mut().open_session(&session_path);
     h.run_steps(2);
     assert_eq!(

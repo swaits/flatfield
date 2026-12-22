@@ -1,0 +1,11 @@
+accepted = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+ignore-dev-dependencies = true

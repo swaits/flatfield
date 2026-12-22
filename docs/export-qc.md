@@ -6,7 +6,7 @@ build time, in `cargo test`, never at runtime. The harness is one file:
 
 ## What goes in
 
-- **A recorded session.** `crates/flatfield-app/tests/fixtures/export_qc/old_session_2spot.channels.txt`
+- **A synthetic legacy session.** `crates/flatfield-app/tests/fixtures/export_qc/old_session_2spot.channels.txt`
   holds each speaker's calibrated curve at each spot of
   `tests/fixtures/old_session_2spot.flatfield`, taken through the app's own session
   opening and analysis (`regenerate_fixture`, which also checks the curves give the same

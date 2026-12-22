@@ -863,6 +863,20 @@ pub fn balance_pairs_until(
     mode: ChannelMode,
     stop: Stop<'_>,
 ) -> Option<()> {
+    balance_pairs_partly_until(freqs, regions, ideal_sol, mode, 1.0, stop)
+}
+
+/// [`balance_pairs_until`] matching each pair's shared edges in full but only `share`
+/// (0..=1) of its common envelope: 1 is the full rule, 0 the shared edges alone.
+#[must_use]
+pub fn balance_pairs_partly_until(
+    freqs: &[f64],
+    regions: &mut [ChannelRegion],
+    ideal_sol: &mut Ideal,
+    mode: ChannelMode,
+    share: f64,
+    stop: Stop<'_>,
+) -> Option<()> {
     assert_eq!(
         regions.len(),
         ideal_sol.curves_db.len(),
@@ -897,7 +911,7 @@ pub fn balance_pairs_until(
         let common_env: Vec<f64> = env_a
             .iter()
             .zip(&env_b)
-            .map(|(&x, &y)| x.min(y).min(0.0))
+            .map(|(&x, &y)| share * x.min(y).min(0.0))
             .collect();
 
         let changed_env = common_env.iter().any(|&x| x < -1e-4);
@@ -1604,7 +1618,20 @@ fn realize_with(
     if round {
         for (fi, _) in fl.iter_mut().zip(&fixed_filter).filter(|(_, same)| !**same) {
             let s = c.quantize(fi.spec());
-            let (f0, q) = s.f0_q();
+            let (f0, mut q) = s.f0_q();
+            if fi.kind == Kind::Peak && f0 < fit::LOW_BAND_HZ {
+                let max_q = fit::low_band_q_max(f0, c.sample_rate);
+                if q > max_q {
+                    q = match c.q_decimals {
+                        Some(d) => {
+                            let p = 10f64.powi(d as i32);
+                            (max_q * p).floor() / p
+                        }
+                        None => max_q,
+                    }
+                    .max(c.q_min);
+                }
+            }
             fi.v = [f0, s.gain_db(), q];
         }
     }
@@ -1636,6 +1663,37 @@ const LIMIT_CHECK_PPO: f64 = 384.0;
 /// laptop fixture lost 0.13 dB RMS; at 0.04 dB it loses 0.017 dB).
 const LIMIT_SLACK_DB: f64 = 0.04;
 
+/// Every rate an output may play at: a filter file states no rate, and each host
+/// computes the filters at its own, so the headroom must hold at all of them.
+pub const PLAYBACK_RATES: [f64; 6] = [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0];
+
+/// The most a correction may lift at `f` outside the solve's grid `first..=last` (Hz),
+/// dB: the edge's own limit (`hi_first`, `hi_last`) continued and tapered toward 0 dB,
+/// in proportion to the frequency under the grid (0 dB at DC) and inversely over it. A
+/// peak at an edge falls off faster than this; a shelf still lifting where nothing is
+/// heard does not, and would only cost headroom. A cut there costs nothing and is free.
+#[must_use]
+pub fn outside_hi_db(f: f64, first: f64, last: f64, hi_first: f64, hi_last: f64) -> f64 {
+    if f < first {
+        hi_first.max(0.0) * (f / first).max(0.0)
+    } else {
+        hi_last.max(0.0) * last / f.max(last)
+    }
+}
+
+/// Points under the solve's grid, ascending: DC, then `per_octave` to the octave from
+/// 1/64 of its first frequency (0.3 Hz under 20 Hz).
+fn below_grid(first: f64, per_octave: f64) -> Vec<f64> {
+    let n = (6.0 * per_octave).ceil() as usize;
+    std::iter::once(0.0)
+        .chain(
+            (1..=n)
+                .rev()
+                .map(|k| first * 2f64.powf(-(k as f64) / per_octave)),
+        )
+        .collect()
+}
+
 /// The limit penalty in `solve_gains` keeps the fit inside each frequency's limits only
 /// approximately, and rounding moves it again, so this last step makes the emitted
 /// filters respect them exactly (§7.2): on a dense grid (between two solve-grid points the
@@ -1655,10 +1713,17 @@ fn enforce_limits(
         return;
     }
     let (f_lo, f_hi) = (freqs[0], freqs[freqs.len() - 1]);
-    let n = ((f_hi / f_lo).log2() * LIMIT_CHECK_PPO).ceil() as usize + 1;
-    let dense: Vec<f64> = (0..n)
-        .map(|k| f_lo * (f_hi / f_lo).powf(k as f64 / (n - 1) as f64))
-        .collect();
+    // The grid, then under it down to DC and over it up to Nyquist, where a lift holds
+    // to the edge's limit tapered ([`outside_hi_db`]) and a cut is free.
+    let inside = ((f_hi / f_lo).log2() * LIMIT_CHECK_PPO).ceil() as usize + 1;
+    let mut dense = below_grid(f_lo, LIMIT_CHECK_PPO / 8.0);
+    dense.extend((0..inside).map(|k| f_lo * (f_hi / f_lo).powf(k as f64 / (inside - 1) as f64)));
+    let nyquist = 0.4999 * c.sample_rate;
+    if nyquist > f_hi {
+        let m = ((nyquist / f_hi).log2() * LIMIT_CHECK_PPO).ceil() as usize;
+        dense.extend((1..=m).map(|k| f_hi * (nyquist / f_hi).powf(k as f64 / m as f64)));
+    }
+    let n = dense.len();
     // Each dense point's limits per channel: the tighter of its two neighbours'.
     let near: Vec<(usize, usize)> = dense
         .iter()
@@ -1675,8 +1740,20 @@ fn enforce_limits(
         .iter()
         .map(|ch| {
             let (lo, hi) = crate::target::toward_limits(freqs, ch);
-            near.iter()
-                .map(|&(a, b)| (lo[a].max(lo[b]), hi[a].min(hi[b])))
+            let last = freqs.len() - 1;
+            dense
+                .iter()
+                .zip(&near)
+                .map(|(&f, &(a, b))| {
+                    if f < f_lo || f > f_hi {
+                        (
+                            f64::NEG_INFINITY,
+                            outside_hi_db(f, f_lo, f_hi, hi[0], hi[last]),
+                        )
+                    } else {
+                        (lo[a].max(lo[b]), hi[a].min(hi[b]))
+                    }
+                })
                 .unzip()
         })
         .collect();
@@ -1781,7 +1858,7 @@ fn build(
             })
             .collect(),
     };
-    corr.preamp_db = preamp_db(&corr, c.sample_rate, c.freq_min_hz);
+    corr.preamp_db = playback_preamp_db(&corr, &PLAYBACK_RATES);
     let channels = channels
         .iter()
         .enumerate()
@@ -1823,6 +1900,15 @@ fn build(
 /// its full gain), a 192 points/octave grid from 1 Hz (or `f_lo` if lower) to just under
 /// Nyquist, and every filter's own frequency, each local maximum refined by golden-section
 /// search.
+/// [`preamp_db`] that holds at every rate of `rates`: the lowest of them, from DC.
+#[must_use]
+pub fn playback_preamp_db(corr: &Correction, rates: &[f64]) -> f64 {
+    rates
+        .iter()
+        .map(|&fs| preamp_db(corr, fs, 1.0))
+        .fold(f64::INFINITY, f64::min)
+}
+
 pub fn preamp_db(corr: &Correction, fs: f64, f_lo: f64) -> f64 {
     let mut probe = log_grid(f_lo.clamp(1e-3, 1.0), 0.4999 * fs, 192);
     for ch in 0..corr.channels.len() {

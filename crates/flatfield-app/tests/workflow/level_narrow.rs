@@ -10,7 +10,7 @@ use flatfield_audio::FakeBackend;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 const W: f32 = 420.0;
 const H: f32 = 860.0;
 
@@ -185,7 +185,7 @@ fn to_level(h: &mut Harness<'_, FlatfieldApp>, card: Option<(&str, &str)>) {
         assert!(h.state().has_subwoofer(), "answered");
     }
     click(h, "Next: Connect");
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     h.step();
     click(h, "Next: Level");

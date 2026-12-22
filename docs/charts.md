@@ -8,7 +8,7 @@ Goal: someone who has never seen an EQ graph can tell from the chart alone, in u
 seconds, **what the correction does, where it helps, by how much, and where the speaker
 can't be helped.**
 
-Previews (recorded session `old_session_2spot`, real solved correction):
+Historical previews using the original test session:
 `target/chart-previews/{a,b,c}-{1280,420}.png` (1280 dark, 420 light), sources `*.html`,
 `chart.js`, `page.js`, data `data.json` made by `prep.py`.
 
@@ -227,9 +227,8 @@ on the chart's x mapping (`FrequencyChart::x_of`).
 3. Hero not drawn below `CantLift.below_hz`; Before is.
 4. Y range contains every drawn value from `f_lo` up; no label within 6 px of an edge.
 5. Lane and response panel share left/right edges to the pixel.
-6. Header numbers equal the solve's values for the recorded session (on
-   `old_session_2spot` with the Laptop curve today: 4.0 → 1.6 dB; the test reads them from
-   the solve, so a better solver or curve does not break it).
+6. Header numbers equal the solve's values for the synthetic legacy session
+   `old_session_2spot` with the Laptop curve.
 7. Offscreen kittest renders of Review at 1280×720 and 420×860, dark and light, Measure at
    1280: no text rect overlaps another or leaves its card; one look by a reviewer.
 8. `draw_speaker_plot`, `draw_response_plot*` and `measure_loop::draw_chart`'s painting are
@@ -254,23 +253,18 @@ on the chart's x mapping (`FrequencyChart::x_of`).
   lands on stays well inside its budget.
 - Header chips wrap by whole chip; no chip or card passes the window's edge at 360 px.
 - `chart.rs` is still over the 700-line budget.
-- Header numbers on `old_session_2spot`, Laptop, today's solve: 4.0 dB → 1.6 dB (both
-  speakers; 3.95 → 1.61 unrounded, over 95 Hz to 10 kHz), as printed by
-  `cargo test -p flatfield-app --test chart_screens review_chart -- --nocapture`. The
-  previews' 3.5 → 1.4 dB is older: the low end was then 450 Hz and the Laptop curve
-  differed.
 - Measure's targets are the curve as defined over the whole axis, at the spot's level (the
   offset averaged over the in-range 500 Hz–2 kHz points).
 
 ## 15. Notes from the previews
 
-- The previews show `old_session_2spot`'s low end at 450 Hz, where the scan then stopped at
+- The historical previews show the original session's low end at 450 Hz, where the scan then stopped at
   a narrow dip near 400 Hz; `target::low_end_hz` no longer takes a narrow dip for the
   speaker's limit, and the low end is now 95 Hz.
-- The fixture's two spots (and its Left and Right) are identical to 0.01 dB, so the Spread
+- The original session's two spots (and its Left and Right) are identical to 0.01 dB, so the Spread
   band draws nothing in the previews; it is specified, not yet seen with real spread.
 - Preview correction values are the realized correction sampled every 1/6 octave
-  (`old_session_2spot.expected.txt`) and interpolated; the app uses the exact filter response.
+  and interpolated. The app uses the exact filter response.
 
 ## 16. Measure shows Review's chart (2026-12-06, owner's option C)
 

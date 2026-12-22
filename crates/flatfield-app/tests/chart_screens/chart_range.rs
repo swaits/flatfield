@@ -33,7 +33,7 @@ fn temp(tag: &str) -> PathBuf {
     d
 }
 
-/// Review of the recorded two-spot session with the Laptop curve, `size` wide.
+/// Review of the synthetic two-spot session with the Laptop curve, `size` wide.
 fn review(size: Vec2, wgpu: bool, dir: &Path) -> Harness<'static, FlatfieldApp> {
     let (sessions, recents) = (
         dir.join("sessions"),

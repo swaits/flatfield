@@ -2,11 +2,8 @@
 //!
 //! Usage:
 //! ```sh
-//! cp "/home/swaits/.local/share/flatfield/sessions/2026-12-08 21-41 Laptop.flatfield" /tmp/readme-2141.flatfield
-//! FLATFIELD_OWNER_SESSION=/tmp/readme-2141.flatfield \
-//!   FLATFIELD_SHOTS=docs/images \
-//!   prlimit --core=1:1 -- cargo test -p flatfield-app --test chart_screens readme_shots:: -- --ignored --nocapture
-//! rm -f /tmp/readme-2141.flatfield
+//! FLATFIELD_SHOTS="$PWD/docs/images" \
+//!   prlimit --core=1:1 -- cargo test -p flatfield-app --test chart_screens render_readme_walkthrough -- --ignored --nocapture
 //! ```
 
 use egui::Vec2;
@@ -180,8 +177,8 @@ fn render_stereo_setup() {
 #[test]
 #[ignore = "writes screenshots"]
 fn render_readme_walkthrough() {
-    let session_path =
-        std::env::var("FLATFIELD_OWNER_SESSION").expect("set FLATFIELD_OWNER_SESSION");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old_session_2spot.flatfield");
     let out = std::env::var_os("FLATFIELD_SHOTS").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/images"),
         PathBuf::from,
@@ -200,9 +197,11 @@ fn render_readme_walkthrough() {
     drop(h1);
     let _ = std::fs::remove_dir_all(&dir1);
 
-    // 2–4. Open the real Laptop session and render Measure, Review, Export.
+    // 2–4. Open a writable copy of the synthetic session.
     let dir2 = temp_dir("session");
     let mut h = build_app(&dir2);
+    let session_path = dir2.join("Laptop.flatfield");
+    std::fs::copy(fixture, &session_path).unwrap();
     h.state_mut().open_session(&session_path);
     assert_eq!(h.state().error_message(), None);
     step_until(&mut h, "review solve", |s| {
@@ -228,9 +227,9 @@ fn render_readme_walkthrough() {
 
     // 4. Export (ready to save all formats)
     h.state_mut().set_screen(Screen::Export);
-    h.state_mut()
-        .export_state_mut()
-        .set_name("2026-12-08 Framework 13 Speakers");
+    let export = h.state_mut().export_state_mut();
+    export.set_name("Laptop speakers");
+    export.set_parent_folder("/home/listener/Documents/Flatfield");
     step_until(&mut h, "export ready", |s| {
         s.solved_review()
             .is_some_and(|r| s.export_state().is_ready_for(r))

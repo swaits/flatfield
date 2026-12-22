@@ -14,7 +14,7 @@ use flatfield_dsp::sim::SimSystem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's devices with fake audio behind them (as in `every_button.rs`).
 struct Laptop {
@@ -72,8 +72,8 @@ impl Backend for Laptop {
             dev("front:CARD=PCH,DEV=0", "HDA Intel PCH", true, true),
             dev("hdmi:CARD=PCH,DEV=0", "HDA Intel PCH", false, true),
             dev(
-                "front:CARD=HyUXGAB201Camer,DEV=0",
-                "Hy-UXGA(B201)-Camera",
+                "front:CARD=DemoCamera,DEV=0",
+                "Demo USB Camera",
                 true,
                 false,
             ),
@@ -161,7 +161,7 @@ fn app(backend: Arc<Laptop>) -> Harness<'static, FlatfieldApp> {
 fn review_solved(h: &mut Harness<'_, FlatfieldApp>) {
     click(h, "New measurement", true);
     click(h, "Next: Connect", true);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(h, "Next: Level", true);
     h.state_mut()

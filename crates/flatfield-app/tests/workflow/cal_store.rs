@@ -12,7 +12,7 @@ use flatfield_audio::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's speakers and the owner's UMIK-2 (fake audio).
 struct WithUmik2(FakeBackend);
@@ -103,7 +103,7 @@ fn calibration_is_remembered_per_mic() {
     let store = root.join("store");
     let downloads = root.join("downloads");
     std::fs::create_dir_all(&downloads).unwrap();
-    let original = downloads.join("8107550.txt");
+    let original = downloads.join("8199999.txt");
     std::fs::write(&original, CAL).unwrap();
 
     // First run: no calibration yet; drop the file from miniDSP.
@@ -114,11 +114,11 @@ fn calibration_is_remembered_per_mic() {
         .dropped_files
         .push(Arc::new(DiskFile(original.clone())));
     h.run_steps(2);
-    let line = "Using calibration for UMIK-2 #8107550";
+    let line = "Using calibration for UMIK-2 #8199999";
     assert_eq!(h.state().calibration_line().as_deref(), Some(line));
     assert!(h.query_by_label(line).is_some());
     assert!(h.query_by_label("Change").is_some());
-    let copy = store.join("UMIK-2").join("8107550").join("cal-0deg.txt");
+    let copy = store.join("UMIK-2").join("8199999").join("cal-0deg.txt");
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), CAL, "stored copy");
     drop(h);
 
@@ -134,7 +134,7 @@ fn calibration_is_remembered_per_mic() {
 
     // A second calibration for the same model: the last used one loads, and
     // the line still says which.
-    let other = CAL.replace("8107550", "8100001");
+    let other = CAL.replace("8199999", "8100001");
     let mut h = h;
     h.state_mut()
         .load_cal_bytes("8100001.txt", other.as_bytes());

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("../fixtures/umik2_8199999.txt");
 
 /// This laptop's devices with fake audio behind them (as in `every_button.rs`).
 struct Laptop {
@@ -77,8 +77,8 @@ impl Backend for Laptop {
             dev("front:CARD=PCH,DEV=0", "HDA Intel PCH", true, true),
             dev("hdmi:CARD=PCH,DEV=0", "HDA Intel PCH", false, true),
             dev(
-                "front:CARD=HyUXGAB201Camer,DEV=0",
-                "Hy-UXGA(B201)-Camera",
+                "front:CARD=DemoCamera,DEV=0",
+                "Demo USB Camera",
                 true,
                 false,
             ),
@@ -185,7 +185,7 @@ fn review_solved_with_curve(h: &mut Harness<'_, FlatfieldApp>, pick_curve: Optio
         );
     }
     click(h, "Next: Connect", true);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(h, "Next: Level", true);
     h.state_mut()
@@ -311,7 +311,7 @@ fn scenario_preselects_recommended_curve_and_override_carries_into_measure_and_r
 
     // Proceed through Connect -> Level -> Measure.
     click(&mut h, "Next: Connect", true);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level", true);
     h.state_mut()

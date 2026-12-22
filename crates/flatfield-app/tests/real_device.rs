@@ -14,7 +14,7 @@ use flatfield_cal::Calibration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("fixtures/umik2_8199999.txt");
 
 /// The real cpal backend with every output path replaced by mic capture of
 /// the same length, so the device-open pattern is real and the speakers stay
@@ -103,7 +103,7 @@ fn owner_path_on_real_umik() {
     step_until(&mut h, |s| !s.devices_loading());
     click(&mut h, "New measurement", true);
     click(&mut h, "Next: Connect", true);
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     assert!(h.query_by_label_contains("CARD=").is_none());
     for round in 0..2 {
@@ -248,9 +248,9 @@ fn connect_step_on_real_devices() {
         h.query_by_value("Built-in speakers").is_some(),
         h.query_by_label_contains("EasyEffects is on").is_some()
     );
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
-    let line = "Using calibration for UMIK-2 #8107550";
+    let line = "Using calibration for UMIK-2 #8199999";
     assert!(h.query_by_label(line).is_some());
     drop(h);
     let mut h = make(store.clone());

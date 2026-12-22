@@ -432,6 +432,44 @@ pub struct SpotMeasurement {
     pub targets: Vec<TargetDots>,
 }
 
+pub(crate) type CaptureSetup = (f64, Sweep, Vec<f64>, StimulusPlan, Vec<f64>);
+
+/// Unpack one stored capture's stimulus, timing reference, plan and trimmed audio.
+#[must_use]
+pub(crate) fn capture_setup(cap: &SessionCapture) -> Option<CaptureSetup> {
+    let stim = cap.entry.stimulus?;
+    let sweep_params = SweepParams::from(stim.sweep);
+    let sweep = Sweep::new(sweep_params);
+    let ref_params = RefParams::from(stim.timing_ref);
+    let reference = ref_params.signal();
+    let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
+    let start = cap.entry.playback_start_sample.min(cap.samples.len());
+    let trimmed: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
+    Some((sweep_params.f1, sweep, reference, plan, trimmed))
+}
+
+/// Median clock drift (ppm) across every sweep capture in a session that holds both
+/// timing references. Every take in the session is analysed on this one shared clock.
+#[must_use]
+pub fn session_drift_ppm(captures: &[SessionCapture]) -> f64 {
+    let timing_cfg = TimingConfig::default();
+    timing::median_drift(
+        captures
+            .iter()
+            .filter(|c| {
+                !c.entry.close_mic
+                    && matches!(
+                        c.entry.kind,
+                        CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
+                    )
+            })
+            .filter_map(|cap| {
+                let (_, sweep, reference, plan, x) = capture_setup(cap)?;
+                timing::estimate_drift(&x, &plan, &reference, sweep.params.fs, &timing_cfg).ok()
+            }),
+    )
+}
+
 impl SpotMeasurement {
     /// Curves from the engine's per-speaker combined responses (call on a
     /// worker thread: the windowing and smoothing take milliseconds).
@@ -493,18 +531,6 @@ impl SpotMeasurement {
         }
 
         let timing_cfg = TimingConfig::default();
-        // One take's stimulus, as stored.
-        let setup = |cap: &SessionCapture| {
-            let stim = cap.entry.stimulus?;
-            let sweep_params = SweepParams::from(stim.sweep);
-            let sweep = Sweep::new(sweep_params);
-            let ref_params = RefParams::from(stim.timing_ref);
-            let reference = ref_params.signal();
-            let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
-            let start = cap.entry.playback_start_sample.min(cap.samples.len());
-            let trimmed: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
-            Some((sweep_params.f1, sweep, reference, plan, trimmed))
-        };
         let mut by_label: Vec<(String, Vec<&SessionCapture>)> = Vec::new();
         for label in target_order {
             let mut takes: Vec<&SessionCapture> = captures
@@ -521,47 +547,31 @@ impl SpotMeasurement {
             takes.sort_by_key(|c| c.entry.take);
             by_label.push((label, takes));
         }
-        let mut analysed: Vec<Vec<Option<Analysed>>> = by_label
+        // One shared clock value (median over the session's takes) for every take,
+        // including takes whose end reference was cut off.
+        let ppm = session_drift_ppm(captures);
+        let analysed: Vec<Vec<Option<Analysed>>> = by_label
             .iter()
             .map(|(_, takes)| {
                 takes
                     .iter()
                     .map(|cap| {
-                        let (f1, sweep, reference, plan, x) = setup(cap)?;
+                        let (f1, sweep, reference, plan, x) = capture_setup(cap)?;
                         Some((
                             f1,
-                            timing::analyze(&x, &plan, &sweep, &reference, &timing_cfg),
+                            timing::analyze_with_drift(
+                                &x,
+                                &plan,
+                                &sweep,
+                                &reference,
+                                &timing_cfg,
+                                ppm,
+                            ),
                         ))
                     })
                     .collect()
             })
             .collect();
-        // A take whose end reference was not kept (the latency grew past the tail
-        // stored after the plan): its drift is the median of this spot's other takes,
-        // which share both clocks.
-        let mut drifts: Vec<f64> = analysed
-            .iter()
-            .flatten()
-            .filter_map(|a| a.as_ref()?.1.as_ref().ok().map(|m| m.drift_ppm))
-            .collect();
-        drifts.sort_by(f64::total_cmp);
-        let ppm = drifts.get(drifts.len() / 2).copied().unwrap_or(0.0);
-        for ((_, takes), row) in by_label.iter().zip(&mut analysed) {
-            for (cap, a) in takes.iter().zip(row.iter_mut()) {
-                if let Some((_, r @ Err(TimingError::CaptureTooShort))) = a
-                    && let Some((_, sweep, reference, plan, x)) = setup(cap)
-                {
-                    *r = timing::analyze_assuming_drift(
-                        &x,
-                        &plan,
-                        &sweep,
-                        &reference,
-                        &timing_cfg,
-                        ppm,
-                    );
-                }
-            }
-        }
 
         let mut curves = Vec::new();
         let mut targets = Vec::new();
@@ -699,34 +709,21 @@ pub fn close_mic_curves(
     captures: &[SessionCapture],
     cal: Option<&Calibration>,
 ) -> Vec<SpeakerCurve> {
+    let ppm = session_drift_ppm(captures);
+    let timing_cfg = TimingConfig::default();
     let mut out: Vec<SpeakerCurve> = Vec::new();
     for cap in captures
         .iter()
         .filter(|c| c.entry.close_mic && !c.entry.spoiled)
     {
-        let Some(stim) = cap.entry.stimulus else {
+        let Some((f1, sweep, reference, plan, x)) = capture_setup(cap) else {
             continue;
         };
-        let sweep_params = SweepParams::from(stim.sweep);
-        let sweep = Sweep::new(sweep_params);
-        let ref_params = RefParams::from(stim.timing_ref);
-        let plan = StimulusPlan::new(1, 0, 0, &sweep, &ref_params, stim.tail_s);
-        let start = cap.entry.playback_start_sample.min(cap.samples.len());
-        let x: Vec<f64> = cap.samples[start..].iter().map(|&s| f64::from(s)).collect();
-        let Ok(a) = timing::analyze(
-            &x,
-            &plan,
-            &sweep,
-            &ref_params.signal(),
-            &TimingConfig::default(),
-        ) else {
+        let Ok(a) = timing::analyze_with_drift(&x, &plan, &sweep, &reference, &timing_cfg, ppm)
+        else {
             continue;
         };
-        let curve = MeasuredCurve::from_ir_band(
-            &a.ir,
-            cal,
-            sweep_params.f1.max(crate::plot::NEARFIELD_F1_HZ),
-        );
+        let curve = MeasuredCurve::from_ir_band(&a.ir, cal, f1.max(crate::plot::NEARFIELD_F1_HZ));
         out.retain(|c| c.label != cap.entry.target_label);
         out.push(SpeakerCurve {
             label: cap.entry.target_label.clone(),
@@ -852,25 +849,40 @@ pub fn setup_curve(
     setup_curve_joined(ir, label, f_lo, laptop, close, cal).0
 }
 
-/// Weighted per-frequency mean (in dB) of curves on the same grid, with `cal` applied.
+/// Weighted seat power average after mid-band alignment
+/// ([`flatfield_dsp::target::seat_average`]), with `cal` applied.
 #[must_use]
 pub fn average_curve(
     curves: &[(&MeasuredCurve, f64)],
     cal: Option<&Calibration>,
 ) -> Option<MeasuredCurve> {
     let mut out = curves.first()?.0.clone();
-    let total: f64 = curves.iter().map(|(_, w)| w).sum();
-    for (i, v) in out.uncalibrated_db.iter_mut().enumerate() {
-        *v = curves
-            .iter()
-            .map(|(c, w)| c.uncalibrated_db[i] * w)
-            .sum::<f64>()
-            / total;
-    }
-    // Too quiet in any curve averaged: too quiet in the average.
-    out.quiet = (0..out.freqs_hz.len())
+    let n = out.freqs_hz.len();
+    let positions: Vec<Vec<f64>> = curves
+        .iter()
+        .map(|(c, _)| {
+            (0..n)
+                .map(|i| {
+                    if c.is_quiet(i) {
+                        f64::NAN
+                    } else {
+                        c.uncalibrated_db[i]
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let weights: Vec<f64> = curves.iter().map(|(_, w)| *w).collect();
+    let (_, _, avg_db) = flatfield_dsp::target::seat_average(&out.freqs_hz, &positions, &weights);
+    out.quiet = (0..n)
         .map(|i| curves.iter().any(|(c, _)| c.is_quiet(i)))
         .collect();
+    for (i, v) in out.uncalibrated_db.iter_mut().enumerate() {
+        if avg_db[i].is_finite() {
+            *v = avg_db[i];
+        }
+    }
+    out.adjust_db.clear();
     out.apply_calibration(cal);
     Some(out)
 }
@@ -1238,32 +1250,148 @@ mod tests {
 
         let b = &spot_base.curves[0].curve;
         let a = &spot_adj.curves[0].curve;
+        let a_solver = a.solver_uncalibrated_db();
+        let b_solver = b.solver_uncalibrated_db();
         for (i, &f) in b.freqs_hz.iter().enumerate() {
+            // DSP-8: displayed plain measurement must never be altered by model_adjust_db.
+            assert!(
+                (a.uncalibrated_db[i] - b.uncalibrated_db[i]).abs() < 1e-6,
+                "plain measurement at {f:.1} Hz was altered by model_adjust_db: {:.2} vs {:.2}",
+                a.uncalibrated_db[i],
+                b.uncalibrated_db[i]
+            );
             if f < fc {
                 assert!(
-                    (a.uncalibrated_db[i] - b.uncalibrated_db[i]).abs() < 1e-6,
+                    (a_solver[i] - b_solver[i]).abs() < 1e-6,
                     "close-mic bass at {f:.1} Hz (< fc={fc:.1}) was corrupted: {:.2} vs {:.2}",
-                    a.uncalibrated_db[i],
-                    b.uncalibrated_db[i]
+                    a_solver[i],
+                    b_solver[i]
                 );
             }
             if f <= 1.5 * fc {
                 assert!(
-                    (a.uncalibrated_db[i] - b.uncalibrated_db[i]).abs() < 1e-6,
+                    (a_solver[i] - b_solver[i]).abs() < 1e-6,
                     "close-mic blend at {f:.1} Hz (< 2*fc={:.1}) was corrupted: {:.2} vs {:.2}",
                     2.0 * fc,
-                    a.uncalibrated_db[i],
-                    b.uncalibrated_db[i]
+                    a_solver[i],
+                    b_solver[i]
                 );
             }
             if (985.0..=1_015.0).contains(&f) && 2.0 * fc < 900.0 {
                 assert!(
-                    (a.uncalibrated_db[i] - b.uncalibrated_db[i] - 2.5).abs() < 0.2,
-                    "ear-band adjustment above join at {f:.1} Hz should be kept: {:.2} vs {:.2}",
-                    a.uncalibrated_db[i] - b.uncalibrated_db[i],
+                    (a_solver[i] - b_solver[i] - 2.5).abs() < 0.2,
+                    "ear-band adjustment above join at {f:.1} Hz should be kept for solver: {:.2} vs {:.2}",
+                    a_solver[i] - b_solver[i],
                     2.5
                 );
             }
         }
+    }
+
+    /// DSP-8: identical audio with vs without `model_adjust_db` must produce the exact
+    /// same plain `MeasuredCurve` and Review "before" curve, while the solved correction
+    /// reflects `model_adjust_db` so reopening a session keeps its correction.
+    #[test]
+    fn model_adjust_keeps_before_curve_plain_and_steers_solver() {
+        let centres = flatfield_dsp::push::centres();
+        let mut adj = vec![0.0; centres.len()];
+        for (a, &hz) in adj.iter_mut().zip(&centres) {
+            if (3_000.0..=5_500.0).contains(&hz) {
+                *a = 4.0;
+            }
+        }
+
+        let plain_caps = vec![synth_capture(1, false, None)];
+        let adj_caps = vec![synth_capture(1, false, Some(adj))];
+        let plain_spot = SpotMeasurement::from_captures(1, &plain_caps, None).expect("plain");
+        let adj_spot = SpotMeasurement::from_captures(1, &adj_caps, None).expect("adj");
+
+        // 1. Plain MeasuredCurve is bit-identical.
+        assert_eq!(
+            plain_spot.curves[0].curve.uncalibrated_db,
+            adj_spot.curves[0].curve.uncalibrated_db
+        );
+        assert_eq!(
+            plain_spot.curves[0].curve.points,
+            adj_spot.curves[0].curve.points
+        );
+
+        // 2. Review's "before" curve is identical, while its correction reflects the model.
+        let decisions = crate::review::Decisions::for_scenario(ScenarioKind::Laptop);
+        let solve = |spot: &SpotMeasurement| {
+            let spots = [Some(spot.clone())];
+            let display = crate::review::build_channel_measurements(&spots, &[1.0], None);
+            let solver = crate::review::build_solver_channel_measurements(&spots, &[1.0], None);
+            crate::review::compute_solve_with_solver_until(
+                &decisions,
+                &display,
+                &solver,
+                None,
+                flatfield_dsp::optimize::REPEAT_FLOOR_DB,
+                &|| false,
+            )
+            .expect("solved")
+        };
+        let s_plain = solve(&plain_spot);
+        let s_adj = solve(&adj_spot);
+        let before_diff = s_plain.speaker_plots[0]
+            .overall_measured
+            .iter()
+            .zip(&s_adj.speaker_plots[0].overall_measured)
+            .map(|(a, b)| (a.y - b.y).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            before_diff < 1e-9,
+            "Review before curve changed by {before_diff:.6} dB under model_adjust_db"
+        );
+        let freqs = flatfield_dsp::target::grid();
+        let i4k = freqs.partition_point(|&f| f < 4_000.0);
+        let shape_at = |s: &crate::review::SolvedReview| {
+            let c = &s.primary.correction;
+            c.response_db(0, 48_000.0, &freqs)[i4k] - (c.preamp_db + c.channels[0].gain_db)
+        };
+        let c_plain = shape_at(&s_plain);
+        let c_adj = shape_at(&s_adj);
+        assert!(
+            c_plain - c_adj > 2.0,
+            "solver correction must reflect +4 dB model_adjust_db: plain={c_plain:.2}, adj={c_adj:.2}"
+        );
+    }
+
+    /// DSP-18: `spots::average_curve` uses the exact same mid-band-normalized weighted
+    /// power average as `flatfield_dsp::target::seat_average` and Review.
+    #[test]
+    fn average_curve_uses_same_seat_power_average_as_target_and_review() {
+        let freqs = flatfield_dsp::target::grid();
+        let n = freqs.len();
+        let mk = |vals: Vec<f64>| {
+            let mut c = MeasuredCurve {
+                freqs_hz: freqs.clone(),
+                uncalibrated_db: vals,
+                points: Vec::new(),
+                calibrated: false,
+                f_lo: crate::plot::NEARFIELD_F1_HZ,
+                quiet: vec![false; n],
+                room_free_from_hz: None,
+                adjust_db: Vec::new(),
+            };
+            c.apply_calibration(None);
+            c
+        };
+        let a = mk(freqs
+            .iter()
+            .map(|&f| if f < 500.0 { -12.0 } else { 0.0 })
+            .collect());
+        let b = mk(vec![0.0; n]);
+        let avg = average_curve(&[(&a, 1.0), (&b, 1.0)], None).expect("avg");
+        let i100 = freqs.partition_point(|&f| f < 100.0);
+        let i1k = freqs.partition_point(|&f| f < 1_000.0);
+        let want100 = 10.0 * ((10f64.powf(-1.2) + 1.0) / 2.0).log10();
+        assert!(
+            (avg.uncalibrated_db[i100] - want100).abs() < 1e-6,
+            "100 Hz: {} vs {want100}",
+            avg.uncalibrated_db[i100]
+        );
+        assert!(avg.uncalibrated_db[i1k].abs() < 1e-6);
     }
 }

@@ -894,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn measure_small_drift_below_threshold_not_resampled() {
+    fn measure_small_drift_is_also_corrected() {
         let true_drift_ppm = 5.0;
         let be = FakeBackend::with_closure(move |played| {
             let mut sys = SimSystem::flat(48_000.0);
@@ -905,7 +905,7 @@ mod tests {
         });
         let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
         let res = measure(&be, req).expect("measurement succeeds");
-        assert!(!res.drift_corrected);
+        assert!(res.drift_corrected);
         assert!(
             (res.drift_ppm - true_drift_ppm).abs() < 2.0,
             "drift={}",
