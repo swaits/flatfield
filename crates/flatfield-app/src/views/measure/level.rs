@@ -299,9 +299,21 @@ impl FlatfieldApp {
             if running {
                 return "Listening to the room — keep it quiet for a moment…".to_string();
             }
-            return self.level_note.clone().unwrap_or_else(|| {
-                "Press Start test sound, then turn your volume control while it plays.".to_string()
-            });
+            if let Some(note) = &self.level_note {
+                return note.clone();
+            }
+            if let Some(lvl) = &self.saved_level {
+                return lvl.measured_spl.map_or_else(
+                    || "The level was right last time. Press Start test sound to check it again.".into(),
+                    |spl| {
+                        format!(
+                            "Last time it was {spl:.0} dB at the microphone. Press Start test sound to check it again."
+                        )
+                    },
+                );
+            }
+            return "Press Start test sound, then turn your volume control while it plays."
+                .to_string();
         };
         if !running && let Some(note) = &self.level_note {
             return note.clone();

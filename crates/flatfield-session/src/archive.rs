@@ -7,6 +7,25 @@ use std::fs::File;
 #[cfg(test)]
 #[path = "faults.rs"]
 mod fs;
+#[cfg(not(test))]
+fn open_rw_create(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+#[cfg(not(test))]
+fn to_std_file(f: File) -> File {
+    f
+}
+#[cfg(test)]
+use fs::open_rw_create;
+#[cfg(test)]
+fn to_std_file(f: fs::File) -> File {
+    f.into_std()
+}
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +58,101 @@ pub fn work_dir_for(session_path: &Path) -> PathBuf {
     let mut os = session_path.as_os_str().to_os_string();
     os.push(".work");
     PathBuf::from(os)
+}
+
+fn is_lock_unsupported(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
+        || (cfg!(target_os = "linux") && e.raw_os_error() == Some(37))
+}
+
+/// Lock file path next to a packed `.flatfield` file (`<file>.lock`).
+#[must_use]
+pub fn lock_path_for(session_path: &Path) -> PathBuf {
+    let mut os = session_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Advisory writer lock for a packed `.flatfield` session file.
+/// The OS releases the lock immediately if the process crashes or is killed.
+#[derive(Debug)]
+pub struct SessionLock {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl SessionLock {
+    /// Whether an OS advisory lock is actively held (false when filesystem lacks lock support).
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Try to acquire an exclusive writer lock at `path` without blocking.
+    pub fn acquire(path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let path = path.as_ref().to_path_buf();
+        for _ in 0..16 {
+            let file = open_rw_create(&path)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let fd_meta = file.metadata()?;
+                        if let Ok(path_meta) = std::fs::metadata(&path)
+                            && fd_meta.ino() == path_meta.ino()
+                            && fd_meta.dev() == path_meta.dev()
+                        {
+                            return Ok(Self {
+                                path,
+                                file: Some(to_std_file(file)),
+                            });
+                        }
+                        continue;
+                    }
+                    #[cfg(not(unix))]
+                    return Ok(Self {
+                        path,
+                        file: Some(to_std_file(file)),
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(SessionError::Locked(
+                        "Another copy of Flatfield has this measurement open — opened to look at \
+                         only."
+                            .into(),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) if is_lock_unsupported(&e) => {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Ok(Self { path, file: None });
+                }
+                Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
+            }
+        }
+        Err(SessionError::Locked(
+            "Another copy of Flatfield has this measurement open — opened to look at only.".into(),
+        ))
+    }
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        if self.file.is_none() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.path);
+            self.file.take();
+        }
+        #[cfg(not(unix))]
+        {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// A temporary name of this write's own (`<file>.<process>-<n>.tmp`), so two
@@ -183,12 +297,45 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<(Manifest, BTreeSet<String>), Se
     let manifest: Manifest = serde_json::from_value(raw)?;
     // Setup allows 999 seats. Legacy plans may be absent or use sparse one-based IDs.
     let invalid = || SessionError::Corrupt("Invalid listening positions or sweep settings.".into());
+    if manifest
+        .captures
+        .len()
+        .saturating_add(manifest.unfinished.len())
+        > 16_384
+        || manifest.level_history.len() > 1_024
+        || manifest.channel_layout.channels.len() > 64
+        || !manifest.error_db.is_none_or(f64::is_finite)
+    {
+        return Err(invalid());
+    }
+    for lvl in manifest.level.iter().chain(&manifest.level_history) {
+        if !lvl.digital_dbfs.is_finite()
+            || !lvl.target_spl.is_finite()
+            || !lvl.measured_spl.is_none_or(f64::is_finite)
+            || lvl.band_centers_hz.len() > 1_024
+            || lvl.noise_floor_spl.len() > 1_024
+        {
+            return Err(invalid());
+        }
+    }
     let spots: BTreeSet<_> = manifest.spots.iter().map(|s| s.index).collect();
     if spots.len() != manifest.spots.len() || spots.iter().any(|s| !(1..=999).contains(s)) {
         return Err(invalid());
     }
     for entry in manifest.captures.iter().chain(&manifest.unfinished) {
         validate_flat_filename(&entry.file, "recording")?;
+        if entry.channels_played.len() > 64
+            || entry
+                .model_adjust_db
+                .as_ref()
+                .is_some_and(|v| v.len() > 1_024 || v.iter().any(|x| !x.is_finite()))
+            || entry
+                .played_through
+                .as_ref()
+                .is_some_and(|p| p.filters.len() > 512 || !p.gain_db.is_finite())
+        {
+            return Err(invalid());
+        }
         if entry
             .spot_index
             .is_some_and(|s| !(1..=999).contains(&s) || (!spots.is_empty() && !spots.contains(&s)))
@@ -344,6 +491,28 @@ impl Session {
             return open_work_dir(&work);
         }
         open_zip_file(path)
+    }
+
+    /// Read only `manifest.json` from a `.flatfield` archive or `.flatfield.work` dir.
+    pub fn peek_manifest(path: impl AsRef<Path>) -> Result<Manifest, SessionError> {
+        let path = path.as_ref();
+        let mut left = 4 << 20;
+        let bytes = if path.is_dir() || work_dir_for(path).join("manifest.json").try_exists()? {
+            let dir = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                work_dir_for(path)
+            };
+            let f = File::open(dir.join("manifest.json"))?;
+            let size = f.metadata()?.len();
+            bounded(f, size, &mut left, false)?
+        } else {
+            let mut archive = ZipArchive::new(File::open(path)?)?;
+            let entry = archive.by_name("manifest.json")?;
+            let size = entry.size();
+            bounded(entry, size, &mut left, false)?
+        };
+        parse_manifest_bytes(&bytes).map(|(m, _)| m)
     }
 
     /// Describe what [`Session::export_for_support`] will include and strip.
@@ -642,7 +811,7 @@ pub struct AutosaveSession {
     target_path: PathBuf,
     work_dir: PathBuf,
     session: Session,
-    _lock: File,
+    _lock: Option<fs::File>,
 }
 
 impl AutosaveSession {
@@ -725,11 +894,22 @@ impl AutosaveSession {
         Ok((me, opened))
     }
 
-    fn init_dirs(work_dir: &Path) -> Result<File, SessionError> {
-        let lock = fs::File::create(work_dir.join(".lock"))?;
-        let busy = "This measurement is already open. Close it and try again.";
-        lock.try_lock()
-            .map_err(|_| SessionError::Corrupt(busy.into()))?;
+    fn init_dirs(work_dir: &Path) -> Result<Option<fs::File>, SessionError> {
+        let lock_path = work_dir.join(".lock");
+        let lock = fs::File::create(&lock_path)?;
+        let busy = "Another copy of Flatfield has this measurement open — opened to look at only.";
+        let held = match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(SessionError::Locked(busy.into()));
+            }
+            Err(std::fs::TryLockError::Error(e)) if is_lock_unsupported(&e) => {
+                drop(lock);
+                let _ = fs::remove_file(&lock_path);
+                None
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(SessionError::Io(e)),
+        };
         for name in ["", "captures", "calibration"] {
             let dir = work_dir.join(name);
             fs::create_dir_all(&dir)?;
@@ -742,7 +922,7 @@ impl AutosaveSession {
         }
         sync_dir(work_dir)?;
         sync_dir(work_dir.parent().unwrap())?;
-        Ok(lock)
+        Ok(held)
     }
 
     #[must_use]
@@ -979,10 +1159,14 @@ impl AutosaveSession {
     /// Pack every finished spot into the `.flatfield` file; sweeps of a run that
     /// did not finish are left out (that spot keeps what it had). After packing,
     /// retire the manifest first so interrupted cleanup can never shadow the archive.
-    pub fn finish(self) -> Result<PathBuf, SessionError> {
+    pub fn finish(mut self) -> Result<PathBuf, SessionError> {
         self.session.save(&self.target_path)?;
         fs::remove_file(self.work_dir.join("manifest.json"))?;
         sync_dir(&self.work_dir)?;
+        #[cfg(windows)]
+        self._lock.take();
+        #[cfg(not(windows))]
+        let _keep_lock = self._lock.take();
         fs::remove_dir_all(&self.work_dir)?;
         sync_dir(self.work_dir.parent().unwrap())?;
         Ok(self.target_path)

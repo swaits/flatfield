@@ -20,6 +20,10 @@ struct Trace {
     calls: Vec<&'static str>,
     fail_at: usize,
     kill_at: usize,
+    unsupported_lock: bool,
+    pause_on: Option<&'static str>,
+    paused: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    gate: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
 }
 
 thread_local! {
@@ -27,10 +31,10 @@ thread_local! {
 }
 
 fn step(call: &'static str) -> io::Result<()> {
-    TRACE.with_borrow_mut(|t| {
+    let wait = TRACE.with_borrow_mut(|t| -> io::Result<_> {
         t.calls.push(call);
         if t.calls.len() == t.fail_at {
-            return Err(io::ErrorKind::StorageFull.into());
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
         }
         if t.calls.len() == t.kill_at {
             // The parent kills this process without giving Drop a chance to
@@ -40,16 +44,41 @@ fn step(call: &'static str) -> io::Result<()> {
             std::thread::park_timeout(std::time::Duration::from_secs(60));
             panic!("parent didn't kill writer");
         }
-        Ok(())
-    })
+        Ok(if t.pause_on == Some(call) {
+            t.pause_on = None;
+            t.paused.take().zip(t.gate.take())
+        } else {
+            None
+        })
+    })?;
+    if let Some((paused, gate)) = wait {
+        let (pm, pc) = &*paused;
+        *pm.lock().unwrap() = true;
+        pc.notify_all();
+        let (gm, gc) = &*gate;
+        let mut g = gm.lock().unwrap();
+        while !*g {
+            g = gc.wait(g).unwrap();
+        }
+    }
+    Ok(())
 }
 
+#[derive(Debug)]
 pub(crate) struct File(fs::File);
 
 impl File {
-    pub(super) fn create(path: impl AsRef<Path>) -> io::Result<fs::File> {
+    pub(super) fn create(path: impl AsRef<Path>) -> io::Result<Self> {
         step("create")?;
-        fs::File::create(path)
+        fs::File::create(path).map(Self)
+    }
+
+    pub(super) fn into_std(self) -> fs::File {
+        self.0
+    }
+
+    pub(super) fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.0.metadata()
     }
 
     pub(super) fn create_new(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -62,6 +91,11 @@ impl File {
     }
 
     pub(super) fn try_lock(&self) -> Result<(), fs::TryLockError> {
+        if TRACE.with_borrow(|t| t.unsupported_lock) {
+            return Err(fs::TryLockError::Error(io::Error::from(
+                io::ErrorKind::Unsupported,
+            )));
+        }
         self.0.try_lock()
     }
 
@@ -69,6 +103,16 @@ impl File {
         step("sync")?;
         self.0.sync_all()
     }
+}
+
+pub(super) fn open_rw_create(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map(File)
 }
 
 impl Write for File {
@@ -109,7 +153,7 @@ pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 }
 
 pub(super) fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    step("remove")?;
+    step("remove_dir")?;
     fs::remove_dir_all(path)
 }
 
@@ -467,4 +511,105 @@ fn read_limits_are_checked_before_consuming_the_data() {
     crate::flac_io::decode_cap(bytes.get_ref(), &mut left).unwrap();
     assert_eq!(left, 0);
     assert!(crate::flac_io::decode_cap(bytes.get_ref(), &mut left).is_err());
+}
+
+#[test]
+fn unsupported_try_lock_opens_normally_without_lock() {
+    let dir = std::env::temp_dir().join(format!("flatfield-nolock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let packed = dir.join("packed.flatfield");
+    prepare(&packed, true);
+    let working = dir.join("working.flatfield");
+    prepare(&working, true);
+    let _ = AutosaveSession::resume(&working).unwrap();
+
+    TRACE.replace(Trace {
+        unsupported_lock: true,
+        ..Trace::default()
+    });
+    let sl = super::SessionLock::acquire(super::lock_path_for(&packed))
+        .expect("packed session must open normally when try_lock is Unsupported");
+    assert!(!sl.is_locked());
+    assert!(!super::lock_path_for(&packed).exists());
+
+    let (auto, opened) = AutosaveSession::resume(&working)
+        .expect("work session must resume normally when try_lock is Unsupported");
+    assert!(
+        !opened
+            .recovery_notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("look at only")
+    );
+    assert!(
+        !working
+            .with_extension("flatfield.work")
+            .join(".lock")
+            .exists()
+    );
+    auto.finish().unwrap();
+    assert!(working.is_file());
+    TRACE.take();
+    // Real contention (WouldBlock) still returns Locked.
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(super::lock_path_for(&packed))
+        .unwrap();
+    _held.try_lock().unwrap();
+    assert!(matches!(
+        super::SessionLock::acquire(super::lock_path_for(&packed)),
+        Err(SessionError::Locked(_))
+    ));
+    drop(_held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn finish_holds_lock_across_pack_and_work_removal() {
+    use std::sync::{Arc, Condvar, Mutex};
+    let dir = std::env::temp_dir().join(format!("flatfield-finishlock-{}", std::process::id()));
+    for pause_step in ["write", "remove_dir"] {
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.flatfield");
+        let mut auto = AutosaveSession::create(&target, manifest()).unwrap();
+        auto.record_capture(CaptureEntry::noise_floor(None, 1, 48_000), &[0.0; 64])
+            .unwrap();
+
+        let paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (p2, g2, t2) = (Arc::clone(&paused), Arc::clone(&gate), target.clone());
+        let worker = std::thread::spawn(move || {
+            TRACE.replace(Trace {
+                pause_on: Some(pause_step),
+                paused: Some(p2),
+                gate: Some(g2),
+                ..Trace::default()
+            });
+            auto.finish().unwrap()
+        });
+        {
+            let (pm, pc) = &*paused;
+            let mut ready = pm.lock().unwrap();
+            while !*ready {
+                ready = pc.wait(ready).unwrap();
+            }
+        }
+        let second = AutosaveSession::resume(&t2);
+        {
+            let (gm, gc) = &*gate;
+            *gm.lock().unwrap() = true;
+            gc.notify_all();
+        }
+        worker.join().unwrap();
+        assert!(
+            matches!(second, Err(SessionError::Locked(_))),
+            "second resume during finish/{pause_step} must fail with Locked, got {second:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

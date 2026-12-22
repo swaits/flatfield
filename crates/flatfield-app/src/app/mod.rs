@@ -25,7 +25,8 @@ use flatfield_audio::{
 };
 use flatfield_cal::{CalStore, Calibration, StoredCal};
 use flatfield_session::{
-    AutosaveSession, RecentEntry, RecentSessions, ScenarioKind, SessionError, SubwooferQuestion,
+    AutosaveSession, ChannelLayout, LevelRecord, RecentEntry, RecentSessions, ScenarioKind,
+    SessionDevices, SessionError, SessionLock, SubwooferQuestion,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -223,6 +224,9 @@ pub struct FlatfieldApp {
     pub(crate) stored_cals: Vec<StoredCal>,
     pub(crate) error_message: Option<String>,
     pub(crate) pending_file_pick: Option<FilePickFuture>,
+    pub(crate) pending_support_save: Option<support::SupportSaveFuture>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) last_crash: Option<String>,
     pub(crate) screen: Screen,
     /// The session's setup, exactly as saved (several kinds share a picker card).
     pub(crate) kind: ScenarioKind,
@@ -303,8 +307,23 @@ pub struct FlatfieldApp {
     pub(crate) recent_sessions: Option<RecentSessions>,
     /// Cached recent sessions shown on Home.
     pub(crate) recent_list: Vec<RecentEntry>,
+    pub(crate) removed_undo: Option<RemovedRecent>,
+    pub(crate) removed_notice: Option<String>,
     /// Active incremental autosave session while measuring.
     pub(crate) autosave: Option<Arc<Mutex<AutosaveSession>>>,
+    /// Advisory writer lock on an opened packed `.flatfield` file.
+    pub(crate) session_lock: Option<SessionLock>,
+    /// True when the active session was opened read-only (locked by another copy or non-writable).
+    pub(crate) read_only_session: bool,
+    /// True when the opened session came from an unpacked `.flatfield.work` folder.
+    pub(crate) from_work_dir: bool,
+    /// Historical level setting & history from a reopened session (context only; never authorizes sweeps).
+    pub(crate) saved_level: Option<LevelRecord>,
+    pub(crate) saved_level_history: Vec<LevelRecord>,
+    pub(crate) saved_devices: SessionDevices,
+    pub(crate) saved_channel_layout: Option<ChannelLayout>,
+    /// Last `Decisions` written to disk (avoids rewriting finished zips unnecessarily).
+    pub(crate) last_saved_decisions: Option<Decisions>,
     /// An autosave being zipped into its `.flatfield` file in the background.
     pub(crate) packing: Option<Packing>,
     /// A saved session being read in the background.
@@ -365,6 +384,11 @@ impl FlatfieldApp {
             stored_cals: Vec::new(),
             error_message: None,
             pending_file_pick: None,
+            pending_support_save: None,
+            state_dir: (!is_fake_audio || std::env::var_os("XDG_STATE_HOME").is_some())
+                .then(support::default_state_dir)
+                .flatten(),
+            last_crash: None,
             screen: Screen::Home,
             kind: ScenarioKind::Laptop,
             sub_count: Some(0),
@@ -419,7 +443,17 @@ impl FlatfieldApp {
                 RecentSessions::default_location()
             },
             recent_list: Vec::new(),
+            removed_undo: None,
+            removed_notice: None,
             autosave: None,
+            session_lock: None,
+            read_only_session: false,
+            from_work_dir: false,
+            saved_level: None,
+            saved_level_history: Vec::new(),
+            saved_devices: SessionDevices::default(),
+            saved_channel_layout: None,
+            last_saved_decisions: None,
             packing: None,
             opening: None,
             active_session_path: None,
@@ -430,6 +464,8 @@ impl FlatfieldApp {
             app.export.set_open_folder_fn(|_| Ok(()));
         }
         app.refresh_recents();
+        support::set_log_state_dir(app.state_dir.clone());
+        app.last_crash = support::read_last_crash(app.state_dir.as_deref());
         app.refresh_devices();
         if !is_fake_audio {
             spawn_device_watcher(&app.devices_changed, cc.egui_ctx.clone());
@@ -557,6 +593,36 @@ impl FlatfieldApp {
         Scenario::from_session_kind(self.kind)
     }
 
+    /// Whether the active session was opened read-only (another copy holds the writer lock).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_session
+    }
+
+    /// Historical level setting from a reopened session (display context only; never authorizes sweeps).
+    #[must_use]
+    pub fn saved_level(&self) -> Option<&LevelRecord> {
+        self.saved_level.as_ref()
+    }
+
+    /// Earlier level readings recorded in a reopened session.
+    #[must_use]
+    pub fn saved_level_history(&self) -> &[LevelRecord] {
+        &self.saved_level_history
+    }
+
+    /// Saved audio device metadata from a reopened session.
+    #[must_use]
+    pub fn saved_devices(&self) -> &SessionDevices {
+        &self.saved_devices
+    }
+
+    /// Saved channel layout from a reopened session.
+    #[must_use]
+    pub fn saved_channel_layout(&self) -> Option<&ChannelLayout> {
+        self.saved_channel_layout.as_ref()
+    }
+
     /// Whether a measurement session is active (started via "New measurement" or opened
     /// from disk). On cold Home this is `false` and all six calibration steps are locked.
     #[must_use]
@@ -615,6 +681,16 @@ impl FlatfieldApp {
         self.listen.stop();
         self.start_packing();
         self.autosave = None;
+        self.session_lock = None;
+        self.read_only_session = false;
+        self.from_work_dir = false;
+        self.saved_level = None;
+        self.saved_level_history.clear();
+        self.saved_devices = SessionDevices::default();
+        self.saved_channel_layout = None;
+        self.last_saved_decisions = None;
+        self.error_db_noted = None;
+        self.removed_undo = None;
         self.active_session_path = None;
         self.has_active_session = true;
         self.opened_from_disk = false;
@@ -784,6 +860,7 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn show_error(&mut self, msg: String, retry: Option<Retry>) {
+        support::record_error(&msg);
         self.error_message = Some(msg);
         self.retry = retry;
         self.disconnect_error = false;
@@ -900,6 +977,9 @@ impl FlatfieldApp {
             self.close_mic_note = (s.generation, n);
         }
         self.poll_listen(ctx);
+        if !self.review.is_solving() {
+            self.sync_decisions_to_autosave();
+        }
         self.note_error_db();
         self.export.poll_save(ctx);
 
@@ -914,6 +994,17 @@ impl FlatfieldApp {
                 Poll::Pending => {
                     self.pending_file_pick = Some(fut);
                 }
+            }
+        }
+        if let Some(mut fut) = self.pending_support_save.take() {
+            let waker = repaint_waker(ctx);
+            let mut task_ctx = Context::from_waker(&waker);
+            match fut.as_mut().poll(&mut task_ctx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => {
+                    self.show_error(format!("Couldn’t save support file: {e}"), None)
+                }
+                Poll::Pending => self.pending_support_save = Some(fut),
             }
         }
     }
@@ -1065,7 +1156,11 @@ impl eframe::App for FlatfieldApp {
         }
         self.listen.stop_and_wait(deadline);
         if self.wait_for_packing(deadline) {
-            self.start_packing();
+            if self.autosave.is_some() {
+                self.start_packing();
+            } else {
+                self.pack_changed_decisions();
+            }
             self.wait_for_packing(deadline);
         }
     }

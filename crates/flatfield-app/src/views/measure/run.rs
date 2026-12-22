@@ -58,6 +58,14 @@ impl FlatfieldApp {
         if self.is_playing() || self.needs_sub_answer() {
             return;
         }
+        if self.read_only_session {
+            self.show_error(
+                "Another copy of Flatfield has this measurement open — opened to look at only."
+                    .into(),
+                None,
+            );
+            return;
+        }
         if let Some(problem) = self.stereo_output_problem() {
             self.show_error(problem.to_string(), None);
             return;
@@ -314,6 +322,14 @@ impl FlatfieldApp {
     /// level that check calls for ([`measure_close_mic`]; never clip: owner 2026-12-02).
     pub(crate) fn start_close_mic(&mut self, ctx: &egui::Context) {
         if self.is_playing() {
+            return;
+        }
+        if self.read_only_session {
+            self.show_error(
+                "Another copy of Flatfield has this measurement open — opened to look at only."
+                    .into(),
+                None,
+            );
             return;
         }
         let Some(label) = self.close_mic_next() else {

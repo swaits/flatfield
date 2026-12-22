@@ -8,7 +8,7 @@ impl FlatfieldApp {
     pub(crate) fn is_measured(&self) -> bool {
         self.has_active_session
             && !self.is_measuring()
-            && ((self.opened_from_disk && self.autosave.is_none())
+            && ((self.opened_from_disk && !self.from_work_dir)
                 || (self.spots.iter().all(Option::is_some) && self.close_mic_next().is_none()))
     }
 
@@ -37,11 +37,11 @@ impl FlatfieldApp {
                         && self.connected.ready_to_measure().is_ok()
                         && self.stereo_output_problem().is_none())
             }
-            Screen::Review => self.opened_from_disk || self.is_measured(),
+            Screen::Review => (self.opened_from_disk && !self.from_work_dir) || self.is_measured(),
             Screen::Export => {
                 self.export_unlocked
-                    || (self.opened_from_disk && self.autosave.is_none())
-                    || (self.step_unlocked(Screen::Review) && self.review.solved().is_some())
+                    || (self.opened_from_disk && !self.from_work_dir)
+                    || (self.is_measured() && self.review.solved().is_some())
             }
         }
     }
@@ -176,7 +176,13 @@ impl FlatfieldApp {
         }
         if self.screen == Screen::Review {
             self.listen.stop();
-            self.start_packing();
+            if self.autosave.is_some() && self.is_measured() {
+                self.start_packing();
+            } else if self.autosave.is_some() {
+                self.sync_decisions_to_autosave();
+            } else {
+                self.pack_changed_decisions();
+            }
         }
         if self.screen == Screen::Export {
             self.export.leave();
@@ -194,6 +200,7 @@ impl FlatfieldApp {
             self.retry = None;
         }
         self.level_note = None;
+        crate::session_io::support::record_step(format!("Screen -> {}", screen.label()));
         self.screen = screen;
     }
 
