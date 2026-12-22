@@ -876,7 +876,7 @@ fn the_close_mic_sweep_is_bass_only_with_the_full_sweeps_time_per_octave() {
     let n = AtomicU64::new(100);
     let full = flatfield_audio::measure(
         &FakeBackend::with_closure(move |p| hear(p, Some(NEAR), n.fetch_add(1, Ordering::SeqCst))),
-        flatfield_audio::MeasureRequest::new("Fake Output", "Fake UMIK-1"),
+        flatfield_audio::MeasureRequest::new("Fake Output", "Fake UMIK-2"),
     )
     .unwrap();
     let full = flatfield_app::plot::MeasuredCurve::from_ir_band(&full.ir, None, main.f1_hz);

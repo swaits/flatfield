@@ -626,8 +626,6 @@ pub(crate) const METER_MIN: f64 = 40.0;
 
 pub(crate) const METER_MAX: f64 = 100.0;
 
-/// Hand-over slot for a background device enumeration.
-
 /// The narrowest a Level band tile gets, px: its words ("out of range") fit inside.
 pub(crate) const LEVEL_TILE_MIN_W: f32 = 88.0;
 

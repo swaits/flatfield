@@ -826,7 +826,7 @@ mod tests {
         let delay_samples = 480; // 10 ms at 48 kHz
         let gain = 0.5; // -6.0206 dB
         let be = FakeBackend::delay_gain(delay_samples, gain);
-        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         let res = measure(&be, req).expect("measurement succeeds");
 
         assert!(!res.drift_corrected);
@@ -861,7 +861,7 @@ mod tests {
             sys.snr_db = Some(60.0);
             sys.run(played, 48_000)
         });
-        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         let res = measure(&be, req).expect("measurement with drift succeeds");
 
         assert!(res.drift_corrected);
@@ -895,7 +895,7 @@ mod tests {
                 sys.snr_db = Some(60.0);
                 sys.run(played, 3 * 48_000)
             });
-            let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
             let one = measure(&be, req.clone()).expect("single take");
             assert!(
                 (one.latency_s - lat).abs() < 1.0 / 48_000.0,
@@ -936,7 +936,7 @@ mod tests {
         // refused: RefNotFound); with a tail fitted to the latency it falls past the
         // capture (CaptureTooShort). Either way the sweep is found near its siblings.
         for tail_latency_s in [None, Some(0.25)] {
-            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
             req.tail_latency_s = tail_latency_s;
             let batch = play_takes(&be, req.clone(), &[], 3, None).expect("batch");
             for (k, r) in analyze_batch(&batch, &req).into_iter().enumerate() {
@@ -960,7 +960,7 @@ mod tests {
             sys.drift_ppm = true_drift_ppm;
             sys.run(played, 48_000)
         });
-        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         let res = measure(&be, req).expect("measurement succeeds");
         assert!(res.drift_corrected);
         assert!(
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn measure_clamps_level_to_ceiling() {
         let be = FakeBackend::delay_gain(100, 1.0);
-        let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         req.level_dbfs = 0.0; // above -10 dBFS ceiling
         let res = measure(&be, req).expect("measurement succeeds");
         assert!(res.level_clamped);
@@ -985,7 +985,7 @@ mod tests {
     fn measure_stop_returns_stopped_error() {
         let mut be = FakeBackend::delay_gain(0, 1.0);
         be.stop_after_samples = Some(5_000);
-        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         let err = measure(&be, req).unwrap_err();
         assert_eq!(err, MeasureError::Stopped);
     }
@@ -1051,10 +1051,10 @@ mod tests {
         ];
         let be = spy();
         let plain =
-            measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-1")).expect("plain sweep");
+            measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-2")).expect("plain sweep");
         let plain_peak = be.peaks.lock().unwrap()[0];
         for gain_db in [-6.5, 0.0] {
-            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
             req.sweep_filter = Some(SweepFilter {
                 filters: boosts.clone(),
                 gain_db,
@@ -1087,13 +1087,13 @@ mod tests {
         let grid = log_grid(100.0, 15_000.0, 24);
         let at = |res: &MeasureResult| response(&res.ir.samples, res.ir.fs, res.ir.t0, &grid);
         let be = spy();
-        let plain = at(&measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-1")).unwrap());
+        let plain = at(&measure(&be, MeasureRequest::new("Fake Output", "Fake UMIK-2")).unwrap());
         for gain_db in [-5.5, 0.0] {
             let f = SweepFilter {
                 filters: filters.clone(),
                 gain_db,
             };
-            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+            let mut req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
             req.sweep_filter = Some(f.clone());
             let got = at(&measure(&be, req).unwrap());
             let corr = Cascade::from_specs(&f.filters, 48_000.0);
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn measure_rate_mismatch_surfaces_plain_error() {
         let be = FakeBackend::delay_gain(0, 1.0).with_rates(44_100, 48_000);
-        let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+        let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
         let err = measure(&be, req).unwrap_err();
         assert!(matches!(
             err,

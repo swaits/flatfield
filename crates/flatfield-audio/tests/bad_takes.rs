@@ -10,7 +10,7 @@ fn clipped_take_is_refused_in_measure_spot() {
     let mut inner = FakeBackend::delay_gain(192, 50.0);
     inner.progress_pace = std::time::Duration::ZERO;
     let req = SpotRequest::new(
-        MeasureRequest::new("Fake Output", "Fake UMIK-1"),
+        MeasureRequest::new("Fake Output", "Fake UMIK-2"),
         vec![SpotChannel {
             index: 0,
             label: "Left".into(),
@@ -27,7 +27,7 @@ fn clipped_take_is_refused_in_measure_spot() {
 #[test]
 fn silent_sweep_body_and_nan_return_no_sound() {
     let fs = 48_000.0;
-    let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
+    let req = MeasureRequest::new("Fake Output", "Fake UMIK-2");
     let sw = Sweep::new(req.preset.params(fs, 1.0));
     let rp = RefParams::default_at(fs);
     let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, req.tail_s);
