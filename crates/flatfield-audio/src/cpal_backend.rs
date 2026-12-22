@@ -1859,7 +1859,8 @@ pub(crate) mod tests {
                 RecordRequest::seconds(0.01, 48_000),
             )
             .unwrap_err();
-        assert!(matches!(err, AudioError::Backend(_)), "{err:?}");
+        let message = refusal(err);
+        assert!(message.contains("PipeWire stopped") && message.contains("WirePlumber"));
         // Nor the system default or a plugin, even by name.
         for n in [
             "default",

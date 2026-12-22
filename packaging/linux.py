@@ -53,7 +53,10 @@ def deb(output):
         root = base / "flatfield"
         stage(root, "usr/share/doc/flatfield")
         (base / "debian").mkdir()
-        (base / "debian/control").write_text("Source: flatfield\n\nPackage: flatfield\n")
+        (base / "debian/control").write_text(
+            f"Source: flatfield\n\nPackage: flatfield\nArchitecture: {architecture}\n",
+            encoding="utf-8",
+        )
         result = subprocess.check_output(
             ["dpkg-shlibdeps", "-O", "flatfield/usr/bin/flatfield"], cwd=base, text=True,
         )
