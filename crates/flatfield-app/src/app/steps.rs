@@ -1,7 +1,6 @@
 //! The guided steps: which are open and done, and what the bottom bar's button does.
 
 use crate::app::*;
-use crate::views::measure::run::*;
 
 impl FlatfieldApp {
     /// Measuring is finished with nothing playing, every spot measured and no
@@ -83,8 +82,25 @@ impl FlatfieldApp {
         }
     }
 
+    /// Measure's next sweep has to wait (a saved session opened again has no checked
+    /// volume, maybe no microphone): what to do first, and the page to do it on.
+    pub(crate) fn before_sweep(&self) -> Option<(String, Screen)> {
+        let wants_sweep = self.spots[self.current_spot].is_none()
+            || (self.next_unmeasured().is_none() && self.close_mic_next().is_some());
+        if self.is_measuring() || self.error_message.is_some() || !wants_sweep {
+            return None;
+        }
+        match self.connected.ready_to_measure().err()? {
+            NotReady::LevelNotChecked => Some((
+                "Set the volume before measuring. Press Go to Level".to_string(),
+                Screen::Level,
+            )),
+            other => Some((other.plain_message(), Screen::Connect)),
+        }
+    }
+
     /// The bottom bar's primary button: label, enabled, action.
-    pub(crate) fn primary(&self) -> Option<(String, bool, Action)> {
+    pub(crate) fn primary(&self, narrow: bool) -> Option<(String, bool, Action)> {
         let next = |s: Screen| format!("Next: {}", s.label());
         match self.screen {
             // Home's one primary action is its own "New measurement" button.
@@ -111,6 +127,9 @@ impl FlatfieldApp {
                 if self.is_measuring() {
                     return Some(("Measuring…".to_string(), false, Action::MeasureSpot));
                 }
+                if let Some((_, page)) = self.before_sweep() {
+                    return Some((format!("Go to {}", page.label()), true, Action::Go(page)));
+                }
                 let can_sweep = self.connected.ready_to_measure().is_ok()
                     && self.stereo_output_problem().is_none();
                 if self.spots[self.current_spot].is_none() {
@@ -124,10 +143,7 @@ impl FlatfieldApp {
                 Some(match (self.next_unmeasured(), self.close_mic_next()) {
                     (Some(i), _) => ("Next spot".to_string(), true, Action::GoSpot(i)),
                     (None, Some(label)) => (
-                        format!(
-                            "Measure {} speaker up close",
-                            speaker_word(&label).to_lowercase()
-                        ),
+                        crate::views::measure::guide::close_action(&label, narrow),
                         can_sweep,
                         Action::CloseMic,
                     ),
@@ -200,7 +216,7 @@ impl FlatfieldApp {
         }
         // A page's messages are about that page: they go when the person leaves it (a
         // vanished device's message stays while its cause does).
-        if !self.disconnect_error {
+        if !self.disconnect_error && self.retry != Some(Retry::Devices) {
             self.error_message = None;
             self.retry = None;
         }

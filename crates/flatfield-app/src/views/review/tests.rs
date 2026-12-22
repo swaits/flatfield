@@ -798,7 +798,11 @@ fn review_verdict_empty_range_scored_points_and_asymmetry() {
     d.correct_up_to_hz = FULL_RANGE_HZ;
     for (ql, qr, must) in [
         (215.0, 215.0, "too quiet"),
-        (0.0, 150.0, "Only the left speaker plays below"),
+        (
+            0.0,
+            150.0,
+            "Only the left speaker was loud enough to measure below",
+        ),
     ] {
         let s = compute_solve(&d, &[mk("Left", ql), mk("Right", qr)]);
         assert!(

@@ -68,11 +68,6 @@ fn step(call: &'static str) -> io::Result<()> {
 pub(crate) struct File(fs::File);
 
 impl File {
-    pub(super) fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-        step("create")?;
-        fs::File::create(path).map(Self)
-    }
-
     pub(super) fn into_std(self) -> fs::File {
         self.0
     }
@@ -152,9 +147,14 @@ pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-pub(super) fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+pub(super) fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     step("remove_dir")?;
-    fs::remove_dir_all(path)
+    fs::remove_dir(path)
+}
+
+pub(super) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    step("rename")?;
+    fs::hard_link(from, to)
 }
 
 fn manifest() -> Manifest {

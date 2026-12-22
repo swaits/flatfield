@@ -361,11 +361,14 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
             .find(|n| !button || n.accesskit_node().role() == egui::Role::Button)
             .unwrap_or_else(|| panic!("{label}"))
             .click();
-        let t0 = Instant::now();
+        let (t0, c0) = (Instant::now(), thread_cpu_ms());
         h.step();
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        println!("ACTION_FRAME {label}: {ms:.3} ms");
+        let ms = thread_cpu_ms() - c0;
+        let wall = t0.elapsed().as_secs_f64() * 1e3;
+        println!("ACTION_FRAME {label}: {ms:.3} ms of CPU, {wall:.3} ms on the clock");
         worst = worst.max(ms);
+        // Waiting for a core is not the app's cost, but waiting on a disk or a lock is.
+        assert!(wall < 1_000.0, "{label}: the frame took {wall:.0} ms");
         assert!(
             h.query_by_label(title).is_some(),
             "{label}: {title} not shown after one frame"

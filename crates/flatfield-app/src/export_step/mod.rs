@@ -654,7 +654,7 @@ impl ExportState {
             .iter()
             .map(|c| c.error_vs_ideal_db)
             .fold(0.0f64, f64::max);
-        format!("Within ±{worst:.1} dB of the best possible correction")
+        format!("{worst:.1} dB from the best possible correction on average (worst speaker)")
     }
 
     /// Draw the Export step screen. `review_busy` is true while Review is still working
@@ -746,14 +746,10 @@ impl ExportState {
             let can_save =
                 ready && !saving && self.has_parent() && !clean_name(&self.name_text).is_empty();
             let btn_h = PRIMARY_BTN_HEIGHT.max(ui.text_style_height(&TextStyle::Button) + 12.0);
-            let save_btn = egui::Button::new(
-                RichText::new("Save all formats")
-                    .color(tokens.accent_on)
-                    .strong(),
-            )
-            .fill(tokens.accent)
-            .corner_radius(CornerRadius::same(RADIUS_CARD))
-            .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, btn_h));
+            let save_btn =
+                crate::views::chrome::action_button("Save all formats", !self.has_saved(), tokens)
+                    .corner_radius(CornerRadius::same(RADIUS_CARD))
+                    .min_size(vec2(PRIMARY_BTN_MIN_WIDTH, btn_h));
             if ui.available_width() < 440.0 {
                 ui.horizontal(|ui| {
                     let lbl = ui.label(
@@ -1127,12 +1123,6 @@ fn status_row(ui: &mut egui::Ui, tokens: &Tokens, working: Option<(&str, &str)>)
             ui.horizontal_wrapped(|ui| {
                 if let Some((title, detail)) = working {
                     working_label(ui, tokens, title, detail);
-                } else {
-                    ui.label(
-                        RichText::new("Ready to save.")
-                            .text_style(TextStyle::Small)
-                            .color(tokens.text_muted),
-                    );
                 }
             });
         });

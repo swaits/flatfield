@@ -32,7 +32,7 @@ impl FlatfieldApp {
                 egui::Label::new(
                     RichText::new(
                         "Flatfield listens to your speakers where you sit and builds a \
-                         correction for them. A measurement takes about ten minutes.",
+                         correction for them. A measurement takes about 12 minutes.",
                     )
                     .color(tokens.text_muted),
                 )
@@ -91,7 +91,8 @@ impl FlatfieldApp {
                     undo = true;
                 }
             });
-        } else if let Some(note) = &self.removed_notice {
+        }
+        if let Some(note) = &self.removed_notice {
             ui.add_space(SPACE_XS);
             ui.add(
                 egui::Label::new(
@@ -140,7 +141,7 @@ impl FlatfieldApp {
                     format!("{} spots measured", entry.spots_measured)
                 };
                 if let Some(e) = entry.error_db {
-                    spots.push_str(&format!(" · {e:.1} dB from your target"));
+                    spots.push_str(&format!(" · {e:.1} dB from your target on average"));
                 }
                 let subtitle = format!(
                     "{} · {} · {}",

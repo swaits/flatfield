@@ -32,6 +32,9 @@ pub struct RecentEntry {
     /// Off the house curve when last measured, dB ([`crate::model::Manifest::error_db`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_db: Option<f64>,
+    /// The session's `created_at`, so Home acts only on that same session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 /// Persistent store for the Home screen's recent sessions (`recent.json`).
@@ -202,6 +205,7 @@ impl RecentSessions {
                 spots_measured,
                 last_opened_at: now_utc_iso8601(),
                 error_db: session.manifest.error_db,
+                created_at: Some(session.manifest.created_at.clone()),
             },
         );
         entries.truncate(MAX_RECENT_SESSIONS);

@@ -1932,6 +1932,7 @@ context.modules = [
     { name = libpipewire-module-protocol-native }
     { name = libpipewire-module-client-node }
     { name = libpipewire-module-client-device }
+    { name = libpipewire-module-rt args = { nice.level = -11 rt.prio = 83 rtportal.enabled = false rtkit.enabled = false } flags = [ ifexists nofail ] }
     { name = libpipewire-module-adapter }
     { name = libpipewire-module-metadata }
     { name = libpipewire-module-session-manager }

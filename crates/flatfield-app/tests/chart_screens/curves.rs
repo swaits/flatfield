@@ -348,8 +348,7 @@ fn scenario_preselects_recommended_curve_and_override_carries_into_measure_and_r
     let shown = h.state().solved_review().expect("solved").clone();
     assert_eq!(shown.curve(), HouseCurve::Flat);
     assert!(
-        h.query_by_label("Target: Flat — measured & verified")
-            .is_some(),
+        h.query_by_label("Target: Flat").is_some(),
         "Review must display the locked Flat target banner"
     );
 
@@ -431,10 +430,7 @@ fn review_locks_target_curve_and_change_target_returns_to_scenario() {
     review_solved_with_curve(&mut h, Some(HouseCurve::Flat));
 
     // Locked banner shown, no multi-curve switch buttons on Review.
-    assert!(
-        h.query_by_label("Target: Flat — measured & verified")
-            .is_some()
-    );
+    assert!(h.query_by_label("Target: Flat").is_some());
     assert!(
         h.query_by_label_contains(HouseCurve::Flat.sounds_like())
             .is_some()
@@ -653,10 +649,7 @@ fn opening_saved_session_loads_saved_target_curve_locked_on_review() {
         h.state().solved_review().unwrap().curve(),
         HouseCurve::HarmanRoom
     );
-    assert!(
-        h.query_by_label("Target: Harman room — measured & verified")
-            .is_some()
-    );
+    assert!(h.query_by_label("Target: Harman room").is_some());
     assert!(!has_button(&h, "Flat"));
     assert!(!has_button(&h, "Laptop (recommended)"));
 
@@ -682,10 +675,7 @@ fn opening_saved_session_loads_saved_target_curve_locked_on_review() {
         h.state().solved_review().unwrap().curve(),
         HouseCurve::Laptop
     );
-    assert!(
-        h.query_by_label("Target: Laptop — measured & verified")
-            .is_some()
-    );
+    assert!(h.query_by_label("Target: Laptop").is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

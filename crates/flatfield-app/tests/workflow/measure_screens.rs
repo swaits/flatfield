@@ -250,6 +250,30 @@ fn texts(h: &H) -> Vec<(String, f32, egui::Rect)> {
     out
 }
 
+pub(super) fn assert_primary(h: &H, label: &str) {
+    let button = h.get_by_label(label).rect();
+    let amber = flatfield_app::theme::Tokens::dark().accent;
+    let fills: Vec<_> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == amber
+                    && r.rect.height() >= flatfield_app::theme::MIN_HIT_TARGET
+                    && r.rect.width() >= 60.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        enabled(h, label) && fills.len() == 1 && fills[0].contains(button.center()),
+        "{label} {button:?}, amber {fills:?}"
+    );
+}
+
 /// At each width: check the page and save its image.
 fn shot(h: &mut H, name: &str) {
     let out = std::env::var_os("FLATFIELD_SHOTS").map(PathBuf::from);
@@ -276,6 +300,30 @@ fn shot(h: &mut H, name: &str) {
             !page || big.len() == 2,
             "{name} at {w}: largest words {big:?}"
         );
+        if name.starts_with("level") && name != "level-idle" && !h.state().is_level_running() {
+            assert!(!all.iter().any(|(s, _, _)| s.contains("up to 2 minutes")));
+        }
+        if page {
+            for line in big {
+                if let Some((_, button)) = line.to_lowercase().split_once("press ") {
+                    let button = button
+                        .split([',', '.'])
+                        .next()
+                        .unwrap()
+                        .trim_end_matches(" when you're ready");
+                    let label = all
+                        .iter()
+                        .find(|(s, _, _)| s.eq_ignore_ascii_case(button))
+                        .unwrap_or_else(|| panic!("{line} at {w} has no matching button"));
+                    assert_primary(h, &label.0);
+                    println!("primary {name}-{w}: {}", label.0);
+                }
+            }
+        }
+        if name == "connect-calibration" {
+            let hint = "Or drop your miniDSP .txt file here";
+            assert!(h.output().shapes.iter().any(|c|matches!(&c.shape,egui::Shape::Text(t) if t.galley.text()==hint && t.galley.rows.len()==1)), "{hint} must fit on one line at {w}");
+        }
         if let Some(dir) = &out {
             std::fs::create_dir_all(dir).unwrap();
             let p = dir.join(format!("{name}-{w}.png"));
@@ -297,7 +345,8 @@ fn to_level(h: &mut H) {
 #[test]
 fn level_states() {
     for (name, gain, deaf) in [
-        ("level-good", 0.092, false),
+        ("level-good", 0.04, false),
+        ("level-time-limit", 0.092, false),
         ("level-too-loud", 0.9, false),
         ("level-not-heard", 0.092, true),
     ] {
@@ -466,24 +515,28 @@ fn measure_states() {
     back.deaf.store(false, Ordering::SeqCst);
     press(&mut h, "Continue without it");
     shot(&mut h, "measure-close-mic-skipped");
-    // The microphone unplugged while measuring (the other speaker's close-mic sweep, if
-    // still asked for), else the last spot done.
-    let Some(next) = h.state().close_mic_next() else {
-        shot(&mut h, "measure-last-spot-done");
-        println!("no sweep left to unplug the microphone during");
-        return;
-    };
-    press(
-        &mut h,
-        &format!("Measure {} speaker up close", next.to_lowercase()),
-    );
-    until(&mut h, 30, |s| {
-        s.spot_status().is_some_and(|x| x.freq_hz.is_some())
-    });
+}
+
+#[test]
+fn unplug_during_sweep() {
+    let (mut h, back) = rig(laptop(umik("UMIK2")), 0.092, Vec2::new(1280.0, 800.0));
+    to_level(&mut h);
+    assume_level(&mut h);
+    press(&mut h, "Next: Measure");
+    press(&mut h, "Measure spot 1");
+    assert!(until(&mut h, 30, |s| s.is_measuring()
+        && s.spot_status().is_some_and(|v| v.freq_hz.is_some())));
     back.devs.lock().unwrap().pop();
     h.state_mut().refresh_devices();
     until(&mut h, 60, |s| !s.is_measuring());
     // A vanished microphone sends the person to Connect, with what happened.
+    assert_eq!(h.state().screen(), Screen::Connect);
+    assert!(h.state().error_message().is_some() && h.state().measured_spots() == 0);
+    assert_eq!(
+        h.query_all_by_label(h.state().error_message().unwrap())
+            .count(),
+        1
+    );
     shot(&mut h, "connect-device-dropped");
 }
 
@@ -536,4 +589,12 @@ fn start_stays_in_sight_with_a_notice() {
             start.bottom()
         );
     }
+}
+
+#[test]
+fn calibration_hint_stays_together() {
+    let (mut h, _) = rig(laptop(umik("UMIK2")), 0.092, Vec2::new(1280.0, 800.0));
+    press(&mut h, "New measurement");
+    press(&mut h, "Next: Connect");
+    shot(&mut h, "connect-calibration");
 }

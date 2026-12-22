@@ -420,7 +420,7 @@ fn measure_review_and_session_list_show_one_number() {
     let (before, after) = s.session_miss();
     assert!(
         s.summary_sentence
-            .starts_with(&format!("Within {after:.1} dB of")),
+            .starts_with(&format!("On average {after:.1} dB from")),
         "{} (before {before:.1})",
         s.summary_sentence
     );
@@ -530,7 +530,7 @@ fn review_shows_loudness_cost_and_no_gap_reasons() {
     for sp in &s.speaker_plots {
         println!("{}: {}", sp.name, sp.loudness);
         assert!(
-            sp.loudness.starts_with("Closer to the curve: "),
+            sp.loudness.starts_with("Average distance from target: "),
             "{}",
             sp.loudness
         );
@@ -580,8 +580,14 @@ fn session_list_shows_each_sessions_error() {
         s.save(&path).unwrap();
         recents.record(&path, &s).unwrap();
     }
-    let mut h = harness(Vec2::new(1280.0, 720.0), false, &dir);
+    let mut h = harness(
+        Vec2::new(1280.0, 720.0),
+        std::env::var_os("FLATFIELD_SHOTS").is_some(),
+        &dir,
+    );
     h.state_mut().set_screen(Screen::Home);
+    capture(&mut h, "home-score");
+    h.set_size(Vec2::new(1280.0, 720.0));
     h.run_steps(3);
     let labels: Vec<String> = h
         .query_all_by_label_contains("measured")
@@ -594,7 +600,7 @@ fn session_list_shows_each_sessions_error() {
     assert!(
         labels
             .iter()
-            .any(|l| l.contains("· 1.4 dB from your target")),
+            .any(|l| l.contains("· 1.4 dB from your target on average")),
         "{labels:?}"
     );
     assert_eq!(
@@ -606,6 +612,26 @@ fn session_list_shows_each_sessions_error() {
         "{labels:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn capture(h: &mut Harness<'_, FlatfieldApp>, name: &str) {
+    let shots = std::env::var_os("FLATFIELD_SHOTS").map(PathBuf::from);
+
+    for (w, height) in [(1280., 800.), (960., 600.), (390., 844.)] {
+        h.set_size(Vec2::new(w, height));
+        h.run_steps(4);
+        if name == "export-saved" {
+            assert!(h.query_by_label("Ready to save.").is_none());
+            assert!(h.query_by_label("Done").is_some());
+        }
+        if let Some(d) = &shots {
+            std::fs::create_dir_all(d).unwrap();
+            h.render()
+                .unwrap()
+                .save(d.join(format!("{name}-{w}.png")))
+                .unwrap();
+        }
+    }
 }
 
 #[test]
@@ -627,11 +653,12 @@ fn review_verdict_range_volume_and_mic_notes() {
         step_until(h, "save", |a| !a.export_state().is_saving());
         out.join("check/README.md")
     };
+    let shots = std::env::var_os("FLATFIELD_SHOTS").is_some();
     let open = |path: &Path, tag: &str| {
         let dir = temp(tag);
         let copy = dir.join(path.file_name().unwrap());
         std::fs::copy(path, &copy).unwrap();
-        let mut h = harness(Vec2::new(1280.0, 800.0), false, &dir);
+        let mut h = harness(Vec2::new(1280.0, 800.0), shots, &dir);
         h.state_mut().open_session(&copy);
         h.step();
         h.state_mut().set_screen(Screen::Review);
@@ -661,15 +688,25 @@ fn review_verdict_range_volume_and_mic_notes() {
             let (a, b) = (hz_edge(lo), hz_edge(hi));
             assert!(s.summary_sentence.contains(&a) && s.summary_sentence.contains(&b));
         }
+        if i <= 1 {
+            capture(&mut h, if i == 0 { "review" } else { "review-bass" });
+        }
+        assert!(!s.summary_sentence.contains("can't play"));
         if i == 0 {
             for sz in [(1280.0, 800.0), (960.0, 600.0), (390.0, 844.0)] {
                 h.set_size(Vec2::from(sz));
                 h.run_steps(3);
-                let v = h.get_by_label_contains("Within ").rect();
+                let v = h.get_by_label_contains("On average ").rect();
                 let spk = h.get_by_label("Left speaker").rect();
                 assert!(v.top() < spk.top() && v.bottom() < sz.1);
             }
-            save(&mut h, &dir);
+            let readme = save(&mut h, &dir);
+            assert!(
+                std::fs::read_to_string(readme)
+                    .unwrap()
+                    .contains(&s.summary_sentence)
+            );
+            capture(&mut h, "export-saved");
             for r in h.state().export_state().results() {
                 let g = r.outcome.as_ref().unwrap().output_gain_db;
                 match r.profile_id.as_str() {
@@ -683,7 +720,7 @@ fn review_verdict_range_volume_and_mic_notes() {
             let w = gain_change_words(s.exported_gain_db, s.exported_gain_restored_db);
             assert!(s.speaker_plots.iter().all(|sp| sp.loudness.contains(&w)));
         } else {
-            let cm = h.query_by_label_contains("Close-mic bass extended");
+            let cm = h.query_by_label_contains("The average now includes bass");
             assert!(cm.is_some());
         }
         drop(h);
@@ -708,4 +745,13 @@ fn review_verdict_range_volume_and_mic_notes() {
         drop(h);
         let _ = (std::fs::remove_dir_all(d2), std::fs::remove_dir_all(d));
     }
+}
+
+#[test]
+fn volume_names_the_saved_files() {
+    let words = flatfield_app::review::gain_change_words(-10.0, -7.9);
+    assert_eq!(
+        words,
+        "EasyEffects 7.9 dB quieter · PipeWire, Equalizer APO and CamillaDSP 10.0 dB quieter"
+    );
 }

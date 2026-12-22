@@ -865,7 +865,7 @@ fn a_chirp_covered_every_time_keeps_the_complete_rounds() {
     assert_eq!(spy.calls.lock().unwrap().len(), 3 + 1 + 3);
     let last = view.notes.last().expect("a note");
     assert!(
-        last.starts_with("Stopped after 1 round: a noise kept covering the timing chirp"),
+        last.starts_with("Stopped after 1 pass: a noise kept covering the timing chirp"),
         "{last}"
     );
 }
@@ -886,7 +886,7 @@ fn spoiled_round_notes_read_plainly() {
     assert!(
         seen.notes
             .iter()
-            .any(|n| n.starts_with("Left speaker, round 2: a noise spoiled the sweep")),
+            .any(|n| n.starts_with("Left speaker, pass 2: a noise spoiled the sweep")),
         "{:?}",
         seen.notes
     );
@@ -899,7 +899,7 @@ fn spoiled_round_notes_read_plainly() {
         );
     }
     for n in &view.notes {
-        assert!(!n.contains("another round"), "the spot has ended: {n}");
+        assert!(!n.contains("another pass"), "the spot has ended: {n}");
     }
 }
 
@@ -1422,8 +1422,9 @@ fn every_shown_number_matches_the_drawn_data() {
                 .collect();
             (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt()
         };
-        // The preamp by its own rule: the largest gain any channel's correction gives
-        // anywhere, at any rate it may be played at (44.1 to 192 kHz), plus 0.5 dB.
+        // The volume is what Save writes. By its own rule that is never louder than the
+        // largest gain any channel's correction gives anywhere, at any rate it may be
+        // played at (44.1 to 192 kHz), plus 0.5 dB allows; loud programs may need less.
         let corr = &solve.primary.correction;
         let peak = flatfield_dsp::optimize::PLAYBACK_RATES
             .iter()
@@ -1447,8 +1448,9 @@ fn every_shown_number_matches_the_drawn_data() {
         let want = [
             miss(&sp.overall_measured),
             miss(&sp.predicted_curve),
-            peak + 0.5,
+            -solve.exported_gain_db,
         ];
+        assert!(want[2] >= peak + 0.5 - 0.05, "{} vs {peak}", want[2]);
         println!("  from the drawn data: {want:.3?}");
         for (k, (got, mine)) in numbers.iter().zip(want).enumerate() {
             let tolerance = if k == 2 { 0.1 } else { 0.0501 };

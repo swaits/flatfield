@@ -631,7 +631,7 @@ pub struct SpeakerReviewPlot {
     pub miss_after_db: f64,
     pub scored_range: Option<(f64, f64)>,
     pub own_scored_range: Option<(f64, f64)>,
-    /// "Closer to the curve: 2.5 → 1.4 dB · 5.0 dB quieter".
+    /// Average distance from target before and after correction, and volume by format.
     pub loudness: String,
     /// The most lift each band of the played range was measured clean at
     /// (`push::Band::clean_db`; log10 Hz, dB): the correction strip's limit line.

@@ -125,12 +125,25 @@ impl StimulusPlan {
         r: &RefParams,
         tail_s: f64,
     ) -> Self {
+        Self::for_params(n_channels, ref_channel, channel, &sweep.params, r, tail_s)
+    }
+
+    /// As [`Self::new`], from the sweep's settings alone: the layout needs no signal, and
+    /// making one takes tens of milliseconds.
+    pub fn for_params(
+        n_channels: usize,
+        ref_channel: usize,
+        channel: usize,
+        sweep: &crate::sweep::SweepParams,
+        r: &RefParams,
+        tail_s: f64,
+    ) -> Self {
         assert!(ref_channel < n_channels && channel < n_channels);
-        let fs = sweep.params.fs;
+        let fs = sweep.fs;
         let s = |sec: f64| (sec * fs).round() as usize;
         let ref_pos = s(LEAD_S);
         let sweep_pos = ref_pos + r.len + s(GAP_S);
-        let end_ref_pos = sweep_pos + sweep.params.len + s(tail_s);
+        let end_ref_pos = sweep_pos + sweep.len + s(tail_s);
         StimulusPlan {
             n_channels,
             ref_channel,
@@ -140,7 +153,7 @@ impl StimulusPlan {
             end_ref_pos,
             len: end_ref_pos + r.len + s(POST_S),
             ref_len: r.len,
-            sweep_len: sweep.params.len,
+            sweep_len: sweep.len,
         }
     }
 

@@ -208,7 +208,7 @@ impl FrequencyChart<'_> {
         let sides = [
             (
                 (plot.left(), xa),
-                ["can't play · filtered out", "filtered out"],
+                ["too quiet · filtered out", "filtered out"],
             ),
             ((xb, plot.right()), ["filtered out", "filtered"]),
         ];

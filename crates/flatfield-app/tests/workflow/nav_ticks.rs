@@ -381,3 +381,35 @@ fn opening_saved_session_unlocks_through_export_and_lands_on_review() {
     assert_eq!(h.state().screen(), Screen::Export);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A saved session has no checked volume: Measure says to set it, and the button it
+/// names goes there. (Before, it said "press Measure spot 3" beside a dead button.)
+#[test]
+fn reopened_session_is_sent_to_level_before_measuring_its_missing_spot() {
+    let (mut h, dir) = new_harness("reopened-measure");
+    let path = dir.join("old.flatfield");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/old_session_2spot.flatfield"),
+        &path,
+    )
+    .unwrap();
+    h.state_mut().open_session(&path);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    h.state_mut().select_spot(2);
+    click_rail(&mut h, "Measure");
+    h.run_steps(2);
+    let step = h.state().measure_guide(false).step;
+    let page = ["Level", "Connect"]
+        .into_iter()
+        .find(|p| h.query_by_label(&format!("Go to {p}")).is_some())
+        .expect("a button that leads on");
+    assert!(step.contains(page), "{step}");
+    let label = format!("Go to {page}");
+    let button = h.get_by_label(&label);
+    assert!(!button.accesskit_node().is_disabled());
+    button.click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen().label(), page);
+    let _ = std::fs::remove_dir_all(&dir);
+}

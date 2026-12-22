@@ -125,7 +125,9 @@ impl SessionLock {
                 }
                 Err(std::fs::TryLockError::Error(e)) if is_lock_unsupported(&e) => {
                     drop(file);
-                    let _ = fs::remove_file(&path);
+                    if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
+                        let _ = fs::remove_file(&path);
+                    }
                     return Ok(Self { path, file: None });
                 }
                 Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
@@ -137,19 +139,25 @@ impl SessionLock {
     }
 }
 
+/// A lock file is ours to remove only while it is the empty file we locked:
+/// Flatfield never writes into one, so a file with anything in it is someone else's.
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        if self.file.is_none() {
+        let Some(file) = self.file.take() else {
             return;
-        }
+        };
+        let at_path = std::fs::metadata(&self.path);
         #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.path);
-            self.file.take();
-        }
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            matches!((file.metadata(), &at_path), (Ok(a), Ok(b)) if a.ino() == b.ino() && a.dev() == b.dev())
+        };
         #[cfg(not(unix))]
-        {
-            self.file.take();
+        let same = true;
+        // Unix removes a locked file; elsewhere the lock must go first.
+        #[cfg(not(unix))]
+        drop(file);
+        if same && at_path.is_ok_and(|m| m.len() == 0) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -187,10 +195,7 @@ fn clear_unlocked(path: &Path) {
         return;
     };
     for item in items.flatten() {
-        let ours = item.file_name().to_str().is_some_and(|n| {
-            n.strip_prefix(name.to_str().unwrap_or("\0"))
-                .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".tmp"))
-        });
+        let ours = item.file_name().to_str().and_then(tmp_base) == name.to_str();
         // Hold the lock while removing, so no writer can take the file over.
         if ours
             && let Ok(file) = fs::File::open(item.path())
@@ -199,6 +204,77 @@ fn clear_unlocked(path: &Path) {
             let _ = fs::remove_file(item.path());
         }
     }
+}
+
+/// `<base>.<process>-<n>.tmp` (a name [`tmp_path_for`] makes) or `<base>.tmp`
+/// (what earlier versions made) to `base`.
+fn tmp_base(name: &str) -> Option<&str> {
+    let rest = name.strip_suffix(".tmp")?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match rest.rsplit_once('.') {
+        Some((base, id))
+            if id
+                .split_once('-')
+                .is_some_and(|(a, b)| digits(a) && digits(b)) =>
+        {
+            Some(base)
+        }
+        _ => Some(rest),
+    }
+}
+
+/// Whether `name` in a work folder's `sub` folder is a name this writer makes
+/// (or a temporary one of it). Anything else there was put by someone else.
+fn made_here(sub: &str, name: &str) -> bool {
+    let name = tmp_base(name).unwrap_or(name);
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    };
+    match sub {
+        "captures" => name
+            .strip_suffix(".flac")
+            .is_some_and(|s| plain(s) && s.contains("-take")),
+        "calibration" => name
+            .strip_prefix("cal-")
+            .and_then(|s| s.strip_suffix(".txt"))
+            .is_some_and(plain),
+        _ => matches!(
+            name,
+            "manifest.json" | "decisions.json" | "decisions-next.json"
+        ),
+    }
+}
+
+/// Remove the files of a work folder that this writer made and `keep` does not
+/// want, then each of its two inner folders that is left empty.
+fn sweep(work: &Path, keep: impl Fn(&str, &str) -> bool) {
+    for sub in ["captures", "calibration", ""] {
+        let dir = work.join(sub);
+        for item in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if let Some(name) = item.file_name().to_str()
+                && made_here(sub, name)
+                && !keep(sub, name)
+                && item.file_type().is_ok_and(|t| t.is_file())
+            {
+                let _ = fs::remove_file(item.path());
+            }
+        }
+        if !sub.is_empty() && !keep(sub, "") {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Delete a work folder's files Flatfield made and its empty lock file, then
+/// the folder itself if nothing else is in it.
+pub fn remove_work_dir(work: &Path) {
+    sweep(work, |_, _| false);
+    if std::fs::metadata(work.join(".lock")).is_ok_and(|m| m.len() == 0) {
+        let _ = fs::remove_file(work.join(".lock"));
+    }
+    let _ = fs::remove_dir(work);
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -211,6 +287,15 @@ pub(crate) fn atomic(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<fs::File>) -> Result<(), SessionError>,
 ) -> Result<(), SessionError> {
+    atomic_with(path, write, |tmp| Ok(fs::rename(tmp, path)?))
+}
+
+/// Write a temporary file of `path`, then let `place` give it its name.
+fn atomic_with<T>(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<fs::File>) -> Result<(), SessionError>,
+    place: impl FnOnce(&Path) -> Result<T, SessionError>,
+) -> Result<T, SessionError> {
     clear_leftovers(path);
     // The lock tells others this write is going on. A cleaner that locked the
     // file first has removed it or is about to: take another name.
@@ -229,9 +314,9 @@ pub(crate) fn atomic(
         // Unix renames an open file: hold the lock until it has its new name.
         #[cfg(not(unix))]
         drop(file);
-        fs::rename(&tmp, path)?;
+        let placed = place(&tmp)?;
         sync_dir(path.parent().unwrap())?;
-        Ok(())
+        Ok(placed)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -416,6 +501,63 @@ impl Session {
 
     /// Save this session atomically as a `.flatfield` zip archive at `path`.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SessionError> {
+        let path = path.as_ref();
+        self.save_with(path, |tmp| Ok(fs::rename(tmp, path)?))
+    }
+
+    /// Save as [`Self::save`], but never over a file that is not this session
+    /// (one with another `created_at`): then take the next free `<name> (n).flatfield`.
+    /// Returns where it was saved.
+    fn publish(&self, path: &Path) -> Result<PathBuf, SessionError> {
+        let ours = |p: &Path| {
+            Session::peek_archive(p).is_ok_and(|m| m.created_at == self.manifest.created_at)
+        };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        let stem = stem.unwrap_or_default();
+        self.save_with(path, |tmp| {
+            for n in 1.. {
+                let cand = if n == 1 {
+                    path.to_path_buf()
+                } else {
+                    path.with_file_name(format!("{stem} ({n}).flatfield"))
+                };
+                if n == 1 && ours(&cand) {
+                    fs::rename(tmp, &cand)?;
+                    return Ok(cand);
+                }
+                // A work folder of that name would be opened in its place.
+                if n > 1 && work_dir_for(&cand).symlink_metadata().is_ok() {
+                    continue;
+                }
+                // A link never replaces: whatever took the name meanwhile stays.
+                match fs::hard_link(tmp, &cand) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(tmp);
+                        return Ok(cand);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    // A file system without links (FAT): check, then rename.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                        ) && cand.symlink_metadata().is_err() =>
+                    {
+                        fs::rename(tmp, &cand)?;
+                        return Ok(cand);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            unreachable!()
+        })
+    }
+
+    fn save_with<T>(
+        &self,
+        path: &Path,
+        place: impl FnOnce(&Path) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
         // Duplicate names would silently shadow each other inside the zip.
         let mut seen = BTreeSet::new();
         for cap in &self.captures {
@@ -426,14 +568,13 @@ impl Session {
                 )));
             }
         }
-        let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
 
-        match atomic(path, |f| self.pack(ZipWriter::new_stream(f))) {
+        match atomic_with(path, |f| self.pack(ZipWriter::new_stream(f)), place) {
             Err(SessionError::Zip(zip::result::ZipError::Io(e))) => Err(e.into()),
             result => result,
         }
@@ -507,11 +648,17 @@ impl Session {
             let size = f.metadata()?.len();
             bounded(f, size, &mut left, false)?
         } else {
-            let mut archive = ZipArchive::new(File::open(path)?)?;
-            let entry = archive.by_name("manifest.json")?;
-            let size = entry.size();
-            bounded(entry, size, &mut left, false)?
+            return Self::peek_archive(path);
         };
+        parse_manifest_bytes(&bytes).map(|(m, _)| m)
+    }
+
+    /// Read only `manifest.json` from the `.flatfield` archive itself, never its work folder.
+    pub fn peek_archive(path: impl AsRef<Path>) -> Result<Manifest, SessionError> {
+        let mut archive = ZipArchive::new(File::open(path)?)?;
+        let entry = archive.by_name("manifest.json")?;
+        let size = entry.size();
+        let bytes = bounded(entry, size, &mut (4 << 20), false)?;
         parse_manifest_bytes(&bytes).map(|(m, _)| m)
     }
 
@@ -735,7 +882,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
     if let Ok(rd) = fs::read_dir(&captures_dir) {
         for item in rd.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            if !referenced.contains(&name) {
+            if made_here("captures", &name) && !referenced.contains(&name) {
                 unfinished += 1;
             }
         }
@@ -806,12 +953,16 @@ fn calibration_files(meta: Option<&CalibrationManifest>) -> [Option<String>; 2] 
 }
 
 /// Crash-safe incremental writer used during live measurement (SPEC §5.5 Autosave).
+///
+/// One writer: it holds the archive's lock (`<file>.lock`), and only while
+/// holding that takes the work folder's (`<file>.work/.lock`).
 #[derive(Debug)]
 pub struct AutosaveSession {
     target_path: PathBuf,
     work_dir: PathBuf,
     session: Session,
-    _lock: Option<fs::File>,
+    work_lock: Option<SessionLock>,
+    _packed_lock: SessionLock,
 }
 
 impl AutosaveSession {
@@ -823,14 +974,16 @@ impl AutosaveSession {
         let target_path = session_path.as_ref().to_path_buf();
         let work_dir = work_dir_for(&target_path);
         fs::create_dir_all(work_dir.parent().unwrap())?;
+        let packed = SessionLock::acquire(lock_path_for(&target_path))?;
         fs::create_dir(&work_dir)?;
         // A failed create leaves nothing behind.
         let made = (|| {
             let mut me = Self {
-                _lock: Self::init_dirs(&work_dir)?,
+                work_lock: Self::init_dirs(&work_dir, None)?,
                 target_path,
                 work_dir: work_dir.clone(),
                 session: Session::new(manifest),
+                _packed_lock: packed,
             };
             if me.target_path.try_exists()? {
                 return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
@@ -840,7 +993,8 @@ impl AutosaveSession {
             Ok(me)
         })();
         if made.is_err() {
-            let _ = fs::remove_dir_all(&work_dir);
+            sweep(&work_dir, |_, _| false);
+            let _ = fs::remove_dir(&work_dir);
         }
         made
     }
@@ -848,43 +1002,81 @@ impl AutosaveSession {
     /// Resume an interrupted autosave directory (or unpack an existing `.flatfield` file)
     /// so measurement continues cleanly from the last complete capture.
     pub fn resume(session_path: impl AsRef<Path>) -> Result<(Self, OpenedSession), SessionError> {
+        Self::resume_holding(session_path, None)
+    }
+
+    /// As [`Self::resume`], handed the archive's lock by the one who holds it.
+    /// Nothing in the work folder changes until it has been read and checked whole.
+    pub fn resume_holding(
+        session_path: impl AsRef<Path>,
+        packed: Option<SessionLock>,
+    ) -> Result<(Self, OpenedSession), SessionError> {
         let target_path = session_path.as_ref().to_path_buf();
         let work_dir = work_dir_for(&target_path);
-        fs::create_dir_all(&work_dir)?;
-        let _lock = Self::init_dirs(&work_dir)?;
-        clear_leftovers(&target_path);
+        let packed = match packed {
+            Some(lock) => lock,
+            None => SessionLock::acquire(lock_path_for(&target_path))?,
+        };
+        let recovering = work_dir.join("manifest.json").try_exists()?;
+        let early_lock = recovering
+            .then(|| SessionLock::acquire(work_dir.join(".lock")))
+            .transpose()?;
+        if !recovering {
+            // Temporary files of a create that stopped before its first manifest.
+            sweep(&work_dir, |_, name| {
+                name.is_empty() || tmp_base(name).is_none()
+            });
+        }
         let opened = Session::open(&target_path)?;
+        clear_leftovers(&target_path);
         let unpack = opened.recovery_notice.is_none();
         let captures_dir = work_dir.join("captures");
-
-        // Ensure every kept capture exists as a valid .flac in `<work_dir>/captures/`
-        // (covers both resuming `.work/` and unpacking an already-finished `.flatfield` zip).
         let pending = &opened.session.manifest.unfinished;
         let mut valid_names: BTreeSet<_> = pending.iter().map(|c| c.file.clone()).collect();
-        for cap in &opened.session.captures {
-            valid_names.insert(cap.entry.file.clone());
-            let flac_path = captures_dir.join(&cap.entry.file);
-            if unpack {
+        valid_names.extend(opened.session.captures.iter().map(|c| c.entry.file.clone()));
+        let work_lock = if unpack {
+            if !work_dir.try_exists()? {
+                fs::create_dir(&work_dir)?;
+            }
+            // What a finished save left behind is cleared; a folder holding
+            // anything else is not Flatfield's to unpack into.
+            let lock = SessionLock::acquire(work_dir.join(".lock"))?;
+            sweep(&work_dir, |_, name| name.is_empty());
+            let foreign = fs::read_dir(&work_dir)?.flatten().any(|i| {
+                let name = i.file_name();
+                !(name == ".lock"
+                    || (name == "captures" || name == "calibration")
+                        && fs::read_dir(i.path()).is_ok_and(|mut d| d.next().is_none()))
+            });
+            if foreign {
+                return Err(SessionError::Corrupt(format!(
+                    "{} holds files Flatfield did not make. Move them out, then try again.",
+                    work_dir.display()
+                )));
+            }
+            let lock = Self::init_dirs(&work_dir, Some(lock))?;
+            for cap in &opened.session.captures {
+                let flac_path = captures_dir.join(&cap.entry.file);
                 write_flac_file_sync(&flac_path, cap.entry.input_sample_rate_hz, &cap.samples)?;
             }
-        }
-
-        // Remove any truncated or unreferenced files left behind by the crash.
-        if let Ok(rd) = fs::read_dir(&captures_dir) {
-            for item in rd.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if !valid_names.contains(&name) {
-                    let _ = fs::remove_file(item.path());
-                }
-            }
-        }
+            lock
+        } else {
+            let lock = Self::init_dirs(&work_dir, early_lock)?;
+            // Remove truncated or unreferenced recordings left by the crash.
+            sweep(&work_dir, |sub, name| {
+                name.is_empty()
+                    || tmp_base(name).is_none() && (sub != "captures" || valid_names.contains(name))
+            });
+            lock
+        };
         sync_dir(&captures_dir)?;
 
         let mut me = Self {
             target_path,
             work_dir,
             session: opened.session.clone(),
-            _lock,
+            work_lock,
+            _packed_lock: packed,
         };
         if unpack || me.session.manifest.schema_version == 1 {
             me.set_decisions(opened.session.decisions.clone())?;
@@ -894,35 +1086,20 @@ impl AutosaveSession {
         Ok((me, opened))
     }
 
-    fn init_dirs(work_dir: &Path) -> Result<Option<fs::File>, SessionError> {
-        let lock_path = work_dir.join(".lock");
-        let lock = fs::File::create(&lock_path)?;
-        let busy = "Another copy of Flatfield has this measurement open — opened to look at only.";
-        let held = match lock.try_lock() {
-            Ok(()) => Some(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(SessionError::Locked(busy.into()));
-            }
-            Err(std::fs::TryLockError::Error(e)) if is_lock_unsupported(&e) => {
-                drop(lock);
-                let _ = fs::remove_file(&lock_path);
-                None
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(SessionError::Io(e)),
+    fn init_dirs(
+        work_dir: &Path,
+        held: Option<SessionLock>,
+    ) -> Result<Option<SessionLock>, SessionError> {
+        let lock = match held {
+            Some(lock) => lock,
+            None => SessionLock::acquire(work_dir.join(".lock"))?,
         };
-        for name in ["", "captures", "calibration"] {
-            let dir = work_dir.join(name);
-            fs::create_dir_all(&dir)?;
-            for file in fs::read_dir(&dir)? {
-                let file = file?.path();
-                if file.extension().is_some_and(|ext| ext == "tmp") {
-                    fs::remove_file(file)?;
-                }
-            }
+        for name in ["captures", "calibration"] {
+            fs::create_dir_all(work_dir.join(name))?;
         }
         sync_dir(work_dir)?;
         sync_dir(work_dir.parent().unwrap())?;
-        Ok(held)
+        Ok(Some(lock))
     }
 
     #[must_use]
@@ -981,17 +1158,25 @@ impl AutosaveSession {
     /// Remove calibration files the manifest does not name.
     fn clear_other_calibrations(&self) {
         let keep = calibration_files(self.session.manifest.calibration.as_ref());
-        if let Ok(items) = fs::read_dir(self.work_dir.join("calibration")) {
-            for item in items.flatten() {
-                if !keep
-                    .iter()
-                    .flatten()
-                    .any(|k| item.file_name() == k.as_str())
-                {
-                    let _ = fs::remove_file(item.path());
-                }
-            }
-        }
+        sweep(&self.work_dir, |sub, name| {
+            name.is_empty() || sub != "calibration" || keep.iter().flatten().any(|k| k == name)
+        });
+    }
+
+    /// Save settings and the score of the solve that used them in one step.
+    pub fn set_scored_decisions(
+        &mut self,
+        decisions: serde_json::Value,
+        error_db: Option<f64>,
+    ) -> Result<(), SessionError> {
+        let slot = !self.session.manifest.alternate_settings;
+        self.write_settings(slot, &decisions)?;
+        self.update_manifest(|m| {
+            m.alternate_settings = slot;
+            m.error_db = error_db;
+        })?;
+        self.session.decisions = decisions;
+        Ok(())
     }
 
     /// Write settings on their own, for example on leaving Review.
@@ -1159,16 +1344,18 @@ impl AutosaveSession {
     /// Pack every finished spot into the `.flatfield` file; sweeps of a run that
     /// did not finish are left out (that spot keeps what it had). After packing,
     /// retire the manifest first so interrupted cleanup can never shadow the archive.
+    ///
+    /// A file that took the archive's name meanwhile and is not this session
+    /// stays: the archive then goes to the next free name, which is returned.
+    /// Only files this writer made are removed; the folder stays if it holds others.
     pub fn finish(mut self) -> Result<PathBuf, SessionError> {
-        self.session.save(&self.target_path)?;
+        let saved = self.session.publish(&self.target_path)?;
         fs::remove_file(self.work_dir.join("manifest.json"))?;
         sync_dir(&self.work_dir)?;
-        #[cfg(windows)]
-        self._lock.take();
-        #[cfg(not(windows))]
-        let _keep_lock = self._lock.take();
-        fs::remove_dir_all(&self.work_dir)?;
+        sweep(&self.work_dir, |_, _| false);
+        self.work_lock.take();
+        let _ = fs::remove_dir(&self.work_dir);
         sync_dir(self.work_dir.parent().unwrap())?;
-        Ok(self.target_path)
+        Ok(saved)
     }
 }
