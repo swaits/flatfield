@@ -299,7 +299,7 @@ pub struct CalibrationManifest {
 /// One raw calibration text file copied byte-for-byte into `calibration/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalibrationFile {
-    /// Original file name as loaded by the user (e.g. `"8107550.txt"`).
+    /// Original file name as loaded by the user (e.g. `"8199999.txt"`).
     pub original_name: String,
     /// Unmodified file contents (UTF-8, BOM and CRLF preserved).
     pub raw_text: String,
@@ -855,6 +855,14 @@ pub struct Manifest {
     pub devices: SessionDevices,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<LevelRecord>,
+    /// Earlier level readings. Only a fresh check may authorize playback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_history: Vec<LevelRecord>,
+    /// Saved sweeps of an unfinished spot. Never part of the measured curves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<CaptureEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) alternate_settings: bool,
     #[serde(default)]
     pub spots: Vec<SpotSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -885,6 +893,9 @@ impl Manifest {
             channel_layout,
             devices: SessionDevices::default(),
             level: None,
+            level_history: Vec::new(),
+            unfinished: Vec::new(),
+            alternate_settings: false,
             spots: Vec::new(),
             calibration: None,
             notes: String::new(),

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flatfield
+Comment=Measure and correct speakers
+Exec=flatfield -- %f
+Icon=com.swaits.flatfield
+Categories=AudioVideo;Audio;
+MimeType=application/vnd.swaits.flatfield;
+StartupWMClass=com.swaits.flatfield

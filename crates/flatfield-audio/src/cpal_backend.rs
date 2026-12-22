@@ -52,7 +52,7 @@ const RECHECK_EVERY: Duration = Duration::from_secs(2);
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum PwCb {
     Input(InputCb),
-    Output(OutputCb),
+    Output(OutputCb, crate::StopHandle),
 }
 type InputCb = Box<dyn FnMut(&[f32]) + Send>;
 type OutputCb = Box<dyn FnMut(&mut [f32]) + Send>;
@@ -145,12 +145,16 @@ impl CpalBackend {
     /// cannot be read refuses. `names` are `(name, is_capture)`.
     fn graph_for(&self, names: &[(&str, bool)]) -> Result<Option<PwGraph>> {
         let all_pw = names.iter().all(|(n, _)| pipewire::node_of(n).is_some());
-        match self.source.snapshot() {
+        let server = self.source.snapshot();
+        if let Some(problem) = self.source.startup_problem(&server) {
+            return Err(AudioError::NotDirect(problem));
+        }
+        match server {
             Server::Graph(g) if all_pw => Ok(Some(g)),
             Server::Graph(_) => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
             Server::Unverifiable => Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
             Server::None if names.iter().any(|(n, _)| pipewire::node_of(n).is_some()) => Err(
-                AudioError::Backend("the PipeWire sound server is not running".into()),
+                AudioError::NotDirect("PipeWire stopped. Start the PipeWire and WirePlumber services, then press Try again.".into()),
             ),
             Server::Native => {
                 let devices = (self.raw_devices)()?;
@@ -266,6 +270,7 @@ impl RouteWatch {
         routes: &pipewire::CardRoutes,
         every: Duration,
         sweep: bool,
+        full_mic: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let armed = Arc::new(AtomicBool::new(false));
@@ -288,7 +293,7 @@ impl RouteWatch {
             std::thread::spawn(move || {
                 let mut first = true;
                 let check = || {
-                    let ours = pipewire::recheck_streams(&*src, &expect, &routes)
+                    let ours = pipewire::recheck_streams(&*src, &expect, &routes, full_mic)
                         .map_err(|r| r.to_user_text())?;
                     // The first check names our streams: count their
                     // dropouts (and the hardware nodes') from here on.
@@ -319,18 +324,35 @@ impl RouteWatch {
         }
     }
 
+    /// A cancelled run has no result to certify. Let an in-flight graph
+    /// read and the monitor processes finish off the stop path.
+    fn cancel(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take();
+    }
+
     /// A sound-server dropout seen so far in this sweep, as an error.
     fn dropout(&self) -> Option<AudioError> {
         let x = self.xruns.as_ref()?;
-        x.spoiled()
-            .map(|m| AudioError::Backend(format!("{DROPOUT}: {m}")))
+        x.spoiled().map(Self::xrun_error)
     }
 
     /// After a sweep: wait for the server's counters read after it.
     fn finish(&self) -> Option<AudioError> {
         let x = self.xruns.as_ref()?;
-        x.finish()
-            .map(|m| AudioError::Backend(format!("{DROPOUT}: {m}")))
+        x.finish().map(Self::xrun_error)
+    }
+
+    fn xrun_error(reason: String) -> AudioError {
+        if reason.starts_with("sound server dropout") {
+            AudioError::Backend(format!("{DROPOUT}: {reason}"))
+        } else {
+            Self::monitor_unavailable()
+        }
+    }
+
+    fn monitor_unavailable() -> AudioError {
+        AudioError::NotDirect("Flatfield couldn't check for dropouts with pw-top. Check that PipeWire is running with its profiler enabled, then press Try again.".into())
     }
 
     /// The route was verified and the run starts now: begin judging.
@@ -516,6 +538,7 @@ where
 struct OutputState {
     consumer: rtrb::Consumer<f32>,
     safety: SafetyProcessor,
+    rendered: Arc<AtomicUsize>,
     scratch: Vec<f32>,
     silent: Arc<AtomicBool>,
     /// Callbacks that found the ring empty while the run was live.
@@ -564,6 +587,7 @@ where
             }
             done += n;
         }
+        state.rendered.fetch_add(frames, Ordering::Relaxed);
         if missed && !state.stop.is_stopped() {
             state.underruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -663,6 +687,9 @@ struct Opened {
     stream: Stream,
     rate: u32,
     channels: u16,
+    // Held after the stream closes and the final device check has run.
+    #[cfg(target_os = "macos")]
+    _input_rate: Option<crate::mac_rate::InputRate>,
 }
 
 /// The one hardware node `node` names (by name, resolved to its id).
@@ -706,12 +733,16 @@ fn open_input(
             stream,
             rate,
             channels: ch,
+            #[cfg(target_os = "macos")]
+            _input_rate: None,
         });
     }
     pipewire::prepare_env_once();
     let host = cpal::default_host();
     let dev = find_retry(&host, name, true)?;
     let (sup, got) = pick_config(&dev, true, rate, 1)?;
+    #[cfg(target_os = "macos")]
+    let input_rate = crate::mac_rate::InputRate::save(name, got)?;
     let cfg: cpal::StreamConfig = sup.clone().into();
     let stream = match sup.sample_format() {
         cpal::SampleFormat::F32 => build_input::<f32>(&dev, &cfg, io, errored),
@@ -727,6 +758,8 @@ fn open_input(
         stream: Stream::Cpal(stream),
         rate: got,
         channels: sup.channels(),
+        #[cfg(target_os = "macos")]
+        _input_rate: Some(input_rate),
     })
 }
 
@@ -748,13 +781,17 @@ fn open_output(
         };
         let n = pw_node(g, name, node)?;
         let rate = pw_rate(g, n, rate)?;
-        let make: MakeCb<'_> =
-            Box::new(move |ch| PwCb::Output(Box::new(output_cb::<f32>(ch as usize, play, state))));
+        let stop = state.stop.clone();
+        let make: MakeCb<'_> = Box::new(move |ch| {
+            PwCb::Output(Box::new(output_cb::<f32>(ch as usize, play, state)), stop)
+        });
         let (stream, ch) = pw_open(node, false, rate, n.channels.max(min_ch), make, errored)?;
         return Ok(Opened {
             stream,
             rate,
             channels: ch,
+            #[cfg(target_os = "macos")]
+            _input_rate: None,
         });
     }
     pipewire::prepare_env_once();
@@ -776,6 +813,8 @@ fn open_output(
         stream: Stream::Cpal(stream),
         rate: got,
         channels: sup.channels(),
+        #[cfg(target_os = "macos")]
+        _input_rate: None,
     })
 }
 
@@ -801,8 +840,42 @@ fn drain(consumer: &mut rtrb::Consumer<f32>, out: &mut Vec<f64>) {
     }
 }
 
+/// Check both callbacks on the controller thread. A working mic says
+/// nothing about whether the playback stream is still being serviced.
+struct Watchdog {
+    last: Instant,
+    input: usize,
+    output: usize,
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            input: 0,
+            output: 0,
+        }
+    }
+
+    fn check(&mut self, flags: &Flags, playback: bool) -> Result<()> {
+        let input = flags.pushed.load(Ordering::Relaxed);
+        let output = flags.rendered.load(Ordering::Relaxed);
+        if input != self.input && (!playback || output != self.output) {
+            self.input = input;
+            self.output = output;
+            self.last = Instant::now();
+        } else if self.last.elapsed() > Duration::from_secs(1) {
+            return Err(AudioError::Backend(
+                "the sound system stopped responding".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Flags {
     pushed: Arc<AtomicUsize>,
+    rendered: Arc<AtomicUsize>,
     errored: Arc<AtomicBool>,
     overflowed: Arc<AtomicBool>,
     silent: Arc<AtomicBool>,
@@ -812,6 +885,7 @@ impl Flags {
     fn new() -> Self {
         Self {
             pushed: Arc::new(AtomicUsize::new(0)),
+            rendered: Arc::new(AtomicUsize::new(0)),
             errored: Arc::new(AtomicBool::new(false)),
             overflowed: Arc::new(AtomicBool::new(false)),
             silent: Arc::new(AtomicBool::new(false)),
@@ -837,6 +911,7 @@ impl Flags {
             underruns,
             stop: stop.clone(),
             safety: SafetyProcessor::new(ceiling_dbfs, stop),
+            rendered: self.rendered.clone(),
             scratch: vec![0.0; SCRATCH],
             silent: self.silent.clone(),
         }
@@ -855,12 +930,17 @@ impl CpalBackend {
     /// Start `streams` in order (capture first). For PipeWire streams,
     /// before any sound but silence plays: require every stream to link
     /// straight to its chosen hardware node at 100 % volume, else refuse.
-    fn start(&self, streams: &mut [&mut Stream], expect: &[(u64, bool)]) -> Result<()> {
+    fn start(
+        &self,
+        streams: &mut [&mut Stream],
+        expect: &[(u64, bool)],
+        full_mic: bool,
+    ) -> Result<()> {
         for s in streams.iter_mut() {
             s.play()?;
         }
         if streams.iter().any(|s| s.is_pw()) {
-            pipewire::verify_streams(&*self.source, expect).map_err(refused)?;
+            pipewire::verify_streams(&*self.source, expect, full_mic).map_err(refused)?;
         }
         Ok(())
     }
@@ -873,11 +953,12 @@ impl CpalBackend {
         expect: &[(u64, bool)],
         routes: &pipewire::CardRoutes,
         used: &[(&str, bool, u32)],
+        full_mic: bool,
     ) -> Result<()> {
         if expect.is_empty() {
             return self.native_unchanged(used);
         }
-        pipewire::recheck_streams(&*self.source, expect, routes)
+        pipewire::recheck_streams(&*self.source, expect, routes, full_mic)
             .map(|_| ())
             .map_err(refused)
     }
@@ -888,6 +969,7 @@ impl CpalBackend {
         expect: &[(u64, bool)],
         routes: &pipewire::CardRoutes,
         sweep: bool,
+        full_mic: bool,
     ) -> RouteWatch {
         RouteWatch::start(
             self.source.clone(),
@@ -895,6 +977,7 @@ impl CpalBackend {
             routes,
             self.recheck_every,
             sweep,
+            full_mic,
         )
     }
 
@@ -926,21 +1009,24 @@ impl CpalBackend {
 
 impl Backend for CpalBackend {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
-        let (devs, note) = match self.source.snapshot() {
-            Server::Graph(g) => {
+        let server = self.source.snapshot();
+        let problem = self.source.startup_problem(&server);
+        let (devs, note) = match (server, problem) {
+            (_, Some(problem)) => (Err(AudioError::NotDirect(problem)), None),
+            (Server::Graph(g), None) => {
                 let devs = g.devices();
                 let note = self.verified_note(&g, &devs);
                 (Ok(devs), note)
             }
             // A sound server we cannot read: list nothing, measure nothing.
-            Server::Unverifiable => (
+            (Server::Unverifiable, None) => (
                 Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
                 None,
             ),
-            Server::Native => ((self.raw_devices)(), None),
+            (Server::Native, None) => ((self.raw_devices)(), None),
             // No sound server: direct sound-card devices only, never the
             // system default or a mixing/plugin PCM.
-            Server::None => (
+            (Server::None, None) => (
                 (self.raw_devices)().map(|d| {
                     d.into_iter()
                         .filter(|d| crate::device::is_card_pcm(&d.name))
@@ -968,6 +1054,7 @@ impl Backend for CpalBackend {
         let play_on = req.output_channels();
         let graph = self.graph_for(&[(output_name, false), (input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
+        let full_mic = req.needs_full_mic_volume;
         let routes = graph
             .as_ref()
             .map(|g| g.card_routes_of(&expect))
@@ -1006,8 +1093,13 @@ impl Backend for CpalBackend {
         // route is verified and the pre-roll is captured.
         // The watcher starts before any sound, so its own first read of the
         // graph never lands while the signal plays; it judges once armed.
-        let watch = self.watch(&expect, &routes, true);
-        self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
+        let watch = self.watch(&expect, &routes, true, full_mic);
+        self.start(&mut [&mut in_stream, &mut out_stream], &expect, full_mic)?;
+        // Some graphs report their counters only once streams run. The output
+        // ring remains empty until after the monitor has reported a table.
+        if watch.xruns.as_ref().is_some_and(|xruns| !xruns.ready()) {
+            return Err(RouteWatch::monitor_unavailable());
+        }
         watch.arm();
 
         let in_scale = in_rate as f64 / req.sample_rate as f64;
@@ -1034,10 +1126,14 @@ impl Backend for CpalBackend {
         let mut reported = 0usize;
         let mut playback_start: Option<usize> = None;
         let mut stopped = false;
+        let mut watchdog = Watchdog::new();
         let result = loop {
             if let Some(m) = watch.failed() {
                 // Moved or changed: stop the sound now, not at the end.
                 break Err(AudioError::NotDirect(m));
+            }
+            if let Err(e) = watchdog.check(&flags, true) {
+                break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
                 // Samples lost or late in our own stream: this sweep is
@@ -1057,7 +1153,7 @@ impl Backend for CpalBackend {
             drain(&mut in_cons, &mut samples);
             if req.stop.is_stopped() {
                 stopped = true;
-                if flags.silent.load(Ordering::Relaxed) {
+                if out_stream.is_pw() || flags.silent.load(Ordering::Relaxed) {
                     break Ok(());
                 }
                 std::thread::sleep(CONTROLLER_POLL);
@@ -1085,16 +1181,39 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
-        // A dropout in the sweep's last second shows in the server's next
-        // count; the sound has finished, so waiting for it is silent.
-        let result = result.and_then(|()| watch.finish().map_or(Ok(()), Err));
-        drop(watch);
-        let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
-        out_stream.stop();
-        in_stream.stop();
-        result?;
-        flags.check_overflow()?;
+        if stopped || result.is_err() {
+            out_stream.stop();
+            in_stream.stop();
+            watch.cancel();
+            result?;
+            samples.clear();
+            playback_start = None;
+        } else {
+            // Only a completed sweep needs the next dropout counts and
+            // a final route check, while both streams are still linked.
+            let dropout = watch.finish();
+            drop(watch);
+            if req.stop.is_stopped() {
+                // Stop pressed while waiting for those counts: the stream
+                // has already gone, so the run ends as stopped, unjudged.
+                out_stream.stop();
+                in_stream.stop();
+                return Ok(Capture {
+                    samples: Vec::new(),
+                    input_sample_rate: in_rate,
+                    output_sample_rate: out_rate,
+                    playback_start: 0,
+                    stopped: true,
+                });
+            }
+            let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
+            let result =
+                dropout.map_or_else(|| self.recheck(&expect, &routes, &used, full_mic), Err);
+            out_stream.stop();
+            in_stream.stop();
+            result?;
+            flags.check_overflow()?;
+        }
         Ok(Capture {
             samples,
             input_sample_rate: in_rate,
@@ -1114,6 +1233,7 @@ impl Backend for CpalBackend {
         let play_on = req.channels();
         let graph = self.graph_for(&[(output_name, false), (input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true), (output_name, false)])?;
+        let full_mic = req.needs_full_mic_volume;
         let routes = graph
             .as_ref()
             .map(|g| g.card_routes_of(&expect))
@@ -1158,7 +1278,6 @@ impl Backend for CpalBackend {
         if req.loop_samples.is_empty() {
             return Ok(());
         }
-        let (in_rate, out_rate) = (input.rate, output.rate);
         let (mut in_stream, mut out_stream) = (input.stream, output.stream);
         let loop_f32: Vec<f32> = req.loop_samples.iter().map(|&s| s as f32).collect();
         let mut at = 0usize;
@@ -1173,8 +1292,8 @@ impl Backend for CpalBackend {
         // loop is fed only afterwards.
         // The watcher starts before any sound, so its own first read of the
         // graph never lands while the signal plays; it judges once armed.
-        let watch = self.watch(&expect, &routes, false);
-        self.start(&mut [&mut in_stream, &mut out_stream], &expect)?;
+        let watch = self.watch(&expect, &routes, false, full_mic);
+        self.start(&mut [&mut in_stream, &mut out_stream], &expect, full_mic)?;
         watch.arm();
         if pw {
             // Fill the ring now (the loop starts here), then count
@@ -1187,10 +1306,14 @@ impl Backend for CpalBackend {
         req.underruns.store(0, Ordering::Relaxed);
 
         let mut chunk: Vec<f64> = Vec::with_capacity(8192);
+        let mut watchdog = Watchdog::new();
         let result = loop {
             if let Some(m) = watch.failed() {
                 // Moved or changed: stop the sound now, not at the end.
                 break Err(AudioError::NotDirect(m));
+            }
+            if let Err(e) = watchdog.check(&flags, true) {
+                break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
@@ -1201,7 +1324,7 @@ impl Backend for CpalBackend {
                 on_chunk(&chunk);
             }
             if req.stop.is_stopped() {
-                if flags.silent.load(Ordering::Relaxed) {
+                if out_stream.is_pw() || flags.silent.load(Ordering::Relaxed) {
                     break Ok(());
                 }
             } else {
@@ -1213,11 +1336,11 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
-        drop(watch);
-        let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
+        // This loop ends only on Stop or a fault. Discard playback
+        // before waiting for anything else.
         out_stream.stop();
         in_stream.stop();
+        watch.cancel();
         result?;
         flags.check_overflow()
     }
@@ -1225,6 +1348,7 @@ impl Backend for CpalBackend {
     fn record(&self, input_name: &str, req: RecordRequest) -> Result<Capture> {
         let graph = self.graph_for(&[(input_name, true)])?;
         let expect = expected(graph.as_ref(), &[(input_name, true)])?;
+        let full_mic = req.needs_full_mic_volume;
         let routes = graph
             .as_ref()
             .map(|g| g.card_routes_of(&expect))
@@ -1243,8 +1367,8 @@ impl Backend for CpalBackend {
         let in_rate = input.rate;
         check_rates(req.sample_rate, in_rate, in_rate, req.allow_rate_mismatch)?;
         let mut in_stream = input.stream;
-        let watch = self.watch(&expect, &routes, false);
-        self.start(&mut [&mut in_stream], &expect)?;
+        let watch = self.watch(&expect, &routes, false, full_mic);
+        self.start(&mut [&mut in_stream], &expect, full_mic)?;
         watch.arm();
 
         let target = (req.samples as f64 * in_rate as f64 / req.sample_rate as f64) as usize;
@@ -1253,9 +1377,13 @@ impl Backend for CpalBackend {
             + Duration::from_secs_f64(req.samples as f64 / req.sample_rate as f64)
             + TIMEOUT_SLACK;
         let mut stopped = false;
+        let mut watchdog = Watchdog::new();
         let result = loop {
             if let Some(m) = watch.failed() {
                 break Err(AudioError::NotDirect(m));
+            }
+            if let Err(e) = watchdog.check(&flags, false) {
+                break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
@@ -1275,11 +1403,15 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
-        drop(watch);
-        let used = [(input_name, true, in_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
-        in_stream.stop();
-        result?;
+        if stopped || result.is_err() {
+            in_stream.stop();
+            watch.cancel();
+            result?;
+        } else {
+            drop(watch);
+            self.recheck(&expect, &routes, &[(input_name, true, in_rate)], full_mic)?;
+            in_stream.stop();
+        }
         flags.check_overflow()?;
         samples.truncate(target);
         Ok(Capture {
@@ -1350,7 +1482,7 @@ pub(crate) mod tests {
                 while run.load(Ordering::Relaxed) {
                     match &mut cb {
                         PwCb::Input(f) => f(&buf),
-                        PwCb::Output(f) => f(&mut buf),
+                        PwCb::Output(f, _) => f(&mut buf),
                     }
                     std::thread::sleep(period);
                 }
@@ -1636,6 +1768,43 @@ pub(crate) mod tests {
         assert_eq!(refusal(err), pipewire::VOLUME_CHANGED);
     }
 
+    #[test]
+    fn stop_abandons_the_capture_before_slow_final_checks() {
+        // The first two snapshots open and verify. A cancelled run has
+        // no result to validate, so it must not need a third snapshot.
+        let backend = || fake_backend(FakeServer::new(Shows::Direct, Shows::Unreadable, 2));
+        let mut sweep = short_sweep();
+        let stop = sweep.stop.clone();
+        sweep.progress = Some(crate::CaptureProgress(Arc::new(move |_, _| stop.stop())));
+        let cap = backend().play_record(SPK, MIC, sweep).unwrap();
+        assert!(cap.stopped && cap.samples.is_empty());
+        let level = LoopStreamRequest::new(vec![0.1; 480], 48_000);
+        let stop = level.stop.clone();
+        backend()
+            .play_loop(SPK, MIC, level, &mut |_| stop.stop())
+            .unwrap();
+    }
+
+    #[test]
+    fn missing_output_callbacks_fail_even_if_input_keeps_running() {
+        // A later route refusal bounds the test if the watchdog is broken.
+        let mut be = fake_backend(FakeServer::new(Shows::Direct, Shows::ThroughEffects, 2));
+        be.pw_open = |name, input, rate, channels, make, errors| {
+            let make: MakeCb<'_> = if input {
+                make
+            } else {
+                Box::new(|_| PwCb::Input(Box::new(|_| {})))
+            };
+            fake_open(name, input, rate, channels, make, errors)
+        };
+        let req = LoopStreamRequest::new(vec![0.1; 480], 48_000);
+        let err = be.play_loop(SPK, MIC, req, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(&err, AudioError::Backend(m) if m.contains("stopped responding")),
+            "{err}"
+        );
+    }
+
     /// A graph source whose snapshot panics (the watcher thread dies).
     struct Panics;
     impl GraphSource for Panics {
@@ -1654,6 +1823,7 @@ pub(crate) mod tests {
             &[(1, true)],
             &Default::default(),
             Duration::from_millis(10),
+            false,
             false,
         );
         w.arm();
@@ -1728,6 +1898,29 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn missing_dropout_monitor_names_pw_top_instead_of_retrying_the_sweep() {
+        let watch = RouteWatch {
+            stop: Arc::default(),
+            armed: Arc::default(),
+            failed: Arc::default(),
+            thread: None,
+            xruns: Some(Arc::new(pipewire::XrunWatch::from_reader(&b""[..]))),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(err) = watch.dropout() {
+                assert!(
+                    matches!(err, AudioError::NotDirect(ref message) if message.contains("pw-top")),
+                    "{err}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "pw-top exit was missed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn pw() -> Server {
         pipewire::parse_dump(DUMP).map_or(Server::Unverifiable, Server::Graph)
     }
@@ -1788,7 +1981,8 @@ pub(crate) mod tests {
                 RecordRequest::seconds(0.01, 48_000),
             )
             .unwrap_err();
-        assert!(matches!(err, AudioError::Backend(_)), "{err:?}");
+        let message = refusal(err);
+        assert!(message.contains("PipeWire stopped") && message.contains("WirePlumber"));
         // Nor the system default or a plugin, even by name.
         for n in [
             "default",
@@ -1946,6 +2140,7 @@ pub(crate) mod tests {
             &Default::default(),
             Duration::from_millis(10),
             false,
+            false,
         );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(src.snaps.load(Ordering::Relaxed), 0, "read before arm");
@@ -1966,6 +2161,7 @@ pub(crate) mod tests {
             &[(SPK_ID, false), (MIC_ID, true)],
             &Default::default(),
             Duration::from_secs(3600),
+            false,
             false,
         );
         w.arm();
@@ -1992,6 +2188,7 @@ pub(crate) mod tests {
             &Default::default(),
             Duration::from_secs(3600),
             false,
+            false,
         );
         w.arm();
         std::thread::sleep(Duration::from_millis(50));
@@ -2005,6 +2202,7 @@ pub(crate) mod tests {
             &[(SPK_ID, false)],
             &Default::default(),
             Duration::from_secs(3600),
+            false,
             false,
         );
         w.arm();
@@ -2059,6 +2257,7 @@ pub(crate) mod tests {
                 &[(SPK_ID, false)],
                 &Default::default(),
                 Duration::from_secs(3600),
+                false,
                 false,
             );
             w.arm();

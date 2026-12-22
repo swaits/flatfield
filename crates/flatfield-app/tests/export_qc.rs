@@ -23,14 +23,18 @@
 //!   files; the measured response must match the correction within [`ENGINE_TOL_DB`]. Each
 //!   skips with a printed reason when its program is not installed.
 //!
-//! The committed fixture is a recorded two-spot laptop session's per-speaker curves
+//! The committed fixture holds per-speaker curves from a synthetic two-spot laptop session
 //! (`fixtures/export_qc/old_session_2spot.channels.txt`, made from
 //! `fixtures/old_session_2spot.flatfield` by `regenerate_fixture`). Other scenarios are
 //! generated from the simulator. `FLATFIELD_QC_FULL=1` runs every scenario through every
 //! curve it offers (slow); `FLATFIELD_OWNER_SESSION=<.flatfield>` adds a private
 //! recording (never committed) through `owner_session_export_qc`.
 
-use flatfield_app::review::{compute_solve, curves_for, one_eq, realize_one_eq, realize_profiles};
+mod support;
+
+use flatfield_app::review::{
+    compute_solve, curves_for, one_eq, one_eq_for_save, realize_one_eq, realize_profiles,
+};
 use flatfield_app::{ChannelModeChoice, Decisions, TargetPreset};
 use flatfield_dsp::correction::Correction;
 use flatfield_dsp::curves::HouseCurve;
@@ -49,6 +53,9 @@ use std::time::{Duration, Instant};
 
 /// Largest difference between a format's read-back and its solved correction, dB.
 const READ_BACK_TOL_DB: f64 = 0.1;
+/// The same for a program that takes one EQ for both speakers: its file is read back
+/// against the one curve it was made from, to this tighter bound.
+const ONE_EQ_READ_BACK_TOL_DB: f64 = 0.05;
 /// Largest difference a GraphicEQ player makes between its 127 points (linear dB over log
 /// frequency) against the exact correction, dB: the narrowest filters the solver uses
 /// (Q up to 6) peak between points. Measured over the whole matrix; see docs/export-qc.md.
@@ -220,7 +227,7 @@ fn cases() -> Vec<Case> {
     };
     vec![
         case(
-            "recorded laptop (old_session_2spot)",
+            "legacy laptop (old_session_2spot)",
             ScenarioKind::Laptop,
             read_channels(&fixture_dir().join("export_qc/old_session_2spot.channels.txt")),
         ),
@@ -389,8 +396,15 @@ fn save_all(
         .map(|profile| {
             // As Save writes it: at the sound's output gain in place of the solver's
             // preamp. Review's correction is compared at the same level.
-            let raw = &realized[&profile.id].correction;
-            let correction = with_output_gain(raw, &profile, &[], None);
+            let joint_one_eq = one_eqs.as_ref().and_then(|m| m.get(&profile.id));
+            // A one-EQ program is saved with the one EQ Save makes for it (see
+            // `one_eq_for_save`), not with the per-speaker correction.
+            let raw = if profile.takes_one_eq_only() {
+                one_eq_for_save(&realized[&profile.id].correction, joint_one_eq)
+            } else {
+                realized[&profile.id].correction.clone()
+            };
+            let correction = with_output_gain(&raw, &profile, &[], None);
             let gain_shift_db = correction.preamp_db - raw.preamp_db;
             let pdir = dir.join(&profile.id);
             let files = export_named(&correction, &profile, &pdir, Some(curve.name()))
@@ -419,7 +433,7 @@ fn save_all(
             // The same preset with the speakers' measured low ends given (its high-pass),
             // in a folder of its own, at the gain Save writes with that high-pass.
             let with_low_ends = if profile.format == FormatId::Easyeffects {
-                with_output_gain(raw, &profile, &low_ends, None)
+                with_output_gain(&raw, &profile, &low_ends, None)
             } else {
                 correction.clone()
             };
@@ -491,6 +505,7 @@ fn save_all(
                     )
                 })
                 .collect();
+            let one_eq_only = profile.takes_one_eq_only();
             Saved {
                 what: format!(
                     "{} / {} / {:?} / {}",
@@ -502,7 +517,11 @@ fn save_all(
                 profile,
                 correction,
                 primary: {
-                    let mut primary = solved.primary.correction.clone();
+                    let mut primary = if one_eq_only {
+                        one_eq_for_save(&solved.primary.correction, joint_one_eq)
+                    } else {
+                        solved.primary.correction.clone()
+                    };
                     primary.preamp_db += gain_shift_db;
                     primary
                 },
@@ -525,7 +544,7 @@ fn save_all(
 }
 
 /// Every case through its curves and every channel mode. By default each scenario gets
-/// its own default curve and the recorded laptop every curve it offers (with the car
+/// its own default curve and the legacy laptop every curve it offers (with the car
 /// case's Car curve, every curve is covered); `FLATFIELD_QC_FULL=1` gives every
 /// scenario every curve.
 fn matrix() -> &'static [Saved] {
@@ -639,7 +658,13 @@ fn a_every_format_saves() {
     // balance, so all 32 bands stay filters). Each format must still save it.
     let mut at_limit = 0;
     for s in matrix() {
-        if s.files.is_err() || s.names.len() != 2 || s.mode != ChannelModeChoice::PerSpeaker {
+        // A one-EQ program has one curve for both speakers, so there is no per-speaker
+        // gap to test at the limit (its saved file is checked by `a` and `d`).
+        if s.files.is_err()
+            || s.names.len() != 2
+            || s.mode != ChannelModeChoice::PerSpeaker
+            || s.profile.takes_one_eq_only()
+        {
             continue;
         }
         let mut c = s.correction.clone();
@@ -725,6 +750,11 @@ fn c_trims_match_measured_levels() {
             // GraphicEQ is checked through `d` (its points carry the trim).
             continue;
         }
+        if s.profile.takes_one_eq_only() {
+            // One EQ for both speakers writes no level trim (the guide says so); `d`
+            // checks its one curve.
+            continue;
+        }
         // What the file does to each speaker in the mid band, minus what its filters do
         // there, is preamp + that speaker's trim.
         let fs = s.profile.constraints.sample_rate;
@@ -794,6 +824,7 @@ fn d_every_format_reads_back_the_correction() {
     let audible = band(20.0, 20_000.0);
     let mut worst_peq: f64 = 0.0;
     let mut worst_geq: f64 = 0.0;
+    let mut worst_one_eq: f64 = 0.0;
     for s in matrix() {
         let Some(rb) = &s.read_back else { continue };
         let rb = match rb {
@@ -809,6 +840,8 @@ fn d_every_format_reads_back_the_correction() {
             let want = q.response_db(ci, fs, &dense);
             let (tol, idx): (f64, &[usize]) = if s.profile.format == FormatId::GraphicEq {
                 (GRAPHIC_EQ_BETWEEN_DB, &audible)
+            } else if s.profile.takes_one_eq_only() {
+                (ONE_EQ_READ_BACK_TOL_DB, &audible)
             } else {
                 (READ_BACK_TOL_DB, &audible)
             };
@@ -818,6 +851,8 @@ fn d_every_format_reads_back_the_correction() {
                 .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
             if s.profile.format == FormatId::GraphicEq {
                 worst_geq = worst_geq.max(err);
+            } else if s.profile.takes_one_eq_only() {
+                worst_one_eq = worst_one_eq.max(err);
             } else {
                 worst_peq = worst_peq.max(err);
             }
@@ -843,6 +878,8 @@ fn d_every_format_reads_back_the_correction() {
                 || t.profile.constraints.q_min != s.profile.constraints.q_min
                 || t.profile.format == FormatId::GraphicEq
                 || s.profile.format == FormatId::GraphicEq
+                || s.profile.takes_one_eq_only()
+                || t.profile.takes_one_eq_only()
                 || (s.profile.format == FormatId::Easyeffects)
                     != (t.profile.format == FormatId::Easyeffects)
             {
@@ -888,7 +925,7 @@ fn d_every_format_reads_back_the_correction() {
         }
     }
     println!(
-        "largest read-back error: PEQ formats {worst_peq:.3} dB, GraphicEQ between points {worst_geq:.3} dB"
+        "largest read-back error: PEQ formats {worst_peq:.3} dB, GraphicEQ between points {worst_geq:.3} dB, one EQ for both speakers {worst_one_eq:.3} dB"
     );
     for (p, w, at) in spread {
         println!(
@@ -1029,7 +1066,7 @@ fn unweighted_error_db(reg: &ChannelRegion, shape: &[f64]) -> f64 {
 /// speakers" made into one EQ (formats with fewer filters or points: of their own one-EQ
 /// fit, as their round-trip check), never rises above 0 dB, holds the same EQ on every
 /// speaker, and lowers every speaker's error against no correction (weighted, as the
-/// solver and Review count it; on the recorded session also unweighted).
+/// solver and Review count it; on the legacy session also unweighted).
 #[test]
 fn h_one_eq_files() {
     let dense = dense_grid();
@@ -1040,6 +1077,14 @@ fn h_one_eq_files() {
             continue;
         }
         let Ok(files) = &s.files else { continue };
+        if s.profile.takes_one_eq_only() {
+            // Its one file is the one-EQ file: it must carry the one-EQ name.
+            checked += 1;
+            if !files.iter().all(|f| f.to_string_lossy().contains(SAME_EQ)) {
+                fails.push(format!("{}: its file is not named as one EQ", s.what));
+            }
+            continue;
+        }
         if !has_one_eq_file(s.profile.format) {
             // EasyEffects: its preset is a full EQ per speaker; no one-EQ file anywhere.
             let dir = files[0].parent().unwrap();
@@ -1180,7 +1225,7 @@ fn h_one_eq_files() {
                     s.what, s.names[ci]
                 ));
             }
-            if s.case.starts_with("recorded") && after >= before {
+            if s.case.contains("old_session_2spot") && after >= before {
                 fails.push(format!(
                     "{} {}: one EQ leaves the error at {after:.3} dB (uncorrected {before:.3} dB)",
                     s.what, s.names[ci]
@@ -1281,7 +1326,7 @@ fn i_generic_list_meets_its_quality_bar() {
 
 // ---------------------------------------------------------------- fixtures
 
-/// Rebuild the committed fixture from the recorded session through the app's own
+/// Rebuild the committed fixture from the synthetic session through the app's own
 /// session opening and analysis:
 /// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
 /// Whether a format writes the whole bank Review shows (PipeWire, Equalizer APO,
@@ -1359,7 +1404,7 @@ fn g_full_formats_hold_reviews_correction() {
 
 // ---------------------------------------------------------------- fixtures
 
-/// Rebuild the committed fixture from the recorded session through the app's own
+/// Rebuild the committed fixture from the synthetic session through the app's own
 /// session opening and analysis:
 /// `cargo test -p flatfield-app --test export_qc -- --ignored regenerate_fixture`.
 #[test]
@@ -1737,23 +1782,6 @@ fn engine_case(profile_id: &str) -> &'static Saved {
         .expect("engine case")
 }
 
-fn which(prog: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|d| Path::new(d).join(prog))
-        .find(|p| p.is_file())
-}
-
-fn missing(progs: &[&str]) -> Option<String> {
-    let m: Vec<&str> = progs
-        .iter()
-        .copied()
-        .filter(|p| which(p).is_none())
-        .collect();
-    (!m.is_empty()).then(|| m.join(", "))
-}
-
 /// Kills its processes (exact PIDs) when dropped, so a failed test leaves none behind.
 struct Procs(Vec<Child>);
 
@@ -2072,8 +2100,7 @@ fn measure_twice(mut measure: impl FnMut() -> Option<Vec<Vec<f64>>>) -> Vec<Vec<
 
 #[test]
 fn pipewire_engine() {
-    if let Some(m) = missing(&["pipewire", "wireplumber", "pw-cat", "pw-link"]) {
-        println!("SKIP pipewire_engine: not installed: {m}");
+    if !support::pipewire("pipewire_engine") {
         return;
     }
     let t0 = Instant::now();
@@ -2156,19 +2183,7 @@ struct PrivateEe {
 impl PrivateEe {
     /// `None` (with the reason printed) when EasyEffects or its LSP plugins are missing.
     fn start(test: &str, dir: &Path) -> Option<Self> {
-        if let Some(m) = missing(&[
-            "easyeffects",
-            "dbus-run-session",
-            "pipewire",
-            "wireplumber",
-            "pw-cat",
-            "pw-link",
-        ]) {
-            println!("SKIP {test}: not installed: {m}");
-            return None;
-        }
-        if !Path::new("/usr/lib/lv2/lsp-plugins.lv2").exists() {
-            println!("SKIP {test}: LSP plugins (lsp-plugins-lv2) not installed");
+        if !support::easyeffects(test) {
             return None;
         }
         let mut pw = PrivatePw::start(dir, 4096, &[]);
@@ -2434,19 +2449,9 @@ fn easyeffects_level_trim() {
     );
 }
 
-fn camilladsp_bin() -> Option<PathBuf> {
-    std::env::var_os("CAMILLADSP_BIN")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| which("camilladsp"))
-}
-
 #[test]
 fn camilladsp_engine() {
-    let Some(bin) = camilladsp_bin() else {
-        println!(
-            "SKIP camilladsp_engine: camilladsp not installed (put v4 in PATH or set CAMILLADSP_BIN)"
-        );
+    let Some(bin) = support::camilladsp("camilladsp_engine") else {
         return;
     };
     let t0 = Instant::now();
@@ -2584,7 +2589,7 @@ fn dsp_laptop_chans() -> Vec<ChannelMeasurements> {
         .collect()
 }
 
-/// What the one-EQ files cost the person on the recorded session, every curve: Export's
+/// What the one-EQ files cost the person on the legacy session, every curve: Export's
 /// fitting (one thread per curve, as `ExportState::poll`; with the one-EQ fits beside the
 /// per-app ones) and Save's writing and checking (as `run_save`), without and with them;
 /// the median of three runs each, alternating.
@@ -2921,6 +2926,9 @@ fn without_limiter(file: &Path, out: &Path) {
 /// `FLATFIELD_QC_FULL=1` every curve of every case in the matrix.
 #[test]
 fn easyeffects_limiter() {
+    if !support::easyeffects("easyeffects_limiter") {
+        return;
+    }
     let t0 = Instant::now();
     let sets: Vec<&Saved> = if std::env::var_os("FLATFIELD_QC_FULL").is_some() {
         matrix()
@@ -2974,9 +2982,7 @@ fn easyeffects_limiter() {
         sets.len(),
         t0.elapsed().as_secs_f64()
     );
-    if missing(&["easyeffects"]).is_none() {
-        assert_eq!(done, sets.len(), "not every preset was played");
-    }
+    assert_eq!(done, sets.len(), "not every preset was played");
     report(&fails.into_inner().unwrap());
 }
 

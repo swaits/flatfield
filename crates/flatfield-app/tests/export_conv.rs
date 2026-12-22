@@ -15,6 +15,8 @@
 //!   EasyEffects preset: of the correction with the preset's high-pass and limiter
 //!   input gain). Each skips with a printed reason when its program is not installed.
 
+mod support;
+
 use flatfield_app::ChannelModeChoice;
 use flatfield_app::Decisions;
 use flatfield_app::TargetPreset;
@@ -170,7 +172,7 @@ fn cases() -> Vec<Case> {
     );
     vec![
         Case {
-            label: "recorded laptop".into(),
+            label: "legacy laptop".into(),
             scenario: ScenarioKind::Laptop,
             channels: read_channels(
                 &fixture_dir().join("export_qc/old_session_2spot.channels.txt"),
@@ -736,23 +738,6 @@ fn want(s: &Set, limiting: Option<Limiting>) -> Vec<Vec<f64>> {
         .collect()
 }
 
-fn which(prog: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|d| Path::new(d).join(prog))
-        .find(|p| p.is_file())
-}
-
-fn missing(progs: &[&str]) -> Option<String> {
-    let m: Vec<&str> = progs
-        .iter()
-        .copied()
-        .filter(|p| which(p).is_none())
-        .collect();
-    (!m.is_empty()).then(|| m.join(", "))
-}
-
 /// A short private folder for an engine run (a PipeWire socket path must fit 108 bytes).
 fn engine_dir(name: &str) -> PathBuf {
     PathBuf::from("/tmp").join(format!("ffcv-{}-{name}", std::process::id()))
@@ -1078,8 +1063,7 @@ context.modules = [
 
 #[test]
 fn pipewire_convolver_engine() {
-    if let Some(m) = missing(&["pipewire", "wireplumber", "pw-cat", "pw-link"]) {
-        println!("SKIP pipewire_convolver_engine: not installed: {m}");
+    if !support::pipewire("pipewire_convolver_engine") {
         return;
     }
     let s = engine_set();
@@ -1109,15 +1093,7 @@ fn pipewire_convolver_engine() {
 
 #[test]
 fn easyeffects_convolver_engine() {
-    if let Some(m) = missing(&[
-        "easyeffects",
-        "dbus-run-session",
-        "pipewire",
-        "wireplumber",
-        "pw-cat",
-        "pw-link",
-    ]) {
-        println!("SKIP easyeffects_convolver_engine: not installed: {m}");
+    if !support::easyeffects("easyeffects_convolver_engine") {
         return;
     }
     let s = engine_set();
@@ -1225,14 +1201,7 @@ fn easyeffects_convolver_engine() {
 
 #[test]
 fn camilladsp_conv_engine() {
-    let Some(bin) = std::env::var_os("CAMILLADSP_BIN")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| which("camilladsp"))
-    else {
-        println!(
-            "SKIP camilladsp_conv_engine: camilladsp not installed (put v4 in PATH or set CAMILLADSP_BIN)"
-        );
+    let Some(bin) = support::camilladsp("camilladsp_conv_engine") else {
         return;
     };
     let s = engine_set();

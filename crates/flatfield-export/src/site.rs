@@ -134,6 +134,9 @@ fn who_for(format: FormatId) -> &'static str {
         FormatId::GenericPeq => {
             "For any other equalizer or sound box that takes a list of filters."
         }
+        FormatId::SoundSource => {
+            "For Mac, with Rogue Amoeba's SoundSource (its Headphone Equalizer takes a text list of filters)."
+        }
         FormatId::GraphicEq => {
             "For apps that take a GraphicEQ curve, such as Wavelet or Poweramp on Android."
         }
@@ -144,10 +147,11 @@ fn who_for(format: FormatId) -> &'static str {
 }
 
 /// The situations "Start here" names, in the order it lists them.
-const START_HERE: [(FormatId, &str); 7] = [
+const START_HERE: [(FormatId, &str); 8] = [
     (FormatId::Easyeffects, "Linux with EasyEffects"),
     (FormatId::Pipewire, "Linux without EasyEffects"),
     (FormatId::EqualizerApo, "Windows"),
+    (FormatId::SoundSource, "Mac with SoundSource"),
     (FormatId::GraphicEq, "Android (Wavelet or Poweramp)"),
     (FormatId::Camilladsp, "You already run CamillaDSP"),
     (FormatId::GenericPeq, "Any other equalizer"),
@@ -253,7 +257,9 @@ fn app_page(title: &str, site: &Site<'_>, app: &App, saved: &Saved, files: &[OsS
     } else {
         "<h2>Which file to pick</h2>\n"
     });
-    if files.iter().any(|f| is_same_eq(&f.to_string_lossy())) {
+    // Only where there is a choice: SoundSource has the one-EQ file alone.
+    if app.format != FormatId::SoundSource && files.iter().any(|f| is_same_eq(&f.to_string_lossy()))
+    {
         let _ = writeln!(body, "<p>{}</p>", escape(WHICH_KIND));
     }
     let groups = group_files(&site.sounds, &saved.files, files);

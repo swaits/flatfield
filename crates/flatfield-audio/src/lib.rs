@@ -19,6 +19,8 @@ pub mod cpal_backend;
 pub mod device;
 pub mod fake;
 pub mod level;
+#[cfg(any(target_os = "macos", test))]
+mod mac_rate;
 pub mod measure;
 pub mod pipewire;
 pub mod safety;

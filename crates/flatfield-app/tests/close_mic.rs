@@ -17,9 +17,9 @@ use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::sim::{Rng, SimSystem};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-const CAL: &str = include_str!("fixtures/umik2_8107550.txt");
+const CAL: &str = include_str!("fixtures/umik2_8199999.txt");
 const FS: f64 = 48_000.0;
 /// The ear position's gain on the sim (−12 dB).
 const EAR: f64 = 0.25;
@@ -50,6 +50,8 @@ struct Play {
 #[derive(Default)]
 struct Probe {
     log: Mutex<Vec<Play>>,
+    /// Noise sequence, including the recordings made before resuming a session.
+    sequence: AtomicU64,
     deaf: AtomicBool,
     /// This many more recordings are silent, then the mic hears again.
     deaf_plays: AtomicUsize,
@@ -184,7 +186,8 @@ fn step_until(h: &mut Harness<'_, FlatfieldApp>, cond: impl Fn(&FlatfieldApp) ->
         if cond(h.state()) {
             return;
         }
-        std::thread::yield_now();
+        // Only stable states use this wait. As in every_button, leave the CPU to the solver.
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }
     panic!("condition never held");
 }
@@ -249,7 +252,7 @@ fn at_measure_probed(
         .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
         .collect();
     let close = Arc::new(AtomicBool::new(false));
-    let (flag, n, seen) = (close.clone(), AtomicU64::new(0), probe.clone());
+    let (flag, seen) = (close.clone(), probe.clone());
     let backend = Arc::new(Laptop {
         level,
         probe,
@@ -262,7 +265,7 @@ fn at_measure_probed(
             hear(
                 p,
                 flag.load(Ordering::SeqCst).then_some(near),
-                n.fetch_add(1, Ordering::SeqCst) + 1,
+                seen.sequence.fetch_add(1, Ordering::SeqCst) + 1,
             )
         }),
     });
@@ -278,7 +281,7 @@ fn at_measure_probed(
     step_until(&mut h, |s| !s.devices_loading());
     click(&mut h, "New measurement");
     click(&mut h, "Next: Connect");
-    h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
+    h.state_mut().load_cal_bytes("8199999.txt", CAL.as_bytes());
     h.step();
     click(&mut h, "Next: Level");
     click(&mut h, "Start test sound");
@@ -300,7 +303,48 @@ fn at_close_mic(
     wgpu: bool,
     dir: &std::path::Path,
 ) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
-    at_close_mic_probed(size, wgpu, dir, Arc::default())
+    let (mut h, close) = at_measure(size, wgpu, dir);
+    measure_ears(&mut h);
+    (h, close)
+}
+
+fn measure_ears(h: &mut Harness<'_, FlatfieldApp>) {
+    for spot in 1..=3 {
+        if spot > 1 {
+            click(h, "Next spot");
+        }
+        click(h, &format!("Measure spot {spot}"));
+        step_until(h, |s| !s.is_measuring());
+        assert_eq!(h.state().error_message(), None);
+    }
+}
+
+struct EarSession {
+    bytes: Vec<u8>,
+    level_dbfs: f64,
+    ceiling: Vec<flatfield_app::safe_level::Ceiling>,
+    plays: Vec<Play>,
+}
+
+/// The retry and sweep checks start after the same three spots. Measure those once
+/// with the real workflow. Each test gets its own writable copy and live fake mic.
+fn ear_session() -> &'static EarSession {
+    static SESSION: OnceLock<EarSession> = OnceLock::new();
+    SESSION.get_or_init(|| {
+        let dir = test_dir();
+        let probe = Arc::new(Probe::default());
+        let (mut h, _) = at_measure_probed(Vec2::new(1280.0, 800.0), false, &dir, probe.clone());
+        measure_ears(&mut h);
+        h.state_mut().finish_autosave();
+        let bytes = std::fs::read(h.state().active_session_path().expect("autosaved")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        EarSession {
+            bytes,
+            level_dbfs: h.state().level_dbfs(),
+            ceiling: h.state().loop_view_of(2).expect("third spot").ceiling,
+            plays: probe.take(),
+        }
+    })
 }
 
 fn at_close_mic_probed(
@@ -309,15 +353,27 @@ fn at_close_mic_probed(
     dir: &std::path::Path,
     probe: Arc<Probe>,
 ) -> (Harness<'static, FlatfieldApp>, Arc<AtomicBool>) {
+    let ears = ear_session();
+    let path = dir.join("ears.flatfield");
+    std::fs::write(&path, &ears.bytes).unwrap();
+    probe
+        .sequence
+        .store(ears.plays.len() as u64, Ordering::SeqCst);
     let (mut h, close) = at_measure_probed(size, wgpu, dir, probe);
-    for spot in 1..=3 {
-        if spot > 1 {
-            click(&mut h, "Next spot");
-        }
-        click(&mut h, &format!("Measure spot {spot}"));
-        step_until(&mut h, |s| !s.is_measuring());
-        assert_eq!(h.state().error_message(), None);
-    }
+    h.state_mut().open_session(&path);
+    assert_eq!(h.state().error_message(), None);
+    // Reopening a session clears Level; restore the checked level and ceiling for retries.
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
+    h.state_mut().set_level_dbfs(ears.level_dbfs);
+    h.state_mut().set_safe_ceiling(ears.ceiling.clone());
+    h.state_mut().select_spot(2);
+    h.state_mut().set_screen(Screen::Measure);
+    h.run_steps(2);
+    assert_eq!(h.state().close_mic_next().as_deref(), Some("Left"));
     (h, close)
 }
 
@@ -628,7 +684,7 @@ fn try_again_after_a_missed_close_mic_sweep_repeats_only_that_sweep() {
         let probe = Arc::new(Probe::default());
         let (mut h, close) = at_close_mic_probed(size, false, &dir, probe.clone());
         // A spot plays full sweeps; the close-mic check and take are both shorter.
-        let spot_stream = probe.take().iter().map(|p| p.played).max().unwrap();
+        let spot_stream = ear_session().plays.iter().map(|p| p.played).max().unwrap();
         close.store(true, Ordering::SeqCst);
         for (side, channel) in [("left", 0), ("right", 1)] {
             let who = side[..1].to_uppercase() + &side[1..];

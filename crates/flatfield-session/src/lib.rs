@@ -27,8 +27,8 @@
 //! renames it to its `.flac` name (so a crash can never truncate a capture that was already
 //! complete), then writes `manifest.json.tmp`, `sync_all()`s it, atomically renames it over
 //! `manifest.json`, and `sync_all()`s the directory.
-//! [`AutosaveSession::finish`] writes `<session>.flatfield.tmp`, `sync_all()`s it, renames it
-//! to `<session>.flatfield`, and deletes `<session>.flatfield.work/`.
+//! [`AutosaveSession::stage_sweep`] keeps each sweep separate until the whole spot is published.
+//! [`AutosaveSession::finish`] packs complete sessions and keeps unfinished ones in the work folder.
 //!
 //! If the process crashes or the laptop loses power mid-measurement, [`Session::open`] sees
 //! `<session>.flatfield.work/`, verifies every `.flac` capture's frame CRC-16, sample count,

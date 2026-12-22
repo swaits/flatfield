@@ -80,6 +80,9 @@ fn turn_off_step(format: FormatId, device: &str) -> Step {
         FormatId::GraphicEq => {
             "switch the equalizer off in your app, or pick its flat or default setting."
         }
+        FormatId::SoundSource => {
+            "in SoundSource, turn off the Headphone Equalizer on your speakers' output, or open its profile list and remove this profile."
+        }
         FormatId::Convolver => {
             "in the app that loads the filter, bypass or remove the convolver (in EasyEffects, switch the global **bypass** on; in Equalizer APO, delete the `Include:` line; in PipeWire, pick your speakers' usual output instead of the convolver device; in CamillaDSP, stop it)."
         }
@@ -302,7 +305,7 @@ pub(crate) fn sheet(
         }
         FormatId::Pipewire => "**Added latency:** The EQ filters add no delay themselves; PipeWire's filter-chain adds a few milliseconds of buffering.".to_string(),
         FormatId::Easyeffects => "**Added latency:** The EQ filters add no delay themselves; EasyEffects adds a few milliseconds of buffering.".to_string(),
-        FormatId::EqualizerApo | FormatId::GenericPeq | FormatId::GraphicEq => {
+        FormatId::EqualizerApo | FormatId::GenericPeq | FormatId::GraphicEq | FormatId::SoundSource => {
             "**Added latency:** The EQ filters add no delay themselves, and this format adds none.".to_string()
         }
         FormatId::Convolver => "**Added latency:** The filters are minimum phase, so they add no delay of their own; the convolver app adds its usual buffering.".to_string(),
@@ -313,6 +316,11 @@ pub(crate) fn sheet(
     if profile.format == FormatId::GenericPeq {
         notes.push(
             "**Shelf filters:** the bass and treble shelves are written as `LSQ` and `HSQ`. Equalizer APO and PipeWire skip those without saying so, so for those two use their own files (the Equalizer APO and PipeWire folders), not this list.".to_string(),
+        );
+    }
+    if profile.format == FormatId::SoundSource {
+        notes.push(
+            "**Left and right are not evened out:** this app does not match the levels of your left and right speakers for SoundSource. If the two speakers measure differently, use CamillaDSP on the Mac instead: it has an EQ for each speaker.".to_string(),
         );
     }
     notes.extend(delay_summary(&q, profile));
@@ -415,6 +423,15 @@ pub(crate) fn sheet(
                 )),
             ]
         }
+        FormatId::SoundSource => vec![
+            Step::new("Install **SoundSource** from Rogue Amoeba on your Mac and open it."),
+            Step::new(format!(
+                "Open the **Headphone Equalizer** effect for your speakers' output in SoundSource, click **Add Other Profile…** and choose `{primary}`. SoundSource names the profile after the file, and you can rename it from **Manage Saved Profiles…**."
+            )),
+            Step::new(
+                "Make sure the Headphone Equalizer is on, and that the profile you added is the one selected.",
+            ),
+        ],
         FormatId::Convolver => convolver_steps(&files, preset_file, device),
         FormatId::GraphicEq => {
             let mut import = Step::new("Import the file into your app:");

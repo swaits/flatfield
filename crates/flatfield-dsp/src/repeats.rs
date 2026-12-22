@@ -173,6 +173,45 @@ pub fn combine(takes: &[Ir], cfg: &CombineConfig) -> Combined {
     combine_played(takes, &[], cfg)
 }
 
+/// Sub-sample lag (samples) of `spec` relative to `reference` over `band` within ±256 samples of
+/// `center`, refined with sinc interpolation. Positive lag means `spec` arrives later than
+/// `reference`.
+fn align_lag(
+    spec: &[Complex64],
+    reference: &[Complex64],
+    fs: f64,
+    n: usize,
+    band: (f64, f64),
+    center: isize,
+) -> Option<f64> {
+    let max_lag = 256usize.min(n / 4);
+    let pad = (crate::resample::RESAMPLE_HALF_WIDTH as usize).min(n / 4);
+    if max_lag == 0 || n < 2 * (max_lag + pad) + 2 {
+        return None;
+    }
+    let k_lo = ((band.0 * n as f64 / fs).ceil() as usize).min(spec.len() - 1);
+    let k_hi = ((band.1 * n as f64 / fs).floor() as usize).min(spec.len() - 1);
+    let mut prod = vec![Complex64::new(0.0, 0.0); spec.len()];
+    for k in k_lo..=k_hi {
+        prod[k] = spec[k] * reference[k].conj();
+    }
+    let xc = fft::irfft(&prod, n);
+    let half = (max_lag + pad) as isize;
+    let w: Vec<f64> = (-half..=half)
+        .map(|off| xc[(center + off).rem_euclid(n as isize) as usize])
+        .collect();
+    let (im, peak) =
+        w[pad..=pad + 2 * max_lag]
+            .iter()
+            .enumerate()
+            .fold(
+                (0, 0.0f64),
+                |(bi, bv), (i, &v)| if v > bv { (i, v) } else { (bi, bv) },
+            );
+    (peak > 0.0 && peak.is_finite())
+        .then(|| center as f64 + crate::resample::refine_peak(&w, pad + im) - half as f64)
+}
+
 /// As [`combine`], for takes that played at different levels: `played_db[i]` is the
 /// level take `i` played at relative to the plain sweep ([`played_level_db`]; missing
 /// entries are 0). Each take has had its correction divided out, which raised its room
@@ -226,16 +265,46 @@ pub fn combine_played(takes: &[Ir], played_db: &[f64], cfg: &CombineConfig) -> C
         .filter(|&i| verdicts[i] == Verdict::Kept)
         .collect();
 
-    // Align every take so its onset sits at t0 of the first take + median kept arrival.
-    let arrivals: Vec<f64> = takes.iter().zip(&onsets).map(|(t, &o)| o - t.t0).collect();
+    // Align every take to the median-arrival kept take by passband cross-correlation,
+    // so an onset threshold jump on one take never misaligns repeats of the same spot.
+    let raw_spectra: Vec<Vec<Complex64>> = takes.iter().map(|t| fft::rfft(&t.samples, n)).collect();
+    let raw_arr: Vec<f64> = takes.iter().zip(&onsets).map(|(t, &o)| o - t.t0).collect();
+    let mut kept_arr: Vec<f64> = kept.iter().map(|&i| raw_arr[i]).collect();
+    let med = median(&mut kept_arr);
+    let ref_idx = kept
+        .iter()
+        .copied()
+        .min_by(|&a, &b| {
+            (raw_arr[a] - med)
+                .abs()
+                .total_cmp(&(raw_arr[b] - med).abs())
+        })
+        .unwrap_or(0);
+    let aligned: Vec<f64> = (0..takes.len())
+        .map(|i| {
+            if i == ref_idx {
+                return onsets[ref_idx];
+            }
+            let c = (takes[i].t0 - takes[ref_idx].t0).round() as isize;
+            align_lag(
+                &raw_spectra[i],
+                &raw_spectra[ref_idx],
+                fs,
+                n,
+                cfg.band_hz,
+                c,
+            )
+            .map_or(onsets[i], |lag| onsets[ref_idx] + lag)
+        })
+        .collect();
+    let arrivals: Vec<f64> = takes.iter().zip(&aligned).map(|(t, &o)| o - t.t0).collect();
     let mut kept_arr: Vec<f64> = kept.iter().map(|&i| arrivals[i]).collect();
     let target = takes[0].t0 + median(&mut kept_arr);
-    let spectra: Vec<Vec<Complex64>> = takes
-        .iter()
-        .zip(&onsets)
-        .map(|(t, &o)| {
+    let spectra: Vec<Vec<Complex64>> = raw_spectra
+        .into_iter()
+        .zip(&aligned)
+        .map(|(mut s, &o)| {
             let d = target - o; // delay to apply, samples
-            let mut s = fft::rfft(&t.samples, n);
             for (k, c) in s.iter_mut().enumerate() {
                 *c *= Complex64::from_polar(1.0, -2.0 * PI * k as f64 * d / n as f64);
             }

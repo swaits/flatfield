@@ -17,13 +17,14 @@
 
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::{
-    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_one_eq_until,
-    realize_profiles_until, working_label,
+    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, one_eq_for_save,
+    realize_one_eq_until, realize_profiles_until, working_label,
 };
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
     RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
 };
+use crate::worker::Worker;
 use egui::{
     Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, TextStyle, UiBuilder,
     vec2,
@@ -35,8 +36,8 @@ use flatfield_export::{ExportError, FormatId, Profile, VerificationReport, WHICH
 use flatfield_session::ScenarioKind;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -135,15 +136,13 @@ struct CurveFits {
 
 /// Each curve's realizations under every app's limits.
 type CurveRealizations = BTreeMap<HouseCurve, CurveFits>;
-/// Where the background realization leaves its result.
-type RealizedSlot = Arc<Mutex<Option<CurveRealizations>>>;
 
 /// A background realization in flight. Dropping it (the correction changed, the person
 /// left Export or started afresh) tells its threads to stop.
 struct Pending {
     /// The Review solve it belongs to.
     generation: u64,
-    slot: RealizedSlot,
+    job: Worker<Option<CurveRealizations>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -178,9 +177,11 @@ fn fit_curves(
             .collect();
         handles
             .into_iter()
-            .filter_map(|(curve, per_app, one_eq)| {
-                let per_app = per_app.join().ok()?;
-                let one_eq = one_eq.join().ok()?;
+            .map(|(curve, per_app, one_eq)| {
+                // Propagate either panic to the worker. Cancellation is
+                // separate: no partial map may reach Save in either case.
+                let per_app = per_app.join().expect("per-app fit failed");
+                let one_eq = one_eq.join().expect("one-EQ fit failed");
                 Some((
                     curve,
                     CurveFits {
@@ -189,8 +190,8 @@ fn fit_curves(
                     },
                 ))
             })
-            .collect()
-    });
+            .collect::<Option<_>>()
+    })?;
     (!stop()).then_some(map)
 }
 
@@ -235,6 +236,7 @@ pub struct ExportState {
     realized_for: Option<u64>,
     /// A background realization in flight.
     pending: Option<Pending>,
+    failed_fit: Option<u64>,
     /// Test hook: extra level on the last speaker of every app's correction, dB.
     level_difference_db: f64,
 }
@@ -275,6 +277,7 @@ impl ExportState {
             pending_refined: None,
             realized_for: None,
             pending: None,
+            failed_fit: None,
             level_difference_db: 0.0,
         }
     }
@@ -430,25 +433,36 @@ impl ExportState {
     pub fn poll(&mut self, ctx: &egui::Context, solved: &SolvedReview) {
         // A fit for a correction that is no longer shown: stop it.
         self.pending.take_if(|p| p.generation != solved.generation);
+        if self.failed_fit == Some(solved.generation) {
+            return;
+        }
         if let Some(pending) = &self.pending {
-            let done = pending.slot.lock().ok().and_then(|mut g| g.take());
-            if let Some(map) = done {
-                self.realized = map
-                    .get(&solved.curve())
-                    .map(|f| f.per_app.clone())
-                    .unwrap_or_default();
-                self.all_realized = map;
-                self.curve_order = export_curves(solved);
-                self.realized_set = Some(Arc::clone(&solved.curves));
-                self.refined_curve = self.pending_refined;
-                self.realized_for = Some(solved.generation);
-                self.pending = None;
-            } else {
+            let Some(result) = pending.job.poll() else {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 return;
-            }
+            };
+            self.pending = None;
+            // A fit thread that panicked: say so and offer Try again.
+            let Ok(result) = result else {
+                self.failed_fit = Some(solved.generation);
+                self.confirm_overwrite = false;
+                return;
+            };
+            // Cancelled: a later poll starts the fit again.
+            let Some(map) = result else {
+                return;
+            };
+            self.realized = map
+                .get(&solved.curve())
+                .map(|f| f.per_app.clone())
+                .unwrap_or_default();
+            self.all_realized = map;
+            self.curve_order = export_curves(solved);
+            self.realized_set = Some(Arc::clone(&solved.curves));
+            self.refined_curve = self.pending_refined;
+            self.realized_for = Some(solved.generation);
         }
-        if self.realized_for == Some(solved.generation) {
+        if self.is_ready_for(solved) {
             return;
         }
         if !solved.curves.order.is_empty() && !solved.curves.all_ready() {
@@ -499,26 +513,18 @@ impl ExportState {
             .collect();
         let profiles = self.profiles.clone();
         let generation = solved.generation;
-        let slot: RealizedSlot = Arc::default();
-        let slot_tx = Arc::clone(&slot);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
-        let ctx_tx = ctx.clone();
-        std::thread::spawn(move || {
+        let job = Worker::start(ctx, move || {
             lower_thread_priority();
             let stop = || cancelled.load(Ordering::Relaxed);
-            let Some(mut map) = fit_curves(&curves, &profiles, &stop) else {
-                return;
-            };
+            let mut map = fit_curves(&curves, &profiles, &stop)?;
             map.extend(keep);
-            if let Ok(mut g) = slot_tx.lock() {
-                *g = Some(map);
-            }
-            ctx_tx.request_repaint();
+            Some(map)
         });
         self.pending = Some(Pending {
             generation,
-            slot,
+            job,
             cancel,
         });
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -625,6 +631,16 @@ impl ExportState {
                             .and_then(|m| m.per_app.get(&profile.id))
                             .map(|r| r.correction.clone())
                             .or_else(|| solved.for_curve(curve).map(|s| s.primary.correction))?;
+                        if profile.takes_one_eq_only() {
+                            // One EQ for both speakers: the level difference is not written
+                            // (it is said in the guide), so the file stays one EQ.
+                            let joint = self
+                                .all_realized
+                                .get(&curve)
+                                .and_then(|m| m.one_eq.as_ref())
+                                .and_then(|m| m.get(&profile.id));
+                            return Some((curve, one_eq_for_save(&correction, joint)));
+                        }
                         if correction.channels.len() > 1
                             && let Some(last) = correction.channels.last_mut()
                         {
@@ -746,6 +762,9 @@ impl ExportState {
     /// app's own limits.
     #[must_use]
     pub fn closeness_text(&self, solved: &SolvedReview, profile: &Profile) -> String {
+        if profile.takes_one_eq_only() {
+            return "One EQ for both speakers: a compromise when they measure differently".into();
+        }
         let Some(realized) = self
             .realized
             .get(&profile.id)
@@ -924,7 +943,15 @@ impl ExportState {
             } else {
                 None
             };
-            status_row(ui, tokens, working);
+            if !review_busy && self.failed_fit == Some(solved.generation) {
+                ui.horizontal(|ui| {
+                    if crate::worker::retry(ui, "Couldn't prepare the files.") {
+                        self.failed_fit = None;
+                    }
+                });
+            } else {
+                status_row(ui, tokens, working);
+            }
         });
 
         if self.confirm_overwrite {
@@ -1851,6 +1878,7 @@ pub fn plain_profile_name(profile: &Profile) -> &str {
         FormatId::Camilladsp => "CamillaDSP",
         FormatId::GenericPeq => "Other equalizer apps (text list)",
         FormatId::GraphicEq => "Graphic EQ (Wavelet, Poweramp)",
+        FormatId::SoundSource => "SoundSource (Mac)",
         FormatId::Convolver => "Convolver",
     }
 }
@@ -1865,6 +1893,7 @@ pub fn plain_profile_description(profile: &Profile) -> &'static str {
         FormatId::Camilladsp => "flexible audio processor for Linux, macOS, and Raspberry Pi",
         FormatId::GenericPeq => "numbered filter list for apps that import text filters",
         FormatId::GraphicEq => "127-band curve for Wavelet, Poweramp, and Equalizer APO",
+        FormatId::SoundSource => "one EQ for the Mac app SoundSource's Headphone Equalizer",
         FormatId::Convolver => "correction filter files (WAV) for convolvers and music-app plugins",
     }
 }
@@ -2437,6 +2466,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_panicking_fit_never_publishes_a_partial_map() {
+        let _pool_guard = crate::review::pool_test_read();
+        let solved = compute_solve(
+            &Decisions::for_scenario(ScenarioKind::Laptop),
+            &two_speakers(),
+        );
+        // With no profiles only the one-EQ thread calls stop. If both
+        // panic the unjoined second thread would also unwind the scope.
+        let caller = std::thread::current().id();
+        let result = std::panic::catch_unwind(|| {
+            fit_curves(&[solved], &[], &|| {
+                assert_eq!(std::thread::current().id(), caller, "forced fit failure");
+                false
+            })
+        });
+        assert!(result.is_err(), "child panic swallowed: {result:?}");
+    }
+
     /// Leaving, a changed correction or a new measurement stops Export's fitting: the
     /// flag its threads look at is set, and a fit told to stop gives nothing back after
     /// a few checks, not after the seconds of a whole fit.
@@ -2448,7 +2496,7 @@ mod tests {
         let mut ex = ExportState::new(ScenarioKind::Laptop);
         ex.pending = Some(Pending {
             generation: 1,
-            slot: Arc::default(),
+            job: Worker::start(&egui::Context::default(), || None),
             cancel: Arc::clone(&cancel),
         });
         ex.leave();

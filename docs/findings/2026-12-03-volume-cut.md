@@ -1,6 +1,6 @@
 # The volume cut with the exported correction (2026-12-03)
 
-Session `2026-12-03 16-10 Laptop`, export `2026-12-03 Xplus Netbook`, "Equalizer APO" file.
+Session `2026-12-03 16-10 Laptop`, export `2026-12-03 Laptop`, "Equalizer APO" file.
 
 ## Answers
 

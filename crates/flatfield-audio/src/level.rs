@@ -71,6 +71,9 @@ pub struct LevelRequest {
     pub digital_dbfs: f64,
     pub ceiling_dbfs: f64,
     pub allow_rate_mismatch: bool,
+    /// The calibrated loudness of the microphone is relied on, so its system volume
+    /// must be at 100 % (see [`crate::PlayRecordRequest::needs_full_mic_volume`]).
+    pub needs_full_mic_volume: bool,
     /// Octave-band centres to read (see [`band_centers`]).
     pub bands: Vec<f64>,
     pub targets: LevelTargets,
@@ -98,6 +101,7 @@ impl LevelRequest {
             digital_dbfs: LEVEL_DIGITAL_DBFS,
             ceiling_dbfs: DEFAULT_CEILING_DBFS,
             allow_rate_mismatch: false,
+            needs_full_mic_volume: false,
             bands: band_centers(50.0, 20_000.0),
             targets: LevelTargets::nearfield(),
             sensitivity_dbfs_at_94: NOMINAL_SENSITIVITY_DBFS,
@@ -327,6 +331,7 @@ pub fn run_level(
     let mut rec = RecordRequest::seconds(req.noise_s, req.sample_rate);
     rec.input_channel = req.input_channel;
     rec.allow_rate_mismatch = req.allow_rate_mismatch;
+    rec.needs_full_mic_volume = req.needs_full_mic_volume;
     rec.stop = req.stop.clone();
     let silence = backend.record(&req.input_device, rec)?;
     let noise_ms = analyzer.noise_ms(&silence.samples, NOISE_HOP);
@@ -391,6 +396,7 @@ pub fn run_level(
     stream_req.input_channel = req.input_channel;
     stream_req.ceiling_dbfs = req.ceiling_dbfs;
     stream_req.allow_rate_mismatch = req.allow_rate_mismatch;
+    stream_req.needs_full_mic_volume = req.needs_full_mic_volume;
     stream_req.stop = req.stop.clone();
 
     let stop = req.stop.clone();

@@ -129,6 +129,9 @@ pub struct MeasureRequest {
     pub preset: SweepPreset,
     /// Allow mismatched negotiated input/output sample rates.
     pub allow_rate_mismatch: bool,
+    /// The calibrated loudness of the microphone is relied on, so its system volume
+    /// must be at 100 % (see [`crate::PlayRecordRequest::needs_full_mic_volume`]).
+    pub needs_full_mic_volume: bool,
     /// Tail duration (seconds) between sweep end and end timing reference.
     pub tail_s: f64,
     pub timing: TimingConfig,
@@ -210,6 +213,7 @@ impl MeasureRequest {
             sample_rate: 48_000,
             preset: SweepPreset::Laptop,
             allow_rate_mismatch: false,
+            needs_full_mic_volume: false,
             tail_s: DEFAULT_PLAN_TAIL_S,
             timing: TimingConfig::default(),
             stop: StopHandle::new(),
@@ -401,6 +405,7 @@ pub fn measure_take(
     play_req.input_channel = req.input_channel;
     play_req.ceiling_dbfs = req.ceiling_dbfs;
     play_req.allow_rate_mismatch = req.allow_rate_mismatch;
+    play_req.needs_full_mic_volume = req.needs_full_mic_volume;
     play_req.stop = req.stop.clone();
     play_req.also_output_channels = also_output_channels.to_vec();
     play_req.progress = progress;
@@ -588,6 +593,7 @@ pub fn play_takes(
     play_req.input_channel = req.input_channel;
     play_req.ceiling_dbfs = req.ceiling_dbfs;
     play_req.allow_rate_mismatch = req.allow_rate_mismatch;
+    play_req.needs_full_mic_volume = req.needs_full_mic_volume;
     play_req.stop = req.stop.clone();
     play_req.also_output_channels = also_output_channels.to_vec();
     play_req.progress = progress;
@@ -888,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn measure_small_drift_below_threshold_not_resampled() {
+    fn measure_small_drift_is_also_corrected() {
         let true_drift_ppm = 5.0;
         let be = FakeBackend::with_closure(move |played| {
             let mut sys = SimSystem::flat(48_000.0);
@@ -899,7 +905,7 @@ mod tests {
         });
         let req = MeasureRequest::new("Fake Output", "Fake UMIK-1");
         let res = measure(&be, req).expect("measurement succeeds");
-        assert!(!res.drift_corrected);
+        assert!(res.drift_corrected);
         assert!(
             (res.drift_ppm - true_drift_ppm).abs() < 2.0,
             "drift={}",
