@@ -553,6 +553,68 @@ fn layout_fits_390_960_1280_normal_and_1_5x_text_with_80_letter_device_name() {
 }
 
 #[test]
+fn home_with_recents_and_undo_is_accessible_and_fits_390_at_1_5x_text() {
+    let dir = std::env::temp_dir().join(format!("flatfield-access-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sdir = dir.join("sessions");
+    std::fs::create_dir_all(&sdir).unwrap();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/old_session_2spot.flatfield");
+    let first = sdir.join("2026-12-08 21-41 Laptop Living Room Long Session Name.flatfield");
+    let second = sdir.join("2026-12-07 16-19 Laptop.flatfield");
+    std::fs::copy(&fixture, &first).unwrap();
+    std::fs::copy(&fixture, &second).unwrap();
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    recents
+        .record(&second, &Session::open(&second).unwrap().session)
+        .unwrap();
+    recents
+        .record(&first, &Session::open(&first).unwrap().session)
+        .unwrap();
+
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .build_eframe({
+            let (sdir, recents) = (sdir.clone(), recents.clone());
+            move |cc| {
+                let mut a = FlatfieldApp::new(cc, Laptop::new(0, None), true);
+                a.set_countdown_s(0.0);
+                a.set_session_store(Some(sdir), Some(recents));
+                a
+            }
+        });
+    step_until(&mut h, |s| !s.devices_loading());
+    h.step();
+
+    let check_all = |h: &mut Harness<'_, FlatfieldApp>, tag: &str| {
+        assert_accessible_screen(h, tag);
+        for scale in [1.0f32, 1.5] {
+            h.state_mut().set_text_scale(scale);
+            for (w, hgt) in [(390.0, 844.0), (960.0, 600.0), (1280.0, 800.0)] {
+                h.set_size(Vec2::new(w, hgt));
+                h.run_steps(3);
+                assert_layout_fits(h, &format!("{tag}-{w}-x{scale}"));
+            }
+        }
+        h.state_mut().set_text_scale(1.0);
+        h.set_size(Vec2::new(1280.0, 800.0));
+        h.run_steps(2);
+    };
+
+    check_all(&mut h, "home-recents");
+    h.get_all_by_label("Remove").next().unwrap().click();
+    h.run_steps(2);
+    assert!(
+        h.query_by_label_contains("Kept for 30 days.").is_some()
+            && h.query_by_label("Undo").is_some()
+    );
+    check_all(&mut h, "home-undo");
+    click(&mut h, "Undo", true);
+    assert_eq!(h.state().recent_entries().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore = "writes audit/access screenshots"]
 fn render_access_390_both_themes() {
     let out = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

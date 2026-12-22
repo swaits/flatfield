@@ -72,9 +72,16 @@ pub struct Calibration {
     pub raw_text: String,
 }
 
+/// Maximum calibration file size accepted before allocating (4 MiB).
+pub const MAX_CAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum frequency rows accepted in one calibration file.
+pub const MAX_CAL_POINTS: usize = 65_536;
+
 /// Why a calibration file could not be parsed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CalError {
+    #[error("calibration file is too large to load")]
+    TooLarge,
     #[error("calibration file is not valid UTF-8")]
     Utf8(#[from] std::str::Utf8Error),
     #[error("calibration file contains no data rows")]
@@ -115,6 +122,9 @@ impl Calibration {
     /// Unknown header keys are ignored; known keys whose value cannot be read are
     /// left empty rather than rejected, because they are informational.
     pub fn parse(text: &str) -> Result<Self, CalError> {
+        if text.len() > MAX_CAL_BYTES {
+            return Err(CalError::TooLarge);
+        }
         // The BOM must not be fed to the line parser, but `raw_text` keeps it.
         let body = text.strip_prefix('\u{feff}').unwrap_or(text);
 
@@ -149,6 +159,9 @@ impl Calibration {
                     previous_hz: previous.freq_hz,
                 });
             }
+            if cal.points.len() >= MAX_CAL_POINTS {
+                return Err(CalError::TooLarge);
+            }
             cal.points.push(point);
         }
 
@@ -159,8 +172,11 @@ impl Calibration {
         }
     }
 
-    /// Parses a calibration file from raw bytes, rejecting non-UTF-8 input.
+    /// Parses a calibration file from raw bytes, rejecting non-UTF-8 or oversized input.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, CalError> {
+        if bytes.len() > MAX_CAL_BYTES {
+            return Err(CalError::TooLarge);
+        }
         Self::parse(std::str::from_utf8(bytes)?)
     }
 
@@ -748,5 +764,15 @@ mod tests {
         close(c.correction_db(0.0), 0.02);
         let phased = cal("20 0.5 -10\n20000 -1 20\n");
         close(phased.correction_phase_deg(f64::NAN).unwrap(), -10.0);
+    }
+
+    #[test]
+    fn huge_calibration_file_is_rejected() {
+        let mut big = String::with_capacity(5 * 1024 * 1024);
+        for i in 1..=300_000 {
+            big.push_str(&format!("{i} 0.0\n"));
+        }
+        assert!(Calibration::parse(&big).is_err());
+        assert!(Calibration::parse_bytes(big.as_bytes()).is_err());
     }
 }

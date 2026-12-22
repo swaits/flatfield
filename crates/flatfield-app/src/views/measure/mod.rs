@@ -65,6 +65,11 @@ impl FlatfieldApp {
         let mut go: Option<usize> = None;
         let mut asked: Option<SubClick> = None;
 
+        if let Some(notice) = &self.recovery_notice {
+            ui.add(egui::Label::new(RichText::new(notice).color(tokens.text)).wrap());
+            ui.add_space(SPACE_SM);
+        }
+
         // Where the mic goes: the picture beside the words, or above them when narrow
         // (so the charts below keep room on a phone-width window).
         let narrow = window.x < 700.0;

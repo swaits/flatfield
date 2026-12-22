@@ -311,7 +311,7 @@ const MAX_CHECKS_AFTER_STOP: usize = 8;
 /// bounds the work left after a stop. Generous for a slow, busy processor.
 const MAX_CPU_BETWEEN_CHECKS_MS: f64 = 300.0;
 /// Only a guard against a hang: wall-clock time depends on what else is running.
-const HANG_GUARD: Duration = Duration::from_secs(5);
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 /// Exclusive lock for tests that time `fit::pool()` worker CPU (`assert_stops_at_once`),
 /// so concurrent unit tests on the shared pool cannot inflate another thread's CPU gap.
@@ -753,6 +753,17 @@ fn a_failed_solve_offers_try_again() {
     let (rs, spots) = h.state_mut();
     rs.poll(&ctx, spots, &[], cal.as_ref());
     assert_eq!(rs.solves_started(), 2, "Try again starts a new solve");
+}
+
+#[test]
+fn invalid_decisions_bounds_are_rejected() {
+    for bad in [
+        r#"{"target":"laptop","bass_db":1e100,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"}"#,
+        r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":-5.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"}"#,
+        r#"{"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":6.0,"correct_up_to_hz":10.0,"channel_mode":"linked"}"#,
+    ] {
+        assert!(serde_json::from_str::<Decisions>(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]

@@ -1456,3 +1456,142 @@ fn retired_records_are_ignored_in_archives_and_autosaves() {
     let notice = recovered.recovery_notice.unwrap();
     assert!(!notice.contains("skipped") && !notice.contains("interrupted"));
 }
+
+#[test]
+fn hostile_counts_huge_history_and_corrupt_plain_messages() {
+    let dir = TempDir::new("hostile-limits");
+    // 1. Corrupt zip produces a plain message with no Zip/EOCD jargon.
+    let bad_zip = dir.path().join("bad.flatfield");
+    fs::write(&bad_zip, b"not a zip file at all").unwrap();
+    let msg = Session::open(&bad_zip).unwrap_err().plain_message();
+    assert!(
+        !msg.contains("EOCD") && !msg.contains("Zip"),
+        "leaked zip jargon: {msg}"
+    );
+
+    // 2. Oversized manifest capture/level_history counts are rejected.
+    let big_hist_path = dir.path().join("big-hist.flatfield");
+    let mut m = rich_manifest();
+    let lvl = m.level.clone().unwrap();
+    m.level_history = vec![lvl; 1_500];
+    Session::new(m).save(&big_hist_path).unwrap();
+    assert!(Session::open(&big_hist_path).is_err());
+
+    // 3. Huge recent.json (> 1 MiB) is rejected before reading all into RAM.
+    let recents_path = dir.path().join("recent.json");
+    let huge = format!("[{}]", vec![r#"{"path":"/tmp/a.flatfield","title":"A","scenario":"laptop","spots_measured":1,"last_opened_at":"2026-01-01T00:00:00Z"}"#; 12_000].join(","));
+    fs::write(&recents_path, huge).unwrap();
+    let store = RecentSessions::at(&recents_path);
+    assert!(store.list().is_err());
+
+    // 4. Hostile FLAC total_samples does not abort or blow memory.
+    let mut flac = Vec::new();
+    flac.extend_from_slice(b"fLaC");
+    flac.extend_from_slice(&[
+        0x80, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0,
+    ]);
+    flac.extend_from_slice(&[0x0B, 0xB8, 0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF]);
+    flac.extend_from_slice(&[1u8; 16]);
+    assert!(decode_flac_24bit(&flac).is_err());
+}
+
+fn peak_rss_mb() -> f64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|k| k.parse::<f64>().ok())
+                .map(|kb| kb / 1024.0)
+        })
+        .unwrap_or(0.0)
+}
+
+fn run_damaged_fuzz(count: usize) {
+    let dir = TempDir::new("fuzz-damaged");
+    let sess_path = dir.path().join("seed.flatfield");
+    let mut seed_sess = Session::new(rich_manifest());
+    seed_sess.decisions = json!({"target":"laptop","bass_db":0.0,"treble_tilt_db_per_oct":0.0,"max_boost_db":12.0,"correct_up_to_hz":20000.0,"channel_mode":"linked"});
+    seed_sess.push_capture(SessionCapture::new(
+        CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, sample_stimulus(48_000.0)),
+        exact_24bit_samples(1, 2048),
+    ));
+    seed_sess.save(&sess_path).unwrap();
+    let sess_seed = fs::read(&sess_path).unwrap();
+    let hist_seed = serde_json::to_vec(&[json!({"path": sess_path, "title": "Seed", "scenario": "laptop", "spots_measured": 1, "last_opened_at": "2026-01-01T00:00:00Z"})]).unwrap();
+    let cal_seed =
+        b"\"Sens Factor =-10.75dB, AGain =18dB, SERNO: 8199999\"\n20 0.1\n1000 0.0\n20000 -0.5\n"
+            .to_vec();
+
+    let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mutate = |base: &[u8], iter: usize, rng: &mut dyn FnMut() -> u64| -> Vec<u8> {
+        let mut buf = base.to_vec();
+        match iter % 6 {
+            0 => buf.truncate((rng() as usize) % buf.len().max(1)),
+            1 => {
+                for _ in 0..1 + (rng() as usize % 16) {
+                    let i = (rng() as usize) % buf.len().max(1);
+                    if !buf.is_empty() {
+                        buf[i] ^= (rng() as u8).max(1);
+                    }
+                }
+            }
+            2 => {
+                let n = (rng() as usize) % 256;
+                buf = (0..n).map(|_| (rng() & 0xFF) as u8).collect();
+            }
+            3 => {
+                // Deep JSON nesting / swapped fields
+                buf = format!("{{\"spots\":{{\"x\":{}}}}}", "[".repeat(512)).into_bytes();
+            }
+            4 => {
+                // Giant counts / values in text
+                buf = b"99999999999999999999 0.0\n20 1e309\n".to_vec();
+            }
+            _ => {
+                let mid = buf.len() / 2;
+                let (a, b) = buf.split_at(mid);
+                let mut swapped = b.to_vec();
+                swapped.extend_from_slice(a);
+                buf = swapped;
+            }
+        }
+        buf
+    };
+
+    for iter in 0..count {
+        let s_buf = mutate(&sess_seed, iter, &mut next_u64);
+        fs::write(&sess_path, &s_buf).unwrap();
+        let _ = std::panic::catch_unwind(|| Session::open(&sess_path))
+            .unwrap_or_else(|_| panic!("Session::open panicked at iter {iter}"));
+        let h_buf = mutate(&hist_seed, iter + 1, &mut next_u64);
+        let _ = std::panic::catch_unwind(|| RecentSessions::parse_bytes(&h_buf))
+            .unwrap_or_else(|_| panic!("RecentSessions::parse_bytes panicked at iter {iter}"));
+        let c_buf = mutate(&cal_seed, iter + 2, &mut next_u64);
+        let _ = std::panic::catch_unwind(|| flatfield_cal::Calibration::parse_bytes(&c_buf))
+            .unwrap_or_else(|_| panic!("Calibration::parse_bytes panicked at iter {iter}"));
+    }
+    let hwm = peak_rss_mb();
+    eprintln!("fuzz {count} copies: peak RSS = {hwm:.1} MB");
+    assert!(hwm < 1024.0, "RSS exceeded 1 GB: {hwm:.1} MB");
+}
+
+#[test]
+fn fuzz_damaged_session_history_and_cal_suite() {
+    run_damaged_fuzz(1_500);
+}
+
+#[test]
+#[ignore = "full 10,000-copy damaged file run with 300 MB reach check"]
+fn fuzz_10000_damaged_files_under_300mb() {
+    run_damaged_fuzz(10_000);
+    let hwm = peak_rss_mb();
+    assert!(hwm < 300.0, "RSS exceeded 300 MB reach: {hwm:.1} MB");
+}

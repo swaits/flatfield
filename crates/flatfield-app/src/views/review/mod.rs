@@ -389,6 +389,32 @@ impl<'de> Deserialize<'de> for Decisions {
         }
 
         let raw = RawDecisions::deserialize(deserializer)?;
+        let correct_up_to_hz = if raw.correct_up_to_hz == 10_000.0 {
+            FULL_RANGE_HZ
+        } else {
+            raw.correct_up_to_hz
+        };
+        let valid = raw.bass_db.is_finite()
+            && (-24.0..=24.0).contains(&raw.bass_db)
+            && raw.treble_tilt_db_per_oct.is_finite()
+            && (-12.0..=12.0).contains(&raw.treble_tilt_db_per_oct)
+            && raw.max_boost_db.is_finite()
+            && (0.0..=30.0).contains(&raw.max_boost_db)
+            && correct_up_to_hz.is_finite()
+            && (100.0..=24_000.0).contains(&correct_up_to_hz)
+            && raw.proven.len() <= 64
+            && raw.proven.iter().all(|p| {
+                p.bands.len() <= 256
+                    && p.bands.iter().all(|b| {
+                        b.hz.is_finite()
+                            && b.hz > 0.0
+                            && b.clean_db.is_finite()
+                            && b.bad_db.is_none_or(f64::is_finite)
+                    })
+            });
+        if !valid {
+            return Err(serde::de::Error::custom("invalid saved settings"));
+        }
         let (target, legacy) = match raw.target {
             RawTarget::Laptop => (TargetPreset::Laptop, false),
             RawTarget::Flat => (TargetPreset::Flat, false),
@@ -412,11 +438,7 @@ impl<'de> Deserialize<'de> for Decisions {
             max_boost_db: raw.max_boost_db,
             // 10 kHz was the default every session saved before 2026-12-07, never a
             // choice: it reads as the full range.
-            correct_up_to_hz: if raw.correct_up_to_hz == 10_000.0 {
-                FULL_RANGE_HZ
-            } else {
-                raw.correct_up_to_hz
-            },
+            correct_up_to_hz,
             channel_mode: raw.channel_mode,
             proven: raw
                 .proven
