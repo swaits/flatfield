@@ -530,6 +530,8 @@ struct OutputState {
     /// Callbacks that found the ring empty while the run was live.
     underruns: Arc<std::sync::atomic::AtomicU64>,
     stop: crate::StopHandle,
+    /// Live linear gain (f64 bits) for a loop; `None` plays as given.
+    gain: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 fn output_cb<T>(
@@ -544,6 +546,9 @@ where
         let frames = data.len() / channels.max(1);
         let mut done = 0usize;
         let mut missed = false;
+        let gain = state.gain.as_ref().map_or(1.0, |g| {
+            f64::from_bits(g.load(Ordering::Relaxed)).clamp(0.0, 1.0) as f32
+        });
         while done < frames {
             let n = (frames - done).min(state.scratch.len());
             for slot in state.scratch[..n].iter_mut() {
@@ -553,7 +558,7 @@ where
                         missed = true;
                         0.0
                     }
-                };
+                } * gain;
             }
             // Ceiling, ramp-up and stop fade apply to every sample.
             state.safety.process(&mut state.scratch[..n]);
@@ -878,8 +883,10 @@ impl Flags {
         ceiling_dbfs: f64,
         stop: crate::StopHandle,
         underruns: Arc<std::sync::atomic::AtomicU64>,
+        gain: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> OutputState {
         OutputState {
+            gain,
             consumer,
             underruns,
             stop: stop.clone(),
@@ -981,6 +988,13 @@ impl CpalBackend {
 }
 
 impl Backend for CpalBackend {
+    /// Only a PipeWire microphone: every run checks its source is unmuted and at
+    /// 100 % ([`pipewire::verify_streams`]). Raw ALSA, CoreAudio and WASAPI read
+    /// no input volume, so a calibrated loudness is not trusted there.
+    fn checks_mic_volume(&self, input_name: &str) -> bool {
+        pipewire::node_of(input_name).is_some()
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let (devs, note) = match self.source.snapshot() {
             Server::Graph(g) => {
@@ -1046,7 +1060,13 @@ impl Backend for CpalBackend {
             output_name,
             req.sample_rate,
             &play_on,
-            flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone(), Arc::default()),
+            flags.output_state(
+                out_cons,
+                req.ceiling_dbfs,
+                req.stop.clone(),
+                Arc::default(),
+                None,
+            ),
             flags.errored.clone(),
         )?;
         let (in_rate, out_rate) = (input.rate, output.rate);
@@ -1225,6 +1245,7 @@ impl Backend for CpalBackend {
                 req.ceiling_dbfs,
                 req.stop.clone(),
                 req.underruns.clone(),
+                Some(req.gain.clone()),
             ),
             flags.errored.clone(),
         )?;
@@ -1402,7 +1423,7 @@ pub(crate) mod tests {
         let stop = crate::StopHandle::new();
         let flags = Flags::new();
         let underruns: Arc<std::sync::atomic::AtomicU64> = Arc::default();
-        let state = flags.output_state(cons, -10.0, stop.clone(), underruns.clone());
+        let state = flags.output_state(cons, -10.0, stop.clone(), underruns.clone(), None);
         let mut cb = output_cb::<f32>(3, vec![0, 1], state);
         for k in 0..2048 {
             prod.push(0.05 * ((k as f32) * 0.1).sin()).unwrap();
