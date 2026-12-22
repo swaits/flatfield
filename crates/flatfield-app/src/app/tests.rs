@@ -662,9 +662,12 @@ fn device_problems_and_late_pass_name_the_next_step() {
     h.state_mut().spot_status.as_mut().unwrap().countdown_s = None;
     let time = h.state().measure_guide(false).time;
     capture(&mut h, "extra-pass");
+    view.lock().unwrap().work = crate::measure_loop::Work::Combining { rounds: 5 };
+    let last_pass = h.state().measure_guide(false).time;
     h.state().trigger_stop();
     eframe::App::on_exit(h.state_mut());
     std::fs::remove_dir_all(root).unwrap();
+    assert_ne!(last_pass, time);
     assert_eq!(time, "A little longer: this speaker needs more passes");
 }
 

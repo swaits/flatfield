@@ -179,18 +179,22 @@ impl FlatfieldApp {
             .as_ref()
             .filter(|r| r.close.is_none())
             .and_then(|r| self.loop_view_of(r.spot));
+        // Finishing the expected pass is not evidence of another sweep.
+        let extra_pass = view.as_ref().is_some_and(|v| {
+            let pass = match v.work {
+                Work::Idle => return false,
+                Work::Sweeping => v.rounds + 1,
+                Work::Combining { rounds } => rounds,
+                Work::Solving { .. } => v.rounds,
+            };
+            pass > expected_passes(cur)
+        });
         let time_now = || match (counting, left) {
             (Some(c), _) => starts_in(c),
             (None, Some(l)) if view.as_ref().is_some_and(|v| v.rounds == 0) => {
                 about_roughly(l, "left")
             }
-            (None, Some(_))
-                if view
-                    .as_ref()
-                    .is_some_and(|v| v.rounds >= expected_passes(cur) && v.work != Work::Idle) =>
-            {
-                LATE.to_string()
-            }
+            (None, Some(_)) if extra_pass => LATE.to_string(),
             (None, Some(l)) => about(l.max(1.0), "left"),
             (None, None) => String::new(),
         };
