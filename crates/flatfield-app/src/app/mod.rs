@@ -70,20 +70,6 @@ impl SessionCalibration {
             Self::Uncalibrated | Self::Damaged(_) => None,
         }
     }
-
-    pub(crate) fn notice(&self) -> Option<String> {
-        match self {
-            Self::Calibrated(_) => None,
-            Self::Uncalibrated => Some(
-                "This session has no microphone calibration file — showing uncalibrated curves."
-                    .to_string(),
-            ),
-            Self::Damaged(err) => Some(format!(
-                "This session's saved microphone calibration couldn't be read ({err}) — \
-                 showing uncalibrated curves."
-            )),
-        }
-    }
 }
 
 /// One screen of the path, in order.
@@ -223,6 +209,10 @@ pub struct FlatfieldApp {
     pub(crate) connected: Connected,
     /// Calibration belonging strictly to an opened session (never the connected mic).
     pub(crate) session_calibration: Option<SessionCalibration>,
+    /// Microphone plain name recorded in an opened session's manifest.
+    pub(crate) session_mic_name: Option<String>,
+    /// Cached close-mic score-change note for `review.solved().generation`.
+    pub(crate) close_mic_note: (u64, Option<String>),
     /// True when `error_message` is a disconnected-device banner cleared on reconnect.
     pub(crate) disconnect_error: bool,
     pub(crate) cal_store: Option<CalStore>,
@@ -360,6 +350,8 @@ impl FlatfieldApp {
             devices: Vec::new(),
             connected: Connected::new(),
             session_calibration: None,
+            session_mic_name: None,
+            close_mic_note: (0, None),
             disconnect_error: false,
             cal_store: if is_fake_audio {
                 None
@@ -463,16 +455,28 @@ impl FlatfieldApp {
         &self.connected
     }
 
-    /// Notice shown on Review when an opened session has no (or a damaged) calibration.
+    /// Plain warning on Review and README for no calibration, damaged calibration, or built-in mic.
     #[must_use]
-    pub fn session_calibration_notice(&self) -> Option<String> {
-        self.opened_from_disk
-            .then(|| {
-                self.session_calibration
-                    .as_ref()
-                    .and_then(SessionCalibration::notice)
-            })
-            .flatten()
+    pub fn review_mic_note(&self) -> Option<String> {
+        if self.opened_from_disk
+            && let Some(SessionCalibration::Damaged(err)) = &self.session_calibration
+        {
+            return Some(format!(
+                "This session's saved microphone calibration couldn't be read ({err}) — \
+                 showing uncalibrated curves."
+            ));
+        }
+        let name = if self.opened_from_disk {
+            self.session_mic_name.clone()
+        } else {
+            self.connected.input_name().map(|n| self.label_of(n, true))
+        };
+        if name.is_some_and(|n| n.to_ascii_lowercase().contains("built-in")) {
+            return Some("Measured with a built-in microphone (no microphone calibration file): its own response is baked into the correction, so bass and treble accuracy will be rough.".into());
+        }
+        self.active_session_calibration().is_none().then(|| {
+            "Measured with no microphone calibration file: the mic's own response is not removed, so bass and treble may be off by a few dB.".into()
+        })
     }
 
     /// Calibration used to interpret and solve the active session's curves: for an
@@ -573,6 +577,7 @@ impl FlatfieldApp {
             std::mem::replace(&mut self.spots, vec![None; self.spot_weights.len()]),
         );
         self.close_mic.clear();
+        self.close_mic_note = (0, None);
         self.spot_status = None;
         self.overall.clear();
         self.spot_low_ends.clear();
@@ -613,6 +618,8 @@ impl FlatfieldApp {
         self.export_unlocked = false;
         self.connected.clear_level();
         self.session_calibration = None;
+        self.session_mic_name = None;
+        self.close_mic_note = (0, None);
         self.clear_level_ui();
         self.level_note = None;
         self.seats = 1;
@@ -863,7 +870,19 @@ impl FlatfieldApp {
         } else {
             self.connected.calibration()
         };
+        self.review.set_has_subwoofer(self.has_subwoofer());
         self.review.poll(ctx, &self.spots, &self.spot_weights, cal);
+        if let Some(s) = self.review.solved()
+            && self.close_mic_note.0 != s.generation
+        {
+            let cm = !self.close_mic.is_empty() && self.kind == ScenarioKind::Laptop;
+            let n = cm
+                .then(|| {
+                    crate::review::close_mic_change_note(s, &self.spots, &self.spot_weights, cal)
+                })
+                .flatten();
+            self.close_mic_note = (s.generation, n);
+        }
         self.note_error_db();
         self.export.poll_save(ctx);
 

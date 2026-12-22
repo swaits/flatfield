@@ -39,13 +39,13 @@ pub enum Line {
 
 impl Line {
     /// Its name in [`painted`], and in a chart's own key row.
-    const fn names(self) -> (&'static str, &'static str) {
+    pub(crate) const fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Latest => ("LatestSweep", "Latest sweep"),
             Self::Before => ("Before", "Before"),
             Self::Target => ("Target", "Target"),
             Self::Verified => ("Verified", "Measured"),
-            Self::After => ("After", "After"),
+            Self::After => ("After", "After (predicted)"),
         }
     }
 }

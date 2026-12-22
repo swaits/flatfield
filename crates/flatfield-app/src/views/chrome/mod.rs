@@ -620,19 +620,16 @@ impl FlatfieldApp {
             ui.add(egui::Label::new(RichText::new(notice).color(tokens.text)).wrap());
             ui.add_space(SPACE_SM);
         }
-        if let Some(notice) = self.session_calibration_notice() {
-            ui.add(egui::Label::new(RichText::new(notice).color(tokens.warn)).wrap());
-            ui.add_space(SPACE_SM);
-        }
         self.draw_missing_sub(ui, tokens);
-        let cal = if self.opened_from_disk {
-            self.session_calibration
-                .as_ref()
-                .and_then(SessionCalibration::cal)
-        } else {
-            self.connected.calibration()
-        };
-        if self.review.draw(ui, ctx, tokens, &self.spots, cal, compact) {
+        let mic_note = self.review_mic_note();
+        if self.review.draw(
+            ui,
+            ctx,
+            tokens,
+            &self.spots,
+            compact,
+            (self.close_mic_note.1.as_deref(), mic_note.as_deref()),
+        ) {
             self.change_target_and_remeasure();
             ctx.request_discard("change target and re-measure");
         }
@@ -642,6 +639,7 @@ impl FlatfieldApp {
         self.draw_missing_sub(ui, tokens);
         let busy = self.review.is_solving();
         self.export.set_subwoofer(self.has_subwoofer());
+        self.export.set_mic_note(self.review_mic_note());
         self.export
             .draw(ui, tokens, self.review.solved(), busy, compact);
     }

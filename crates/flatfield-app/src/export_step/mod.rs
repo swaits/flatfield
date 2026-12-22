@@ -178,6 +178,7 @@ pub struct ExportState {
     kind: ScenarioKind,
     /// A subwoofer plays with this pair, so omit the protective high-pass.
     has_subwoofer: bool,
+    mic_note: Option<String>,
     /// Asked before saving over an existing folder.
     confirm_overwrite: bool,
     results: Vec<SavedProfileResult>,
@@ -223,6 +224,7 @@ impl ExportState {
             parent_text: parent.unwrap_or_default().to_string_lossy().into_owned(),
             kind,
             has_subwoofer: false,
+            mic_note: None,
             confirm_overwrite: false,
             results: Vec::new(),
             saved: None,
@@ -254,6 +256,11 @@ impl ExportState {
     /// Whether the system being exported for has a subwoofer.
     pub fn set_subwoofer(&mut self, has_subwoofer: bool) {
         self.has_subwoofer = has_subwoofer;
+    }
+
+    /// Plain microphone/calibration note included in the saved README.
+    pub fn set_mic_note(&mut self, note: Option<String>) {
+        self.mic_note = note;
     }
 
     #[must_use]
@@ -591,9 +598,13 @@ impl ExportState {
         } else {
             ""
         };
+        let mic_md = self
+            .mic_note
+            .as_deref()
+            .map_or(String::new(), |n| format!("{n}\n\n"));
         let readme_intro = format!(
             "# Flatfield correction: {}\n\nMade on {} for your {} ({}), from {}.\n\n{}\n\n\
-             Every app below gets the same correction, fitted to what that app can do. \
+             {mic_md}Every app below gets the same correction, fitted to what that app can do. \
              Pick the one you use, open its folder and follow its steps.\n\n{sub_md}{curves_intro}",
             clean_name(&self.name_text),
             today_ymd(),

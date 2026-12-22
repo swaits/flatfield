@@ -295,6 +295,8 @@ impl FlatfieldApp {
         self.clear_level_ui();
         self.level_note = None;
         self.session_calibration = Some(loaded.calibration);
+        let inp = session.manifest.devices.input.as_ref();
+        self.session_mic_name = inp.and_then(|d| d.plain_name.clone());
         let labels: Vec<String> = session
             .manifest
             .spots
@@ -308,6 +310,7 @@ impl FlatfieldApp {
             std::mem::replace(&mut self.spots, loaded.spots),
         );
         self.close_mic = loaded.close_mic;
+        self.close_mic_note = (0, None);
         self.spot_weights = spot_weights(self.spot_table, self.spots.len());
         // Older files use the recognized placement table, or equal weights for
         // unknown layouts. Only Stereo records the active seat weights directly.
@@ -581,6 +584,9 @@ impl FlatfieldApp {
         let Some(e) = self.review.solved().map(|s| s.session_miss().1) else {
             return;
         };
+        if !e.is_finite() {
+            return;
+        }
         if self.error_db_noted.is_some_and(|n| (n - e).abs() < 1e-9) || self.is_measuring() {
             return;
         }
