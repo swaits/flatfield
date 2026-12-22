@@ -903,6 +903,7 @@ pub fn run_spot(
         req.reading.as_ref(),
         cal,
         level_dbfs,
+        req.channels.len(),
     ));
     let guarded = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
         // As played: the level, less the clip-safety scale a boosting correction takes.

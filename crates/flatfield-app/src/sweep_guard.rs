@@ -9,6 +9,7 @@
 //! spots, speakers and the all-together sweep are never compared with each other.
 
 use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB};
+use flatfield_audio::spot::TOGETHER_LABEL;
 use flatfield_audio::{AudioError, MeasureError, MeasureResult, NOMINAL_SENSITIVITY_DBFS};
 use flatfield_audio::{SweepFilter, spl_from_dbfs};
 use flatfield_cal::Calibration;
@@ -98,6 +99,9 @@ pub fn mid_db(raw: &Ir) -> f64 {
 pub struct Guard {
     /// What Level heard, as a transfer level ([`mid_db`]'s scale).
     level_db: Option<f64>,
+    /// Speakers Level played at once: one alone is expected about 3 dB per halving
+    /// under them (their sum, as rooms add speakers' sound by power).
+    speakers: usize,
     last: Vec<(String, f64)>,
     sensitivity: f64,
     ear_limit: f64,
@@ -105,9 +109,15 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// `level_dbfs` is the measuring level Level's reading is for.
+    /// `level_dbfs` is the measuring level Level's reading is for; Level played on
+    /// all `speakers` at once.
     #[must_use]
-    pub fn new(reading: Option<&LevelReading>, cal: Option<&Calibration>, level_dbfs: f64) -> Self {
+    pub fn new(
+        reading: Option<&LevelReading>,
+        cal: Option<&Calibration>,
+        level_dbfs: f64,
+        speakers: usize,
+    ) -> Self {
         let trusted = reading.is_some_and(|r| r.calibrated);
         let sensitivity = cal
             .and_then(Calibration::sensitivity_dbfs_at_94)
@@ -125,6 +135,7 @@ impl Guard {
         });
         Self {
             level_db: level_db.filter(|v| v.is_finite()),
+            speakers: speakers.max(1),
             last: Vec::new(),
             sensitivity,
             ear_limit: EAR_LIMIT_SPL - if trusted { 0.0 } else { UNCALIBRATED_MARGIN_DB },
@@ -162,7 +173,12 @@ impl Guard {
             Some(i) => Some(std::mem::replace(&mut self.last[i].1, now)),
             None => {
                 self.last.push((label.to_string(), now));
-                self.level_db
+                let alone = if label == TOGETHER_LABEL {
+                    0.0
+                } else {
+                    10.0 * (self.speakers as f64).log10()
+                };
+                self.level_db.map(|l| l - alone)
             }
         };
         match before.map(|b| compare(b, now)) {
