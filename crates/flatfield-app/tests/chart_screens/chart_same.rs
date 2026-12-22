@@ -115,6 +115,12 @@ fn measured_spot_measure_shows_reviews_chart() {
     click_button(&mut h, "New measurement");
     click_button(&mut h, "Next: Connect");
     click_button(&mut h, "Next: Level");
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: false,
+        });
+    h.step();
     click_button(&mut h, "Next: Measure");
     assert_eq!(h.state().screen(), Screen::Measure);
     click_button(&mut h, "Measure spot 1");

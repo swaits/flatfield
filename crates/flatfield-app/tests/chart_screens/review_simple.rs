@@ -160,6 +160,12 @@ fn review_solved(h: &mut Harness<'_, FlatfieldApp>) {
     h.state_mut().load_cal_bytes("8107550.txt", CAL.as_bytes());
     h.step();
     click(h, "Next: Level", true);
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
+    h.step();
     click(h, "Next: Measure", true);
     assert_eq!(h.state().screen(), Screen::Measure);
     let total = h.state().spot_count();
