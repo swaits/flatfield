@@ -204,6 +204,8 @@ pub(crate) struct SpotRun {
     pub(crate) louder: Louder,
     /// Its speakers or microphone vanished while it ran.
     pub(crate) lost: bool,
+    /// The seconds left last shown: the time never counts up.
+    pub(crate) eta: Mutex<f64>,
 }
 
 /// [`SpotRun::louder`].

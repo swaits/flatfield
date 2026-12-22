@@ -1750,8 +1750,7 @@ fn longest_measure_wordings_read_whole_on_a_phone() {
                 filters: 99,
                 ..m::LoopView::default()
             };
-            let sweep =
-                "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in this round";
+            let sweep = "Sweep 100%";
             let headline = m::LONGEST_HEADLINE.to_string();
             let short = headline.replacen("Spot 8 of 8 · ", "", 1);
             for (wordings, style, width) in [

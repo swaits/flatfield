@@ -145,10 +145,13 @@ impl FlatfieldApp {
             });
 
             ui.add_space(SPACE_XS);
-            ui.label(
-                RichText::new(self.device_hint())
-                    .text_style(TextStyle::Small)
-                    .color(tokens.text_muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.device_hint())
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                )
+                .wrap(),
             );
             if let Some(note) = &self.effects_note {
                 ui.label(

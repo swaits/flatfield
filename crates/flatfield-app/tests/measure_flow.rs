@@ -464,21 +464,12 @@ fn measure_status_follows_engine_events() {
             break;
         }
         let view = h.state().loop_view_of(0).unwrap_or_default();
-        let line = match s.countdown_s {
-            Some(left) => {
-                countdowns.push(left);
-                format!(
-                    "Starting in {}… step away from the mic.",
-                    left.ceil().max(1.0)
-                )
-            }
-            None => {
-                if let Some(f) = s.freq_hz {
-                    freqs.push(f);
-                }
-                flatfield_app::measure_loop::status_line(&view, Some(&s), "Spot 1 of 3")
-            }
-        };
+        if let Some(left) = s.countdown_s {
+            countdowns.push(left);
+        } else if let Some(f) = s.freq_hz {
+            freqs.push(f);
+        }
+        let line = flatfield_app::measure_loop::now_line(&view, Some(&s), true);
         if lines.last() != Some(&line) {
             // The state can move between the frame and this read; a line counts as
             // shown when it is on screen in this frame or the next.
@@ -506,25 +497,15 @@ fn measure_status_follows_engine_events() {
         distinct(&freqs),
     );
     for l in [
-        "Starting in 2… step away from the mic.",
-        "Starting in 1… step away from the mic.",
-        "Spot 1 of 3 · round 1 · Left speaker · timing chirp",
-        "Solving the correction: 2 speakers across 1 spot…",
+        "Getting ready",
+        "Pass 1 · Left speaker playing",
+        "Pass 1 · Right speaker playing",
+        "Pass 1 · All speakers together playing",
+        "Pass 1 · working out the correction",
+        "Pass 2 · Left speaker playing",
+        "Pass 2 · All speakers together playing",
     ] {
         assert!(lines.iter().any(|x| x == l), "{l} missing: {lines:?}");
-    }
-    for part in [
-        "Spot 1 of 3 · round 1 · Left speaker · sweep ",
-        "Spot 1 of 3 · round 1 · Right speaker · sweep ",
-        "Spot 1 of 3 · round 1 · All speakers together · sweep ",
-        "Spot 1 of 3 · round 2 · Left speaker · sweep ",
-        "Spot 1 of 3 · round 2 · Right speaker · sweep ",
-        "Spot 1 of 3 · round 2 · All speakers together · sweep ",
-    ] {
-        assert!(
-            lines.iter().any(|x| x.starts_with(part)),
-            "{part} missing: {lines:?}"
-        );
     }
     // Lines change faster than frames while a sweep plays; most must be seen as drawn.
     assert!(

@@ -17,47 +17,27 @@ pub fn hz_words(f: f64) -> String {
     }
 }
 
-/// The live status line: what is happening now, in real terms. `status` is the live
-/// sweep status (`None` before the first event).
+/// What is happening now, in plain words and without a time (the instruction above it
+/// carries the one time). `status` is the live sweep status (`None` before the first event).
 #[must_use]
-pub fn status_line(
+pub fn now_line(
     view: &LoopView,
     status: Option<&crate::spots::SpotStatus>,
-    spot: &str,
+    measuring: bool,
 ) -> String {
-    let round = view.rounds + 1;
+    if !measuring {
+        return "No sound playing".to_string();
+    }
     let sweep = status.filter(|s| s.countdown_s.is_none() && !s.target.is_empty());
-    match &view.work {
-        // Measuring with no sweep or sum going on: just starting, or just done.
-        Work::Idle if view.rounds == 0 => format!("{spot} · getting ready"),
-        Work::Idle => format!("{spot} · finishing"),
-        Work::Sweeping => match sweep {
-            Some(s) if s.analyzing => format!(
-                "{spot} · round {round} · {} · analysing the sweep",
-                speaker_name(&s.target)
-            ),
-            Some(s) => match s.freq_hz {
-                Some(hz) => format!(
-                    "{spot} · round {round} · {} · sweep {}",
-                    speaker_name(&s.target),
-                    hz_words(hz)
-                ),
-                None => format!(
-                    "{spot} · round {round} · {} · timing chirp",
-                    speaker_name(&s.target)
-                ),
-            },
-            None => format!("{spot} · round {round} · starting"),
-        },
-        Work::Combining { rounds } => format!(
-            "Separating harmonics and combining {rounds} round{} per speaker…",
-            if *rounds == 1 { "" } else { "s" }
+    match (&view.work, sweep) {
+        (Work::Sweeping, Some(s)) if !s.analyzing => format!(
+            "Pass {} · {} playing",
+            view.rounds + 1,
+            speaker_name(&s.target)
         ),
-        Work::Solving { speakers, spots } => format!(
-            "Solving the correction: {speakers} speaker{} across {spots} spot{}…",
-            if *speakers == 1 { "" } else { "s" },
-            if *spots == 1 { "" } else { "s" }
-        ),
+        (Work::Idle | Work::Sweeping, _) if view.rounds == 0 => "Getting ready".to_string(),
+        (Work::Idle, _) => "Finishing".to_string(),
+        _ => format!("Pass {} · working out the correction", view.rounds + 1),
     }
 }
 
@@ -92,18 +72,17 @@ pub fn gave_up_note(rounds: usize, unsteady: &[f64]) -> String {
             .join(", "),
     };
     format!(
-        "Stopped after {rounds} rounds: {which} still varied over {STEADY_DB} dB (noise, \
+        "Stopped after {rounds} passes: {which} still varied over {STEADY_DB} dB (noise, \
          or the mic moved), so less certain there."
     )
 }
 
-/// The longest headline [`status_line`] makes.
-pub const LONGEST_HEADLINE: &str =
-    "Spot 8 of 8 · round 8 · All speakers together · analysing the sweep";
+/// The longest headline [`now_line`] makes.
+pub const LONGEST_HEADLINE: &str = "Pass 8 · All speakers together playing";
 
 /// The longest progress line [`progress_wordings`] starts from.
-pub const LONGEST_PROGRESS: &str = "Sweep 100% · 10 s left in this sweep · about 5 min 59 s left in \
-     this round · 7 rounds done · 22 of 22 bands settled · 31 bands still getting closer";
+pub const LONGEST_PROGRESS: &str =
+    "Sweep 100% · 7 passes done · 22 of 22 bands settled · 31 bands still getting closer";
 
 /// The progress line, fullest wording first: the sweep playing now, the rounds
 /// done, the bands settled, the bands still getting closer. Shorter wordings drop
@@ -113,9 +92,9 @@ pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
     let mut facts = Vec::new();
     if view.rounds > 0 {
         facts.push(format!(
-            "{} round{} done",
+            "{} pass{} done",
             view.rounds,
-            if view.rounds == 1 { "" } else { "s" }
+            if view.rounds == 1 { "" } else { "es" }
         ));
     }
     let steady = view.steady_line();
@@ -129,9 +108,7 @@ pub fn progress_wordings(view: &LoopView, sweep: &str) -> Vec<String> {
             if view.pushing == 1 { "" } else { "s" }
         ));
     }
-    let short = sweep
-        .replace(" left in this sweep", " left")
-        .replace(" left in this round", " left in round");
+    let short = sweep.to_string();
     let join = |first: &str, rest: &[String]| {
         std::iter::once(first)
             .chain(rest.iter().map(String::as_str))
@@ -220,17 +197,8 @@ pub fn sweep_progress_row(
     }
     match s.sweep_left_s {
         Some(left) if s.freq_hz.is_some() => {
-            let mut words = format!(
-                "Sweep {:.0}% · {} left in this sweep",
-                (s.sweep_progress * 100.0).clamp(0.0, 100.0),
-                seconds_words(left)
-            );
-            if s.spot_left_s > left + 0.5 {
-                words.push_str(&format!(
-                    " · about {} left in this round",
-                    seconds_words(s.spot_left_s)
-                ));
-            }
+            let _ = left;
+            let words = format!("Sweep {:.0}%", (s.sweep_progress * 100.0).clamp(0.0, 100.0));
             (s.sweep_progress.clamp(0.0, 1.0), words, s.mic_peak_dbfs)
         }
         _ if s.target.is_empty() => (0.0, "Getting ready…".to_string(), s.mic_peak_dbfs),

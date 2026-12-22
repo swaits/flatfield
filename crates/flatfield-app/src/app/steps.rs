@@ -97,7 +97,9 @@ impl FlatfieldApp {
             )),
             Screen::Connect => Some((
                 next(Screen::Level),
-                self.connected.ready_for_level().is_ok() && self.stereo_output_problem().is_none(),
+                self.connected.ready_for_level().is_ok()
+                    && self.stereo_output_problem().is_none()
+                    && !self.mic_problem().is_some_and(|(refused, _)| refused),
                 Action::Advance(Screen::Level),
             )),
             Screen::Level => Some((
@@ -185,6 +187,13 @@ impl FlatfieldApp {
         if screen == Screen::Home {
             self.refresh_recents();
         }
+        // A page's messages are about that page: they go when the person leaves it (a
+        // vanished device's message stays while its cause does).
+        if !self.disconnect_error {
+            self.error_message = None;
+            self.retry = None;
+        }
+        self.level_note = None;
         self.screen = screen;
     }
 
