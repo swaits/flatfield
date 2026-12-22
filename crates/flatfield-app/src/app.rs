@@ -5767,6 +5767,42 @@ mod tests {
 
     use super::*;
     use crate::review::TargetPreset;
+
+    /// 2.3's gap: a UMIK-2 whose volume nothing checks (raw ALSA) reads as uncalibrated
+    /// with its margin; where it is checked (PipeWire) the request is exactly main's.
+    #[test]
+    fn umik2_is_trusted_only_where_its_volume_is_checked() {
+        let cal = Calibration::parse_bytes(include_bytes!("../tests/fixtures/umik2_8107550.txt"))
+            .unwrap();
+        let bands = band_centers(50.0, 20_000.0);
+        let req = |checked| {
+            level_request_in_bands(
+                "o".into(),
+                "i".into(),
+                0,
+                Some(&cal),
+                bands.clone(),
+                checked,
+            )
+        };
+        let raw = req(false);
+        assert_eq!(raw.sensitivity_dbfs_at_94, NOMINAL_SENSITIVITY_DBFS);
+        assert!(!raw.needs_full_mic_volume);
+        assert_eq!(raw.ear_limit_spl, 79.0);
+        let pw = req(true);
+        // main (3183701): these two lines, unchanged.
+        let main_sens =
+            crate::safe_level::trusted_sensitivity(&cal).unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+        let main_full = crate::safe_level::needs_full_mic_volume(Some(&cal));
+        assert_eq!(pw.sensitivity_dbfs_at_94.to_bits(), main_sens.to_bits());
+        assert_eq!(pw.needs_full_mic_volume, main_full);
+        assert!(main_full, "a UMIK-2 is trusted on Linux");
+        assert_eq!(
+            pw.cal_db, raw.cal_db,
+            "per-band corrections apply either way"
+        );
+        assert_eq!(pw.ear_limit_spl, 85.0);
+    }
     use flatfield_audio::level::{BandReading, LevelJudge};
     use flatfield_dsp::curves::HouseCurve;
 

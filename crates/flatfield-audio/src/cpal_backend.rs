@@ -2007,6 +2007,15 @@ pub(crate) mod tests {
         be.native_unchanged(&[("x", true, 48_000)]).unwrap();
     }
 
+    /// Only a PipeWire microphone has its volume checked; a raw ALSA card does not.
+    #[test]
+    fn only_pipewire_checks_the_mic_volume() {
+        let be = CpalBackend::with_detection(Arc::new(Steady(none)), raw_alsa);
+        assert!(!be.checks_mic_volume("front:CARD=UMIK2,DEV=0"));
+        assert!(!be.checks_mic_volume("hw:CARD=UMIK2,DEV=0"));
+        assert!(be.checks_mic_volume("pipewire:NODE=alsa_input.usb-miniDSP_UMIK-2"));
+    }
+
     /// PipeWire running: only its hardware nodes are listed, raw ALSA is
     /// never touched, and the EasyEffects note is set.
     #[test]
