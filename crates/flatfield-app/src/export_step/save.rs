@@ -9,7 +9,13 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
     std::thread::sleep(job.delay);
     let root = job.root;
     let mut problems = Vec::new();
-    let mut listed = remove_previous_files(&root, &mut problems);
+    let (mut listed, protected) = remove_previous_files(&root, &mut problems);
+    let staging = !protected.is_empty();
+    let work = if staging {
+        root.join(format!(".flatfield-stage-{}", std::process::id()))
+    } else {
+        root.clone()
+    };
     let mut results = Vec::with_capacity(job.apps.len());
     // One section per app, put after the opening once it is known what saved.
     let mut readme = String::new();
@@ -20,7 +26,8 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
     let mut easyeffects_preset = None;
 
     for app in job.apps {
-        let dir = root.join(&app.folder_name);
+        let dir = work.join(&app.folder_name);
+        let final_dir = root.join(&app.folder_name);
         readme.push_str(&format!(
             "\n## {}\n\nWhat it is: {}.\n\n{}.\n\n",
             app.folder_name,
@@ -100,7 +107,16 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                         .map(|f| (app.folder_name.clone(), f.to_string_lossy().into_owned()));
                 }
                 let both_kinds = !one_eq_files.is_empty();
-                let written_files: Vec<_> = written.into_iter().chain(one_eq_files).collect();
+                let mut written_files: Vec<_> = written.into_iter().chain(one_eq_files).collect();
+                if staging {
+                    written_files = written_files
+                        .into_iter()
+                        .filter_map(|p| {
+                            let rel = p.strip_prefix(&work).ok()?.to_string_lossy().into_owned();
+                            (!protected.contains(&rel)).then(|| root.join(rel))
+                        })
+                        .collect();
+                }
                 let page_files = written_files
                     .iter()
                     .filter_map(|f| f.file_name())
@@ -121,9 +137,9 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                 if both_kinds {
                     readme.push_str(&format!("\n{WHICH_KIND}\n"));
                 }
-                for rel in rels {
-                    if !listed.contains(&rel) {
-                        listed.push(rel);
+                if !staging {
+                    for rel in rels {
+                        record_hashed_file(&root, &rel, &mut listed);
                     }
                 }
                 let check_note = plain_verification_text(&verification_all);
@@ -133,7 +149,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
                 readme.push_str(&format!("\nCheck: {check_note}.\n\n{steps_note}\n\n"));
                 readme.push_str(&demote_headings(&instructions_markdown));
                 // Recorded after every app, so an interrupted save can still be cleaned up.
-                if let Err(e) = write_saved_list(&root, &listed) {
+                if !staging && let Err(e) = write_saved_list(&root, &listed) {
                     let msg = format!(
                         "Could not record which files were saved ({e}), so saving here again may leave old files behind."
                     );
@@ -176,7 +192,7 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
             profile_id: app.profile.id,
             profile_name: app.profile.name,
             plain_name: app.folder_name,
-            dir,
+            dir: final_dir,
             outcome,
         });
     }
@@ -203,19 +219,18 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
         apps: page_apps,
     };
 
-    // The apps' pages are Flatfield's own files too: listed, so the next save removes them.
-    for app in pages.apps.iter().filter(|a| a.saved.is_ok()) {
-        let page = site::page_path(&app.folder);
-        if !listed.contains(&page) {
-            listed.push(page);
-        }
-    }
-    let prepared = std::fs::create_dir_all(&root).and_then(|()| write_saved_list(&root, &listed));
+    let prepared = std::fs::create_dir_all(&work);
     // Last but for the README: the pages list what the app folders hold by now.
     let mut pages_written = false;
-    match prepared.as_ref().map(|()| site::write(&root, &pages)) {
+    match prepared.as_ref().map(|()| site::write(&work, &pages)) {
         Ok(Ok(())) => {
             pages_written = true;
+            if !staging {
+                record_hashed_file(&root, "index.html", &mut listed);
+                for app in pages.apps.iter().filter(|a| a.saved.is_ok()) {
+                    record_hashed_file(&root, &site::page_path(&app.folder), &mut listed);
+                }
+            }
             let after_title = readme.find('\n').map_or(readme.len(), |i| i + 1);
             readme.insert_str(
                 after_title,
@@ -224,14 +239,26 @@ pub(crate) fn run_save(job: SaveJob) -> SaveOutcome {
             );
         }
         Ok(Err(e)) => problems.push(format!("Could not write the web pages: {e}")),
-        // Reported below, with the README.
         Err(_) => {}
     }
-    let written = prepared.and_then(|()| std::fs::write(root.join("README.md"), &readme));
-    let readme_written = written.is_ok();
-    if let Err(e) = written {
-        problems.push(format!("Could not write README.md: {e}"));
+    let readme_written = !protected.contains("README.md")
+        && match prepared.and_then(|()| std::fs::write(work.join("README.md"), &readme)) {
+            Ok(()) => {
+                if !staging {
+                    record_hashed_file(&root, "README.md", &mut listed);
+                }
+                true
+            }
+            Err(e) => {
+                problems.push(format!("Could not write README.md: {e}"));
+                false
+            }
+        };
+    if staging {
+        publish_tree(&work, &work, &root, &protected, &mut listed, &mut problems);
+        let _ = std::fs::remove_dir_all(&work);
     }
+    let _ = write_saved_list(&root, &listed);
     SaveOutcome {
         root,
         results,
@@ -249,48 +276,121 @@ pub(crate) fn write_saved_list(root: &Path, listed: &[String]) -> std::io::Resul
     std::fs::write(root.join(SAVED_LIST), text)
 }
 
-/// Remove the app files Flatfield saved into `root` last time, and their folders when
-/// that leaves them empty. Only files named in the saved list are touched; anything the
-/// person added stays. Returns the listed files that could not be removed.
-pub(crate) fn remove_previous_files(root: &Path, problems: &mut Vec<String>) -> Vec<String> {
+fn publish_tree(
+    base: &Path,
+    dir: &Path,
+    root: &Path,
+    protected: &std::collections::BTreeSet<String>,
+    listed: &mut Vec<String>,
+    problems: &mut Vec<String>,
+) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            publish_tree(base, &p, root, protected, listed, problems);
+        } else if let Ok(rel) = p
+            .strip_prefix(base)
+            .map(|r| r.to_string_lossy().into_owned())
+            && !protected.contains(&rel)
+        {
+            let dst = root.join(&rel);
+            let _ = dst.parent().map(std::fs::create_dir_all);
+            match std::fs::copy(&p, &dst) {
+                Ok(_) => record_hashed_file(root, &rel, listed),
+                Err(err) => problems.push(format!("Could not write {rel}: {err}")),
+            }
+        }
+    }
+}
+
+fn record_hashed_file(root: &Path, rel: &str, listed: &mut Vec<String>) {
+    if let Ok(bytes) = std::fs::read(root.join(rel)) {
+        let entry = format!("{}\t{rel}", content_hash(&bytes));
+        if !listed.contains(&entry) {
+            listed.push(entry);
+        }
+    }
+}
+
+/// Remove only files listed in `.flatfield-files` whose on-disk hash matches the
+/// recorded hash; files that differ or lack a hash are kept and named in `problems`.
+pub(crate) fn remove_previous_files(
+    root: &Path,
+    problems: &mut Vec<String>,
+) -> (Vec<String>, std::collections::BTreeSet<String>) {
+    let mut protected = std::collections::BTreeSet::new();
     let list = match std::fs::read_to_string(root.join(SAVED_LIST)) {
         Ok(list) => list,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), protected),
         Err(e) => {
             problems.push(format!(
                 "Could not read the list of files saved last time ({e}), so none were removed."
             ));
-            return Vec::new();
+            return (Vec::new(), protected);
         }
     };
-    let mut left = Vec::new();
-    let mut folders: Vec<PathBuf> = Vec::new();
-    for rel in list.lines() {
-        // Exactly "<app folder>/<file>": never a path that could leave `root`.
-        let parts: Vec<Component> = Path::new(rel).components().collect();
-        let [Component::Normal(folder), Component::Normal(file)] = parts.as_slice() else {
-            continue;
+    let (mut left, mut folders) = (Vec::new(), Vec::new());
+    for raw in list
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+    {
+        let (expected, rel) = match raw.split_once('\t') {
+            Some((h, r)) if h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                (Some(h), r)
+            }
+            _ => (None, raw),
         };
-        let folder = root.join(folder);
-        let path = folder.join(file);
-        let is_real_dir = std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir());
-        let is_real_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-        if !is_real_dir || !is_real_file {
+        let parts: Vec<Component> = Path::new(rel).components().collect();
+        let (folder_opt, path) = match parts.as_slice() {
+            [Component::Normal(f)] if *f != SAVED_LIST => (None, root.join(f)),
+            [Component::Normal(d), Component::Normal(f)]
+                if std::fs::symlink_metadata(root.join(d)).is_ok_and(|m| m.is_dir()) =>
+            {
+                (Some(root.join(d)), root.join(d).join(f))
+            }
+            _ => continue,
+        };
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        if let Err(e) = std::fs::remove_file(&path) {
-            problems.push(format!("Could not remove the old file {rel}: {e}"));
-            left.push(rel.to_string());
-        }
-        if !folders.contains(&folder) {
-            folders.push(folder);
+        let keep_reason = match expected {
+            None => {
+                Some("the previous file list has no checksum to confirm Flatfield wrote it".into())
+            }
+            Some(h) => match std::fs::read(&path) {
+                Ok(b) if content_hash(&b) == h => std::fs::remove_file(&path)
+                    .err()
+                    .map(|e| format!("it could not be removed ({e})")),
+                Ok(_) => Some("it changed since Flatfield saved it".into()),
+                Err(e) => Some(format!("it could not be checked ({e})")),
+            },
+        };
+        if let Some(why) = keep_reason {
+            problems.push(format!("Kept {rel} because {why}."));
+            protected.insert(rel.to_string());
+            left.push(raw.to_string());
+        } else if let Some(d) = folder_opt
+            && !folders.contains(&d)
+        {
+            folders.push(d);
         }
     }
-    for folder in folders {
-        // Fails, on purpose, when the person has something of their own in there.
-        let _ = std::fs::remove_dir(folder);
-    }
-    left
+    folders.into_iter().for_each(|f| {
+        let _ = std::fs::remove_dir(f);
+    });
+    (left, protected)
+}
+
+/// Deterministic 128-bit FNV-1a content hash (32 lowercase hex digits).
+#[must_use]
+pub fn content_hash(data: &[u8]) -> String {
+    let h = data
+        .iter()
+        .fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58du128, |a, &b| {
+            (a ^ u128::from(b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
+        });
+    format!("{h:032x}")
 }
 
 /// Make every Markdown heading two levels deeper so the app's sheet sits under its own

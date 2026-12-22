@@ -49,32 +49,36 @@ fn make_correction(right_gain_db: f64) -> Correction {
     }
 }
 
-#[test]
-fn refusal_names_no_file_and_success_names_the_measured_curve() {
+fn ee_job(root: &Path, device: &str, gain: f64) -> SaveJob {
     let profile = flatfield_export::builtin_profiles()
         .into_iter()
         .find(|p| p.id == "easyeffects")
         .expect("easyeffects profile");
+    SaveJob {
+        root: root.to_path_buf(),
+        device: device.into(),
+        readme_intro: format!("# {device}\n"),
+        curve: HouseCurve::Laptop,
+        high_pass: None,
+        speaker: None,
+        apps: vec![AppJob {
+            profile,
+            folder_name: "EasyEffects".into(),
+            correction: make_correction(gain),
+            one_eq: None,
+            closeness: String::new(),
+        }],
+        delay: Duration::ZERO,
+    }
+}
+
+#[test]
+fn refusal_names_no_file_and_success_names_the_measured_curve() {
     let root = std::env::temp_dir().join(format!("flatfield-b7-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
 
     for (gain, saves) in [(40.0, false), (0.0, true)] {
-        let outcome = run_save(SaveJob {
-            root: root.clone(),
-            device: "Test".into(),
-            readme_intro: "# Test\n".into(),
-            curve: HouseCurve::Laptop,
-            high_pass: None,
-            speaker: None,
-            apps: vec![AppJob {
-                profile: profile.clone(),
-                folder_name: "EasyEffects".into(),
-                correction: make_correction(gain),
-                one_eq: None,
-                closeness: String::new(),
-            }],
-            delay: Duration::ZERO,
-        });
+        let outcome = run_save(ee_job(&root, "Test", gain));
         assert_eq!(outcome.results[0].outcome.is_ok(), saves);
         assert_eq!(outcome.readme.contains("Not saved:"), !saves);
         assert_eq!(outcome.readme.contains("names start with"), saves);
@@ -504,4 +508,27 @@ fn two_speakers() -> Vec<ChannelMeasurements> {
             weights: vec![1.0],
         })
         .collect()
+}
+
+#[test]
+fn saved_list_keeps_old_unhashed_and_modified_files_and_names_them() {
+    let root = std::env::temp_dir().join(format!("flatfield-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let rel = "EasyEffects/Desk – Laptop sound.json";
+    let preset = root.join(rel);
+    std::fs::create_dir_all(preset.parent().unwrap()).unwrap();
+    std::fs::write(&preset, b"legacy").unwrap();
+    std::fs::write(root.join(SAVED_LIST), format!("{rel}\n")).unwrap();
+    let out = run_save(ee_job(&root, "Desk", 0.0));
+    assert_eq!(std::fs::read(&preset).unwrap(), b"legacy");
+    assert!(out.problems.iter().any(|p| p.contains(rel)));
+
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(run_save(ee_job(&root, "Desk", 0.0)).problems.is_empty());
+    assert!(run_save(ee_job(&root, "Desk", 0.0)).problems.is_empty());
+    std::fs::write(&preset, b"edited").unwrap();
+    let out = run_save(ee_job(&root, "Desk", 0.0));
+    assert_eq!(std::fs::read(&preset).unwrap(), b"edited");
+    assert!(out.problems.iter().any(|p| p.contains(rel)));
+    let _ = std::fs::remove_dir_all(&root);
 }
