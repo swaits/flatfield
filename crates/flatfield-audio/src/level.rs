@@ -60,10 +60,14 @@ const NOISE_HOP: usize = FFT_N / 4;
 /// The sound starts this far under the measuring level, dB: a room where the
 /// measuring level would read 120 dB (0 dBFS there would be 131) starts at 80.
 pub const START_QUIETER_DB: f64 = 40.0;
-/// Each rise, dB: unheard at one step, the next is still at most 25 dB over
-/// the room noise there (heard means 6 dB over the noise, plus the ~19 dB the
-/// sine reading adds to the noise's band level), which the ear check catches.
-pub const RISE_DB: f64 = 20.0;
+/// Each rise while nothing is heard, dB: unheard at one step, the next is still at
+/// most 35 dB over the room noise there (heard means 6 dB over the noise, plus the
+/// ~19 dB the sine reading adds to the noise's band level, plus this step).
+pub const RISE_DB: f64 = 10.0;
+/// Room noise under this is digital silence, RMS dBFS: no microphone and
+/// converter gives less (a 24-bit one's own noise is above -125), so it is
+/// muted, blocked or not there, and nothing plays.
+pub const SILENT_DBFS: f64 = -140.0;
 /// A band is heard when its sound is this far over the room noise, dB: the
 /// signal left after taking the noise away is then within 1 dB.
 pub const HEARD_DB: f64 = 6.0;
@@ -410,6 +414,22 @@ pub fn run_level(
         ended: None,
     };
 
+    if is_digital_silence(&silence.samples) {
+        update.assessment = Some(LevelAssessment {
+            instruction: Instruction::NotHeard,
+            reading_spl: None,
+            bands: Vec::new(),
+            usable: false,
+        });
+        update.ended = Some(LevelEnd::NotHeard);
+        on_update(&update);
+        return Ok(LevelOutcome {
+            last: update,
+            stopped: false,
+            room_too_loud: false,
+            noise_capture: silence,
+        });
+    }
     let noise_pairs: Vec<(f64, f64)> = req.bands.iter().copied().zip(noise_spl.clone()).collect();
     if room_too_loud(&noise_pairs, &req.targets) {
         update.assessment = Some(LevelAssessment {
@@ -586,6 +606,15 @@ pub fn run_level(
         room_too_loud: false,
         noise_capture: silence,
     })
+}
+
+/// Every sample the same, or quieter than any real converter ([`SILENT_DBFS`]).
+fn is_digital_silence(x: &[f64]) -> bool {
+    let Some(&first) = x.first() else {
+        return true;
+    };
+    let ms = x.iter().map(|v| (v - first) * (v - first)).sum::<f64>() / x.len() as f64;
+    ms.sqrt() < dbfs_to_linear(SILENT_DBFS)
 }
 
 /// One step of the quiet start: `db` under the measuring level from capture
@@ -903,6 +932,7 @@ mod tests {
     /// with the person's knob moved by `knob(update) -> Some(dB change)`.
     fn simulate(
         room_db: f64,
+        mic: f64,
         ear_limit: f64,
         ambient: f64,
         mut knob: impl FnMut(&LevelUpdate) -> Option<f64>,
@@ -932,7 +962,7 @@ mod tests {
             }
             let mut out = vec![0.0; played.len() + 240];
             for (k, &s) in played.iter().enumerate() {
-                out[k + 240] = s * g;
+                out[k + 240] = s * g * mic;
             }
             out
         });
@@ -990,7 +1020,7 @@ mod tests {
     fn loud_rooms_start_quiet_never_rise_and_end() {
         for (limit, name) in [(85.0, "calibrated"), (79.0, "uncalibrated")] {
             for room in [100.0, 110.0, 120.0] {
-                let s = simulate(room, limit, 1e-4, never, |_| {});
+                let s = simulate(room, 1.0, limit, 1e-4, never, |_| {});
                 eprintln!(
                     "LEVEL-SIM {name} room {room}: loudest {:.1} dB, over the limit {:.2} s, ended {:?} at {:.1} s",
                     s.loudest_spl,
@@ -1013,7 +1043,7 @@ mod tests {
     #[test]
     fn silence_ends_by_itself_without_asking_for_more() {
         for (ambient, name) in [(0.0, "muted"), (1e-5, "wrong input")] {
-            let s = simulate(f64::NEG_INFINITY, 85.0, ambient, never, |_| {});
+            let s = simulate(f64::NEG_INFINITY, 1.0, 85.0, ambient, never, |_| {});
             eprintln!(
                 "LEVEL-SIM {name}: ended {:?} at {:.1} s",
                 ended(&s),
@@ -1028,12 +1058,47 @@ mod tests {
         }
     }
 
+    /// A mic that hears none of the speaker, in rooms where the measuring level reads
+    /// 100, 110 and 120 dB: digital silence plays nothing at all; a wrong input (its
+    /// own hiss) rises blind, and how long that stays over the limit is reported.
+    #[test]
+    fn deaf_mic_in_loud_rooms() {
+        for room in [100.0, 110.0, 120.0] {
+            for (ambient, name) in [(0.0, "silent mic"), (1e-5, "wrong input")] {
+                let s = simulate(room, 0.0, 85.0, ambient, never, |_| {});
+                eprintln!(
+                    "LEVEL-SIM {name} room {room}: loudest {:.1} dB, over the limit {:.2} s, ended {:?} at {:.1} s",
+                    s.loudest_spl,
+                    s.over_s,
+                    ended(&s),
+                    s.out.last.t_s
+                );
+                assert_eq!(ended(&s), Some(LevelEnd::NotHeard), "{name} {room}");
+                assert!(!s.turn_up_on_silence);
+                if ambient == 0.0 {
+                    assert_eq!(s.loudest_spl, f64::NEG_INFINITY, "a silent mic played");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn digital_silence_is_every_sample_equal_or_under_any_converter() {
+        assert!(is_digital_silence(&[0.0; 4800]));
+        assert!(is_digital_silence(&[0.25; 4800]), "a stuck DC value");
+        assert!(is_digital_silence(&white(4800, 1e-8)));
+        assert!(
+            !is_digital_silence(&white(4800, 1e-6)),
+            "a real quiet input"
+        );
+    }
+
     /// Check 3: a just-usable quiet speaker and a normal one both reach a reading that
     /// opens Next at the measuring level.
     #[test]
     fn quiet_and_normal_speakers_settle() {
         for (room, name) in [(60.0, "quiet"), (70.0, "normal")] {
-            let s = simulate(room, 85.0, 1e-4, never, |r| r.max_updates = Some(80));
+            let s = simulate(room, 1.0, 85.0, 1e-4, never, |r| r.max_updates = Some(80));
             let a = s.out.last.assessment.clone().unwrap();
             eprintln!(
                 "LEVEL-SIM {name} speaker: settled at {:?} s, {:?}, loudest {:.1}",
@@ -1051,7 +1116,7 @@ mod tests {
     /// The computer sleeps: the wall clock jumps ahead of the audio, and it ends.
     #[test]
     fn walked_away_and_sleep_end_the_sound() {
-        let s = simulate(70.0, 85.0, 1e-4, never, |_| {});
+        let s = simulate(70.0, 1.0, 85.0, 1e-4, never, |_| {});
         assert_eq!(ended(&s), Some(LevelEnd::TimeLimit));
         assert!(
             (s.out.last.t_s - req_noise() - MAX_S).abs() < 0.5,
@@ -1064,7 +1129,7 @@ mod tests {
             let n = WALL.fetch_add(1, Ordering::SeqCst);
             n as f64 * 0.001 + if n > 100 { 30.0 } else { 0.0 }
         }
-        let s = simulate(70.0, 85.0, 1e-4, never, |r| r.wall_s = wall);
+        let s = simulate(70.0, 1.0, 85.0, 1e-4, never, |r| r.wall_s = wall);
         assert_eq!(ended(&s), Some(LevelEnd::Paused), "{:?}", s.out.last.t_s);
     }
 
@@ -1080,6 +1145,7 @@ mod tests {
             let mut done = false;
             let s = simulate(
                 76.0,
+                1.0,
                 85.0,
                 1e-4,
                 |u| {
