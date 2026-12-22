@@ -33,6 +33,10 @@ impl GatedFakeBackend {
 }
 
 impl Backend for GatedFakeBackend {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.inner.devices()
     }
@@ -361,6 +365,10 @@ impl Paced {
 }
 
 impl Backend for Paced {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.inner.devices()
     }

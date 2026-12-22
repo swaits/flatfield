@@ -1,0 +1,193 @@
+//! Volume changes after Level are noticed (AUDIO-4): every sweep of a spot is
+//! compared with the one before it of the same speaker (or all together), and the
+//! first with what the Level step heard; an unexplained rise, or a sweep that is
+//! itself over the ear limit, ends the run before another sweep plays.
+//!
+//! Like is compared with like: each sweep's impulse response is already divided by
+//! the level it played at and by the correction it played through, so what is left
+//! is the speaker, room and microphone — what an amplifier knob changes. Different
+//! spots, speakers and the all-together sweep are never compared with each other.
+
+use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB};
+use flatfield_audio::{AudioError, MeasureError, MeasureResult, NOMINAL_SENSITIVITY_DBFS};
+use flatfield_audio::{SweepFilter, spl_from_dbfs};
+use flatfield_cal::Calibration;
+use flatfield_dsp::deconv::Ir;
+use flatfield_dsp::refine::remove;
+
+/// A rise this large is an amplifier change, dB: half the smallest change that
+/// must be caught (12 dB), far over how closely two sweeps of one thing repeat (~1 dB).
+pub const JUMP_DB: f64 = 6.0;
+/// Octave bands the like-for-like comparison reads (every speaker plays them).
+const MID_HZ: [f64; 5] = [250.0, 500.0, 1_000.0, 2_000.0, 4_000.0];
+/// Octave bands the ear check reads (as the Level step does).
+const EAR_HZ: [f64; 9] = [
+    63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
+];
+/// The sweep's sine against a full-scale peak: rms is 3 dB under the peak.
+const SINE_RMS_DB: f64 = 3.010_299_956_639_812;
+
+/// Shown when a sweep came back louder than the one before it, or than Level heard.
+pub const LOUDER: &str = "The sound got louder since the volume was checked, so measuring \
+     stopped. Go back to Level and check the volume again.";
+/// Shown when a sweep was itself too loud.
+pub const TOO_LOUD: &str = "That sweep was too loud for your ears, so measuring stopped. Go \
+     back to Level, turn the volume down and check it again.";
+
+/// How a sweep compares with the one it is checked against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Verdict {
+    Same,
+    /// Louder by this much, dB: stop.
+    Louder(f64),
+    /// Quieter by this much, dB: not dangerous.
+    Quieter(f64),
+}
+
+/// The pure comparison of two mid-band levels (dB).
+#[must_use]
+pub fn compare(before_db: f64, now_db: f64) -> Verdict {
+    let d = now_db - before_db;
+    if !d.is_finite() {
+        Verdict::Same
+    } else if d > JUMP_DB {
+        Verdict::Louder(d)
+    } else if d < -JUMP_DB {
+        Verdict::Quieter(-d)
+    } else {
+        Verdict::Same
+    }
+}
+
+/// Octave-band levels of `ir`'s magnitude response, dB (power mean over the octave).
+fn octaves(ir: &Ir, centres: &[f64]) -> Vec<f64> {
+    let n = ir.samples.len().next_power_of_two().max(1024);
+    let spec = flatfield_dsp::fft::rfft(&ir.samples, n);
+    let bin = ir.fs / n as f64;
+    centres
+        .iter()
+        .map(|&fc| {
+            let lo = ((fc / std::f64::consts::SQRT_2) / bin).ceil().max(1.0) as usize;
+            let hi = (((fc * std::f64::consts::SQRT_2) / bin).floor() as usize).min(n / 2);
+            if hi < lo {
+                return f64::NAN;
+            }
+            let p = spec[lo..=hi].iter().map(|c| c.norm_sqr()).sum::<f64>() / (hi - lo + 1) as f64;
+            10.0 * p.max(1e-30).log10()
+        })
+        .collect()
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.retain(|x| x.is_finite());
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The level of a speaker's transfer (correction already divided out), dB.
+#[must_use]
+pub fn mid_db(raw: &Ir) -> f64 {
+    median(octaves(raw, &MID_HZ))
+}
+
+/// One spot's guard: the Level step's expectation and each speaker's last sweep.
+#[derive(Clone, Debug)]
+pub struct Guard {
+    /// What Level heard, as a transfer level ([`mid_db`]'s scale).
+    level_db: Option<f64>,
+    last: Vec<(String, f64)>,
+    sensitivity: f64,
+    ear_limit: f64,
+    cal: Option<Calibration>,
+}
+
+impl Guard {
+    /// `level_dbfs` is the measuring level Level's reading is for.
+    #[must_use]
+    pub fn new(reading: Option<&LevelReading>, cal: Option<&Calibration>, level_dbfs: f64) -> Self {
+        let trusted = reading.is_some_and(|r| r.calibrated);
+        let sensitivity = cal
+            .and_then(Calibration::sensitivity_dbfs_at_94)
+            .filter(|_| trusted)
+            .unwrap_or(NOMINAL_SENSITIVITY_DBFS);
+        // SPL = transfer + level − 3 dB (rms) − sensitivity + 94, so back again.
+        let level_db = reading.map(|r| {
+            let mid: Vec<f64> = r
+                .bands
+                .iter()
+                .filter(|(f, _)| MID_HZ.contains(f))
+                .map(|(_, spl)| spl - spl_from_dbfs(0.0, sensitivity) - level_dbfs + SINE_RMS_DB)
+                .collect();
+            median(mid)
+        });
+        Self {
+            level_db: level_db.filter(|v| v.is_finite()),
+            last: Vec::new(),
+            sensitivity,
+            ear_limit: EAR_LIMIT_SPL - if trusted { 0.0 } else { UNCALIBRATED_MARGIN_DB },
+            cal: cal.cloned(),
+        }
+    }
+
+    /// Check one sweep of `label` that played at `played_dbfs` through `filter`.
+    ///
+    /// # Errors
+    ///
+    /// The plain reason to stop: [`TOO_LOUD`] or [`LOUDER`].
+    pub fn check(
+        &mut self,
+        label: &str,
+        m: &MeasureResult,
+        filter: Option<&SweepFilter>,
+        played_dbfs: f64,
+    ) -> Result<(), MeasureError> {
+        let stop = |why: &str| Err(MeasureError::Audio(AudioError::NotDirect(why.into())));
+        let at_ear = octaves(&m.ir, &EAR_HZ)
+            .iter()
+            .zip(EAR_HZ)
+            .map(|(db, f)| {
+                let cal = self.cal.as_ref().map_or(0.0, |c| c.correction_db(f));
+                spl_from_dbfs(db + played_dbfs - SINE_RMS_DB, self.sensitivity) - cal
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        if at_ear > self.ear_limit {
+            return stop(TOO_LOUD);
+        }
+        let raw = filter.map_or_else(|| m.ir.clone(), |f| remove(&m.ir, &f.filters, f.gain_db));
+        let now = mid_db(&raw);
+        let before = match self.last.iter().position(|(l, _)| l == label) {
+            Some(i) => Some(std::mem::replace(&mut self.last[i].1, now)),
+            None => {
+                self.last.push((label.to_string(), now));
+                self.level_db
+            }
+        };
+        match before.map(|b| compare(b, now)) {
+            Some(Verdict::Louder(_)) => stop(LOUDER),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// True when a run ended because the volume changed since Level.
+#[must_use]
+pub fn is_volume_stop(err: &MeasureError) -> bool {
+    matches!(err, MeasureError::Audio(AudioError::NotDirect(m)) if m == LOUDER || m == TOO_LOUD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rises_over_six_db_stop_drops_and_small_moves_do_not() {
+        assert_eq!(compare(-40.0, -40.0 + 12.0), Verdict::Louder(12.0));
+        assert_eq!(compare(-40.0, -20.0), Verdict::Louder(20.0));
+        assert_eq!(compare(-40.0, -35.0), Verdict::Same);
+        assert_eq!(compare(-40.0, -52.0), Verdict::Quieter(12.0));
+        assert_eq!(compare(f64::NAN, -10.0), Verdict::Same);
+    }
+}

@@ -548,9 +548,7 @@ pub fn run_level(
                     None
                 } else if heard {
                     quiet.unheard_from = None;
-                    (quiet.db > 0.0
-                        && quiet.seen >= DECIDE_UPDATES
-                        && loudest <= req.ear_limit_spl)
+                    (quiet.db > 0.0 && quiet.seen >= DECIDE_UPDATES && loudest <= req.ear_limit_spl)
                         .then_some(0.0)
                 } else if quiet.db > 0.0 {
                     Some((quiet.db - RISE_DB).max(0.0))
@@ -563,9 +561,10 @@ pub fn run_level(
                     }
                     None
                 };
-                // At a quiet step only a heard sound is judged (what to turn down).
-                update.assessment = (quiet.db == 0.0 || heard || update.ended.is_some())
-                    .then_some(a);
+                // At a quiet step the person hears only what to act on: too loud to rise.
+                let too_loud = heard && loudest > req.ear_limit_spl;
+                update.assessment =
+                    (quiet.db == 0.0 || too_loud || update.ended.is_some()).then_some(a);
                 update.quieter_db = quiet.db;
                 on_update(&update);
                 if let Some(db) = next {
@@ -949,7 +948,10 @@ mod tests {
                 if a.reading_spl.is_none() && matches!(a.instruction, Instruction::TurnUp { .. }) {
                     turn_up_on_silence |= u.ended.is_none() && false;
                 }
-                if settled_s.is_none() && u.quieter_db == 0.0 && (a.instruction.is_settled() || a.usable) {
+                if settled_s.is_none()
+                    && u.quieter_db == 0.0
+                    && (a.instruction.is_settled() || a.usable)
+                {
                     settled_s = Some(u.t_s);
                 }
             }
@@ -1075,7 +1077,11 @@ mod tests {
     fn walked_away_and_sleep_end_the_sound() {
         let s = simulate(70.0, 85.0, 1e-4, never, |_| {});
         assert_eq!(ended(&s), Some(LevelEnd::TimeLimit));
-        assert!((s.out.last.t_s - req_noise() - MAX_S).abs() < 0.5, "{}", s.out.last.t_s);
+        assert!(
+            (s.out.last.t_s - req_noise() - MAX_S).abs() < 0.5,
+            "{}",
+            s.out.last.t_s
+        );
         static WALL: AtomicU64 = AtomicU64::new(0);
         fn wall() -> f64 {
             // One second of wall time per call; jumps 30 s after the 100th call.

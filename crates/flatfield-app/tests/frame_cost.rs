@@ -22,6 +22,10 @@ struct CountingBackend {
 }
 
 impl Backend for CountingBackend {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.enumerations.fetch_add(1, Ordering::SeqCst);
         self.inner.devices()

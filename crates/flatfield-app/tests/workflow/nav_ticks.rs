@@ -39,6 +39,10 @@ impl SettledLevel {
 }
 
 impl Backend for SettledLevel {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.measure.devices()
     }

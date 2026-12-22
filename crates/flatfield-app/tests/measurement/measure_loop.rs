@@ -159,6 +159,10 @@ impl Spy {
 }
 
 impl Backend for Spy {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         self.inner.devices()
     }

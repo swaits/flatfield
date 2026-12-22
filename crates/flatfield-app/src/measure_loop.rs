@@ -897,6 +897,22 @@ pub fn run_spot(
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
     let centres = push::centres();
+    // Every sweep is checked against the last of its speaker and what Level heard.
+    let level_dbfs = req.base.level_dbfs.min(req.base.ceiling_dbfs);
+    let guard = Mutex::new(crate::sweep_guard::Guard::new(
+        req.reading.as_ref(),
+        cal,
+        level_dbfs,
+    ));
+    let guarded = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
+        // As played: the level, less the clip-safety scale a boosting correction takes.
+        let at =
+            r.level_dbfs.min(r.ceiling_dbfs) + f.map_or(0.0, |f| 20.0 * clip_scale(r, f).log10());
+        let mut g = guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.check(label, &m, f, at).map(|()| m)
+    };
     // The safe ceiling: probed before the first spot's rounds, or the session's.
     let probed = req.ceiling.is_none();
     let ceiling: Vec<Ceiling> = if let Some(c) = &req.ceiling {
@@ -913,6 +929,7 @@ pub fn run_spot(
                     let delay = if lead { req.countdown_s } else { 0.0 };
                     play_channel(backend, r, ch, f, delay, lead, 0.0, events)
                 })
+                .and_then(|m| guarded(&ch.label, m, f, r))
             };
             out.push(safe_level::probe(
                 &ch.label, &req.base, &pre, &pre_by, &mut play,
@@ -1028,7 +1045,8 @@ pub fn run_spot(
                     let first = !probed && round == 1 && i == 0 && attempt == 0;
                     let delay = if first { req.countdown_s } else { 0.0 };
                     play_channel(backend, played_base, ch, f, delay, first, extra, events)
-                })?;
+                })
+                .and_then(|m| guarded(&ch.label, m, f, played_base))?;
                 let through = f.map(|f| played(base, f));
                 if let Some((rec, _)) = &req.record {
                     rec(&ch.label, &[ch.index], round, &m, through.clone());
@@ -1064,7 +1082,8 @@ pub fn run_spot(
                 let base = lifted.as_ref().unwrap_or(&req.base);
                 let m = with_timing_retakes(req, &sh, |_| {
                     play_together(backend, req, base, together.as_ref(), round, events)
-                })?;
+                })
+                .and_then(|m| guarded(TOGETHER_LABEL, m, together.as_ref(), base))?;
                 let outputs: Vec<_> = req.channels.iter().map(|c| c.index).collect();
                 let through = together.as_ref().map(|f| played(base, f));
                 if let Some((rec, _)) = &req.record {

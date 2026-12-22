@@ -49,6 +49,10 @@ impl PwLaptop {
 }
 
 impl Backend for PwLaptop {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         Ok(flatfield_audio::pipewire::parse_dump(GRAPH)?.devices())
     }
@@ -161,6 +165,10 @@ struct Unreadable {
 }
 
 impl Backend for Unreadable {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.inner.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         if self.fail_first.load(Ordering::SeqCst) > 0 {
             self.fail_first.fetch_sub(1, Ordering::SeqCst);

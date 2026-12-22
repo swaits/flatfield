@@ -62,6 +62,10 @@ impl Laptop {
 }
 
 impl Backend for Laptop {
+    fn checks_mic_volume(&self, i: &str) -> bool {
+        self.level.checks_mic_volume(i)
+    }
+
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let mut d = vec![
             dev("default", "", true, true),
