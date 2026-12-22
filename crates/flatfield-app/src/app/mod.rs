@@ -462,9 +462,6 @@ impl FlatfieldApp {
             opened_from_disk: false,
             recovery_notice: None,
         };
-        if is_fake_audio {
-            app.export.set_open_folder_fn(|_| Ok(()));
-        }
         app.refresh_recents();
         support::set_log_state_dir(app.state_dir.clone());
         app.last_crash = support::read_last_crash(app.state_dir.as_deref());

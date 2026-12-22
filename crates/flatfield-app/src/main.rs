@@ -63,6 +63,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = FlatfieldApp::new(cc, backend, fake);
+            if !fake {
+                let export = app.export_state_mut();
+                export.set_open_folder_fn(flatfield_app::export_step::open_folder_system);
+            }
             if let Some(path) = session {
                 app.begin_open_session(path);
             }

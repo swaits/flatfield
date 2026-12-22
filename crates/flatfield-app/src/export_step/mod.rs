@@ -239,7 +239,7 @@ impl ExportState {
             pending: None,
             failed_fit: None,
             level_difference_db: 0.0,
-            open_folder_fn: open_folder_system,
+            open_folder_fn: |_| Ok(()),
             open_error: None,
         }
     }
@@ -376,7 +376,8 @@ impl ExportState {
         self.save_delay = Duration::from_millis(ms);
     }
 
-    /// Replace the system folder opener (used in tests so no window opens).
+    /// What "Open folder" does. Nothing by default, so no test can open a window: only the
+    /// program itself sets [`open_folder_system`].
     pub fn set_open_folder_fn(&mut self, opener: fn(&Path) -> Result<(), String>) {
         self.open_folder_fn = opener;
     }
@@ -1084,7 +1085,7 @@ impl ExportState {
 }
 
 /// Open `dir` in the platform's file manager.
-pub(crate) fn open_folder_system(dir: &Path) -> Result<(), String> {
+pub fn open_folder_system(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err("the folder is not on disk anymore".to_string());
     }

@@ -64,7 +64,9 @@ jobs:
             sleep 0.1
           done
           pw-cli info 0 >/dev/null
-          prlimit --core=1:1 -- just test
+          # The container runs as root, which may write in read-only folders. Tests that a
+          # save fails there need that power gone.
+          setpriv --bounding-set=-dac_override,-dac_read_search prlimit --core=1:1 -- just test
 
   deny:
     runs-on: ubuntu-latest
