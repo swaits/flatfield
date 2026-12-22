@@ -40,7 +40,7 @@ impl Default for CombineConfig {
         CombineConfig {
             want: 3,
             band_hz: (100.0, 16_000.0),
-            guard_s: 0.05,
+            guard_s: 0.15,
             tail_fraction: 0.25,
         }
     }

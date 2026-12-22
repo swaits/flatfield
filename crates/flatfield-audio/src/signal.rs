@@ -128,8 +128,10 @@ pub fn measure_meters(samples: &[f64]) -> Meters {
     }
     let (mut sq, mut peak) = (0.0f64, 0.0f64);
     for &s in samples {
-        sq += s * s;
-        peak = peak.max(s.abs());
+        if s.is_finite() {
+            sq += s * s;
+            peak = peak.max(s.abs());
+        }
     }
     Meters {
         rms_dbfs: linear_to_dbfs((sq / samples.len() as f64).sqrt()),

@@ -227,3 +227,157 @@ fn outlier_onset_take_aligns_by_cross_correlation() {
     let err = max_err_vs_truth(&c.ir, &sim);
     assert!(err <= 0.1, "combined error {err:.4} dB");
 }
+
+#[test]
+fn zero_fill_gap_take_is_rejected() {
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+    use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+
+    let mut sim = SimSystem::flat(FS);
+    sim.gain = 0.1;
+    sim.snr_db = Some(70.0);
+    let sw = Sweep::new(SweepParams::laptop(FS));
+    let rp = RefParams::default_at(FS);
+    let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, 1.0);
+    let played = plan.render(&sw, &rp.signal())[0].clone();
+    let cfg = TimingConfig::default();
+
+    let take_gapped = |seed: u64, gap: usize| -> Ir {
+        let mut s = sim.clone();
+        s.seed = seed;
+        let mut cap = s.run(&played, (FS * 0.5) as usize);
+        if gap > 0 {
+            let start = (3.0 * FS) as usize;
+            cap[start..start + gap].fill(0.0);
+        }
+        timing::analyze(&cap, &plan, &sw, &rp.signal(), &cfg)
+            .expect("analyze")
+            .ir
+    };
+    let clean = [
+        take_gapped(101, 0),
+        take_gapped(102, 0),
+        take_gapped(103, 0),
+    ];
+    let c_clean = combine(&clean, &CombineConfig::default());
+    assert!(
+        c_clean.takes.iter().all(|t| t.verdict == Verdict::Kept),
+        "clean takes must be kept: {:?}",
+        c_clean.takes
+    );
+
+    for gap in [512, 1024, 2048] {
+        let takes = [
+            take_gapped(101, 0),
+            take_gapped(102, 0),
+            take_gapped(103, gap),
+        ];
+        let c = combine(&takes, &CombineConfig::default());
+        assert!(
+            matches!(c.takes[2].verdict, Verdict::Spoiled { .. }),
+            "gap {gap} must be marked Spoiled: {:?}",
+            c.takes
+        );
+        assert!(c.need_retake, "gap {gap} must need retake");
+    }
+
+    // Reach: smallest zero-fill gap caught at 48 kHz and its worst 1/12-oct error in dB.
+    let grid = log_grid(BAND.0, BAND.1, 12);
+    let clean_db: Vec<f64> = response(&clean[2].samples, clean[2].fs, clean[2].t0, &grid)
+        .into_iter()
+        .map(db)
+        .collect();
+    for gap in [32, 48, 64, 96, 128, 256, 512, 1024] {
+        let g = take_gapped(103, gap);
+        let c = combine(
+            &[clean[0].clone(), clean[1].clone(), g.clone()],
+            &CombineConfig::default(),
+        );
+        let worst = response(&g.samples, g.fs, g.t0, &grid)
+            .into_iter()
+            .zip(&clean_db)
+            .map(|(v, &ref_db)| (db(v) - ref_db).abs())
+            .fold(0.0f64, f64::max);
+        println!(
+            "REACH zero-fill {gap} samples: {:?}, worst 1/12-oct error {worst:.2} dB",
+            c.takes[2].verdict
+        );
+    }
+}
+
+#[test]
+fn takes_differing_only_in_played_level_stay_kept_and_real_noise_burst_is_spoiled() {
+    use flatfield_dsp::repeats::combine_played;
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+
+    let mut sim = SimSystem::laptop(FS);
+    sim.snr_db = None;
+    let base_sw = sweep();
+    let levels = [0.0, -10.0, -20.0];
+    let room_noise = 3e-5;
+
+    let make_take = |lvl_db: f64, seed: u64, burst_at_s: Option<f64>| -> Ir {
+        let params = SweepParams {
+            taper_hz: 0.0,
+            f1: 5.0,
+            f2: 24_000.0,
+            len: 1 << 18,
+            fs: FS,
+            fade_in: 12000,
+            fade_out: 2400,
+            amplitude: base_sw.params.amplitude * 10f64.powf(lvl_db / 20.0),
+        };
+        let sw = Sweep::new(params);
+        let mut cap = sim.run(&sw.signal, FS as usize);
+        let mut rng = Rng::new(seed);
+        for v in &mut cap {
+            *v += room_noise * rng.gaussian();
+        }
+        if let Some(at) = burst_at_s {
+            // 200 ms room burst calibrated so the IR noise score rises by ~9 dB.
+            let start = (at * FS) as usize;
+            let len = (0.2 * FS) as usize;
+            for v in &mut cap[start..start + len] {
+                *v += 26.0 * room_noise * rng.gaussian();
+            }
+        }
+        let full = deconv::deconvolve(&cap, &sw);
+        deconv::linear_ir(&full, PRE, IR_LEN)
+    };
+
+    let clean_takes = vec![
+        make_take(levels[0], 201, None),
+        make_take(levels[1], 202, None),
+        make_take(levels[2], 203, None),
+    ];
+    let kept = combine_played(&clean_takes, &levels, &CombineConfig::default());
+    for (lvl, t) in levels.iter().zip(&kept.takes) {
+        println!(
+            "LEVEL {lvl:+.0} dB clean: adj_noise={:.2} dB, verdict={:?}",
+            t.noise_db, t.verdict
+        );
+        assert_eq!(t.verdict, Verdict::Kept, "clean {lvl} dB take spoiled");
+    }
+    assert!(!kept.need_retake, "clean multi-level takes need no retake");
+
+    let burst_takes = vec![
+        clean_takes[0].clone(),
+        clean_takes[1].clone(),
+        make_take(levels[2], 203, Some(4.8)),
+    ];
+    let spoiled = combine_played(&burst_takes, &levels, &CombineConfig::default());
+    for (lvl, t) in levels.iter().zip(&spoiled.takes) {
+        println!(
+            "LEVEL {lvl:+.0} dB w/ +9 dB burst on -20: adj_noise={:.2} dB, verdict={:?}",
+            t.noise_db, t.verdict
+        );
+    }
+    assert_eq!(spoiled.takes[0].verdict, Verdict::Kept);
+    assert_eq!(spoiled.takes[1].verdict, Verdict::Kept);
+    assert!(
+        matches!(spoiled.takes[2].verdict, Verdict::Spoiled { excess_db } if excess_db > 6.0),
+        "9 dB burst must spoil -20 dB take: {:?}",
+        spoiled.takes[2].verdict
+    );
+    assert!(spoiled.need_retake, "real burst must ask for retake");
+}

@@ -590,6 +590,9 @@ pub fn measure_spot(
                         }
                         res => res?,
                     };
+                    if res.clipping {
+                        return Err(MeasureError::Clipped);
+                    }
                     known_latency.set(Some(
                         known_latency
                             .get()
@@ -728,7 +731,7 @@ mod tests {
                 let mut rng = Rng::new(99);
                 let start = 2 * 48_000;
                 for v in &mut y[start..start + 9_600] {
-                    *v += 0.5 * rng.gaussian();
+                    *v += 0.15 * rng.gaussian();
                 }
             }
             y

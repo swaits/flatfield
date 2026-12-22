@@ -60,6 +60,12 @@ struct Probe {
     faint: AtomicBool,
     /// While set, nothing plays: the person is still reading the screen.
     hold: AtomicBool,
+    /// Inject a +10 dB peaking mismatch on close-mic sweeps (wrong speaker response).
+    wrong_speaker: AtomicBool,
+    /// Silence the sweep body while keeping timing chirps intact ("No sound heard").
+    zero_sweep_body: AtomicBool,
+    /// Make this many upcoming sweeps clip.
+    clip_plays: AtomicUsize,
 }
 
 impl Probe {
@@ -172,6 +178,31 @@ impl Backend for Laptop {
             .is_ok();
         if missed || self.probe.deaf.load(Ordering::SeqCst) {
             cap.samples.fill(0.0);
+        } else if self.probe.zero_sweep_body.load(Ordering::SeqCst) {
+            let sw =
+                flatfield_dsp::sweep::Sweep::new(flatfield_dsp::sweep::SweepParams::laptop(FS));
+            let rp = flatfield_dsp::timing::RefParams::default_at(FS);
+            let plan = flatfield_dsp::timing::StimulusPlan::new(
+                1,
+                0,
+                0,
+                &sw,
+                &rp,
+                flatfield_audio::DEFAULT_PLAN_TAIL_S,
+            );
+            let s0 = (cap.playback_start + plan.sweep_pos).min(cap.samples.len());
+            let s1 = (cap.playback_start + plan.end_ref_pos.saturating_sub(2_400))
+                .min(cap.samples.len());
+            cap.samples[s0..s1].fill(0.0);
+        } else if self
+            .probe
+            .clip_plays
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            for v in &mut cap.samples {
+                *v *= 200.0;
+            }
         }
         Ok(cap)
     }
@@ -271,11 +302,23 @@ fn at_measure_probed(
             } else {
                 NEAR
             };
-            hear(
+            let mut y = hear(
                 p,
                 flag.load(Ordering::SeqCst).then_some(near),
                 seen.sequence.fetch_add(1, Ordering::SeqCst) + 1,
-            )
+            );
+            if flag.load(Ordering::SeqCst) && seen.wrong_speaker.load(Ordering::SeqCst) {
+                let mismatch = Cascade::from_specs(
+                    &[FilterSpec::Peaking {
+                        f0: 300.0,
+                        q: 1.0,
+                        gain_db: 10.0,
+                    }],
+                    FS,
+                );
+                mismatch.process(&mut y);
+            }
+            y
         }),
     });
     let sessions = dir.join("sessions");
@@ -1249,4 +1292,183 @@ fn a_sweep_heard_only_12_db_louder_needs_no_step() {
         "{loudest}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrong_speaker_close_mic_is_refused_and_valid_shapes_kept() {
+    let dir = test_dir();
+    let probe = Arc::new(Probe::default());
+    let (mut h, close) = at_close_mic_probed(Vec2::new(1280.0, 800.0), false, &dir, probe.clone());
+    close.store(true, Ordering::SeqCst);
+    probe.wrong_speaker.store(true, Ordering::SeqCst);
+
+    click(&mut h, "Measure left speaker up close");
+    step_until(&mut h, |s| !s.is_measuring());
+    let msg = h
+        .state()
+        .error_message()
+        .expect("wrong speaker should refuse")
+        .to_string();
+    assert!(
+        msg.contains("Left"),
+        "expected message naming Left speaker, got: {msg}"
+    );
+    assert!(h.state().close_mic_curves().is_empty(), "not kept");
+    assert_eq!(h.state().close_mic_next().as_deref(), Some("Left"));
+
+    // Clean control (plus scalar gain difference) succeeds.
+    probe.wrong_speaker.store(false, Ordering::SeqCst);
+    click(&mut h, "Try again");
+    step_until(&mut h, |s| !s.is_measuring());
+    assert_eq!(h.state().error_message(), None);
+    assert_eq!(h.state().close_mic_curves().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_mic_can_be_skipped_after_failure_and_restores_on_reopen() {
+    let dir = test_dir();
+    let probe = Arc::new(Probe::default());
+    let (mut h, close) = at_close_mic_probed(Vec2::new(1280.0, 800.0), false, &dir, probe.clone());
+    close.store(true, Ordering::SeqCst);
+    probe.wrong_speaker.store(true, Ordering::SeqCst);
+
+    click(&mut h, "Measure left speaker up close");
+    step_until(&mut h, |s| !s.is_measuring());
+    click(&mut h, "Try again");
+    step_until(&mut h, |s| !s.is_measuring());
+    click(&mut h, "Try again");
+    step_until(&mut h, |s| !s.is_measuring());
+
+    assert!(h.state().error_message().is_some());
+    assert!(
+        h.query_by_label("Continue without it").is_some(),
+        "expected Continue without it button after close-mic failure"
+    );
+    assert!(
+        h.query_by_label_contains("If you continue, the deepest bass is left as it is.")
+            .is_some(),
+        "expected plain-language loss line"
+    );
+
+    click(&mut h, "Continue without it");
+    step_until(&mut h, |s| s.solved_review().is_some());
+    assert_eq!(h.state().close_mic_next(), None);
+    assert!(h.state().step_ticked(Screen::Review));
+    let before = h.state().solved_review().expect("solved").clone();
+
+    h.state_mut().finish_autosave();
+    let path = h.state().active_session_path().expect("autosaved");
+
+    // Reopen into a fresh instance and verify identical skipped state & correction.
+    let probe2 = Arc::new(Probe::default());
+    let (mut h2, _) = at_measure_probed(Vec2::new(1280.0, 800.0), false, &dir, probe2);
+    h2.state_mut().open_session(path);
+    step_until(&mut h2, |s| s.solved_review().is_some());
+    assert_eq!(h2.state().close_mic_next(), None);
+    assert!(h2.state().step_ticked(Screen::Review));
+    let after = h2.state().solved_review().expect("reopened solve");
+    assert_eq!(before.primary.correction, after.primary.correction);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Offscreen wgpu renders at 1280 and 390 wide for every new bad-takes message.
+#[test]
+#[ignore = "writes screenshots"]
+fn badtakes_screenshots() {
+    let out = std::env::var_os("FLATFIELD_SHOTS")
+        .map_or_else(|| PathBuf::from("/tmp/badtakes-shots"), PathBuf::from);
+    std::fs::create_dir_all(&out).unwrap();
+
+    for (w, hgt) in [(1280.0f32, 800.0f32), (390.0f32, 844.0f32)] {
+        let wi = w as usize;
+        // 1. Wrong-speaker close-mic error + "Continue without it" + loss line.
+        {
+            let dir = test_dir();
+            let probe = Arc::new(Probe::default());
+            let (mut h, close) = at_close_mic_probed(Vec2::new(w, hgt), true, &dir, probe.clone());
+            close.store(true, Ordering::SeqCst);
+            probe.wrong_speaker.store(true, Ordering::SeqCst);
+            h.get_all_by_role(egui::Role::Button)
+                .find(|n| {
+                    n.accesskit_node()
+                        .label()
+                        .is_some_and(|l| l.contains("up close"))
+                })
+                .expect("close-mic button")
+                .click();
+            step_until(&mut h, |s| !s.is_measuring());
+            assert!(
+                h.state()
+                    .error_message()
+                    .is_some_and(|m| m.contains("doesn't match")),
+                "expected wrong speaker error, got {:?}",
+                h.state().error_message()
+            );
+            h.run_steps(3);
+            let f = out.join(format!("wrong-speaker-{wi}.png"));
+            h.render().expect("render").save(&f).unwrap();
+            println!("saved {}", f.display());
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. "No sound heard" error banner (chirps intact, sweep silenced).
+        {
+            let dir = test_dir();
+            let probe = Arc::new(Probe::default());
+            let (mut h, _) = at_measure_probed(Vec2::new(w, hgt), true, &dir, probe.clone());
+            probe.zero_sweep_body.store(true, Ordering::SeqCst);
+            h.get_all_by_role(egui::Role::Button)
+                .find(|n| {
+                    n.accesskit_node()
+                        .label()
+                        .is_some_and(|l| l.to_lowercase().contains("spot 1"))
+                })
+                .expect("spot 1 button")
+                .click();
+            step_until(&mut h, |s| !s.is_measuring());
+            assert!(
+                h.state()
+                    .error_message()
+                    .is_some_and(|m| m.contains("No sound heard")),
+                "expected No sound heard, got {:?}",
+                h.state().error_message()
+            );
+            h.run_steps(3);
+            let f = out.join(format!("no-sound-{wi}.png"));
+            h.render().expect("render").save(&f).unwrap();
+            println!("saved {}", f.display());
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Clipped-sweep quieter retake note visible during measurement.
+        {
+            let dir = test_dir();
+            let probe = Arc::new(Probe::default());
+            let (mut h, _) = at_measure_probed(Vec2::new(w, hgt), true, &dir, probe.clone());
+            probe.clip_plays.store(1, Ordering::SeqCst);
+            h.get_all_by_role(egui::Role::Button)
+                .find(|n| {
+                    n.accesskit_node()
+                        .label()
+                        .is_some_and(|l| l.to_lowercase().contains("spot 1"))
+                })
+                .expect("spot 1 button")
+                .click();
+            step_until(&mut h, |s| {
+                s.loop_view_of(0).is_some_and(|v| !v.notes.is_empty()) || !s.is_measuring()
+            });
+            probe.hold.store(true, Ordering::SeqCst);
+            h.run_steps(3);
+            let f = out.join(format!("clipped-note-{wi}.png"));
+            h.render().expect("render").save(&f).unwrap();
+            println!("saved {}", f.display());
+            probe.hold.store(false, Ordering::SeqCst);
+            step_until(&mut h, |s| !s.is_measuring());
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

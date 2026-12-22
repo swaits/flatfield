@@ -573,20 +573,37 @@ impl SpotMeasurement {
             })
             .collect();
 
+        let clipped = |cap: &SessionCapture| {
+            cap.entry.timing.as_ref().is_some_and(|t| t.clipping)
+                || cap.samples.iter().any(|&s| s.abs() >= 0.999)
+        };
         let mut curves = Vec::new();
         let mut targets = Vec::new();
         for ((label, takes), row) in by_label.into_iter().zip(analysed) {
             let mut irs = Vec::new();
             let mut levels = Vec::new();
             let mut f_lo = crate::plot::NEARFIELD_F1_HZ;
+            let base_level = takes
+                .iter()
+                .filter(|c| !clipped(c))
+                .find_map(|c| c.entry.stimulus)
+                .map(|s| s.effective_level_dbfs);
             for (cap, a) in takes.iter().zip(row) {
+                if clipped(cap) {
+                    continue;
+                }
                 let Some((f1, res)) = a else {
                     continue;
                 };
                 f_lo = f1.max(crate::plot::NEARFIELD_F1_HZ);
                 if let Ok(analysis) = res {
-                    // A sweep played through a correction: divide out exactly what
-                    // was played, leaving the speaker's own response.
+                    // Track both correction attenuation and sweep level changes so louder
+                    // rounds never falsely mark earlier quieter rounds spoiled.
+                    let lift = cap
+                        .entry
+                        .stimulus
+                        .zip(base_level)
+                        .map_or(0.0, |(s, b)| s.effective_level_dbfs - b);
                     let cfg = CombineConfig::default();
                     let (ir, level) = match &cap.entry.played_through {
                         Some(p) => {
@@ -598,9 +615,9 @@ impl SpotMeasurement {
                                 analysis.ir.fs,
                                 cfg.band_hz,
                             );
-                            (remove(&analysis.ir, &f, p.gain_db), level)
+                            (remove(&analysis.ir, &f, p.gain_db), level + lift)
                         }
-                        None => (analysis.ir, 0.0),
+                        None => (analysis.ir, lift),
                     };
                     irs.push(ir);
                     levels.push(level);
@@ -702,6 +719,80 @@ pub fn join_close_mic(
     Some((out, fc))
 }
 
+/// Check whether a close-mic curve agrees with a speaker's ear spots over the
+/// join range (up to at least 2 kHz) within the spots' own ear-to-ear spread.
+#[must_use]
+pub fn close_mic_agrees(ears: &[&MeasuredCurve], close: &MeasuredCurve) -> bool {
+    if ears.is_empty() {
+        return true;
+    }
+    let f = &ears[0].freqs_hz;
+    let fcs: Vec<f64> = ears
+        .iter()
+        .filter_map(|e| join_close_mic(e, close, None).map(|x| x.1))
+        .collect();
+    if fcs.is_empty() {
+        return false;
+    }
+    let lo = fcs.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = 2_000.0f64.max(fcs.iter().copied().fold(0.0f64, f64::max) * 2.0);
+    let idx: Vec<usize> = (0..f.len())
+        .filter(|&i| {
+            f[i] >= lo && f[i] <= hi && !close.is_quiet(i) && ears.iter().any(|e| !e.is_quiet(i))
+        })
+        .collect();
+    if idx.is_empty() {
+        return false;
+    }
+    let aligned: Vec<Vec<f64>> = ears
+        .iter()
+        .map(|e| {
+            let valid: Vec<usize> = idx.iter().copied().filter(|&i| !e.is_quiet(i)).collect();
+            let off = if valid.is_empty() {
+                0.0
+            } else {
+                valid
+                    .iter()
+                    .map(|&i| e.uncalibrated_db[i] - close.uncalibrated_db[i])
+                    .sum::<f64>()
+                    / valid.len() as f64
+            };
+            idx.iter()
+                .map(|&i| {
+                    if e.is_quiet(i) {
+                        f64::NAN
+                    } else {
+                        e.uncalibrated_db[i] - off
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let (mut sq_avg, mut sq_spread, mut n) = (0.0f64, 0.0f64, 0usize);
+    for (k, &i) in idx.iter().enumerate() {
+        let vals: Vec<f64> = aligned
+            .iter()
+            .map(|a| a[k])
+            .filter(|v| v.is_finite())
+            .collect();
+        if vals.is_empty() {
+            continue;
+        }
+        n += 1;
+        let emin = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let emax = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let emean = vals.iter().sum::<f64>() / vals.len() as f64;
+        sq_avg += (close.uncalibrated_db[i] - emean).powi(2);
+        sq_spread += (emax - emin).powi(2);
+    }
+    if n == 0 {
+        return false;
+    }
+    let rms_avg = (sq_avg / n as f64).sqrt();
+    let rms_spread = (sq_spread / n as f64).sqrt();
+    rms_avg <= rms_spread + 2.2
+}
+
 /// Each speaker's close-mic bass curve from a session's close-mic captures
 /// ([`flatfield_session::CaptureEntry::close_mic`]); the latest take of a speaker wins.
 #[must_use]
@@ -712,10 +803,12 @@ pub fn close_mic_curves(
     let ppm = session_drift_ppm(captures);
     let timing_cfg = TimingConfig::default();
     let mut out: Vec<SpeakerCurve> = Vec::new();
-    for cap in captures
-        .iter()
-        .filter(|c| c.entry.close_mic && !c.entry.spoiled)
-    {
+    for cap in captures.iter().filter(|c| {
+        c.entry.close_mic
+            && !c.entry.spoiled
+            && !c.entry.timing.as_ref().is_some_and(|t| t.clipping)
+            && !c.samples.iter().any(|&s| s.abs() >= 0.999)
+    }) {
         let Some((f1, sweep, reference, plan, x)) = capture_setup(cap) else {
             continue;
         };

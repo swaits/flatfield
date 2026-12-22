@@ -25,8 +25,8 @@ pub use flatfield_cal::CalStore;
 pub use flatfield_session::RecentSessions;
 pub use review::{ChannelModeChoice, Decisions, ReviewState, SolvedReview, TargetPreset};
 pub use spots::{
-    CLOSE_MIC_MAX_HZ, Dot, SpeakerCurve, SpotMeasurement, SpotStatus, join_close_mic,
-    max_difference_db,
+    CLOSE_MIC_MAX_HZ, Dot, SpeakerCurve, SpotMeasurement, SpotStatus, close_mic_agrees,
+    join_close_mic, max_difference_db,
 };
 pub use theme::ThemeMode;
 

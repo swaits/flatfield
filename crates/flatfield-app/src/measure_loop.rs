@@ -495,6 +495,9 @@ pub const MAX_TIMING_RETAKES: usize = 2;
 
 /// Plain words when a noise hid a sweep's timing chirp and it is taken again.
 const TIMING_RETAKE: &str = "A noise covered a timing chirp, so that sweep is measured again.";
+/// Plain words when a sweep clipped the mic and is repeated quieter.
+pub const CLIP_RETAKE: &str =
+    "That sweep was too loud for the microphone, so it is being repeated quieter";
 
 /// A timing error a noise can cause: that sweep is spoiled, not the spot.
 fn is_timing(e: &MeasureError) -> bool {
@@ -580,6 +583,82 @@ fn play_channel(
         .ok_or(MeasureError::Stopped)
 }
 
+/// Play one sweep (either all speakers together or a temporary probe push step) with
+/// dropout retakes. Probe push steps never keep takes so they allow inspecting clipped
+/// probe output to record the distortion/clip ceiling.
+fn play_one(
+    backend: &dyn Backend,
+    r: &MeasureRequest,
+    also: &[usize],
+    target_label: &str,
+    round: usize,
+    refuse_clipping: bool,
+    events: &Sender<SpotEvent>,
+) -> Result<MeasureResult, MeasureError> {
+    let fs = f64::from(r.sample_rate);
+    let p = r.preset.params(fs, 1.0);
+    let tail = batch_tail_samples(r);
+    let mut dropouts = 0;
+    let send = |phase: Phase, peak: Option<f64>, left_s: f64| {
+        let _ = events.send(SpotEvent {
+            target: target_label.into(),
+            repeat: round,
+            of: round,
+            phase,
+            input_peak_dbfs: peak,
+            overall: 0.0,
+            total_remaining_s: left_s,
+        });
+    };
+    loop {
+        let tx = events.clone();
+        let rp = RefParams::default_at(fs);
+        let plan = StimulusPlan::new(1, 0, 0, &Sweep::new(p), &rp, r.tail_s);
+        let label = target_label.to_string();
+        let progress = CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
+            let phase = if pos >= plan.sweep_pos && pos < plan.sweep_pos + p.len {
+                let m = pos - plan.sweep_pos;
+                Phase::Sweep {
+                    freq_hz: p.freq_at(m as f64),
+                    progress: m as f64 / p.len as f64,
+                    elapsed_s: m as f64 / fs,
+                    remaining_s: (p.len - m) as f64 / fs,
+                }
+            } else {
+                Phase::TimingChirp
+            };
+            let _ = tx.send(SpotEvent {
+                target: label.clone(),
+                repeat: round,
+                of: round,
+                phase,
+                input_peak_dbfs: Some(20.0 * peak.max(1e-12).log10()),
+                overall: 0.0,
+                total_remaining_s: (plan.len.saturating_sub(pos) + tail) as f64 / fs,
+            });
+        }));
+        match play_takes(backend, r.clone(), also, 1, Some(progress)) {
+            Ok(batch) => {
+                send(Phase::Analyzing, None, 0.0);
+                let res = analyze_batch(&batch, r)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Err(MeasureError::Stopped))?;
+                if refuse_clipping && res.clipping {
+                    return Err(MeasureError::Clipped);
+                }
+                return Ok(res);
+            }
+            Err(MeasureError::Audio(AudioError::Backend(m)))
+                if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
+            {
+                dropouts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Play the sweep on every speaker at once (one stimulus on every output) through
 /// `filter` (`None`: the plain sweep).
 fn play_together(
@@ -596,80 +675,36 @@ fn play_together(
     r.ref_channel = primary;
     r.sweep_filter = filter.cloned();
     let also: Vec<usize> = req.channels[1..].iter().map(|c| c.index).collect();
-    let fs = f64::from(r.sample_rate);
-    let p = r.preset.params(fs, 1.0);
-    let tail = batch_tail_samples(&r);
-    let mut dropouts = 0;
-    let send = |phase: Phase, peak: Option<f64>, left_s: f64| {
-        let _ = events.send(SpotEvent {
-            target: TOGETHER_LABEL.into(),
-            repeat: round,
-            of: round,
-            phase,
-            input_peak_dbfs: peak,
-            overall: 0.0,
-            total_remaining_s: left_s,
-        });
-    };
-    loop {
-        let tx = events.clone();
-        let rp = RefParams::default_at(fs);
-        let plan = StimulusPlan::new(1, 0, 0, &Sweep::new(p), &rp, r.tail_s);
-        let progress = CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
-            let phase = if pos >= plan.sweep_pos && pos < plan.sweep_pos + p.len {
-                let m = pos - plan.sweep_pos;
-                Phase::Sweep {
-                    freq_hz: p.freq_at(m as f64),
-                    progress: m as f64 / p.len as f64,
-                    elapsed_s: m as f64 / fs,
-                    remaining_s: (p.len - m) as f64 / fs,
-                }
-            } else {
-                Phase::TimingChirp
-            };
-            let _ = tx.send(SpotEvent {
-                target: TOGETHER_LABEL.into(),
-                repeat: round,
-                of: round,
-                phase,
-                input_peak_dbfs: Some(20.0 * peak.max(1e-12).log10()),
-                overall: 0.0,
-                total_remaining_s: (plan.len.saturating_sub(pos) + tail) as f64 / fs,
-            });
-        }));
-        match play_takes(backend, r.clone(), &also, 1, Some(progress)) {
-            Ok(batch) => {
-                send(Phase::Analyzing, None, 0.0);
-                return analyze_batch(&batch, &r)
-                    .into_iter()
-                    .next()
-                    .unwrap_or(Err(MeasureError::Stopped));
-            }
-            Err(MeasureError::Audio(AudioError::Backend(m)))
-                if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
-            {
-                dropouts += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    play_one(backend, &r, &also, TOGETHER_LABEL, round, true, events)
 }
 
-/// Run `take` again while it fails on a timing error (a noise over the timing chirp),
-/// up to [`MAX_TIMING_RETAKES`] times; `take` gets the attempt number (0 first).
-fn with_timing_retakes(
+/// Run `take` again while it fails on a timing error (up to [`MAX_TIMING_RETAKES`] times)
+/// or clips (when `allow_quieter`, dropping 10 dB each retry, bounded by `MIN_LEVEL_DBFS`).
+fn with_spoiled_retakes(
     req: &LoopRequest,
     sh: &Shared<'_>,
-    mut take: impl FnMut(usize) -> Result<MeasureResult, MeasureError>,
+    base: &mut MeasureRequest,
+    allow_quieter: bool,
+    mut take: impl FnMut(&MeasureRequest, usize) -> Result<MeasureResult, MeasureError>,
 ) -> Result<MeasureResult, MeasureError> {
     let mut attempt = 0;
     loop {
-        match take(attempt) {
+        match take(base, attempt) {
             Err(e)
                 if is_timing(&e) && attempt < MAX_TIMING_RETAKES && !req.base.stop.is_stopped() =>
             {
                 attempt += 1;
                 sh.update(|v| v.notes.push(TIMING_RETAKE.to_string()));
+            }
+            Err(MeasureError::Clipped)
+                if allow_quieter
+                    && attempt < MAX_TIMING_RETAKES
+                    && base.level_dbfs > crate::app::MIN_LEVEL_DBFS + 1e-6
+                    && !req.base.stop.is_stopped() =>
+            {
+                attempt += 1;
+                base.level_dbfs = (base.level_dbfs - 10.0).max(crate::app::MIN_LEVEL_DBFS);
+                sh.update(|v| v.notes.push(CLIP_RETAKE.to_string()));
             }
             r => return r,
         }
@@ -931,6 +966,8 @@ pub fn run_spot(
         g.check(label, &m, f, at).map(|()| m)
     };
     // The safe ceiling: probed before the first spot's rounds, or the session's.
+    let mut play_level = req.base.level_dbfs;
+    let mut spot_base_level: Vec<Option<f64>> = vec![None; labels.len()];
     let probed = req.ceiling.is_none();
     let ceiling: Vec<Ceiling> = if let Some(c) = &req.ceiling {
         c.clone()
@@ -938,18 +975,35 @@ pub fn run_spot(
         let (pre, pre_by) = safe_level::pre_ceiling(req.reading.as_ref(), &req.base);
         let mut out = Vec::new();
         for (i, ch) in req.channels.iter().enumerate() {
+            let mut base_p = req.base.clone();
+            base_p.level_dbfs = base_p.level_dbfs.min(play_level);
             let mut first = i == 0;
             let mut play = |r: &MeasureRequest, f: Option<&SweepFilter>| {
                 let beeps = std::mem::take(&mut first);
-                with_timing_retakes(req, &sh, |attempt| {
-                    let lead = beeps && attempt == 0;
-                    let delay = if lead { req.countdown_s } else { 0.0 };
-                    play_channel(backend, r, ch, f, delay, lead, 0.0, events)
-                })
-                .and_then(|m| guarded(&ch.label, m, f, r))
+                let mut r_try = r.clone();
+                if f.is_none() {
+                    r_try.level_dbfs = r_try.level_dbfs.min(play_level);
+                }
+                let m =
+                    with_spoiled_retakes(req, &sh, &mut r_try, f.is_none(), |req_try, attempt| {
+                        let lead = beeps && attempt == 0;
+                        let delay = if lead { req.countdown_s } else { 0.0 };
+                        if let Some(sf) = f {
+                            let mut rp = req_try.clone();
+                            rp.output_channel = ch.index;
+                            rp.ref_channel = ch.index;
+                            rp.sweep_filter = Some(sf.clone());
+                            return play_one(backend, &rp, &[], &ch.label, 1, false, events);
+                        }
+                        play_channel(backend, req_try, ch, f, delay, lead, 0.0, events)
+                    })?;
+                if f.is_none() {
+                    play_level = play_level.min(m.effective_level_dbfs);
+                }
+                guarded(&ch.label, m, f, &r_try)
             };
             out.push(safe_level::probe(
-                &ch.label, &req.base, &pre, &pre_by, &mut play,
+                &ch.label, &base_p, &pre, &pre_by, &mut play,
             )?);
             if stopped() {
                 return Err(MeasureError::Stopped);
@@ -1050,21 +1104,33 @@ pub fn run_spot(
             for (i, ch) in req.channels.iter().enumerate() {
                 let f = filters.as_ref().map(|f| &f[i]);
                 let extra = (n_targets - i - 1) as f64 * sweep_s;
-                let base = &req.base;
-                let lifted = f.map(|f| {
-                    let mut b = base.clone();
-                    b.level_dbfs = base.level_dbfs.min(base.ceiling_dbfs)
-                        + safe_level::lift_db(base, f, &ceiling_of(&ch.label));
-                    b
-                });
-                let played_base = lifted.as_ref().unwrap_or(base);
-                let m = with_timing_retakes(req, &sh, |attempt| {
-                    let first = !probed && round == 1 && i == 0 && attempt == 0;
-                    let delay = if first { req.countdown_s } else { 0.0 };
-                    play_channel(backend, played_base, ch, f, delay, first, extra, events)
-                })
-                .and_then(|m| guarded(&ch.label, m, f, played_base))?;
-                let through = f.map(|f| played(base, f));
+                let mut base = req.base.clone();
+                base.level_dbfs = base.level_dbfs.min(play_level);
+                let mut played_base = match f {
+                    Some(f) => {
+                        let mut b = base.clone();
+                        b.level_dbfs = base.level_dbfs.min(base.ceiling_dbfs)
+                            + safe_level::lift_db(&base, f, &ceiling_of(&ch.label));
+                        b
+                    }
+                    None => base.clone(),
+                };
+                let before_play = played_base.level_dbfs.min(played_base.ceiling_dbfs);
+                let m =
+                    with_spoiled_retakes(req, &sh, &mut played_base, true, |req_try, attempt| {
+                        let first = !probed && round == 1 && i == 0 && attempt == 0;
+                        let delay = if first { req.countdown_s } else { 0.0 };
+                        play_channel(backend, req_try, ch, f, delay, first, extra, events)
+                    })?;
+                let m = guarded(&ch.label, m, f, &played_base)?;
+                if m.effective_level_dbfs - before_play < -1e-6 {
+                    play_level = play_level.min(m.effective_level_dbfs);
+                    if f.is_none() {
+                        base.level_dbfs = play_level;
+                    }
+                }
+                let base_lvl = *spot_base_level[i].get_or_insert(m.effective_level_dbfs);
+                let through = f.map(|f| played(&base, f));
                 if let Some((rec, _)) = &req.record {
                     rec(&ch.label, &[ch.index], round, &m, through.clone());
                 }
@@ -1077,38 +1143,51 @@ pub fn run_spot(
                 });
                 tests.push((
                     f.map(|f| {
-                        let boost = played_db(played_base, f, &centres);
+                        let boost = played_db(&played_base, f, &centres);
                         let drive = boost.iter().map(|d| d + under.min(0.0)).collect();
                         (boost, drive)
                     }),
                     push::band_thd(&m.ir, &m.full, &thd_sweep, &centres),
                 ));
-                let lift = played_base.level_dbfs - base.level_dbfs;
-                new.push(take_of(played_base, &m, f, lift));
+                let lift = m.effective_level_dbfs - base_lvl;
+                new.push(take_of(&base, &m, f, lift));
                 if stopped() {
                     return Err(MeasureError::Stopped);
                 }
             }
             if both {
-                let lifted = together.as_ref().map(|f| {
-                    let mut b = req.base.clone();
-                    b.level_dbfs = req.base.level_dbfs.min(req.base.ceiling_dbfs)
-                        + safe_level::lift_db(&req.base, f, &together_ceiling);
-                    b
-                });
-                let base = lifted.as_ref().unwrap_or(&req.base);
-                let m = with_timing_retakes(req, &sh, |_| {
-                    play_together(backend, req, base, together.as_ref(), round, events)
-                })
-                .and_then(|m| guarded(TOGETHER_LABEL, m, together.as_ref(), base))?;
+                let mut base_r = req.base.clone();
+                base_r.level_dbfs = base_r.level_dbfs.min(play_level);
+                let mut base = match &together {
+                    Some(f) => {
+                        let mut b = base_r.clone();
+                        b.level_dbfs = base_r.level_dbfs.min(base_r.ceiling_dbfs)
+                            + safe_level::lift_db(&base_r, f, &together_ceiling);
+                        b
+                    }
+                    None => base_r.clone(),
+                };
+                let before_play = base.level_dbfs.min(base.ceiling_dbfs);
+                let m = with_spoiled_retakes(req, &sh, &mut base, true, |req_try, _| {
+                    play_together(backend, req, req_try, together.as_ref(), round, events)
+                })?;
+                let m = guarded(TOGETHER_LABEL, m, together.as_ref(), &base)?;
+                if m.effective_level_dbfs - before_play < -1e-6 {
+                    play_level = play_level.min(m.effective_level_dbfs);
+                    if together.is_none() {
+                        base_r.level_dbfs = play_level;
+                    }
+                }
+                let base_lvl =
+                    *spot_base_level[labels.len() - 1].get_or_insert(m.effective_level_dbfs);
                 let outputs: Vec<_> = req.channels.iter().map(|c| c.index).collect();
-                let through = together.as_ref().map(|f| played(base, f));
+                let through = together.as_ref().map(|f| played(&base_r, f));
                 if let Some((rec, _)) = &req.record {
                     rec(TOGETHER_LABEL, &outputs, round, &m, through.clone());
                 }
                 pending_takes.push((TOGETHER_LABEL.to_string(), outputs, m.clone(), through));
-                let lift = base.level_dbfs - req.base.level_dbfs;
-                new.push(take_of(base, &m, together.as_ref(), lift));
+                let lift = m.effective_level_dbfs - base_lvl;
+                new.push(take_of(&base_r, &m, together.as_ref(), lift));
             }
             Ok(())
         };
@@ -2266,7 +2345,7 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, li
         },
         None => Take {
             raw: m.ir.clone(),
-            level_db: 0.0,
+            level_db: lift,
             through: None,
             capture_idx: 0,
             clip_scale: 1.0,

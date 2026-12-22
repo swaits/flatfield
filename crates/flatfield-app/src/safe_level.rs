@@ -307,7 +307,7 @@ pub fn probe(
         .collect();
     let mut lim = Limits::new();
     let mut most = vec![0.0f64; n];
-    let level = base.level_dbfs.min(base.ceiling_dbfs);
+    let level = m0.effective_level_dbfs;
     let mut k = 0.0;
     while k < push::CEILING_DB - 1e-9 {
         k += PROBE_STEP_DB;
@@ -338,6 +338,9 @@ pub fn probe(
         lim.learn(&drive, &short, &thd, &thd0);
         for (m, d) in most.iter_mut().zip(&drive) {
             *m = m.max(*d);
+        }
+        if m.clipping {
+            break;
         }
     }
     let held_by = (0..n)
