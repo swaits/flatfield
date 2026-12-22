@@ -141,6 +141,9 @@ impl Backend for Laptop {
     ) -> Result<()> {
         self.level.play_loop(o, i, req, on_chunk)
     }
+    fn play_listen(&self, o: &str, req: flatfield_audio::ListenStreamRequest) -> Result<()> {
+        self.level.play_listen(o, req)
+    }
 }
 
 const FRAME_CAP: usize = 2_000_000;

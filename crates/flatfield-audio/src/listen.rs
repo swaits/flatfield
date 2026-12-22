@@ -202,7 +202,15 @@ fn play_pipewire(
             output: got,
         });
     }
-    let watch = spawn_sink_watch(hw.id, r.stop.clone());
+    let watch = spawn_sink_watch(
+        hw.id,
+        SinkGain {
+            volume: hw.volume,
+            mute: hw.mute,
+            channel_volumes: hw.channel_volumes.clone(),
+        },
+        r.stop.clone(),
+    );
     let io = pcm
         .io_f32()
         .map_err(|e| AudioError::Backend(e.to_string()))?;
@@ -248,22 +256,89 @@ fn play_pipewire(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct SinkGain {
+    volume: Option<f64>,
+    mute: Option<bool>,
+    channel_volumes: Vec<f64>,
+}
+
+#[cfg(target_os = "linux")]
+impl SinkGain {
+    fn from_props(props: &serde_json::Value) -> Option<Self> {
+        let mut out = Self {
+            volume: None,
+            mute: None,
+            channel_volumes: Vec::new(),
+        };
+        let mut any = false;
+        for entry in props.as_array()? {
+            if let Some(v) = entry.get("volume").and_then(serde_json::Value::as_f64) {
+                out.volume = Some(v);
+                any = true;
+            }
+            if let Some(m) = entry.get("mute").and_then(serde_json::Value::as_bool) {
+                out.mute = Some(m);
+                any = true;
+            }
+            if let Some(cv) = entry
+                .get("channelVolumes")
+                .and_then(serde_json::Value::as_array)
+            {
+                out.channel_volumes = cv.iter().filter_map(serde_json::Value::as_f64).collect();
+                any = true;
+            }
+        }
+        any.then_some(out)
+    }
+
+    fn moved_from(&self, base: &Self) -> bool {
+        if self.mute.is_some() && base.mute.is_some() && self.mute != base.mute {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (self.volume, base.volume)
+            && (a - b).abs() > 1e-3
+        {
+            return true;
+        }
+        if !self.channel_volumes.is_empty() && !base.channel_volumes.is_empty() {
+            if self.channel_volumes.len() != base.channel_volumes.len() {
+                return true;
+            }
+            if self
+                .channel_volumes
+                .iter()
+                .zip(&base.channel_volumes)
+                .any(|(a, b)| (a - b).abs() > 1e-3)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_sink_watch(
     id: u64,
+    initial: SinkGain,
     stop: StopHandle,
 ) -> Option<(std::process::Child, std::thread::JoinHandle<Option<String>>)> {
     use std::process::{Command, Stdio};
     let sp = std::path::Path::new("/usr/bin/setpriv").is_file();
-    let (bin, args): (&str, &[&str]) = if sp {
-        (
-            "/usr/bin/setpriv",
-            &["--pdeathsig", "KILL", "pw-dump", "--monitor", "--no-colors"],
-        )
+    let id_str = id.to_string();
+    let mut cmd = if sp {
+        let mut c = Command::new("/usr/bin/setpriv");
+        c.args(["--pdeathsig", "KILL", "pw-dump", "--monitor", "--no-colors"]);
+        c.arg(&id_str);
+        c
     } else {
-        ("pw-dump", &["--monitor", "--no-colors"])
+        let mut c = Command::new("pw-dump");
+        c.args(["--monitor", "--no-colors"]);
+        c.arg(&id_str);
+        c
     };
-    let mut c = Command::new(bin)
-        .args(args)
+    let mut c = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -271,8 +346,10 @@ fn spawn_sink_watch(
         .ok()?;
     let out = c.stdout.take()?;
     let (rdy_tx, rdy_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let stop_for_wait = stop.clone();
     let th = std::thread::spawn(move || {
-        let (mut base, mut first) = (None::<serde_json::Value>, true);
+        let mut base = initial;
+        let mut first = true;
         let it = serde_json::Deserializer::from_reader(std::io::BufReader::new(out))
             .into_iter::<serde_json::Value>();
         for val in it.flatten() {
@@ -287,13 +364,21 @@ fn spawn_sink_watch(
                 }
                 if let Some(cur) = info
                     .and_then(|i| i["params"].get("Props"))
-                    .filter(|v| !v.is_null())
+                    .and_then(SinkGain::from_props)
                 {
-                    if !first && base.as_ref().is_some_and(|p| p != cur) {
+                    if cur.moved_from(&base) {
                         stop.stop();
                         return Some("Playback stopped because the volume changed. Check the volume on the Level page before listening again.".into());
                     }
-                    base.get_or_insert_with(|| cur.clone());
+                    if base.volume.is_none() {
+                        base.volume = cur.volume;
+                    }
+                    if base.mute.is_none() {
+                        base.mute = cur.mute;
+                    }
+                    if base.channel_volumes.is_empty() {
+                        base.channel_volumes = cur.channel_volumes;
+                    }
                 }
             }
             if first {
@@ -303,7 +388,13 @@ fn spawn_sink_watch(
         }
         None
     });
-    let _ = rdy_rx.recv_timeout(Duration::from_millis(250));
+    let deadline = Instant::now() + Duration::from_millis(2_000);
+    while !stop_for_wait.is_stopped() && Instant::now() < deadline {
+        match rdy_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
     Some((c, th))
 }
 
