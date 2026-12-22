@@ -82,3 +82,12 @@ release version *flags:
 
 publish version:
     python3 packaging/release.py publish {{quote(version)}}
+
+# Listen on a private sound server: how fast Stop is, and 60 s without a gap (about 3 minutes).
+listen-real:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin=$(cargo test -p flatfield-audio --test listen_pipewire --no-run --message-format=json | jq -r 'select(.target.name? == "listen_pipewire") | .executable // empty' | tail -1)
+    for t in listen_stop_under_100ms_idle_and_loaded listen_60s_uninterrupted_idle_and_loaded; do
+        crates/flatfield-audio/tests/private-pipewire.sh "$PWD/${bin#"$PWD"/}" "$t"
+    done

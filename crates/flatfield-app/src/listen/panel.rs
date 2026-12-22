@@ -53,12 +53,13 @@ fn switch_button(
     width: f32,
     height: f32,
 ) -> bool {
-    let (fill, text_color, border, border_width) = if active {
-        (tokens.accent, tokens.accent_on, tokens.accent, 1.5)
+    // Tinted like the chosen source: solid amber is only for the screen's next step.
+    let (fill, border, border_width) = if active {
+        (tokens.accent_tint, tokens.accent, 1.5)
     } else {
-        (tokens.surface_input, tokens.text, tokens.border, 1.0)
+        (tokens.surface_input, tokens.border, 1.0)
     };
-    let button = egui::Button::new(RichText::new(text).color(text_color).strong())
+    let button = egui::Button::new(RichText::new(text).color(tokens.text).strong())
         .fill(fill)
         .stroke(Stroke::new(border_width, border))
         .corner_radius(CornerRadius::same(RADIUS_CARD))
