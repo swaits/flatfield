@@ -786,11 +786,3 @@ pub(crate) fn spot_noun(count: usize) -> String {
         format!("{count} spots")
     }
 }
-
-pub(crate) fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
-    Frame::new()
-        .fill(tokens.surface_card)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(Margin::same(pad))
-}

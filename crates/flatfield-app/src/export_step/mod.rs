@@ -24,6 +24,7 @@ use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
     RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, heading_style,
 };
+use crate::views::chrome::card_frame;
 use crate::worker::Worker;
 use egui::{
     Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, TextStyle, UiBuilder,
@@ -1051,12 +1052,4 @@ fn plain_verification_text(ver: &Result<VerificationReport, String>) -> String {
         ),
         Err(e) => format!("Check failed: {e}"),
     }
-}
-
-fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
-    Frame::new()
-        .fill(tokens.surface_card)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(Margin::same(pad))
 }

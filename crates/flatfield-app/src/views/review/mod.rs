@@ -25,9 +25,10 @@ use crate::icons::paint_status_dot;
 use crate::plot::{NEARFIELD_F1_HZ, PlotPoint};
 use crate::spots::SpotMeasurement;
 use crate::theme::{
-    CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM,
-    SPACE_XS, Tokens, heading_style,
+    CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, RADIUS_CHIP, SPACE_MD, SPACE_SM, SPACE_XS, Tokens,
+    heading_style,
 };
+use crate::views::chrome::card_frame;
 use crate::worker::Worker;
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Slider, Stroke, TextStyle, vec2,
