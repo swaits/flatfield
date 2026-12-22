@@ -34,11 +34,7 @@ pub const I24_MAX: i32 = 8_388_607;
 #[must_use]
 #[inline]
 pub fn f32_to_i24(sample: f32) -> i32 {
-    if sample.is_nan() {
-        return 0;
-    }
-    let scaled = (f64::from(sample) * I24_SCALE).round();
-    scaled.clamp(f64::from(I24_MIN), f64::from(I24_MAX)) as i32
+    f64_to_i24(f64::from(sample))
 }
 
 /// Convert one `f64` audio sample to signed 24-bit PCM (`[-8_388_608, 8_388_607]`).

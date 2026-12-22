@@ -301,4 +301,37 @@ mod tests {
         assert_eq!(ch, vec![vec![0.5, -0.25, 0.125], vec![1.0, 0.0, -1.0]]);
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn design_applies_channel_delay_in_time() {
+        let mut q = harsh();
+        q.channels[0].delay_ms = 2.5;
+        let h = design(&q, 0, 48_000.0, 48_000.0, 4096, None);
+        let peak_idx = h
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0;
+        assert!(
+            peak_idx >= 100,
+            "expected ~120 sample delay, got peak at {peak_idx}"
+        );
+        let total_e: f64 = h.iter().map(|v| v * v).sum();
+        let pre_e: f64 = h[..60].iter().map(|v| v * v).sum();
+        assert!(
+            pre_e < 1e-4 * total_e,
+            "energy leaked before delay: {pre_e}/{total_e}"
+        );
+    }
+
+    #[test]
+    fn has_high_pass_detects_attenuation_past_60db() {
+        let n = 48_000usize;
+        let dc_residual = 10f64.powf(-65.0 / 20.0);
+        let mut hp = vec![-(1.0 - dc_residual) / n as f64; n];
+        hp[0] += 1.0;
+        assert!(has_high_pass(&hp, 48_000.0));
+        assert!(!has_high_pass(&[1.0, 0.0, 0.0, 0.0], 48_000.0));
+    }
 }

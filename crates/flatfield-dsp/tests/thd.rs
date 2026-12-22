@@ -50,3 +50,17 @@ fn harmonic_levels(latency_s: f64) {
         assert!(h4 < e3 - 20.0, "no 4th harmonic was injected");
     }
 }
+
+#[test]
+fn linear_noisy_capture_marks_harmonic_distortion_unmeasurable() {
+    let sw = sweep();
+    let mut sim = SimSystem::flat(FS);
+    sim.snr_db = Some(50.0);
+    let (full, ir) = measure(&sim, &sw);
+    let got = flatfield_dsp::push::band_thd(&ir, &full, &sw, &[1_000.0]);
+    assert!(
+        got[0].is_nan(),
+        "noise with no nonlinearity must report NaN, got {:.4}%",
+        got[0] * 100.0
+    );
+}

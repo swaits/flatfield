@@ -606,3 +606,45 @@ fn start_here_has_a_mac_line_for_soundsource() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn seven_one_side_speakers_get_sl_and_sr_in_pipewire_and_apo() {
+    let names = [
+        "Left",
+        "Right",
+        "Center",
+        "LFE",
+        "Surround left",
+        "Surround right",
+        "Side left",
+        "Side right",
+    ];
+    let corr = Correction {
+        mode: ChannelMode::PerChannel,
+        preamp_db: -3.0,
+        shared: vec![],
+        channels: names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ChannelCorrection {
+                name: (*n).into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![peak(200.0 + 40.0 * i as f64, -2.0)],
+            })
+            .collect(),
+    };
+    let dir = scratch("71-side");
+    let pw = text_of(&export(&corr, &profile("pipewire"), &dir).unwrap(), "conf");
+    assert!(pw[0].1.contains("FL FR FC LFE RL RR SL SR"), "{}", pw[0].1);
+    let apo = text_of(
+        &export(&corr, &profile("equalizer-apo"), &dir).unwrap(),
+        "txt",
+    );
+    assert!(
+        apo[0].1.contains("Channel: SL") && apo[0].1.contains("Channel: SR"),
+        "{}",
+        apo[0].1
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

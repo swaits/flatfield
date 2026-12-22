@@ -516,4 +516,12 @@ mod tests {
             "silence has no loudness"
         );
     }
+
+    #[test]
+    fn quarter_rate_11025_hz_matches_sine_level() {
+        let fs = 11_025.0;
+        let x = sine(fs, 1_000.0, -23.0, 2.0);
+        let got = stereo(&x, fs);
+        assert!((got + 23.0).abs() < 0.2, "11.025 kHz LUFS: {got:.3}");
+    }
 }

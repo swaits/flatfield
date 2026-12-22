@@ -427,4 +427,36 @@ mod tests {
         );
         assert!(step <= comb * 1.1, "{step} dB/Hz at {at} Hz");
     }
+
+    #[test]
+    fn window_energy_matches_empirical_white_noise_power() {
+        let fs = 48_000.0;
+        let params = FdwParams::nearfield();
+        let f = 1_000.0;
+        let expect = window_energy(fs, f, &params);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if (seed & 1) == 0 { 1.0 } else { -1.0 }
+        };
+        let trials = 512usize;
+        let mut sum_pwr = 0.0;
+        let mut buf = vec![0.0; 1_200];
+        for _ in 0..trials {
+            for v in &mut buf[200..] {
+                *v = next();
+            }
+            sum_pwr += fdw_response_with_params(&buf, fs, 200.0, &[f], &params)[0].norm_sqr();
+        }
+        let empirical = sum_pwr / trials as f64;
+        // Signal starts at `ref_index`, so only the post-reference half (0.9 of the window) sees noise.
+        let post_expect = 0.9 * expect;
+        let rel_err = (empirical - post_expect).abs() / post_expect;
+        assert!(
+            rel_err < 0.12,
+            "empirical {empirical:.2} vs expected {post_expect:.2}"
+        );
+    }
 }

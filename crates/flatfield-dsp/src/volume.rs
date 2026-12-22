@@ -1250,4 +1250,17 @@ mod tests {
             .fold(0.0f64, |a, (s, g)| a.max(s * g * 2.0));
         assert!(db(top) <= -1.0 + 1e-6, "{}", db(top));
     }
+
+    #[test]
+    fn shape_change_ignores_broadband_level_offset() {
+        let a: Vec<f64> = (0..N)
+            .map(|i| (i as f64 * 0.041).sin() + 0.5 * (i as f64 * 0.31).sin())
+            .collect();
+        let b: Vec<f64> = a.iter().map(|v| v * 2.0).collect();
+        let diff = shape_change(&a, &b, 48_000.0, (40.0, 18_000.0));
+        assert!(
+            diff < 1e-6,
+            "broadband gain altered spectral shape: {diff} dB"
+        );
+    }
 }

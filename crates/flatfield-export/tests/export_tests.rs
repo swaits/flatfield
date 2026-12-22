@@ -1247,3 +1247,106 @@ fn pipewire_profile_stays_inside_what_pipewire_plays() {
         );
     }
 }
+
+#[test]
+fn quantize_and_instructions_clamp_negative_channel_delay() {
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::Pipewire)
+        .unwrap();
+    let corr = Correction {
+        mode: ChannelMode::PerChannel,
+        preamp_db: -1.0,
+        shared: vec![],
+        channels: vec![
+            ChannelCorrection {
+                name: "Left".into(),
+                gain_db: 0.0,
+                delay_ms: -0.25,
+                filters: vec![],
+            },
+            ChannelCorrection {
+                name: "Right".into(),
+                gain_db: 0.0,
+                delay_ms: 1.25,
+                filters: vec![],
+            },
+        ],
+    };
+    let q = flatfield_export::quantize_correction(&corr, &profile.constraints);
+    assert_eq!(q.channels[0].delay_ms, 0.0);
+    assert_eq!(q.channels[1].delay_ms, 1.25);
+}
+
+#[test]
+fn convolver_wav_and_irs_names_use_khz_labels() {
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::Convolver)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("ff-conv-names-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let corr = Correction {
+        mode: ChannelMode::Global,
+        preamp_db: -2.0,
+        shared: vec![FilterSpec::Peaking {
+            f0: 500.0,
+            q: 1.0,
+            gain_db: 2.0,
+        }],
+        channels: vec![
+            ChannelCorrection {
+                name: "Left".into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![],
+            },
+            ChannelCorrection {
+                name: "Right".into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![],
+            },
+        ],
+    };
+    let paths = flatfield_export::export_named(&corr, &profile, &dir, Some("Laptop")).unwrap();
+    let names: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    for expected in [
+        "Laptop – 48 kHz.wav",
+        "Laptop – 44.1 kHz.wav",
+        "Laptop – 48 kHz, low CPU.wav",
+        "Laptop – 44.1 kHz, low CPU.wav",
+        "Laptop – 48 kHz, for EasyEffects.irs",
+    ] {
+        assert!(
+            names.contains(&expected.to_string()),
+            "missing {expected} in {names:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graphic_eq_read_back_interpolates_log_frequency() {
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::GraphicEq)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("ff-geq-log-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Test – same EQ both speakers, GraphicEQ.txt");
+    fs::write(&file, "GraphicEQ: 100 0; 400 12\n").unwrap();
+    let resp = flatfield_export::read_back_response_db(
+        &profile,
+        &[file],
+        &["Left".into(), "Right".into()],
+        &[200.0],
+    )
+    .unwrap();
+    assert!((resp[0][0] - 6.0).abs() < 1e-9, "got {} dB", resp[0][0]);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -363,3 +363,49 @@ fn band_limited_speaker_gets_24db_oct_high_pass_in_every_format() {
 
 /// (with the limiter, without), dB.
 const GOLDEN: (f64, f64) = (-6.50, -6.5);
+
+#[test]
+fn with_output_gain_rounds_down_to_keep_unlimited_headroom() {
+    let pw = builtin_profiles()
+        .into_iter()
+        .find(|p| p.format == FormatId::Pipewire)
+        .unwrap();
+    for second_f0 in [18_100.0, 18_300.0, 18_500.0, 18_700.0, 18_900.0, 19_100.0] {
+        let corr = Correction {
+            mode: ChannelMode::PerChannel,
+            preamp_db: 0.0,
+            shared: vec![],
+            channels: vec![ChannelCorrection {
+                name: "Left".into(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![
+                    FilterSpec::Peaking {
+                        f0: 17_000.0,
+                        q: 2.0,
+                        gain_db: 5.0,
+                    },
+                    FilterSpec::Peaking {
+                        f0: second_f0,
+                        q: 2.5,
+                        gain_db: 4.0,
+                    },
+                ],
+            }],
+        };
+        let saved = with_output_gain(&corr, &pw, &[], None);
+        let written = flatfield_export::quantize_correction(&saved, &pw.constraints);
+        for fs in flatfield_dsp::optimize::PLAYBACK_RATES {
+            let probe = flatfield_dsp::response::log_grid(1.0, 0.4999 * fs, 384);
+            let peak = written
+                .response_db(0, fs, &probe)
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                peak <= -flatfield_dsp::volume::UNLIMITED_MARGIN_DB + 1e-12,
+                "second_f0={second_f0} @ {fs} Hz: preamp {} leaves peak {peak:+.4} dB over unlimited margin",
+                written.preamp_db
+            );
+        }
+    }
+}

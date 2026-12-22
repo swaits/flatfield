@@ -275,4 +275,32 @@ mod tests {
         assert!(a.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert!(b.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
+
+    #[test]
+    fn variable_smoothing_follows_smoothstep_transition() {
+        let freqs = log_grid(20.0, 20_000.0, 48);
+        let idx_of = |target: f64| {
+            freqs
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
+                .unwrap()
+                .0
+        };
+        let (i_lo, i_hi) = (idx_of(250.0), idx_of(4_000.0));
+        let mut power = vec![1.0; freqs.len()];
+        power[i_lo] = 10_000.0;
+        power[i_hi] = 10_000.0;
+        let s = variable(&freqs, &power);
+        let db_lo = 10.0 * s[i_lo].log10();
+        let db_hi = 10.0 * s[i_hi].log10();
+        assert!(
+            db_lo > 38.2,
+            "250 Hz narrow peak smoothed too wide: {db_lo:.3} dB"
+        );
+        assert!(
+            db_hi < 32.1,
+            "4 kHz peak smoothed too narrow: {db_hi:.3} dB"
+        );
+    }
 }
