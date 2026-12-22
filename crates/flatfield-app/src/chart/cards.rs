@@ -11,7 +11,7 @@ impl Header<'_> {
             job.append("Not enough was measured", 0.0, fmt);
             return job;
         }
-        // The words of [`miss_words`], the number large: "3.9 dB from your target · was 5.6".
+        // The words of [`miss_words`], the number large: "3.9 dB from target on average · was 5.6".
         let (was, now) = (tokens.text_muted, tokens.accent_text);
         let words = miss_words(self.before_db, self.after_db);
         let num = format!("{:.1}", self.after_db);
@@ -267,7 +267,11 @@ pub(crate) fn card_height(ui: &mut Ui, tokens: &Tokens, width: f32, pad: i8) -> 
         miss_after_db: 88.8,
         scored_range: Some((4_440.0, 18_800.0)),
         own_scored_range: Some((4_440.0, 18_800.0)),
-        loudness: "Closer to the curve: 88.8 → 88.8 dB · 88.8 dB quieter".into(),
+        loudness: crate::review::loudness_line(
+            88.8,
+            88.8,
+            &crate::review::gain_change_words(-88.8, -77.7),
+        ),
         proven: vec![PlotPoint::new(3.7, 6.0), PlotPoint::new(4.2, 6.0)],
     };
     let mut sizing = ui.new_child(

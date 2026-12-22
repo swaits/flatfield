@@ -169,8 +169,13 @@ fn fake_measurement(
 ) -> egui_kittest::Harness<'static, FlatfieldApp> {
     use crate::safe_level::{Ceiling, HeldBy};
     use flatfield_dsp::push;
-    let mut h = egui_kittest::Harness::builder()
-        .build_eframe(move |cc| FlatfieldApp::new(cc, Arc::new(backend), true));
+    let builder = egui_kittest::Harness::builder().with_render_cursor(false);
+    let builder = if std::env::var_os("FLATFIELD_SHOTS").is_some() {
+        builder.wgpu()
+    } else {
+        builder
+    };
+    let mut h = builder.build_eframe(move |cc| FlatfieldApp::new(cc, Arc::new(backend), true));
     let app = h.state_mut();
     app.start_new_measurement();
     app.devices = app.backend.devices().unwrap();
@@ -483,7 +488,7 @@ fn stereo_requires_a_pair_even_when_the_sub_plays_with_it() {
     let output = app.devices.iter().position(|d| d.is_output).unwrap();
     for channels in [2, 8, 1] {
         app.devices[output].max_channels = channels;
-        assert_eq!(app.primary().unwrap().1, channels >= 2);
+        assert_eq!(app.primary(false).unwrap().1, channels >= 2);
         if channels >= 2 {
             assert_eq!(
                 app.spot_channels()
@@ -607,4 +612,58 @@ fn the_device_watcher_ends_with_the_app() {
         ended.is_some(),
         "the watcher still runs after its app is gone"
     );
+}
+
+#[test]
+fn device_problems_and_late_pass_name_the_next_step() {
+    let root = std::env::temp_dir().join(format!("flatfield-extra-pass-{}", std::process::id()));
+    let (backend, playing) = stubborn(false);
+    let mut h = fake_measurement(backend, &root);
+    let capture = |h: &mut egui_kittest::Harness<'_, FlatfieldApp>, name: &str| {
+        if let Some(d) = std::env::var_os("FLATFIELD_SHOTS") {
+            std::fs::create_dir_all(&d).unwrap();
+            for (w, height) in [(1280., 800.), (960., 600.), (390., 844.)] {
+                h.set_size(egui::vec2(w, height));
+                h.run_steps(4);
+                h.render()
+                    .unwrap()
+                    .save(Path::new(&d).join(format!("{name}-{w}.png")))
+                    .unwrap();
+            }
+        }
+    };
+    for (name, err) in [
+        ("same-name", AudioError::AmbiguousDevice("hw:1".into())),
+        (
+            "missing-channel",
+            AudioError::ChannelOutOfRange {
+                channel: 1,
+                channels: 1,
+            },
+        ),
+    ] {
+        let msg = h.state().plain_error(&MeasureError::Audio(err));
+        assert!(
+            msg.contains("Try again") && !msg.contains("hw:") && !msg.contains("output channel"),
+            "{msg}"
+        );
+        h.state_mut().show_error(msg, Some(Retry::Measure));
+        capture(&mut h, name);
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().try_again(&ctx);
+    let start = Instant::now();
+    while !playing.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        h.step();
+    }
+    let view = h.state_mut().loop_view(0);
+    view.lock().unwrap().rounds = 5;
+    h.state_mut().spot_status.as_mut().unwrap().countdown_s = None;
+    let time = h.state().measure_guide(false).time;
+    capture(&mut h, "extra-pass");
+    h.state().trigger_stop();
+    eframe::App::on_exit(h.state_mut());
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(time, "A little longer: this speaker needs more passes");
 }

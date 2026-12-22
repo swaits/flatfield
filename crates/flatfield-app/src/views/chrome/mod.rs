@@ -433,7 +433,7 @@ impl FlatfieldApp {
             (120.0_f32.max(back_text_w + 24.0), PRIMARY_BTN_MIN_WIDTH)
         };
         let btn_h = PRIMARY_BTN_HEIGHT.max(2.0 * ui.text_style_height(&TextStyle::Button) + 10.0);
-        let primary = self.primary();
+        let primary = self.primary(narrow);
         // Not beside a close-mic sweep that just failed: the one thing to press there
         // is that sweep again, never the whole spot.
         let close_mic_failed = self.error_message.is_some() && self.retry == Some(Retry::CloseMic);
@@ -478,7 +478,7 @@ impl FlatfieldApp {
                         // after Back, so all three show whole.
                         let mut widths = (0.0, 0.0);
                         let mut again_label = again_label.as_str();
-                        let mut primary = primary.clone();
+                        let primary = primary.clone();
                         if narrow {
                             ui.spacing_mut().item_spacing.x = SPACE_XS;
                             ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
@@ -496,9 +496,6 @@ impl FlatfieldApp {
                                 // Too narrow for the whole words on two lines: the shorter
                                 // wordings of the same two buttons.
                                 again_label = &again_short;
-                                if let Some((l, ..)) = primary.as_mut() {
-                                    *l = short_primary(l);
-                                }
                                 fit = shared_button_widths(ui, labels(again_label, &primary), free);
                             }
                             widths = fit.0;
@@ -511,12 +508,10 @@ impl FlatfieldApp {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if let Some((label, enabled, a)) = primary {
-                                let btn = egui::Button::new(
-                                    RichText::new(label).color(tokens.accent_on).strong(),
-                                )
-                                .fill(tokens.accent)
-                                .corner_radius(CornerRadius::same(RADIUS_CARD))
-                                .min_size(vec2(primary_w, btn_h));
+                                let btn =
+                                    action_button(&label, enabled && self.retry.is_none(), tokens)
+                                        .corner_radius(CornerRadius::same(RADIUS_CARD))
+                                        .min_size(vec2(primary_w, btn_h));
                                 let clicked = if narrow {
                                     ui.add_enabled_ui(enabled, |ui| {
                                         ui.add_sized(vec2(widths.1, btn_h), btn.wrap())
@@ -687,8 +682,8 @@ impl FlatfieldApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        let try_btn =
-                            egui::Button::new("Try again").min_size(vec2(96.0, MIN_HIT_TARGET));
+                        let try_btn = action_button("Try again", !busy, tokens)
+                            .min_size(vec2(96.0, MIN_HIT_TARGET));
                         again = ui.add_enabled(!busy, try_btn).clicked();
                         if close_mic_retry {
                             let skip_btn = egui::Button::new("Continue without it")
@@ -706,7 +701,7 @@ impl FlatfieldApp {
                                         .min_size(vec2(148.0, MIN_HIT_TARGET));
                                     skip = ui.add_enabled(!busy, skip_btn).clicked();
                                 }
-                                let btn = egui::Button::new("Try again")
+                                let btn = action_button("Try again", !busy, tokens)
                                     .min_size(vec2(96.0, MIN_HIT_TARGET));
                                 again = ui.add_enabled(!busy, btn).clicked();
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -724,20 +719,13 @@ impl FlatfieldApp {
     }
 }
 
-/// The Measure bar's primary wording on a window too narrow for the whole words:
-/// "Measure left speaker up close" -> "Left speaker up close".
-pub(crate) fn short_primary(label: &str) -> String {
-    match label
-        .strip_prefix("Measure ")
-        .filter(|r| r.ends_with(" up close"))
-    {
-        Some(rest) => {
-            let mut c = rest.chars();
-            c.next()
-                .map(|f| f.to_uppercase().chain(c).collect())
-                .unwrap_or_default()
-        }
-        None => label.to_string(),
+/// The action named in the instruction gets the only solid fill.
+pub(crate) fn action_button(label: &str, primary: bool, tokens: &Tokens) -> egui::Button<'static> {
+    let text = RichText::new(label);
+    if primary {
+        egui::Button::new(text.color(tokens.accent_on).strong()).fill(tokens.accent)
+    } else {
+        egui::Button::new(text)
     }
 }
 

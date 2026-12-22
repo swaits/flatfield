@@ -318,7 +318,7 @@ fn new_session_measures_three_spots_and_autosaves_three() {
     measure_current_spot(&mut h);
     click(&mut h, "Next spot", true);
     assert!(
-        h.query_by_label("Spot 3 of 3 — Mic where the middle of your head is, facing the screen")
+        h.query_by_label("Spot 3 of 3 · the middle of your head")
             .is_some()
     );
     measure_current_spot(&mut h);

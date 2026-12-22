@@ -304,7 +304,12 @@ impl FlatfieldApp {
                 .text_style(TextStyle::Small)
                 .color(tokens.text_muted),
         );
-        guide::draw_guide(ui, tokens, &self.measure_guide(), guide::LONGEST_MEASURE);
+        guide::draw_guide(
+            ui,
+            tokens,
+            &self.measure_guide(narrow),
+            guide::LONGEST_MEASURE,
+        );
         // How to hold the mic: help, never a second instruction.
         let how = match (&close, self.kind) {
             (Some(_), _) => {

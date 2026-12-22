@@ -153,6 +153,10 @@ impl FlatfieldApp {
     /// Level or Measure run.
     pub(crate) fn plain_error(&self, err: &MeasureError) -> String {
         match err {
+            MeasureError::Audio(AudioError::AmbiguousDevice(_)) =>
+                "Two or more sound devices have the same name. Unplug the one you aren't using, then press Try again.".into(),
+            MeasureError::Audio(AudioError::ChannelOutOfRange { .. }) =>
+                "The selected speakers are missing a channel. Check the speaker connections, then press Try again. If that fails, choose another output on Connect.".into(),
             MeasureError::Audio(AudioError::DeviceNotFound(name)) => {
                 let is_mic = self.connected.input_name() == Some(name.as_str());
                 let what = self.label_of(name, is_mic);
@@ -218,6 +222,10 @@ impl FlatfieldApp {
         self.pending_devices = None;
         match res {
             Ok(devs) => {
+                if self.retry == Some(Retry::Devices) {
+                    self.error_message = None;
+                    self.retry = None;
+                }
                 let old_inputs: Vec<String> = self
                     .devices
                     .iter()

@@ -1,7 +1,6 @@
 //! The guided steps: which are open and done, and what the bottom bar's button does.
 
 use crate::app::*;
-use crate::views::measure::run::*;
 
 impl FlatfieldApp {
     /// Measuring is finished with nothing playing, every spot measured and no
@@ -84,7 +83,7 @@ impl FlatfieldApp {
     }
 
     /// The bottom bar's primary button: label, enabled, action.
-    pub(crate) fn primary(&self) -> Option<(String, bool, Action)> {
+    pub(crate) fn primary(&self, narrow: bool) -> Option<(String, bool, Action)> {
         let next = |s: Screen| format!("Next: {}", s.label());
         match self.screen {
             // Home's one primary action is its own "New measurement" button.
@@ -124,10 +123,7 @@ impl FlatfieldApp {
                 Some(match (self.next_unmeasured(), self.close_mic_next()) {
                     (Some(i), _) => ("Next spot".to_string(), true, Action::GoSpot(i)),
                     (None, Some(label)) => (
-                        format!(
-                            "Measure {} speaker up close",
-                            speaker_word(&label).to_lowercase()
-                        ),
+                        crate::views::measure::guide::close_action(&label, narrow),
                         can_sweep,
                         Action::CloseMic,
                     ),
@@ -193,7 +189,7 @@ impl FlatfieldApp {
         }
         // A page's messages are about that page: they go when the person leaves it (a
         // vanished device's message stays while its cause does).
-        if !self.disconnect_error {
+        if !self.disconnect_error && self.retry != Some(Retry::Devices) {
             self.error_message = None;
             self.retry = None;
         }

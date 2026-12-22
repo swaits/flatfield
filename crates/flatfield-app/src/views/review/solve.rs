@@ -325,16 +325,20 @@ pub fn compute_solve_with_solver_until(
     }
 
     let nch = regions.len().max(1) as f64;
-    let summary_sentence = verdict_sentence(
+    let spot_count = display_channels.first().map_or(0, |c| c.positions.len());
+    let mut summary_sentence = verdict_sentence(
         decisions.target.curve(),
         &speaker_plots,
         &regions,
         decisions,
         pair_note.as_deref(),
     );
+    if spot_count > 1 {
+        summary_sentence.push_str(&format!(" Measured at {spot_count} spots."));
+    }
     let mut solved = SolvedReview {
         decisions: decisions.clone(),
-        spot_count: display_channels.first().map_or(0, |c| c.positions.len()),
+        spot_count,
         freqs,
         regions,
         ideal: id,
@@ -840,13 +844,17 @@ fn fill_exported_gains(
     for sp in &mut s.speaker_plots {
         let (b, a) = (sp.miss_before_db, sp.miss_after_db);
         if sp.scored_range.is_some() && b.is_finite() && a.is_finite() {
-            sp.loudness = format!("Closer to the curve: {b:.1} → {a:.1} dB · {vol}");
+            sp.loudness = loudness_line(b, a, &vol);
         }
     }
     Some(())
 }
 
-/// Plain words for exported volume change (without and with volume restored).
+pub(crate) fn loudness_line(before: f64, after: f64, volume: &str) -> String {
+    format!("Average distance from target: {before:.1} → {after:.1} dB · {volume}")
+}
+
+/// Volume change in the saved presets.
 #[must_use]
 pub fn gain_change_words(gain_db: f64, restored_gain_db: f64) -> String {
     let one = |g: f64| match g {
@@ -856,7 +864,7 @@ pub fn gain_change_words(gain_db: f64, restored_gain_db: f64) -> String {
     };
     let (a, b) = (one(gain_db), one(restored_gain_db));
     if (restored_gain_db - gain_db).abs() >= 0.05 {
-        format!("{a} ({b} with volume restored)")
+        format!("EasyEffects {b} · PipeWire, Equalizer APO and CamillaDSP {a}")
     } else {
         a
     }
@@ -913,12 +921,12 @@ pub(crate) fn verdict_sentence(
         format!("({})", per_r.join(", "))
     };
     let diff = if scored.len() >= 2 && e_hi - e_lo >= 0.5 {
-        format!(" ({})", per_e.join(", "))
+        format!(" Average by speaker: {}.", per_e.join(", "))
     } else {
         String::new()
     };
     let mut out = format!(
-        "Within {:.1} dB of the {} target {range}{diff}.",
+        "On average {:.1} dB from the {} target, {range}.{diff}",
         session_miss(plots).1,
         curve.name()
     );
@@ -947,12 +955,12 @@ pub(crate) fn verdict_sentence(
         let (slo, shi) = (hz(lo), hz(hi));
         if let [(w, f)] = low1.as_slice() {
             out.push_str(&format!(
-                " Only the {w} speaker plays below {slo} (down to {f})."
+                " Only the {w} speaker was loud enough to measure below {slo} (down to {f})."
             ));
         }
         if let [(w, f)] = hi1.as_slice() {
             out.push_str(&format!(
-                " Only the {w} speaker plays above {shi} (up to {f})."
+                " Only the {w} speaker was loud enough to measure above {shi} (up to {f})."
             ));
         }
         if low1.len() == 1 || hi1.len() == 1 {
@@ -961,9 +969,9 @@ pub(crate) fn verdict_sentence(
     }
     hi_q &= !hi_off;
     let cant = match (lo > 25.0 && !lo_q, hi < 19_000.0 && !hi_off && !hi_q) {
-        (true, true) => " Outside that range these speakers can't play.",
-        (true, false) => " Below that these speakers can't play.",
-        (false, true) => " Above that these speakers can't play.",
+        (true, true) => " Outside that range they were too quiet to correct.",
+        (true, false) => " Below that they were too quiet to correct.",
+        (false, true) => " Above that they were too quiet to correct.",
         _ => "",
     };
     out.push_str(cant);
@@ -1035,11 +1043,14 @@ pub fn close_mic_change_note(
         .then(|| (n_spk > 0).then(|| (sq_sum / n_spk as f64).sqrt()))?;
     let (a, b) = (crate::chart::hz_edge(from_lo), crate::chart::hz_edge(to_lo));
     let tail = match e.filter(|e| (now - e).abs() >= 0.05) {
-        Some(e) => format!(", moving the score from {e:.1} to {now:.1} dB."),
+        Some(e) if now > e => format!(
+            ", where the speakers were further from the target. That raised the average from {e:.1} to {now:.1} dB."
+        ),
+        Some(e) => format!(". That lowered the average from {e:.1} to {now:.1} dB."),
         None => ".".into(),
     };
     Some(format!(
-        "Close-mic bass extended the counted range from {a} down to {b}{tail}"
+        "The average now includes bass down to {b} instead of {a}{tail}"
     ))
 }
 

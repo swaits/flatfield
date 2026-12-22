@@ -174,15 +174,18 @@ impl FlatfieldApp {
                 });
             }
 
-            ui.add_space(SPACE_XS);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(self.device_hint())
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
-                )
-                .wrap(),
-            );
+            let hint = self.device_hint();
+            if self.error_message.as_deref() != Some(&hint) {
+                ui.add_space(SPACE_XS);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(hint)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
             if let Some(note) = &self.effects_note {
                 ui.add(
                     egui::Label::new(
@@ -225,9 +228,10 @@ impl FlatfieldApp {
                 .wrap(),
             );
             ui.add_space(SPACE_XS);
+            let line = self.calibration_line();
             ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(MIN_HIT_TARGET);
-                if let Some(line) = self.calibration_line() {
+                if let Some(line) = &line {
                     paint_status_dot(ui, 7.0, tokens.ok);
                     ui.add(egui::Label::new(RichText::new(line).color(tokens.text)).wrap());
                     ui.label(RichText::new("·").color(tokens.text_muted));
@@ -260,16 +264,15 @@ impl FlatfieldApp {
                     if ui.add(load_btn).clicked() {
                         pick = true;
                     }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("or drop the .txt file from miniDSP here")
-                                .text_style(TextStyle::Small)
-                                .color(tokens.text_muted),
-                        )
-                        .wrap(),
-                    );
                 }
             });
+            if line.is_none() {
+                ui.label(
+                    RichText::new("Or drop your miniDSP .txt file here")
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                );
+            }
             ui.add_space(SPACE_XS);
             let detail = match (self.connected.mic_calibration(), &self.cal_store) {
                 (Some(c), _) if c.stored.is_some() => {
