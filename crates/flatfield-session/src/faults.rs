@@ -600,11 +600,11 @@ fn finish_holds_lock_across_pack_and_work_removal() {
             }
         }
         let second = AutosaveSession::resume(&t2);
-        let _ = {
+        {
             let (gm, gc) = &*gate;
             *gm.lock().unwrap() = true;
             gc.notify_all();
-        };
+        }
         worker.join().unwrap();
         assert!(
             matches!(second, Err(SessionError::Locked(_))),
