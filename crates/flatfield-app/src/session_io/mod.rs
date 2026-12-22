@@ -414,13 +414,15 @@ impl FlatfieldApp {
     /// Wait until a background zip is written (needed before the file is read
     /// or measured into again), or `deadline` passes: false while it still writes.
     pub(crate) fn wait_for_packing(&mut self, deadline: Option<Instant>) -> bool {
-        let Some(done) = self.packing.as_ref().map(|p| p.0.wait(deadline)) else {
+        let Some(packing) = &self.packing else {
             return true;
         };
-        let (Some(done), Some(Packing(_, request))) = (done, self.packing.take()) else {
+        let Some(done) = packing.0.wait(deadline) else {
             return false;
         };
-        self.note_packed(done.unwrap_or_else(|()| lost(request)));
+        if let Some(Packing(_, request)) = self.packing.take() {
+            self.note_packed(done.unwrap_or_else(|()| lost(request)));
+        }
         true
     }
 
