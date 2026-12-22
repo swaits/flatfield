@@ -9,9 +9,6 @@ use flatfield_session::ScenarioKind;
 use crate::app::*;
 use crate::views::measure::run::speaker_word;
 
-/// Passes a spot usually takes: the loop stops after 2 at the soonest, 8 at the most.
-pub const USUAL_PASSES: usize = 3;
-
 /// Seconds of working out after each pass, on a slow computer.
 pub const WORK_S: f64 = 4.0;
 
@@ -41,6 +38,42 @@ pub fn about(s: f64, what: &str) -> String {
     let m = (s / 60.0).round().max(1.0);
     format!("About {m} minute{} {what}", if m > 1.0 { "s" } else { "" })
 }
+
+/// An error's words split in two: what happened (its first sentence, for the banner)
+/// and what to do next (the rest, the page's instruction). One sentence is all to do.
+#[must_use]
+pub fn split_error(msg: &str) -> (String, String) {
+    match msg.split_once(". ") {
+        Some((happened, todo)) => (format!("{happened}."), todo.trim().to_string()),
+        None => (String::new(), msg.trim().to_string()),
+    }
+}
+
+/// Before the first pass ends the length is a guess: said in half minutes.
+#[must_use]
+pub fn about_roughly(s: f64, what: &str) -> String {
+    let m = ((s / 30.0).round() / 2.0).max(1.0);
+    format!("About {m} minute{} {what}", if m > 1.0 { "s" } else { "" })
+}
+
+/// Passes a spot takes in all, from what the passes so far found: none more once every
+/// band is settled (after the loop's minimum), else at least [`USUAL_PASSES`].
+#[must_use]
+pub fn passes_in_all(view: &crate::measure_loop::LoopView) -> usize {
+    let min = flatfield_dsp::stopping::MIN_ROUNDS;
+    let settled = view.pushing == 0 && view.steady.iter().all(|s| *s);
+    if view.rounds >= min && settled {
+        view.rounds
+    } else {
+        USUAL_PASSES.max(min).max(view.rounds + 1)
+    }
+}
+
+/// Passes a spot usually takes on a laptop (the loop stops at 2 at the soonest, 8 at most).
+pub const USUAL_PASSES: usize = 5;
+
+/// Sweeps the first spot plays before its first pass to find how loud each speaker may go.
+pub const PROBE_SWEEPS: f64 = 11.0;
 
 impl FlatfieldApp {
     /// Where spot `i` is, by the name the picture uses: "your left ear", "seat 2".
@@ -77,10 +110,16 @@ impl FlatfieldApp {
         self.spot_labels().len() as f64 * self.sweep_s() + WORK_S
     }
 
-    /// About how long one spot takes, seconds.
+    /// About how long one spot takes, seconds: the fewest passes the loop takes.
     #[must_use]
     pub fn spot_estimate_s(&self) -> f64 {
+        let probe = self.spots.iter().all(Option::is_none) && self.safe_ceiling.is_none();
         USUAL_PASSES as f64 * self.pass_s()
+            + if probe {
+                PROBE_SWEEPS * self.sweep_s()
+            } else {
+                0.0
+            }
     }
 
     /// Seconds left of the spot or close-mic sweep being measured: what the sweeps still
@@ -91,19 +130,26 @@ impl FlatfieldApp {
         let run = self.spot_run.as_ref()?;
         let st = self.spot_status.as_ref();
         let playing = st.map_or(0.0, |s| s.spot_left_s + s.countdown_s.unwrap_or(0.0));
+        let mut shown = run.eta.lock().ok()?;
         let now = if run.close.is_some() {
             playing
         } else {
+            // Until the first pass ends, the estimate made at the start stands (a rough one,
+            // said in half minutes); from then on what the passes found sets it.
             let view = self.loop_view_of(run.spot).unwrap_or_default();
+            if view.rounds == 0 {
+                if shown.is_infinite() {
+                    *shown = self.spot_estimate_s();
+                }
+                return Some(*shown);
+            }
             let this = match view.work {
                 Work::Sweeping if st.is_some_and(|s| s.events > 0) => playing + WORK_S,
-                Work::Sweeping | Work::Idle if view.rounds == 0 => self.pass_s(),
-                _ => WORK_S,
+                _ => WORK_S + self.pass_s(),
             };
-            let after = USUAL_PASSES.saturating_sub(view.rounds + 1) as f64 * self.pass_s();
+            let after = passes_in_all(&view).saturating_sub(view.rounds + 1) as f64 * self.pass_s();
             this + after
         };
-        let mut shown = run.eta.lock().ok()?;
         *shown = shown.min(now);
         Some(*shown)
     }
@@ -115,8 +161,19 @@ impl FlatfieldApp {
         let place = self.spot_place(cur);
         let counting = self.spot_status.as_ref().and_then(|s| s.countdown_s);
         let left = self.measure_left_s();
+        let first = self
+            .spot_run
+            .as_ref()
+            .filter(|r| r.close.is_none())
+            .and_then(|r| self.loop_view_of(r.spot))
+            .is_none_or(|v| v.rounds == 0);
         let time_now = || match (counting, left) {
             (Some(c), _) => starts_in(c),
+            (None, Some(l))
+                if first && self.spot_run.as_ref().is_some_and(|r| r.close.is_none()) =>
+            {
+                about_roughly(l, "left")
+            }
             (None, Some(l)) => about(l, "left"),
             (None, None) => String::new(),
         };
@@ -143,9 +200,9 @@ impl FlatfieldApp {
                 time: time_now(),
             };
         }
-        if self.error_message.is_some() {
+        if let Some(msg) = &self.error_message {
             return Guide {
-                step: "Do what the message above says, then press Try again".to_string(),
+                step: split_error(msg).1,
                 time: String::new(),
             };
         }
@@ -167,7 +224,7 @@ impl FlatfieldApp {
                     if stopped { "Stopped. " } else { "" },
                     cur + 1
                 ),
-                time: about(estimate, "at this spot"),
+                time: about_roughly(estimate, "at this spot"),
             };
         }
         match self.next_unmeasured() {
@@ -180,7 +237,7 @@ impl FlatfieldApp {
                         self.spot_place(i),
                         i + 1
                     ),
-                    time: about(left as f64 * estimate, "to go"),
+                    time: about_roughly(left as f64 * estimate, "to go"),
                 }
             }
             None => Guide {

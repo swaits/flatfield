@@ -921,6 +921,14 @@ impl eframe::App for FlatfieldApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if let Some(msg) = self.error_message.clone() {
+                                    // On Level and Measure the page's instruction says what to
+                                    // do; the banner keeps what happened and its buttons.
+                                    let msg = match self.screen {
+                                        Screen::Level | Screen::Measure => {
+                                            crate::views::measure::guide::split_error(&msg).0
+                                        }
+                                        _ => msg,
+                                    };
                                     let (again, skip) = self.draw_error_banner(ui, &tokens, &msg);
                                     if again {
                                         self.try_again(&ctx);

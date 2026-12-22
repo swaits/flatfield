@@ -35,6 +35,10 @@ pub fn now_line(
             view.rounds + 1,
             speaker_name(&s.target)
         ),
+        // Before the first pass: a few sweeps find how loud each speaker may play.
+        (Work::Idle, Some(s)) if view.rounds == 0 && !s.analyzing => {
+            format!("{} playing", speaker_name(&s.target))
+        }
         (Work::Idle | Work::Sweeping, _) if view.rounds == 0 => "Getting ready".to_string(),
         (Work::Idle, _) => "Finishing".to_string(),
         _ => format!("Pass {} · working out the correction", view.rounds + 1),

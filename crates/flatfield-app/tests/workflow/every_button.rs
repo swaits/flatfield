@@ -1465,7 +1465,7 @@ fn empty_measure_charts_say_so_on_one_line_at_phone_width() {
         .collect();
     let notes: Vec<_> = words
         .iter()
-        .filter(|(t, ..)| t == "The chart appears after the first round.")
+        .filter(|(t, ..)| t == "The chart appears after the first pass.")
         .collect();
     // Stacked at phone width: the second card is below the fold (the page scrolls).
     assert!(!notes.is_empty(), "a note per card: {words:?}");

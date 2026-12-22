@@ -188,10 +188,11 @@ impl FlatfieldApp {
                 )
             }
             MeasureError::Audio(AudioError::NotDirect(msg)) => msg.clone(),
-            MeasureError::Audio(AudioError::Backend(msg)) => format!(
-                "The sound device stopped working ({msg}). Press Try again. If it happens \
-                 again, unplug the microphone, plug it back in and press Try again."
-            ),
+            // The system's own words are no help to the person (UX-16).
+            MeasureError::Audio(AudioError::Backend(_)) => "The sound device stopped working. \
+                 Press Try again. If it happens again, unplug the microphone, plug it back in \
+                 and press Try again."
+                .to_string(),
             other => format!("{} Press Try again.", other.plain_message()),
         }
     }

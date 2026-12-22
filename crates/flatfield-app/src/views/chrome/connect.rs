@@ -49,8 +49,20 @@ impl FlatfieldApp {
             ui.add_space(if compact { 4.0 } else { SPACE_SM });
 
             let avail = ui.available_width();
-            let combo_w = ((avail - 24.0) * 0.5).clamp(160.0, 360.0);
-            ui.horizontal(|ui| {
+            // Side by side where both fit, else one under the other: a row wider than the
+            // card widened the card past a phone-width window, and every line below with it.
+            let stacked = avail < 2.0 * 160.0 + 24.0;
+            let combo_w = if stacked {
+                avail
+            } else {
+                ((avail - 24.0) * 0.5).clamp(160.0, 360.0)
+            };
+            let row = if stacked {
+                egui::Layout::top_down(egui::Align::LEFT)
+            } else {
+                egui::Layout::left_to_right(egui::Align::TOP)
+            };
+            ui.with_layout(row, |ui| {
                 ui.vertical(|ui| {
                     let out_lbl = small_label_row(ui, combo_w, |ui| {
                         ui.label(
@@ -189,7 +201,7 @@ impl FlatfieldApp {
                     .color(tokens.text),
             );
             ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(MIN_HIT_TARGET);
                 if let Some(line) = self.calibration_line() {
                     paint_status_dot(ui, 7.0, tokens.ok);

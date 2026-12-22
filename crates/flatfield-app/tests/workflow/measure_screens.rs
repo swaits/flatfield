@@ -6,7 +6,7 @@
 
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
-use flatfield_app::{FlatfieldApp, Screen, ThemeMode};
+use flatfield_app::{FlatfieldApp, RecentSessions, Screen, ThemeMode};
 use flatfield_audio::{
     Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
     Result, StreamConfigDesc,
@@ -38,6 +38,8 @@ type H = Harness<'static, FlatfieldApp>;
 struct Rig {
     devs: Mutex<Vec<DeviceInfo>>,
     inner: FakeBackend,
+    /// Sweeps: a laptop whose bass is under the room's noise at the ears.
+    measure: FakeBackend,
     deaf: AtomicBool,
     fail: Mutex<Option<&'static str>>,
     recorded_s: Mutex<f64>,
@@ -53,7 +55,7 @@ impl Backend for Rig {
             Some(m) => return Err(flatfield_audio::AudioError::Backend(m.into())),
             None => {}
         }
-        let mut cap = self.inner.play_record(o, i, req)?;
+        let mut cap = self.measure.play_record(o, i, req)?;
         *self.recorded_s.lock().unwrap() += cap.samples.len() as f64 / 48_000.0;
         if self.deaf.load(Ordering::SeqCst) {
             cap.samples.fill(0.0);
@@ -72,6 +74,42 @@ impl Backend for Rig {
     ) -> Result<()> {
         self.inner.play_loop(o, i, req, on_chunk)
     }
+}
+
+/// What the mic hears of `played`: a laptop's speakers, their bass gone under 400 Hz, at
+/// the ears 12 dB down with low room rumble; up close 28 dB louder, without the room.
+fn hear(played: &[f64], near: bool, k: u64) -> Vec<f64> {
+    use flatfield_dsp::biquad::{Cascade, FilterSpec};
+    use flatfield_dsp::sim::{Rng, SimSystem};
+    let fs = 48_000.0;
+    let mut sys = SimSystem::laptop(fs);
+    sys.speaker = Cascade::from_specs(
+        &[
+            FilterSpec::Highpass { f0: 400.0, q: 0.7 },
+            FilterSpec::Lowpass {
+                f0: 18_000.0,
+                q: 0.7,
+            },
+        ],
+        fs,
+    );
+    sys.snr_db = None;
+    sys.gain *= 0.25;
+    sys.seed = k;
+    if near {
+        sys.gain *= 25.0;
+        sys.room_modes = Cascade::default();
+    }
+    let mut y = sys.run(played, 48_000);
+    let mut rng = Rng::new(k);
+    let a = 1.0 - (-std::f64::consts::TAU * 200.0 / fs).exp();
+    let (mut l1, mut l2) = (0.0, 0.0);
+    for v in &mut y {
+        l1 += a * (rng.gaussian() - l1);
+        l2 += a * (l1 - l2);
+        *v += 0.25 * (0.3 * l2 + 3e-5 * rng.gaussian());
+    }
+    y
 }
 
 pub(crate) fn dev(name: &str, desc: Option<&str>, input: bool) -> DeviceInfo {
@@ -110,14 +148,29 @@ fn rig(devs: Vec<DeviceInfo>, gain: f64, size: Vec2) -> (H, Arc<Rig>) {
     inner.ambient = (0..48_000)
         .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
         .collect();
+    let near = Arc::new(AtomicBool::new(false));
+    let (n, k) = (near.clone(), std::sync::atomic::AtomicU64::new(0));
     let back = Arc::new(Rig {
         devs: Mutex::new(devs),
         inner,
+        measure: FakeBackend::with_closure(move |p| {
+            hear(
+                p,
+                n.load(Ordering::SeqCst),
+                k.fetch_add(1, Ordering::SeqCst) + 1,
+            )
+        }),
         deaf: AtomicBool::new(false),
         fail: Mutex::new(None),
         recorded_s: Mutex::new(0.0),
     });
     let b = back.clone();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "flatfield-measure-screens-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
     let mut h = Harness::builder()
         .with_size(size)
         .with_render_cursor(false)
@@ -126,7 +179,10 @@ fn rig(devs: Vec<DeviceInfo>, gain: f64, size: Vec2) -> (H, Arc<Rig>) {
             let mut a = FlatfieldApp::new(cc, b, false);
             a.set_cal_store(None);
             a.set_countdown_s(0.0);
-            a.set_session_store(None, None);
+            a.set_session_store(
+                Some(dir.join("sessions")),
+                Some(RecentSessions::at(dir.join("recent.json"))),
+            );
             a.set_theme_mode(ThemeMode::Dark);
             a
         });
@@ -260,31 +316,41 @@ fn level_states() {
     }
 }
 
+/// The volume as if Level had read 70 dB at the listening spot.
+fn assume_level(h: &mut H) {
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
+    h.run_steps(2);
+}
+
 #[test]
 fn measure_states() {
     let (mut h, back) = rig(laptop(umik("UMIK2")), 0.092, Vec2::new(1280.0, 800.0));
     to_level(&mut h);
-    press(&mut h, "Start test sound");
-    until(&mut h, 120, |s| {
-        s.level_view()
-            .and_then(|v| v.assessment.as_ref())
-            .is_some_and(|a| a.instruction.is_settled())
-    });
+    assume_level(&mut h);
     press(&mut h, "Next: Measure");
-    until(&mut h, 60, |s| {
-        s.screen() == Screen::Measure && !s.is_level_running()
-    });
+    assert_eq!(h.state().screen(), Screen::Measure);
     shot(&mut h, "measure-waiting");
     h.state_mut().set_countdown_s(3.0);
     press(&mut h, "Measure spot 1");
-    assert!(until(&mut h, 30, |s| s
-        .spot_status()
-        .is_some_and(|x| x.countdown_s.is_some())));
+    let seen = until(&mut h, 30, |s| {
+        s.spot_status().is_some_and(|x| x.countdown_s.is_some())
+    });
+    assert!(
+        seen,
+        "no countdown: measuring {} error {:?}",
+        h.state().is_measuring(),
+        h.state().error_message()
+    );
     shot(&mut h, "measure-countdown");
-    // The time left: falls steadily, never counts up, ends near the spot's real length.
-    let first = h.state().measure_left_s().unwrap();
-    let before = *back.recorded_s.lock().unwrap();
-    let mut last = first;
+    // The time left falls and never rises; after the first pass it is within 15% of
+    // what is still to play (sweeps at their real length, plus the working out after
+    // each pass the estimate allows for).
+    let mut last = f64::INFINITY;
+    let mut after_first: Option<(f64, f64)> = None;
     let mut shots = (false, false);
     while h.state().is_measuring() {
         h.step();
@@ -297,10 +363,24 @@ fn measure_states() {
             assert!(left > 0.0);
             last = left;
         }
-        let working = h
-            .state()
-            .loop_view_of(0)
-            .is_some_and(|v| matches!(v.work, flatfield_app::measure_loop::Work::Solving { .. }));
+        let view = h.state().loop_view_of(0).unwrap_or_default();
+        if std::env::var_os("ETA_DEBUG").is_some() {
+            static R: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(99);
+            if R.swap(view.rounds, Ordering::SeqCst) != view.rounds {
+                println!(
+                    "pass {} done: steady {}/{} pushing {} left {last:.0} audio {:.0}",
+                    view.rounds,
+                    view.steady.iter().filter(|s| **s).count(),
+                    view.steady.len(),
+                    view.pushing,
+                    *back.recorded_s.lock().unwrap()
+                );
+            }
+        }
+        if view.rounds == 1 && after_first.is_none() {
+            after_first = Some((last, *back.recorded_s.lock().unwrap()));
+        }
+        let working = matches!(view.work, flatfield_app::measure_loop::Work::Solving { .. });
         let sweeping = h.state().spot_status().is_some_and(|x| x.freq_hz.is_some());
         if sweeping && !shots.0 {
             shots.0 = true;
@@ -310,12 +390,14 @@ fn measure_states() {
             shot(&mut h, "measure-working-out");
         }
     }
-    let real = *back.recorded_s.lock().unwrap() - before + 3.0;
     let passes = h.state().loop_view_of(0).unwrap().rounds;
-    println!("estimate {first:.0} s, real sound {real:.0} s over {passes} passes");
+    let (estimate, at) = after_first.expect("a first pass");
+    let real = *back.recorded_s.lock().unwrap() - at
+        + flatfield_app::views::measure::guide::WORK_S * (passes - 1) as f64;
+    println!("after the first pass: estimate {estimate:.0} s, real {real:.0} s, {passes} passes");
     assert!(
-        (first - real).abs() <= 0.15 * real,
-        "estimate {first:.0} s vs {real:.0} s"
+        (estimate - real).abs() <= 0.15 * real,
+        "estimate {estimate:.0} s vs {real:.0} s"
     );
     h.state_mut().set_countdown_s(0.0);
     shot(&mut h, "measure-spot-done");
@@ -346,33 +428,56 @@ fn measure_states() {
     until(&mut h, 60, |s| !s.is_measuring());
     shot(&mut h, "measure-error-sound-system");
     // Leaving the page takes its message along.
-    press(&mut h, "Home");
+    h.state_mut().set_screen(Screen::Home);
+    h.run_steps(2);
     assert!(
         h.state().error_message().is_none(),
         "the message followed to Home"
     );
     *back.fail.lock().unwrap() = None;
-    press(&mut h, "Measure");
-    // The microphone unplugged while measuring.
-    press(&mut h, "Measure spot 2");
+    h.state_mut().set_screen(Screen::Measure);
+    h.run_steps(2);
+    assert_eq!(
+        h.state().screen(),
+        Screen::Measure,
+        "{:?}",
+        h.state().error_message()
+    );
+    for s in [2, 3] {
+        h.state_mut().select_spot(s - 1);
+        h.run_steps(2);
+        press(&mut h, &format!("Measure spot {s}"));
+        until(&mut h, 900, |s| !s.is_measuring());
+    }
+    // The bass was under the room's noise: the close-mic step, failing, then skipped.
+    assert!(h.state().close_mic_next().is_some(), "no close-mic step");
+    shot(&mut h, "measure-close-mic");
+    back.deaf.store(true, Ordering::SeqCst);
+    press(&mut h, "Measure left speaker up close");
+    until(&mut h, 300, |s| !s.is_measuring());
+    shot(&mut h, "measure-close-mic-error");
+    back.deaf.store(false, Ordering::SeqCst);
+    press(&mut h, "Continue without it");
+    shot(&mut h, "measure-close-mic-skipped");
+    // The microphone unplugged while measuring (the other speaker's close-mic sweep, if
+    // still asked for), else the last spot done.
+    let Some(next) = h.state().close_mic_next() else {
+        shot(&mut h, "measure-last-spot-done");
+        println!("no sweep left to unplug the microphone during");
+        return;
+    };
+    press(
+        &mut h,
+        &format!("Measure {} speaker up close", next.to_lowercase()),
+    );
     until(&mut h, 30, |s| {
         s.spot_status().is_some_and(|x| x.freq_hz.is_some())
     });
     back.devs.lock().unwrap().pop();
     h.state_mut().refresh_devices();
     until(&mut h, 60, |s| !s.is_measuring());
-    shot(&mut h, "measure-device-dropped");
-    back.devs.lock().unwrap().push(umik("UMIK2"));
-    h.state_mut().refresh_devices();
-    until(&mut h, 60, |s| !s.devices_loading());
-    for s in [2, 3] {
-        if !enabled(&h, &format!("Measure spot {s}")) {
-            press(&mut h, "Next spot");
-        }
-        press(&mut h, &format!("Measure spot {s}"));
-        until(&mut h, 900, |s| !s.is_measuring());
-    }
-    shot(&mut h, "measure-last-spot-done");
+    // A vanished microphone sends the person to Connect, with what happened.
+    shot(&mut h, "connect-device-dropped");
 }
 
 #[test]

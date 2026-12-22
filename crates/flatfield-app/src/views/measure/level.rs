@@ -289,6 +289,9 @@ impl FlatfieldApp {
 
     /// The plain instruction line for the Level screen.
     pub(crate) fn level_instruction_text(&self) -> String {
+        if let Some(msg) = &self.error_message {
+            return super::guide::split_error(msg).1;
+        }
         let running = self.is_level_running();
         let Some(view) = &self.level_view else {
             if running {
@@ -404,15 +407,22 @@ impl FlatfieldApp {
                 start = ui.add_enabled(!running, btn).clicked();
                 ui.add_space(SPACE_SM);
                 let txt = reading.map_or_else(|| "--.-".to_string(), |r| format!("{r:.1}"));
-                ui.label(
-                    RichText::new(format!("{txt} dB SPL"))
-                        .text_style(readout_style())
-                        .color(tokens.text),
+                // Never split: a reading moves to its own line whole, unit and all.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{txt} dB SPL"))
+                            .text_style(readout_style())
+                            .color(tokens.text),
+                    )
+                    .extend(),
                 );
-                ui.label(
-                    RichText::new("typical band level")
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("typical band level")
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .extend(),
                 );
             });
             ui.add_space(SPACE_SM);
