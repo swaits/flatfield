@@ -6,8 +6,8 @@
 //!
 //! Samples each channel's full quantized correction curve (including clip-safe preamp and
 //! channel level trim, since `GraphicEQ:` files carry no separate `Preamp:` directive for
-//! Wavelet/Poweramp compatibility) on 127 log-spaced frequencies across the profile's
-//! frequency range (20 Hz–20 kHz).
+//! Wavelet/Poweramp compatibility) on the 127 frequencies Wavelet's import takes
+//! (20 Hz–19.9 kHz).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -16,42 +16,35 @@ use std::path::{Path, PathBuf};
 use flatfield_dsp::correction::{Constraints, Correction};
 
 use crate::format::{
-    all_channels_identical, effective_channels, fmt_num, quantize_correction, round_to, write_text,
+    all_channels_identical, effective_channels, fmt_num, quantize_correction, write_text,
 };
 use crate::names::{Label, is_one_same_eq_file, speaker_file, speaker_variant};
 use crate::{ExportError, Profile};
 
-/// Standard AutoEQ / Equalizer APO / Wavelet GraphicEQ band count (127 log-spaced points).
-pub(crate) const GRAPHIC_EQ_POINTS: usize = 127;
+/// The 127 whole-number frequencies Wavelet's import page lists, and AutoEq writes. Wavelet
+/// refuses a file with any other ("Adding, changing or removing frequencies will lead to
+/// an incompatible file"): https://pittvandewitt.github.io/Wavelet/Import/
+const FREQS_HZ: [u32; 127] = [
+    20, 21, 22, 23, 24, 26, 27, 29, 30, 32, 34, 36, 38, 40, 43, 45, 48, 50, 53, 56, 59, 63, 66, 70,
+    74, 78, 83, 87, 92, 97, 103, 109, 115, 121, 128, 136, 143, 151, 160, 169, 178, 188, 199, 210,
+    222, 235, 248, 262, 277, 292, 309, 326, 345, 364, 385, 406, 429, 453, 479, 506, 534, 565, 596,
+    630, 665, 703, 743, 784, 829, 875, 924, 977, 1032, 1090, 1151, 1216, 1284, 1357, 1433, 1514,
+    1599, 1689, 1784, 1885, 1991, 2103, 2221, 2347, 2479, 2618, 2766, 2921, 3086, 3260, 3443, 3637,
+    3842, 4058, 4287, 4528, 4783, 5052, 5337, 5637, 5955, 6290, 6644, 7018, 7414, 7831, 8272, 8738,
+    9230, 9749, 10298, 10878, 11490, 12137, 12821, 13543, 14305, 15110, 15961, 16860, 17809, 18812,
+    19871,
+];
 
 /// Who these files are for, as their names say it.
 const KIND: &str = "for Wavelet and Poweramp";
 
-fn sample_grid(constraints: &Constraints) -> Vec<f64> {
-    let f_min = constraints.freq_min_hz;
-    let f_max = constraints.freq_max_hz;
-    let steps = GRAPHIC_EQ_POINTS - 1;
-    (0..GRAPHIC_EQ_POINTS)
-        .map(|i| {
-            let t = i as f64 / steps as f64;
-            let raw = f_min * (f_max / f_min).powf(t);
-            round_to(raw, constraints.freq_decimals)
-        })
-        .collect()
-}
-
-fn render_curve_line(freqs: &[f64], gains_db: &[f64], constraints: &Constraints) -> String {
+fn render_curve_line(gains_db: &[f64], constraints: &Constraints) -> String {
     let mut out = String::from("GraphicEQ: ");
-    for (idx, (&f, &g)) in freqs.iter().zip(gains_db.iter()).enumerate() {
+    for (idx, (f, &g)) in FREQS_HZ.iter().zip(gains_db.iter()).enumerate() {
         if idx > 0 {
             out.push_str("; ");
         }
-        let _ = write!(
-            out,
-            "{} {}",
-            fmt_num(f, constraints.freq_decimals),
-            fmt_num(g, constraints.gain_decimals)
-        );
+        let _ = write!(out, "{f} {}", fmt_num(g, constraints.gain_decimals));
     }
     out.push('\n');
     out
@@ -66,7 +59,7 @@ pub(crate) fn write(
 ) -> Result<Vec<PathBuf>, ExportError> {
     let q = quantize_correction(correction, &profile.constraints);
     let channels = effective_channels(&q);
-    let freqs = sample_grid(&profile.constraints);
+    let freqs = FREQS_HZ.map(f64::from);
     let fs = profile.constraints.sample_rate;
 
     // Build an evaluation copy that is guaranteed to have at least one channel entry,
@@ -84,7 +77,7 @@ pub(crate) fn write(
 
     if all_channels_identical(&q) {
         let gains = eval_corr.response_db(0, fs, &freqs);
-        let content = render_curve_line(&freqs, &gains, &profile.constraints);
+        let content = render_curve_line(&gains, &profile.constraints);
         let label = Label {
             same_eq: channels.len() > 1,
             ..label
@@ -96,7 +89,7 @@ pub(crate) fn write(
     let mut written = Vec::with_capacity(channels.len());
     for (idx, ch) in channels.iter().enumerate() {
         let gains = eval_corr.response_db(idx, fs, &freqs);
-        let content = render_curve_line(&freqs, &gains, &profile.constraints);
+        let content = render_curve_line(&gains, &profile.constraints);
         let speaker = speaker_variant(&ch.name);
         let filename = if channels.len() > 1 {
             label.file(&[&speaker, KIND], "txt")
