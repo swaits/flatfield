@@ -58,8 +58,8 @@
 
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ, PlotPoint};
 use crate::review::{
-    Decisions, build_channel_measurements, compute_solve_from_until, lower_thread_priority,
-    room_free_from_hz, swept_from_hz,
+    Decisions, build_channel_measurements, build_solver_channel_measurements,
+    compute_solve_with_solver_until, lower_thread_priority, room_free_from_hz, swept_from_hz,
 };
 use crate::safe_level::{self, Ceiling, LevelReading};
 use crate::spots::{Dot, SpeakerCurve, SpotMeasurement, TargetDots, setup_curve, speaker_name};
@@ -88,7 +88,7 @@ use flatfield_dsp::repeats::{
 };
 use flatfield_dsp::stopping::{self, Next, STEADY_DB};
 use flatfield_dsp::sweep::{Sweep, SweepParams};
-use flatfield_dsp::timing::{RefParams, StimulusPlan, TimingError};
+use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig, TimingError};
 use flatfield_session::{
     CaptureEntry, PlayedCorrection, PlayedFilter, SessionCapture, StimulusParams,
 };
@@ -436,6 +436,12 @@ struct Take {
     raw: Ir,
     level_db: f64,
     through: Option<(Ir, SweepFilter)>,
+    /// This take's capture index in `session_captures`, clip-safety scale, own drift
+    /// reading, and the clock drift `raw`/`through` were analysed at.
+    capture_idx: usize,
+    clip_scale: f64,
+    drift_ppm: f64,
+    used_ppm: f64,
     /// The curves of `raw` and of `through` (its gain taken out), uncalibrated, computed
     /// once: every round reads every earlier round's again.
     raw_curve: OnceCell<MeasuredCurve>,
@@ -771,6 +777,7 @@ fn solve_spot(
         *s = Some(m.clone());
     }
     let channels = build_channel_measurements(&spots, &req.weights, req.cal.as_ref());
+    let solver_channels = build_solver_channel_measurements(&spots, &req.weights, req.cal.as_ref());
     let n_spots = spots.iter().flatten().count();
     sh.update(|v| {
         v.work = Work::Solving {
@@ -782,7 +789,14 @@ fn solve_spot(
     decisions.set_proven(proven, pushing);
     decisions.swept_from_hz = swept_from_hz(&spots);
     decisions.room_free_from_hz = room_free_from_hz(&spots);
-    solve_stoppable(req, decisions, channels, previous, floor_db)
+    solve_stoppable(
+        req,
+        decisions,
+        channels,
+        solver_channels,
+        previous,
+        floor_db,
+    )
 }
 
 /// Solve on a thread of its own, waiting with Stop checked every 10 ms: Stop is
@@ -794,6 +808,7 @@ fn solve_stoppable(
     req: &LoopRequest,
     decisions: Decisions,
     channels: Vec<flatfield_dsp::target::ChannelMeasurements>,
+    solver_channels: Vec<flatfield_dsp::target::ChannelMeasurements>,
     previous: Option<Realized>,
     floor_db: f64,
 ) -> Result<crate::review::SolvedReview, MeasureError> {
@@ -803,9 +818,10 @@ fn solve_stoppable(
         .name("loop-solve".into())
         .spawn(move || {
             lower_thread_priority();
-            let solved = compute_solve_from_until(
+            let solved = compute_solve_with_solver_until(
                 &decisions,
                 &channels,
+                &solver_channels,
                 previous.as_ref(),
                 floor_db,
                 &|| stop.is_stopped(),
@@ -1131,6 +1147,16 @@ pub fn run_spot(
         if stopped() {
             return Err(MeasureError::Stopped);
         }
+        // 3.1: every take in the live loop uses the same shared session median clock
+        // (matching reopen's `SpotMeasurement::from_captures`).
+        let round_cap_base = session_captures.len().saturating_sub(takes.len());
+        for (slot, s) in takes.iter_mut().enumerate() {
+            if let Some(t) = s.last_mut() {
+                t.capture_idx = round_cap_base + slot;
+            }
+        }
+        let shared_ppm = timing::median_drift(takes.iter().flatten().map(|t| t.drift_ppm));
+        retime_takes(&mut takes, &session_captures, shared_ppm);
 
         // Combine every round, judge each round, check the bands.
         sh.update(|v| v.work = Work::Combining { rounds: round });
@@ -1363,7 +1389,7 @@ pub fn run_spot(
                             if ideal_db.len() != c.curve.uncalibrated_db.len() {
                                 return None;
                             }
-                            let mut p = c.curve.clone();
+                            let mut p = c.curve.for_solver(cal);
                             p.add_db(ideal_db);
                             off_curve(sv, &ch.label, &p, Some(ideal_db), cal)
                         })
@@ -2160,6 +2186,44 @@ fn limit_notes(speaker: &str, before: &BandLimits, after: &BandLimits) -> Vec<St
         .collect()
 }
 
+/// Re-analyse every take whose clock differs from the shared session median `ppm`.
+fn retime_takes(takes: &mut [Vec<Take>], captures: &[SessionCapture], ppm: f64) {
+    let cfg = TimingConfig::default();
+    for take in takes
+        .iter_mut()
+        .flatten()
+        .filter(|t| (t.used_ppm - ppm).abs() > 0.01)
+    {
+        let Some((_, sweep, reference, plan, x)) = captures
+            .get(take.capture_idx)
+            .and_then(crate::spots::capture_setup)
+        else {
+            continue;
+        };
+        let Ok(mut analysis) = timing::analyze_with_drift(&x, &plan, &sweep, &reference, &cfg, ppm)
+        else {
+            continue;
+        };
+        if take.clip_scale < 1.0 && take.clip_scale > 0.0 {
+            analysis
+                .ir
+                .samples
+                .iter_mut()
+                .for_each(|v| *v /= take.clip_scale);
+        }
+        take.raw = match &mut take.through {
+            Some((ir, f)) => {
+                *ir = analysis.ir.clone();
+                remove(&analysis.ir, &f.filters, f.gain_db)
+            }
+            None => analysis.ir,
+        };
+        take.used_ppm = ppm;
+        take.raw_curve = OnceCell::new();
+        take.through_curve = OnceCell::new();
+    }
+}
+
 /// One round's take of a sweep played through `f` (`None`: plain), `lift` dB louder.
 fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, lift: f64) -> Take {
     match f {
@@ -2173,6 +2237,10 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, li
                     CombineConfig::default().band_hz,
                 ),
             through: Some((m.ir.clone(), f.clone())),
+            capture_idx: 0,
+            clip_scale: clip_scale(base, f),
+            drift_ppm: m.drift_ppm,
+            used_ppm: m.drift_ppm,
             raw_curve: OnceCell::new(),
             through_curve: OnceCell::new(),
         },
@@ -2180,6 +2248,10 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, li
             raw: m.ir.clone(),
             level_db: 0.0,
             through: None,
+            capture_idx: 0,
+            clip_scale: 1.0,
+            drift_ppm: m.drift_ppm,
+            used_ppm: m.drift_ppm,
             raw_curve: OnceCell::new(),
             through_curve: OnceCell::new(),
         },
@@ -2219,6 +2291,7 @@ fn set_targets(
         if pick.is_empty() {
             continue;
         }
+        let solver_db = st.solver_uncalibrated_db();
         let shift = pick
             .iter()
             .map(|&i| {
@@ -2227,9 +2300,7 @@ fn set_targets(
                     .freqs_hz
                     .partition_point(|&g| g < f)
                     .min(st.freqs_hz.len() - 1);
-                let at = cal.map_or(st.uncalibrated_db[k], |c| {
-                    c.apply_db(st.freqs_hz[k], st.uncalibrated_db[k])
-                });
+                let at = cal.map_or(solver_db[k], |c| c.apply_db(st.freqs_hz[k], solver_db[k]));
                 at - dev[i] - reg.target_db[i]
             })
             .sum::<f64>()

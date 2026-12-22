@@ -1604,7 +1604,20 @@ fn realize_with(
     if round {
         for (fi, _) in fl.iter_mut().zip(&fixed_filter).filter(|(_, same)| !**same) {
             let s = c.quantize(fi.spec());
-            let (f0, q) = s.f0_q();
+            let (f0, mut q) = s.f0_q();
+            if fi.kind == Kind::Peak && f0 < fit::LOW_BAND_HZ {
+                let max_q = fit::low_band_q_max(f0, c.sample_rate);
+                if q > max_q {
+                    q = match c.q_decimals {
+                        Some(d) => {
+                            let p = 10f64.powi(d as i32);
+                            (max_q * p).floor() / p
+                        }
+                        None => max_q,
+                    }
+                    .max(c.q_min);
+                }
+            }
             fi.v = [f0, s.gain_db(), q];
         }
     }

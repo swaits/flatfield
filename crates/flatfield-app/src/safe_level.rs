@@ -314,7 +314,7 @@ pub fn probe(
         let want: Vec<f64> = (0..n)
             .map(|b| {
                 let x = &lim.bands[b];
-                if x.bad_db.is_some() {
+                if x.bad_db.is_some() || x.suspect_db.is_some() {
                     x.clean_db
                 } else {
                     k.min(pre[b])
@@ -342,7 +342,7 @@ pub fn probe(
     }
     let held_by = (0..n)
         .map(|b| {
-            if lim.bands[b].bad_db.is_some() {
+            if lim.bands[b].bad_db.is_some() || lim.bands[b].suspect_db.is_some() {
                 HeldBy::Speaker
             } else {
                 pre_by[b]

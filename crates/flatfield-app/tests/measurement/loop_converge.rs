@@ -70,6 +70,10 @@ fn at(centres: &[f64], values: &[f64], f: f64) -> f64 {
 /// all (a driver at its excursion limit), which no model with a steady share of the gain
 /// predicts.
 fn speaker(stuck_hz: Option<f64>) -> FakeBackend {
+    speaker_seeded(stuck_hz, 40_000)
+}
+
+fn speaker_seeded(stuck_hz: Option<f64>, seed_base: u64) -> FakeBackend {
     let base = MeasureRequest::new("o", "i");
     let p = base.preset.params(FS, 1.0);
     let unit = Sweep::new(p);
@@ -105,7 +109,7 @@ fn speaker(stuck_hz: Option<f64>) -> FakeBackend {
             mid.sort_by(f64::total_cmp);
             let rest = mid[mid.len() / 2];
             let filtered = mid[mid.len() - 1] - mid[0] > 0.2;
-            let mut rng = Rng::new(40_000 + k as u64);
+            let mut rng = Rng::new(seed_base + k as u64);
             let noise: Vec<f64> = centres.iter().map(|_| NOISE_DB * rng.gaussian()).collect();
             // What the speaker does differently from the app's model, dB, at each point.
             let delta: Vec<(usize, f64)> = pts
@@ -472,4 +476,74 @@ fn a_band_the_model_cannot_predict_falls_back_to_measured_only() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "20-seed bounce measurement for stuck-band scenario"]
+fn stuck_band_20_seeds() {
+    let seeds: Vec<u64> = match std::env::var("FLATFIELD_SEEDS") {
+        Ok(s) => s.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+        Err(_) => (1..=20).map(|i| 40_000 + i * 1_000).collect(),
+    };
+    let verbose = std::env::var_os("FLATFIELD_FIT_TRACE").is_some();
+    let results: Vec<(u64, bool, f64, String)> = std::thread::scope(|s| {
+        let chunks: Vec<_> = seeds.chunks(4).collect();
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&seed| {
+                            let ran = run(speaker_seeded(Some(5_000.0), seed));
+                            if verbose {
+                                println!("=== SEED {seed} ===");
+                                trace(&ran);
+                            }
+                            let repeat = ran.view.repeat_db.expect("repeat");
+                            let mut bounced = false;
+                            let mut detail = String::new();
+                            for label in ["Left", "Right"] {
+                                let of: Vec<f64> = ran
+                                    .ended
+                                    .iter()
+                                    .filter_map(|v| {
+                                        let c = v.charts.iter().find(|c| c.label == label)?;
+                                        Some(rms_off(c.through.as_ref()?, &c.target))
+                                    })
+                                    .collect();
+                                for w in of.windows(2).skip(1) {
+                                    if w[1] > w[0] + repeat {
+                                        bounced = true;
+                                        detail.push_str(&format!(
+                                            " {label} {:.3}->{:.3} (rep {repeat:.3}) {of:.3?}",
+                                            w[0], w[1]
+                                        ));
+                                    }
+                                }
+                            }
+                            (seed, bounced, repeat, detail)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    let mut n_bounced = 0;
+    for (seed, bounced, repeat, detail) in &results {
+        if *bounced {
+            n_bounced += 1;
+            println!("seed {seed}: BOUNCED (rep {repeat:.3}){detail}");
+        } else {
+            println!("seed {seed}: ok (rep {repeat:.3})");
+        }
+    }
+    println!(
+        "SUMMARY: {n_bounced}/{} seeds bounced > repeatability",
+        results.len()
+    );
 }

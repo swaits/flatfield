@@ -186,28 +186,54 @@ impl MeasuredCurve {
         }
     }
 
-    /// Add the Measure loop's per-band adjustment `adjust_db` (a value per
-    /// [`flatfield_dsp::push::centres`] band, straight lines between centres on a log
-    /// axis) and keep it in [`Self::adjust_db`]. Nothing with an empty slice.
+    /// Store the Measure loop's per-band adjustment `adjust_db` (a value per
+    /// [`flatfield_dsp::push::centres`] band) for the solver ONLY. The displayed plain
+    /// measurement (`uncalibrated_db` and `points`) is never altered.
     pub fn adjust(&mut self, adjust_db: &[f64]) {
         let centres = flatfield_dsp::push::centres();
-        if adjust_db.len() != centres.len() {
-            return;
+        if adjust_db.len() == centres.len() {
+            self.adjust_db = adjust_db.to_vec();
+        } else if adjust_db.is_empty() {
+            self.adjust_db.clear();
+        }
+    }
+
+    /// The curve given to the correction solver: the plain measurement plus
+    /// [`Self::adjust_db`] interpolated onto [`Self::freqs_hz`] (straight lines between
+    /// band centres on a log axis). Identical to [`Self::uncalibrated_db`] when
+    /// `adjust_db` is empty.
+    #[must_use]
+    pub fn solver_uncalibrated_db(&self) -> Vec<f64> {
+        let centres = flatfield_dsp::push::centres();
+        if self.adjust_db.len() != centres.len() || self.adjust_db.iter().all(|&d| d == 0.0) {
+            return self.uncalibrated_db.clone();
         }
         let at = |f: f64| {
             let k = centres.partition_point(|&c| c < f);
             if k == 0 {
-                adjust_db[0]
+                self.adjust_db[0]
             } else if k >= centres.len() {
-                adjust_db[centres.len() - 1]
+                self.adjust_db[centres.len() - 1]
             } else {
                 let t = (f / centres[k - 1]).log2() / (centres[k] / centres[k - 1]).log2();
-                adjust_db[k - 1] + t * (adjust_db[k] - adjust_db[k - 1])
+                self.adjust_db[k - 1] + t * (self.adjust_db[k] - self.adjust_db[k - 1])
             }
         };
-        let db: Vec<f64> = self.freqs_hz.iter().map(|&f| at(f)).collect();
-        self.add_db(&db);
-        self.adjust_db = adjust_db.to_vec();
+        self.freqs_hz
+            .iter()
+            .zip(&self.uncalibrated_db)
+            .map(|(&f, &raw)| raw + at(f))
+            .collect()
+    }
+
+    /// A working copy with [`Self::adjust_db`] applied to its values, for solver-side
+    /// checks only (never drawn as the measured "before" curve).
+    #[must_use]
+    pub fn for_solver(&self, cal: Option<&Calibration>) -> Self {
+        let mut out = self.clone();
+        out.uncalibrated_db = self.solver_uncalibrated_db();
+        out.apply_calibration(cal);
+        out
     }
 
     /// Re-apply (or clear) microphone calibration on the cached smoothed curve.

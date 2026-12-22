@@ -656,6 +656,76 @@ pub fn prepare(
         .collect()
 }
 
+/// Normalize each position to the channel's weighted mid-band anchor ([`MID_BAND_HZ`])
+/// and return `(anchor_db, norm_positions, avg_db)` where `avg_db` is the weighted power
+/// average across positions (`NaN` at any grid point where any position is `NaN`).
+///
+/// Shared by [`prepare`], Review's before plot, and `spots::average_curve` so every
+/// screen and calculation uses the exact same seat average.
+#[must_use]
+pub fn seat_average(
+    freqs: &[f64],
+    positions: &[Vec<f64>],
+    weights: &[f64],
+) -> (f64, Vec<Vec<f64>>, Vec<f64>) {
+    let n = freqs.len();
+    if positions.is_empty() {
+        return (0.0, Vec::new(), vec![f64::NAN; n]);
+    }
+    let wsum: f64 = weights.iter().take(positions.len()).sum();
+    let v: Vec<f64> = if wsum > 0.0 {
+        (0..positions.len())
+            .map(|i| weights.get(i).copied().unwrap_or(0.0) / wsum)
+            .collect()
+    } else {
+        vec![1.0 / positions.len() as f64; positions.len()]
+    };
+    let quiet: Vec<bool> = (0..n)
+        .map(|i| {
+            positions
+                .iter()
+                .any(|p| p.get(i).is_none_or(|x| x.is_nan()))
+        })
+        .collect();
+    let mid_clean =
+        (0..n).any(|i| !quiet[i] && freqs[i] >= MID_BAND_HZ.0 && freqs[i] <= MID_BAND_HZ.1);
+    let mids: Vec<f64> = positions
+        .iter()
+        .map(|p| {
+            let clean: Vec<f64> = (0..n)
+                .map(|i| {
+                    if quiet[i] && mid_clean {
+                        f64::NAN
+                    } else {
+                        p[i]
+                    }
+                })
+                .collect();
+            mid_band_mean(freqs, &clean)
+        })
+        .collect();
+    let anchor: f64 = mids.iter().zip(&v).map(|(m, w)| m * w).sum();
+    let norm: Vec<Vec<f64>> = positions
+        .iter()
+        .zip(&mids)
+        .map(|(p, &m)| p.iter().map(|&d| d - m + anchor).collect())
+        .collect();
+    let avg_db: Vec<f64> = (0..n)
+        .map(|i| {
+            if quiet[i] {
+                return f64::NAN;
+            }
+            let pwr: f64 = norm
+                .iter()
+                .zip(&v)
+                .map(|(p, &w)| w * 10f64.powf(p[i] / 10.0))
+                .sum();
+            10.0 * pwr.max(1e-24).log10()
+        })
+        .collect();
+    (anchor, norm, avg_db)
+}
+
 fn prepare_channel(
     freqs: &[f64],
     ch: &ChannelMeasurements,
@@ -717,52 +787,27 @@ fn prepare_channel(
     let v: Vec<f64> = ch.weights.iter().map(|w| w / wsum).collect();
     let upper = rules.upper_limit_hz.unwrap_or(f64::INFINITY);
 
-    // Level-normalize every position to the channel's mid-band level (§6 item 2).
-    let mids: Vec<f64> = positions
-        .iter()
-        .map(|p| {
-            // (A mid band too quiet everywhere still anchors on its stand-ins.)
-            let clean: Vec<f64> = (0..n)
-                .map(|i| {
-                    if quiet[i] && mid_clean {
-                        f64::NAN
-                    } else {
-                        p[i]
-                    }
-                })
-                .collect();
-            mid_band_mean(freqs, &clean)
+    // Level-normalize every position to the channel's mid-band level (§6 item 2),
+    // matching `seat_average` (mid-band alignment already removes any broadband level
+    // offset between seats without distorting bass-only differences).
+    let src = if mid_clean { &ch.positions } else { &positions };
+    let (anchor, norm_src, _) = seat_average(freqs, src, &v);
+    let mut x: Vec<Vec<f64>> = norm_src
+        .into_iter()
+        .zip(&positions)
+        .map(|(norm_p, filled_p)| {
+            let off = norm_p
+                .iter()
+                .zip(filled_p)
+                .find(|(a, _)| a.is_finite())
+                .map_or(0.0, |(a, b)| a - b);
+            norm_p
+                .into_iter()
+                .zip(filled_p)
+                .map(|(a, &b)| if a.is_finite() { a } else { b + off })
+                .collect()
         })
         .collect();
-    let anchor: f64 = mids.iter().zip(&v).map(|(m, w)| m * w).sum();
-    let mut x: Vec<Vec<f64>> = positions
-        .iter()
-        .zip(&mids)
-        .map(|(p, m)| p.iter().map(|d| d - m + anchor).collect())
-        .collect();
-
-    // Spot-to-spot level differences are legitimate (a spot 10 cm further away is just
-    // quieter): after the mid-band match, also remove each spot's broadband level offset
-    // from the others over the correction range, so a level difference adds no spread.
-    let band: Vec<usize> = (0..n)
-        .filter(|&i| freqs[i] >= rules.low_limit_hz && freqs[i] <= upper && !quiet[i])
-        .collect();
-    if !band.is_empty() {
-        let mean_at =
-            |x: &[Vec<f64>], i: usize| -> f64 { x.iter().zip(&v).map(|(p, w)| w * p[i]).sum() };
-        let means: Vec<f64> = band.iter().map(|&i| mean_at(&x, i)).collect();
-        let offsets: Vec<f64> = x
-            .iter()
-            .map(|p| {
-                band.iter().zip(&means).map(|(&i, m)| p[i] - m).sum::<f64>() / band.len() as f64
-            })
-            .collect();
-        for (p, o) in x.iter_mut().zip(&offsets) {
-            for d in p.iter_mut() {
-                *d -= o;
-            }
-        }
-    }
 
     // Power average across positions, and its 1/3-octave smoothing for the LF cutoff.
     let avg_power: Vec<f64> = (0..n)
@@ -1414,5 +1459,63 @@ mod tests {
             symmetric_pairs(&["Left", "Left", "Right"]),
             Vec::<(usize, usize)>::new()
         );
+    }
+
+    /// DSP-18: two equally weighted seats with identical midrange and a -12 dB bass
+    /// difference on seat 0 must produce the same mid-band-normalized positions and power
+    /// average (-2.745 dB at 100 Hz, 0.0 dB at 1 kHz), and a pure broadband offset must
+    /// still align cleanly to zero spread.
+    #[test]
+    fn seat_average_matches_prepared_positions_for_bass_and_broadband_offsets() {
+        let freqs = grid();
+        let n = freqs.len();
+        let bass_diff = ChannelMeasurements {
+            name: "Left".into(),
+            positions: vec![
+                freqs
+                    .iter()
+                    .map(|&f| if f < 500.0 { -12.0 } else { 0.0 })
+                    .collect(),
+                vec![0.0; n],
+            ],
+            weights: vec![1.0, 1.0],
+        };
+        let r = &prepare(
+            &freqs,
+            std::slice::from_ref(&bass_diff),
+            &Target::flat(),
+            &Rules::room(),
+        )[0];
+        let at = |f: f64| freqs.partition_point(|&g| g < f).min(n - 1);
+        for (f, want_power) in [
+            (100.0, 10.0 * ((10f64.powf(-1.2) + 1.0) / 2.0).log10()),
+            (1_000.0, 0.0),
+        ] {
+            let i = at(f);
+            let p0 = r.target_db[i] + r.deviation_db[0][i];
+            let p1 = r.target_db[i] + r.deviation_db[1][i];
+            let pwr = 10.0 * ((10f64.powf(p0 / 10.0) + 10f64.powf(p1 / 10.0)) / 2.0).log10();
+            assert!(
+                (pwr - want_power).abs() < 1e-6,
+                "at {f} Hz: prepared power {pwr:.4} dB vs expected {want_power:.4} dB (p0={p0:.4}, p1={p1:.4})"
+            );
+        }
+
+        // Pure broadband offset between seats: mid-band normalization removes it completely.
+        let broadband = ChannelMeasurements {
+            name: "Left".into(),
+            positions: vec![vec![0.0; n], vec![-6.0; n]],
+            weights: vec![1.0, 1.0],
+        };
+        let rb = &prepare(&freqs, &[broadband], &Target::flat(), &Rules::room())[0];
+        for i in 0..n {
+            assert!(
+                (rb.deviation_db[0][i] - rb.deviation_db[1][i]).abs() < 1e-9,
+                "broadband offset left spread at {} Hz: {} vs {}",
+                freqs[i],
+                rb.deviation_db[0][i],
+                rb.deviation_db[1][i]
+            );
+        }
     }
 }

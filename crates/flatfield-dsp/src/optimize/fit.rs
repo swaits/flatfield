@@ -301,7 +301,7 @@ impl Evaluator {
 /// [`LOW_BAND_HZ`], scaling down linearly with frequency below [`LOW_BAND_HZ`] (to 2.0
 /// at 20 Hz) so single-precision (`f32`) biquads keep pole radius away from the unit
 /// circle and avoid low-frequency quantization noise.
-fn low_band_q_max(f0: f64, fs: f64) -> f64 {
+pub(super) fn low_band_q_max(f0: f64, fs: f64) -> f64 {
     if fs > 96_000.0 {
         LOW_BAND_Q_MAX
     } else {
@@ -1057,11 +1057,16 @@ pub(super) fn refine(
             let was = seed.params();
             let (before, after) = (fit.dense.rms(&was), fit.dense.rms(&x));
             let within = fit.dense.violation(&was) <= LIMIT_SLACK_DB + floor;
-            let low_ok = seed.vals.iter().zip(&slots).all(|(v, s)| {
-                s.kind != Kind::Peak
-                    || v[0] >= LOW_BAND_HZ
-                    || v[2] <= low_band_q_max(v[0], job.fs) + 1e-6
-            });
+            let low_ok = seed
+                .vals
+                .iter()
+                .zip(&seed.placed)
+                .zip(&slots)
+                .all(|((v, &pl), s)| {
+                    !pl || s.kind != Kind::Peak
+                        || v[0] >= LOW_BAND_HZ
+                        || v[2] <= low_band_q_max(v[0], job.fs) + 1e-6
+                });
             if trace {
                 eprintln!(
                     "fit: previous {before:.3} dB RMS, new {after:.3}, floor {floor:.3}, \
