@@ -2195,7 +2195,7 @@ impl PrivateEe {
         let ee = pw
             .cmd("setpriv")
             .args(["--pdeathsig", "KILL", "dbus-run-session"])
-            .args(support::private_bus_args(&dir))
+            .args(support::private_bus_args(dir))
             .args([
                 "--",
                 "setpriv",
