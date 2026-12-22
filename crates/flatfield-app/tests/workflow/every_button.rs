@@ -213,6 +213,12 @@ fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>, load_cal: bool) {
         h.step();
     }
     click(h, "Next: Level", true);
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: load_cal,
+        });
+    h.step();
     click(h, "Next: Measure", true);
     assert_eq!(h.state().screen(), Screen::Measure);
 }

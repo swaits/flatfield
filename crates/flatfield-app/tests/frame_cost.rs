@@ -66,15 +66,18 @@ fn click_button(h: &mut Harness<'_, FlatfieldApp>, label: &str) {
 }
 
 fn go_to_measure(h: &mut Harness<'_, FlatfieldApp>) {
-    for label in [
-        "New measurement",
-        "Next: Connect",
-        "Next: Level",
-        "Next: Measure",
-    ] {
+    for label in ["New measurement", "Next: Connect", "Next: Level"] {
         click_button(h, label);
         h.step();
     }
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: false,
+        });
+    h.step();
+    click_button(h, "Next: Measure");
+    h.step();
     assert_eq!(h.state().screen(), Screen::Measure);
 }
 
@@ -365,6 +368,12 @@ fn rail_next_and_back_show_the_new_screen_on_the_next_frame() {
     one(&mut h, "Next: Level", true, "Set the volume");
     one(&mut h, "Back", true, "Speakers and microphone");
     one(&mut h, "Next: Level", true, "Set the volume");
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: false,
+        });
+    h.step();
     one(
         &mut h,
         "Next: Measure",
@@ -531,6 +540,12 @@ fn tour(h: &mut Harness<'_, FlatfieldApp>) -> Vec<ClickCost> {
     rows.push(click_cost(h, "What you're tuning"));
     rows.push(click_cost(h, "Next: Connect"));
     rows.push(click_cost(h, "Next: Level"));
+    h.state_mut()
+        .assume_level_reading(flatfield_app::safe_level::LevelReading {
+            bands: vec![(50.0, 70.0), (1_000.0, 70.0), (16_000.0, 70.0)],
+            calibrated: true,
+        });
+    h.step();
     rows.push(click_cost(h, "Next: Measure"));
     rows.push(click_cost(h, "Next: Review"));
     rows.push(click_cost(h, "Home"));

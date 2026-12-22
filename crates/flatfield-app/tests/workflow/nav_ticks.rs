@@ -11,6 +11,53 @@
 use egui::Vec2;
 use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
 use flatfield_app::{FlatfieldApp, Screen, synthetic_laptop_backend};
+use flatfield_audio::{
+    Backend, Capture, DeviceInfo, FakeBackend, LoopStreamRequest, PlayRecordRequest, RecordRequest,
+    Result,
+};
+use std::sync::Arc;
+
+/// Wraps `synthetic_laptop_backend()` with a steady room-level gain for the Level
+/// check (same `delay_gain(240, 0.092)` as `three_spots.rs` / `close_mic.rs`) so
+/// Level settles to `Good` instead of reading >90 dB (`TurnDown`).
+struct SettledLevel {
+    level: FakeBackend,
+    measure: Arc<dyn Backend>,
+}
+
+impl SettledLevel {
+    fn new() -> Arc<Self> {
+        let mut level = FakeBackend::delay_gain(240, 0.092);
+        level.ambient = (0..48_000)
+            .map(|i| 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0))
+            .collect();
+        Arc::new(Self {
+            level,
+            measure: synthetic_laptop_backend(),
+        })
+    }
+}
+
+impl Backend for SettledLevel {
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.measure.devices()
+    }
+    fn play_record(&self, o: &str, i: &str, req: PlayRecordRequest) -> Result<Capture> {
+        self.measure.play_record(o, i, req)
+    }
+    fn record(&self, i: &str, req: RecordRequest) -> Result<Capture> {
+        self.level.record(i, req)
+    }
+    fn play_loop(
+        &self,
+        o: &str,
+        i: &str,
+        req: LoopStreamRequest,
+        on_chunk: &mut dyn FnMut(&[f64]),
+    ) -> Result<()> {
+        self.level.play_loop(o, i, req, on_chunk)
+    }
+}
 
 const CAL: &str = include_str!("../fixtures/umik2_8107550.txt");
 
@@ -66,7 +113,7 @@ fn new_harness(tag: &str) -> (Harness<'static, FlatfieldApp>, std::path::PathBuf
     let mut h = Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
         .build_eframe(move |cc| {
-            let mut a = FlatfieldApp::new(cc, synthetic_laptop_backend(), true);
+            let mut a = FlatfieldApp::new(cc, SettledLevel::new(), true);
             a.set_countdown_s(0.0);
             a.set_session_store(Some(sessions), None);
             a
@@ -225,8 +272,11 @@ fn measure_and_review_are_ticked_only_after_measuring_is_finished() {
 
     click(&mut h, "Start test sound");
     step_until(&mut h, |s| {
-        s.level_view().is_some_and(|v| v.assessment.is_some())
+        s.level_view()
+            .and_then(|v| v.assessment.as_ref())
+            .is_some_and(|a| a.instruction.is_settled())
     });
+    h.step();
     assert!(!h.state().step_ticked(Screen::Level), "still setting level");
     assert!(!h.state().step_unlocked(Screen::Measure));
 
