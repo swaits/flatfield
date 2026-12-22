@@ -2875,6 +2875,7 @@ impl FlatfieldApp {
                 self.connected.clear_level();
                 self.level_confirmed = false;
                 self.level_view = None;
+                self.level_note = None;
                 self.safe_ceiling = None;
                 self.spot_status = None;
                 self.screen = Screen::Level;

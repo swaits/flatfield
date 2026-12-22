@@ -350,17 +350,17 @@ impl MeasureError {
             ),
             Self::VolumeChanged(VolumeChange::Louder) => {
                 "The sound got louder since the volume was checked, so measuring stopped. \
-                 Go back to Level and check the volume again."
+                 Check the volume again here."
                     .to_string()
             }
             Self::VolumeChanged(VolumeChange::Quieter) => {
                 "The sound got quieter since the volume was checked, so measuring stopped. \
-                 Go back to Level and check the volume again."
+                 Check the volume again here."
                     .to_string()
             }
             Self::VolumeChanged(VolumeChange::TooLoud) => {
-                "That sweep was too loud for your ears, so measuring stopped. Go back to \
-                 Level, turn the volume down and check it again."
+                "That sweep was too loud for your ears, so measuring stopped. Turn the \
+                 volume down, then check it again here."
                     .to_string()
             }
         }
