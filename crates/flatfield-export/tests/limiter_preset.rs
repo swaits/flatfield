@@ -183,6 +183,9 @@ fn preset_holds_eq_high_pass_then_limiter() {
     for p in builtin_profiles()
         .iter()
         .filter(|p| p.format != FormatId::Easyeffects)
+        // One EQ for both speakers (SoundSource) takes no per-speaker correction; its own
+        // tests (tests/soundsource_format.rs) cover it.
+        .filter(|p| !p.takes_one_eq_only())
     {
         assert!(!has_limiter(p.format));
         let corr = with_output_gain(&raw, p, &[180.0], None);
@@ -235,6 +238,11 @@ fn clean_full_range_with_negative_preamp_gets_no_high_pass_in_any_format() {
     for low_ends in [&[][..], &[40.0, 45.0][..]] {
         assert_eq!(high_pass_for(low_ends), None);
         for profile in builtin_profiles() {
+            // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+            // tests (tests/soundsource_format.rs) cover it.
+            if profile.takes_one_eq_only() {
+                continue;
+            }
             let sub = dir.join(format!("{}-{}", profile.id, low_ends.len()));
             let corr = with_output_gain(&raw, &profile, low_ends, None);
             assert!(corr.preamp_db < -3.0, "{}: negative preamp", profile.id);
@@ -282,6 +290,11 @@ fn band_limited_speaker_gets_24db_oct_high_pass_in_every_format() {
     let check_freqs = [f_lo, f_hi, hp, 220.0, 500.0, 1_000.0];
 
     for profile in builtin_profiles() {
+        // SoundSource takes one EQ for both speakers, not per-speaker corrections; its own
+        // tests (tests/soundsource_format.rs) cover it.
+        if profile.takes_one_eq_only() {
+            continue;
+        }
         let sub = dir.join(&profile.id);
         let corr = with_output_gain(&raw, &profile, &low_ends, None);
         let files =

@@ -272,9 +272,20 @@ fn guides() -> Vec<(Profile, String, String)> {
             let root = scratch(&format!("guide-{}", p.id));
             let dir = root.join(&p.id);
             fs::create_dir_all(&dir).unwrap();
-            let written =
-                export_preset(&corr, &p, &dir, None, &[150.0, 150.0], None).expect("export");
-            let sheet = site::sheet(&corr, &p, &written, None);
+            // A profile with no per-speaker output (SoundSource) gets its one-EQ file and
+            // sheet, as the app writes it.
+            let (sheet_corr, written) = if !p.takes_one_eq_only() {
+                let written =
+                    export_preset(&corr, &p, &dir, None, &[150.0, 150.0], None).expect("export");
+                (corr.clone(), written)
+            } else {
+                let one = one_eq_of(&corr);
+                let written =
+                    flatfield_export::export_one_eq_preset(&one, &p, &dir, None, &[150.0, 150.0])
+                        .expect("one-EQ export");
+                (one, written)
+            };
+            let sheet = site::sheet(&sheet_corr, &p, &written, None);
             let md = sheet.to_markdown();
             site::write(
                 &root,
@@ -311,7 +322,7 @@ fn guides() -> Vec<(Profile, String, String)> {
 #[test]
 fn every_saved_guide_is_honest_and_says_how_to_turn_it_off() {
     let all = guides();
-    assert_eq!(all.len(), 7);
+    assert_eq!(all.len(), 8);
     for (p, md, page) in &all {
         for (kind, text) in [("README sheet", md), ("web page", page)] {
             let lower = text.to_lowercase();
@@ -340,6 +351,26 @@ fn every_saved_guide_is_honest_and_says_how_to_turn_it_off() {
             "{}: page lacks them",
             p.id
         );
+    }
+}
+
+/// The one EQ for every speaker that `corr`'s first channel carries (for formats that take
+/// no per-speaker files).
+fn one_eq_of(corr: &Correction) -> Correction {
+    Correction {
+        mode: ChannelMode::Global,
+        preamp_db: corr.preamp_db,
+        shared: corr.channels[0].filters.clone(),
+        channels: corr
+            .channels
+            .iter()
+            .map(|c| ChannelCorrection {
+                name: c.name.clone(),
+                gain_db: 0.0,
+                delay_ms: 0.0,
+                filters: vec![],
+            })
+            .collect(),
     }
 }
 
@@ -510,4 +541,68 @@ fn volume_advice_and_do_not_stack_agree_across_pages() {
     assert!(!ee.contains("for example EasyEffects"), "{ee}");
     let _ = fs::remove_dir_all(&root);
     assert_eq!(FormatId::Easyeffects, profile("easyeffects").format);
+}
+
+/// SoundSource's guide: its steps name the Mac app and its import menu, the speakers-only
+/// and turn-off lines are there, and the one-EQ caveat is said.
+#[test]
+fn soundsource_guide_says_how_to_import_and_turn_off() {
+    let all = guides();
+    let md = sheet_of(&all, "soundsource");
+    for needle in [
+        "Install **SoundSource**",
+        "Add Other Profile…",
+        "Headphone Equalizer",
+        "This correction is for these speakers only",
+        "To turn the correction off",
+        "Left and right are not evened out",
+    ] {
+        assert!(
+            md.contains(needle),
+            "SoundSource guide lacks {needle:?}: {md}"
+        );
+    }
+}
+
+/// The front page's "Start here" names the Mac case, with SoundSource's own page as the step.
+#[test]
+fn start_here_has_a_mac_line_for_soundsource() {
+    let all = guides();
+    let root = scratch("start-here-mac");
+    let p = profile("soundsource");
+    let dir = root.join("soundsource");
+    fs::create_dir_all(&dir).unwrap();
+    let one = one_eq_of(&stereo(3, ["Left", "Right"]));
+    let written =
+        flatfield_export::export_one_eq_preset(&one, &p, &dir, None, &[150.0, 150.0]).unwrap();
+    let sheet = site::sheet(&one, &p, &written, None);
+    site::write(
+        &root,
+        &site::Site {
+            readme_head: "# Flatfield correction\n",
+            sounds: vec![],
+            apps: vec![site::App {
+                folder: p.id.clone(),
+                format: p.format,
+                what_it_is: String::new(),
+                closeness: String::new(),
+                saved: Ok(site::Saved {
+                    sheet,
+                    steps_note: String::new(),
+                    check: String::new(),
+                    files: vec![],
+                    not_saved: vec![],
+                }),
+            }],
+        },
+    )
+    .unwrap();
+    let index = fs::read_to_string(root.join("index.html")).unwrap();
+    assert!(index.contains("Mac with SoundSource"), "{index}");
+    assert_eq!(
+        all.len(),
+        builtin_profiles().len(),
+        "every built-in profile has a guide"
+    );
+    let _ = fs::remove_dir_all(&root);
 }

@@ -17,8 +17,8 @@
 
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::{
-    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, realize_one_eq_until,
-    realize_profiles_until, working_label,
+    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, one_eq_for_save,
+    realize_one_eq_until, realize_profiles_until, working_label,
 };
 use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, PRIMARY_BTN_HEIGHT, PRIMARY_BTN_MIN_WIDTH,
@@ -631,6 +631,16 @@ impl ExportState {
                             .and_then(|m| m.per_app.get(&profile.id))
                             .map(|r| r.correction.clone())
                             .or_else(|| solved.for_curve(curve).map(|s| s.primary.correction))?;
+                        if profile.takes_one_eq_only() {
+                            // One EQ for both speakers: the level difference is not written
+                            // (it is said in the guide), so the file stays one EQ.
+                            let joint = self
+                                .all_realized
+                                .get(&curve)
+                                .and_then(|m| m.one_eq.as_ref())
+                                .and_then(|m| m.get(&profile.id));
+                            return Some((curve, one_eq_for_save(&correction, joint)));
+                        }
                         if correction.channels.len() > 1
                             && let Some(last) = correction.channels.last_mut()
                         {
@@ -1865,6 +1875,7 @@ pub fn plain_profile_name(profile: &Profile) -> &str {
         FormatId::Camilladsp => "CamillaDSP",
         FormatId::GenericPeq => "Other equalizer apps (text list)",
         FormatId::GraphicEq => "Graphic EQ (Wavelet, Poweramp)",
+        FormatId::SoundSource => "SoundSource (Mac)",
         FormatId::Convolver => "Convolver",
     }
 }
@@ -1879,6 +1890,7 @@ pub fn plain_profile_description(profile: &Profile) -> &'static str {
         FormatId::Camilladsp => "flexible audio processor for Linux, macOS, and Raspberry Pi",
         FormatId::GenericPeq => "numbered filter list for apps that import text filters",
         FormatId::GraphicEq => "127-band curve for Wavelet, Poweramp, and Equalizer APO",
+        FormatId::SoundSource => "one EQ for the Mac app SoundSource's Headphone Equalizer",
         FormatId::Convolver => "correction filter files (WAV) for convolvers and music-app plugins",
     }
 }

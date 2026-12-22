@@ -2077,6 +2077,18 @@ pub fn one_eq(correction: &Correction) -> Correction {
     c
 }
 
+/// The one EQ a program that takes one EQ for both speakers is saved with: `raw` itself
+/// when it is one EQ already ("One correction for both speakers"), else the joint one-EQ
+/// fit `joint` the solver made for the program ([`realize_one_eq`]), else [`one_eq`] of
+/// `raw`. Never a new fit, so it always exists and Save never refuses for it.
+#[must_use]
+pub fn one_eq_for_save(raw: &Correction, joint: Option<&Correction>) -> Correction {
+    if flatfield_export::is_one_eq(raw) {
+        return raw.clone();
+    }
+    joint.cloned().unwrap_or_else(|| one_eq(raw))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_speaker_plot(
     freqs: &[f64],

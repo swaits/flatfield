@@ -89,6 +89,20 @@ program's true peak, and a full-scale tone at the largest boost, 0.1 dB under fu
 - **PipeWire filter-chain, Equalizer APO:** no built-in limiter in their documented
   builtins/commands: exact only, with the volume-raise note.
 
+## SoundSource (Mac)
+
+SoundSource (Rogue Amoeba) imports a text list through its Headphone Equalizer effect, with
+**Add Other Profile…**. The source is Rogue Amoeba's page
+[Custom profiles for Headphone EQ](https://rogueamoeba.com/support/knowledgebase/?showArticle=SoundSource-Custom-HPEQ):
+a `Preamp: <dB> dB` first line, then up to 32 lines
+`Filter <n>: ON <HP|LP|PK|LS|HS> Fc <Hz> Hz Gain <dB> dB Q <q>`. Flatfield writes
+`crates/flatfield-export/src/soundsource.rs` with 30 fitted filters and a speaker high-pass
+of two more, so 32 lines at most; no comment lines, since the page shows none.
+
+SoundSource applies one EQ to the output, so the file is the one-EQ file, "same EQ both
+speakers", made from the one correction both speakers share. Left and right levels are not
+evened out for this format; the guide says so.
+
 ## Not shipped
 
 - **FIR hardware DSPs (miniDSP and others).** Each model wants its own rate (the SPK-4

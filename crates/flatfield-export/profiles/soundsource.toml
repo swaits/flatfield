@@ -1,0 +1,26 @@
+# SoundSource EQ text (Rogue Amoeba, Headphone Equalizer "Add Other Profile…").
+# Docs: https://rogueamoeba.com/support/knowledgebase/?showArticle=SoundSource-Custom-HPEQ
+id = "soundsource"
+name = "SoundSource (Mac)"
+format = "sound-source"
+
+# The article allows up to 32 parametric filter settings per profile. A speaker's high-pass
+# is written as two more of them, so the fit gets 30 (the same fit as the generic list, so
+# the same quality bar), and the file holds 32 at most.
+max_filters = 30
+shelves = true
+# Same Q, gain and frequency ranges as the generic list, which SoundSource reads per the
+# article's documented syntax.
+q_min = 0.5
+q_max = 20.0
+gain_min_db = -20.0
+gain_max_db = 20.0
+freq_min_hz = 20.0
+freq_max_hz = 20000.0
+freq_decimals = 2
+gain_decimals = 2
+q_decimals = 3
+sample_rate = 48000.0
+# SoundSource applies one EQ to the output, so there is no per-speaker file.
+per_channel = false
+delay = false
