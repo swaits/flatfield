@@ -336,8 +336,10 @@ fn exit_during_solve() {
     }
 }
 
+/// A person's file inside a removed measurement's folder: said by name, brought back by
+/// Undo, and never deleted, not even when the removed measurement expires.
 #[test]
-fn remove_keeps_notes_in_place() {
+fn remove_never_loses_a_persons_file() {
     let dir = Dir::new("notes");
     let p = dir.fixture();
     drop(Auto::resume(&p).unwrap());
@@ -345,5 +347,24 @@ fn remove_keeps_notes_in_place() {
     fs::write(&note, b"personal").unwrap();
     let mut h = dir.home(fake());
     click(&mut h, "Remove");
-    assert_eq!(fs::read(note).unwrap(), b"personal");
+    assert!(h.query_by_label_contains("notes.txt").is_some());
+    click(&mut h, "Undo");
+    assert_eq!(fs::read(&note).unwrap(), b"personal");
+    click(&mut h, "Remove");
+    let trash = dir.0.join(".flatfield-removed");
+    for b in fs::read_dir(&trash).unwrap() {
+        let old = SystemTime::now() - Duration::from_secs(31 * 86400);
+        let b = fs::File::open(b.unwrap().path()).unwrap();
+        b.set_modified(old).unwrap();
+    }
+    dir.store(h.state_mut());
+    h.state_mut().refresh_recents();
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 1, "the rest expired");
+    let kept: Vec<_> = fs::read_dir(&trash)
+        .unwrap()
+        .map(|b| b.unwrap().path().join("Desk.flatfield.work/notes.txt"))
+        .filter(|n| n.exists())
+        .collect();
+    assert_eq!(kept.len(), 1, "expiry keeps it");
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"personal");
 }

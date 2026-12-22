@@ -1,7 +1,8 @@
 //! Move removed sessions inside `sessions_dir` to `.flatfield-removed` for 30 days, with Undo.
 
 use flatfield_session::{
-    RecentEntry, Session, SessionError, SessionLock, lock_path_for, remove_work_dir, work_dir_for,
+    RecentEntry, Session, SessionError, SessionLock, lock_path_for, others_files, remove_work_dir,
+    work_dir_for,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -109,12 +110,24 @@ pub(crate) fn move_to_trash(
         .then(|| SessionLock::acquire(work.join(".lock")))
         .transpose()
         .map_err(busy)?;
-    let note = (!left.is_empty()).then(|| {
-        format!(
+    let mut notes = Vec::new();
+    if !left.is_empty() {
+        notes.push(format!(
             "{} stayed where it is: it is not this measurement.",
             left.join(" and ")
-        )
-    });
+        ));
+    }
+    // The folder moves whole, so Undo brings back exactly what was there; nothing
+    // Flatfield did not make in it is ever deleted.
+    let others = others_files(&work);
+    if sources.last() == Some(&work) && !others.is_empty() {
+        notes.push(format!(
+            "Its folder also held {}, now kept in {}. Undo brings it back.",
+            others.join(" and "),
+            trash_dir(dir).display()
+        ));
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

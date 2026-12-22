@@ -49,7 +49,9 @@ pub mod flac_io;
 pub mod model;
 pub mod recents;
 
-pub use archive::{AutosaveSession, SessionLock, lock_path_for, remove_work_dir, work_dir_for};
+pub use archive::{
+    AutosaveSession, SessionLock, lock_path_for, others_files, remove_work_dir, work_dir_for,
+};
 pub use flac_io::{
     I24_MAX, I24_MIN, I24_SCALE, decode_flac_24bit, encode_flac_24bit, f32_to_i24, f64_to_i24,
     i24_to_f32, write_flac_file_sync,

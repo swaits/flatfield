@@ -390,10 +390,13 @@ impl SinkGain {
         any.then_some(out)
     }
 
+    /// Whether mute or any volume differs. In proportion, so a quiet setting is held as
+    /// tightly as a loud one: 0.0001 to 0.001 is ten times louder.
     #[must_use]
     pub fn moved_from(&self, base: &Self) -> bool {
+        let differ = |a: f64, b: f64| (a - b).abs() > 1e-3 * a.abs().max(b.abs());
         (self.mute.is_some() && base.mute.is_some() && self.mute != base.mute)
-            || matches!((self.volume, base.volume), (Some(a), Some(b)) if (a - b).abs() > 1e-3)
+            || matches!((self.volume, base.volume), (Some(a), Some(b)) if differ(a, b))
             || (!self.channel_volumes.is_empty()
                 && !base.channel_volumes.is_empty()
                 && (self.channel_volumes.len() != base.channel_volumes.len()
@@ -401,7 +404,7 @@ impl SinkGain {
                         .channel_volumes
                         .iter()
                         .zip(&base.channel_volumes)
-                        .any(|(x, y)| (x - y).abs() > 1e-3)))
+                        .any(|(x, y)| differ(*x, *y))))
     }
 }
 

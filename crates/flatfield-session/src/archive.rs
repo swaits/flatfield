@@ -37,7 +37,7 @@ use crate::flac_io::{decode_cap, encode_flac_24bit, write_flac_file_sync};
 use crate::model::{
     CURRENT_SCHEMA_VERSION, CalibrationCopy, CalibrationFile, CalibrationManifest, CaptureEntry,
     CaptureKind, Manifest, OpenedSession, Session, SessionCapture, SessionError,
-    SupportExportOptions, SupportSummary, capture_filename, now_utc_iso8601,
+    SupportExportOptions, SupportSummary, capture_filename, now_utc_iso8601, slug,
 };
 
 const CAL_0DEG_FILE: &str = "cal-0deg.txt";
@@ -227,24 +227,53 @@ fn tmp_base(name: &str) -> Option<&str> {
 /// (or a temporary one of it). Anything else there was put by someone else.
 fn made_here(sub: &str, name: &str) -> bool {
     let name = tmp_base(name).unwrap_or(name);
-    let plain = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     match sub {
+        // `spot03-left-take2.flac`, `noise-floor-take1.flac`, and `g1-` before either
+        // when that name was taken.
         "captures" => name
             .strip_suffix(".flac")
-            .is_some_and(|s| plain(s) && s.contains("-take")),
+            .and_then(|s| s.rsplit_once("-take"))
+            .is_some_and(|(what, take)| {
+                let what = match what.split_once('-') {
+                    Some((g, rest)) if g.strip_prefix('g').is_some_and(number) => rest,
+                    _ => what,
+                };
+                let spot = what.split_once('-').is_some_and(|(spot, role)| {
+                    spot.strip_prefix("spot").is_some_and(number) && role == slug(role)
+                });
+                number(take) && (spot || what == "noise-floor")
+            }),
+        // `cal-0deg.txt`, `cal-90deg-2.txt`.
         "calibration" => name
             .strip_prefix("cal-")
             .and_then(|s| s.strip_suffix(".txt"))
-            .is_some_and(plain),
+            .is_some_and(|s| {
+                let rest = s.strip_prefix("0deg").or_else(|| s.strip_prefix("90deg"));
+                rest.is_some_and(|n| n.is_empty() || n.strip_prefix('-').is_some_and(number))
+            }),
         _ => matches!(
             name,
             "manifest.json" | "decisions.json" | "decisions-next.json"
         ),
     }
+}
+
+/// The files in a work folder that Flatfield did not make, by name.
+#[must_use]
+pub fn others_files(work: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for sub in ["", "captures", "calibration"] {
+        for item in fs::read_dir(work.join(sub)).into_iter().flatten().flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let own = made_here(sub, &name)
+                || sub.is_empty() && matches!(&*name, ".lock" | "captures" | "calibration");
+            if !own {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// Remove the files of a work folder that this writer made and `keep` does not
