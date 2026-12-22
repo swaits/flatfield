@@ -1,8 +1,8 @@
 check:
     cargo fmt --all --check
+    cargo deny check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     "{{just_executable()}}" test
-    cargo deny check
 
 # Cargo runs test programs one after another, and many slow ones keep only 1-3 cores
 # busy, so they run side by side here. Afterwards, one at a time: programs that assert
