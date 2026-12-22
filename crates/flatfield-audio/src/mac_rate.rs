@@ -99,7 +99,19 @@ mod mac {
                 };
                 if status != 0 {
                     eprintln!("Flatfield couldn't restore the microphone's sample rate ({status})");
+                    return;
                 }
+                // CoreAudio applies a nominal-rate change asynchronously.
+                // Keep the input reserved until the change is visible.
+                for _ in 0..40 {
+                    match rate(self.id) {
+                        Ok(current) if current == self.requested => {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        _ => return,
+                    }
+                }
+                eprintln!("Flatfield couldn't confirm the microphone's sample rate was restored");
             }
         }
     }
