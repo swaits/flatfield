@@ -119,7 +119,7 @@ impl Laptop {
                     // Halfway through the stream: inside its one sweep.
                     let at = played.len() / 2;
                     for v in &mut y[at..at + 9_600] {
-                        *v += 0.3 * rng.gaussian();
+                        *v += 0.15 * rng.gaussian();
                     }
                 }
                 y

@@ -950,6 +950,7 @@ pub fn run_spot(
     let centres = push::centres();
     // The safe ceiling: probed before the first spot's rounds, or the session's.
     let mut play_level = req.base.level_dbfs;
+    let mut spot_base_level: Vec<Option<f64>> = vec![None; labels.len()];
     let probed = req.ceiling.is_none();
     let ceiling: Vec<Ceiling> = if let Some(c) = &req.ceiling {
         c.clone()
@@ -1110,6 +1111,7 @@ pub fn run_spot(
                         base.level_dbfs = play_level;
                     }
                 }
+                let base_lvl = *spot_base_level[i].get_or_insert(m.effective_level_dbfs);
                 let through = f.map(|f| played(&base, f));
                 if let Some((rec, _)) = &req.record {
                     rec(&ch.label, &[ch.index], round, &m, through.clone());
@@ -1129,8 +1131,8 @@ pub fn run_spot(
                     }),
                     push::band_thd(&m.ir, &m.full, &thd_sweep, &centres),
                 ));
-                let lift = played_base.level_dbfs - base.level_dbfs;
-                new.push(take_of(&played_base, &m, f, lift));
+                let lift = m.effective_level_dbfs - base_lvl;
+                new.push(take_of(&base, &m, f, lift));
                 if stopped() {
                     return Err(MeasureError::Stopped);
                 }
@@ -1157,14 +1159,16 @@ pub fn run_spot(
                         base_r.level_dbfs = play_level;
                     }
                 }
+                let base_lvl =
+                    *spot_base_level[labels.len() - 1].get_or_insert(m.effective_level_dbfs);
                 let outputs: Vec<_> = req.channels.iter().map(|c| c.index).collect();
                 let through = together.as_ref().map(|f| played(&base_r, f));
                 if let Some((rec, _)) = &req.record {
                     rec(TOGETHER_LABEL, &outputs, round, &m, through.clone());
                 }
                 pending_takes.push((TOGETHER_LABEL.to_string(), outputs, m.clone(), through));
-                let lift = base.level_dbfs - base_r.level_dbfs;
-                new.push(take_of(&base, &m, together.as_ref(), lift));
+                let lift = m.effective_level_dbfs - base_lvl;
+                new.push(take_of(&base_r, &m, together.as_ref(), lift));
             }
             Ok(())
         };
@@ -2322,7 +2326,7 @@ fn take_of(base: &MeasureRequest, m: &MeasureResult, f: Option<&SweepFilter>, li
         },
         None => Take {
             raw: m.ir.clone(),
-            level_db: 0.0,
+            level_db: lift,
             through: None,
             capture_idx: 0,
             clip_scale: 1.0,

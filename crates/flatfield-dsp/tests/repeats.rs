@@ -304,3 +304,80 @@ fn zero_fill_gap_take_is_rejected() {
         );
     }
 }
+
+#[test]
+fn takes_differing_only_in_played_level_stay_kept_and_real_noise_burst_is_spoiled() {
+    use flatfield_dsp::repeats::combine_played;
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+
+    let mut sim = SimSystem::laptop(FS);
+    sim.snr_db = None;
+    let base_sw = sweep();
+    let levels = [0.0, -10.0, -20.0];
+    let room_noise = 3e-5;
+
+    let make_take = |lvl_db: f64, seed: u64, burst_at_s: Option<f64>| -> Ir {
+        let params = SweepParams {
+            taper_hz: 0.0,
+            f1: 5.0,
+            f2: 24_000.0,
+            len: 1 << 18,
+            fs: FS,
+            fade_in: 12000,
+            fade_out: 2400,
+            amplitude: base_sw.params.amplitude * 10f64.powf(lvl_db / 20.0),
+        };
+        let sw = Sweep::new(params);
+        let mut cap = sim.run(&sw.signal, FS as usize);
+        let mut rng = Rng::new(seed);
+        for v in &mut cap {
+            *v += room_noise * rng.gaussian();
+        }
+        if let Some(at) = burst_at_s {
+            // 200 ms room burst calibrated so the IR noise score rises by ~9 dB.
+            let start = (at * FS) as usize;
+            let len = (0.2 * FS) as usize;
+            for v in &mut cap[start..start + len] {
+                *v += 26.0 * room_noise * rng.gaussian();
+            }
+        }
+        let full = deconv::deconvolve(&cap, &sw);
+        deconv::linear_ir(&full, PRE, IR_LEN)
+    };
+
+    let clean_takes = vec![
+        make_take(levels[0], 201, None),
+        make_take(levels[1], 202, None),
+        make_take(levels[2], 203, None),
+    ];
+    let kept = combine_played(&clean_takes, &levels, &CombineConfig::default());
+    for (lvl, t) in levels.iter().zip(&kept.takes) {
+        println!(
+            "LEVEL {lvl:+.0} dB clean: adj_noise={:.2} dB, verdict={:?}",
+            t.noise_db, t.verdict
+        );
+        assert_eq!(t.verdict, Verdict::Kept, "clean {lvl} dB take spoiled");
+    }
+    assert!(!kept.need_retake, "clean multi-level takes need no retake");
+
+    let burst_takes = vec![
+        clean_takes[0].clone(),
+        clean_takes[1].clone(),
+        make_take(levels[2], 203, Some(4.8)),
+    ];
+    let spoiled = combine_played(&burst_takes, &levels, &CombineConfig::default());
+    for (lvl, t) in levels.iter().zip(&spoiled.takes) {
+        println!(
+            "LEVEL {lvl:+.0} dB w/ +9 dB burst on -20: adj_noise={:.2} dB, verdict={:?}",
+            t.noise_db, t.verdict
+        );
+    }
+    assert_eq!(spoiled.takes[0].verdict, Verdict::Kept);
+    assert_eq!(spoiled.takes[1].verdict, Verdict::Kept);
+    assert!(
+        matches!(spoiled.takes[2].verdict, Verdict::Spoiled { excess_db } if excess_db > 6.0),
+        "9 dB burst must spoil -20 dB take: {:?}",
+        spoiled.takes[2].verdict
+    );
+    assert!(spoiled.need_retake, "real burst must ask for retake");
+}
