@@ -67,10 +67,6 @@ fn validate_inputs(freqs: &[f64], power: &[f64]) {
         freqs.windows(2).all(|pair| pair[0] < pair[1]),
         "frequencies must be strictly increasing"
     );
-    assert!(
-        power.iter().all(|p| p.is_finite() && *p >= 0.0),
-        "power values must be non-negative and finite"
-    );
 }
 
 /// Mean over `[c·2^−w/2, c·2^+w/2]` (clipped to the grid) of the power curve taken as
@@ -79,9 +75,10 @@ fn validate_inputs(freqs: &[f64], power: &[f64]) {
 /// symmetric about each point, and sums only the segments in the band (no running
 /// prefix sum, so a quiet region next to one 150 dB louder keeps full precision).
 fn smooth_with_width(freqs: &[f64], power: &[f64], width_at: impl Fn(f64) -> f64) -> Vec<f64> {
+    let safe = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
     let n = freqs.len();
     if n < 2 {
-        return power.to_vec();
+        return power.iter().map(|&v| safe(v)).collect();
     }
     let u: Vec<f64> = freqs.iter().map(|f| f.log2()).collect();
     (0..n)
@@ -90,15 +87,16 @@ fn smooth_with_width(freqs: &[f64], power: &[f64], width_at: impl Fn(f64) -> f64
             let a = (u[c] - half_width).max(u[0]);
             let b = (u[c] + half_width).min(u[n - 1]);
             if b <= a {
-                return power[c];
+                return safe(power[c]);
             }
             let mut i = u.partition_point(|&x| x <= a).clamp(1, n - 1) - 1;
             let mut area = 0.0;
             while i < n - 1 && u[i] < b {
                 let (lo, hi) = (a.max(u[i]), b.min(u[i + 1]));
                 if hi > lo {
-                    let slope = (power[i + 1] - power[i]) / (u[i + 1] - u[i]);
-                    let at = |x: f64| power[i] + slope * (x - u[i]);
+                    let (p0, p1) = (safe(power[i]), safe(power[i + 1]));
+                    let slope = (p1 - p0) / (u[i + 1] - u[i]);
+                    let at = |x: f64| p0 + slope * (x - u[i]);
                     area += 0.5 * (at(lo) + at(hi)) * (hi - lo);
                 }
                 i += 1;
@@ -264,5 +262,17 @@ mod tests {
         assert!(bass_width < treble_width);
         assert!((bass_width - 1.0 / 48.0).abs() <= 1e-15);
         assert!((treble_width - 1.0 / 6.0).abs() <= 1e-15);
+    }
+
+    #[test]
+    fn smoothing_ignores_non_finite_power_without_panicking() {
+        let freqs = log_grid(20.0, 20_000.0, 48);
+        let mut power = vec![1.0; freqs.len()];
+        power[10] = f64::NAN;
+        power[50] = f64::INFINITY;
+        let a = fractional_octave(&freqs, &power, 3.0);
+        let b = variable(&freqs, &power);
+        assert!(a.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(b.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
 }

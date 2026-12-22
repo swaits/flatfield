@@ -270,6 +270,10 @@ pub enum MeasureError {
         ref_channel: usize,
         output_channel: usize,
     },
+    /// One or more captured samples hit full scale (>= 0.999).
+    Clipped,
+    /// Close-mic measurement disagrees with the listening-spot curves (wrong speaker).
+    WrongSpeaker { expected: String },
 }
 
 impl MeasureError {
@@ -321,6 +325,14 @@ impl MeasureError {
             Self::Timing(TimingError::CaptureTooShort) => {
                 "Recording ended before the sweep finished.".to_string()
             }
+            Self::Timing(TimingError::NoSound) => {
+                "No sound heard. Check that the speaker isn't muted and the mic is connected."
+                    .to_string()
+            }
+            Self::Clipped => "That sweep was too loud for the microphone.".to_string(),
+            Self::WrongSpeaker { expected } => format!(
+                "Close-mic take doesn't match the {expected} speaker. Make sure the microphone is close to the {expected} speaker."
+            ),
         }
     }
 }
@@ -339,6 +351,10 @@ impl std::fmt::Display for MeasureError {
                 f,
                 "reference channel {ref_channel} does not match output channel {output_channel}"
             ),
+            Self::Clipped => write!(f, "capture clipped"),
+            Self::WrongSpeaker { expected } => {
+                write!(f, "close-mic take does not match {expected} speaker")
+            }
         }
     }
 }

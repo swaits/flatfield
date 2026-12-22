@@ -227,3 +227,49 @@ fn outlier_onset_take_aligns_by_cross_correlation() {
     let err = max_err_vs_truth(&c.ir, &sim);
     assert!(err <= 0.1, "combined error {err:.4} dB");
 }
+
+#[test]
+fn zero_fill_gap_take_is_rejected() {
+    use flatfield_dsp::sweep::{Sweep, SweepParams};
+    use flatfield_dsp::timing::{self, RefParams, StimulusPlan, TimingConfig};
+
+    let mut sim = SimSystem::flat(FS);
+    sim.gain = 0.1;
+    sim.snr_db = Some(70.0);
+    let sw = Sweep::new(SweepParams::laptop(FS));
+    let rp = RefParams::default_at(FS);
+    let plan = StimulusPlan::new(1, 0, 0, &sw, &rp, 1.0);
+    let played = plan.render(&sw, &rp.signal())[0].clone();
+    let cfg = TimingConfig::default();
+
+    let take_gapped = |seed: u64, gap: usize| -> Ir {
+        let mut s = sim.clone();
+        s.seed = seed;
+        let mut cap = s.run(&played, (FS * 0.5) as usize);
+        if gap > 0 {
+            let start = (3.0 * FS) as usize;
+            cap[start..start + gap].fill(0.0);
+        }
+        timing::analyze(&cap, &plan, &sw, &rp.signal(), &cfg)
+            .expect("analyze")
+            .ir
+    };
+    let clean = [take_gapped(101, 0), take_gapped(102, 0), take_gapped(103, 0)];
+    let c_clean = combine(&clean, &CombineConfig::default());
+    assert!(
+        c_clean.takes.iter().all(|t| t.verdict == Verdict::Kept),
+        "clean takes must be kept: {:?}",
+        c_clean.takes
+    );
+
+    for gap in [512, 1024, 2048] {
+        let takes = [take_gapped(101, 0), take_gapped(102, 0), take_gapped(103, gap)];
+        let c = combine(&takes, &CombineConfig::default());
+        assert!(
+            matches!(c.takes[2].verdict, Verdict::Spoiled { .. }),
+            "gap {gap} must be marked Spoiled: {:?}",
+            c.takes
+        );
+        assert!(c.need_retake, "gap {gap} must need retake");
+    }
+}

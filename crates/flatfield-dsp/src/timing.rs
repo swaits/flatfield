@@ -218,6 +218,8 @@ pub enum TimingError {
     CaptureTooShort,
     /// No matched-filter peak that is clearly the reference (silence, noise only).
     RefNotFound,
+    /// Timing chirps may have been heard, but no sweep signal or non-finite audio came back.
+    NoSound,
 }
 
 impl std::fmt::Display for TimingError {
@@ -225,6 +227,7 @@ impl std::fmt::Display for TimingError {
         match self {
             TimingError::CaptureTooShort => write!(f, "capture too short for the plan"),
             TimingError::RefNotFound => write!(f, "timing reference not found"),
+            TimingError::NoSound => write!(f, "no sound heard"),
         }
     }
 }
@@ -354,6 +357,9 @@ fn find_start(
     fs: f64,
     cfg: &TimingConfig,
 ) -> Result<(RefPeak, f64), TimingError> {
+    if !capture.iter().all(|v| v.is_finite()) {
+        return Err(TimingError::NoSound);
+    }
     if capture.len() < plan.len {
         return Err(TimingError::CaptureTooShort);
     }
@@ -406,6 +412,9 @@ pub fn estimate_drift(
     fs: f64,
     cfg: &TimingConfig,
 ) -> Result<f64, TimingError> {
+    if !capture.iter().all(|v| v.is_finite()) {
+        return Err(TimingError::NoSound);
+    }
     let (start, sign) = find_start(capture, plan, reference, fs, cfg)?;
     let a1 = find_end(capture, plan, reference, cfg, start, sign)?;
     Ok(drift_ppm(start.at, a1, plan.ref_spacing()))
@@ -453,6 +462,9 @@ pub fn analyze_near(
     cfg: &TimingConfig,
     near: (f64, usize, f64),
 ) -> Result<ChannelMeasurement, TimingError> {
+    if !capture.iter().all(|v| v.is_finite()) {
+        return Err(TimingError::NoSound);
+    }
     let (around, slack, known_peak) = near;
     if capture.len() < plan.len {
         return Err(TimingError::CaptureTooShort);
@@ -519,6 +531,16 @@ fn analyze_from(
         cfg.ir_pre,
         cfg.ir_len,
     );
+    let peak = ir.samples.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if !ir.samples.iter().all(|v| v.is_finite()) || peak == 0.0 {
+        return Err(TimingError::NoSound);
+    }
+    let onset = crate::onset::onset_index(&ir.samples, crate::onset::DEFAULT_THRESHOLD_DB);
+    if !onset.is_finite()
+        || crate::repeats::noise_db(&ir, onset, &crate::repeats::CombineConfig::default()) > -20.0
+    {
+        return Err(TimingError::NoSound);
+    }
     Ok(ChannelMeasurement {
         drift_ppm: ppm,
         drift_corrected: corrected,
@@ -533,6 +555,7 @@ fn analyze_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sweep::SweepParams;
 
     #[test]
     fn finds_fractional_ref_in_noise_free_signal() {
@@ -546,5 +569,24 @@ mod tests {
         }
         let got = find_ref(&x, &s, 0, 10_000).unwrap();
         assert!((got - t0).abs() < 1e-3, "{got}");
+    }
+
+    #[test]
+    fn silent_sweep_body_and_nan_return_no_sound() {
+        let fs = 48_000.0;
+        let sw = Sweep::new(SweepParams::laptop(fs));
+        let r = RefParams::default_at(fs);
+        let plan = StimulusPlan::new(1, 0, 0, &sw, &r, 1.0);
+        let mut cap = plan.render(&sw, &r.signal())[0].clone();
+        // Keep chirps intact, silence only the sweep body.
+        cap[plan.sweep_pos..plan.sweep_pos + sw.signal.len()].fill(0.0);
+        let err = analyze(&cap, &plan, &sw, &r.signal(), &TimingConfig::default()).unwrap_err();
+        assert_eq!(err, TimingError::NoSound);
+
+        let mut cap_nan = plan.render(&sw, &r.signal())[0].clone();
+        cap_nan[plan.sweep_pos + 100] = f64::NAN;
+        let err_nan =
+            analyze(&cap_nan, &plan, &sw, &r.signal(), &TimingConfig::default()).unwrap_err();
+        assert_eq!(err_nan, TimingError::NoSound);
     }
 }
