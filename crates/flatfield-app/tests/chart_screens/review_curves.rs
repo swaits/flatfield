@@ -3,7 +3,7 @@
 //! horizontal").
 //!
 //! `owner_session_curve_dump` (ignored: needs a copy of the owner's session in
-//! `FLATFIELD_OWNER_SESSION`) opens the session through the app, clicks each curve chip
+//! `FLATFIELD_OWNER_SESSION`) opens the session through the app and solves each curve in turn
 //! and prints, at 30 log-spaced points, the solver's target, the drawn target, the
 //! correction, the drawn prediction and the exported PipeWire file read back; it asserts
 //! that each drawn line equals the solve and the export to 0.01 dB and that Flat's target
@@ -96,9 +96,6 @@ fn owner_session_curve_dump() {
     wait(&mut h, "solve", |a| {
         !a.is_solving() && a.solved_review().is_some()
     });
-    wait(&mut h, "every curve", |a| {
-        a.review_state().all_curves_ready()
-    });
 
     let curves = curves_for(ScenarioKind::Laptop);
     let default = curves[0];
@@ -153,15 +150,14 @@ fn owner_session_curve_dump() {
             !a.is_solving() && a.solved_review().is_some_and(|s| s.curve() == curve)
         });
         let app = h.state();
-        let shown = app.solved_review().expect("solved").clone();
+        let shown = app.solved_review().expect("solved");
         assert_eq!(
             shown.curve(),
             curve,
             "{}: the chart shows another curve",
             curve.name()
         );
-        let own = shown.curves.get(curve).expect("curve's own solve");
-        let names: Vec<String> = own
+        let names: Vec<String> = shown
             .primary
             .correction
             .channels
@@ -169,13 +165,18 @@ fn owner_session_curve_dump() {
             .map(|c| c.name.clone())
             .collect();
         let out = dir.join("export").join(curve.file_stem());
-        let files = export_named(&own.primary.correction, &profile, &out, Some(curve.name()))
-            .expect("export");
+        let files = export_named(
+            &shown.primary.correction,
+            &profile,
+            &out,
+            Some(curve.name()),
+        )
+        .expect("export");
         let read = read_back_response_db(&profile, &files, &names, &freqs).expect("read back");
         for (ci, sp) in shown.speaker_plots.iter().enumerate() {
-            let reg = &own.regions[ci];
-            let l = solve_lines(&own, ci);
-            let c = &own.primary.correction;
+            let reg = &shown.regions[ci];
+            let l = solve_lines(shown, ci);
+            let c = &shown.primary.correction;
             let off = c.preamp_db + c.channels[ci].gain_db;
             println!(
                 "== {} / {}: anchor {:.2} dB, low end {:.0} Hz",
@@ -251,7 +252,7 @@ fn owner_session_curve_dump() {
                 at(&l.corr),
                 at(&pred),
             ));
-            // The target is the curve's own definition point for point (shifted only so
+            // The target is the curve's shown definition point for point (shifted only so
             // its mid band sits at the measured level), and below the low end the
             // correction never boosts.
             let (lo, hi) = flatfield_dsp::target::MID_BAND_HZ;
@@ -364,8 +365,8 @@ fn owner_session_flat_screenshots() {
             .expect("Review nav")
             .click();
         h.step();
-        wait(&mut h, "every curve", |a| {
-            !a.is_solving() && a.review_state().all_curves_ready()
+        wait(&mut h, "saved target", |a| {
+            !a.is_solving() && a.solved_review().is_some()
         });
         let mut d = h.state().decisions().clone();
         d.target = TargetPreset::Flat;

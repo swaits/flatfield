@@ -156,13 +156,13 @@ fn room(fs: f64) -> SimSystem {
 fn cases() -> Vec<Case> {
     let fs = 48_000.0;
     let laptop = SimSystem::laptop(fs);
-    let mut car = SimSystem::laptop(fs);
-    // A full-range speaker in a car: deep bass and a strong cabin mode.
-    car.speaker = flatfield_dsp::biquad::Cascade::from_specs(
+    let mut resonant = SimSystem::laptop(fs);
+    // A full-range speaker with deep bass and a strong room mode.
+    resonant.speaker = flatfield_dsp::biquad::Cascade::from_specs(
         &[flatfield_dsp::biquad::FilterSpec::Highpass { f0: 28.0, q: 0.7 }],
         fs,
     );
-    car.room_modes = flatfield_dsp::biquad::Cascade::from_specs(
+    resonant.room_modes = flatfield_dsp::biquad::Cascade::from_specs(
         &[flatfield_dsp::biquad::FilterSpec::Peaking {
             f0: 45.0,
             q: 4.0,
@@ -184,9 +184,9 @@ fn cases() -> Vec<Case> {
             channels: stereo(&laptop, -1.25),
         },
         Case {
-            label: "car".into(),
-            scenario: ScenarioKind::Car,
-            channels: stereo(&car, -4.0),
+            label: "stereo with a strong bass mode".into(),
+            scenario: ScenarioKind::Stereo,
+            channels: stereo(&resonant, -4.0),
         },
         Case {
             label: "stereo room".into(),

@@ -291,7 +291,10 @@ fn guides() -> Vec<(Profile, String, String)> {
                 &root,
                 &site::Site {
                     readme_head: "# Flatfield correction\n",
-                    sounds: vec![],
+                    sound: site::Sound {
+                        name: "Flat".into(),
+                        sounds_like: "no tilt".into(),
+                    },
                     apps: vec![site::App {
                         folder: p.id.clone(),
                         format: p.format,
@@ -302,7 +305,6 @@ fn guides() -> Vec<(Profile, String, String)> {
                             steps_note: String::new(),
                             check: String::new(),
                             files: vec![],
-                            not_saved: vec![],
                         }),
                     }],
                 },
@@ -467,10 +469,10 @@ fn windows_and_terminal_steps_say_where_and_how() {
         &dir,
         &site::Site {
             readme_head: "# Flatfield correction\n",
-            sounds: vec![site::Sound {
+            sound: site::Sound {
                 name: "Laptop".into(),
                 sounds_like: "x".into(),
-            }],
+            },
             apps: vec![site::App {
                 folder: "Convolver".into(),
                 format: p.format,
@@ -480,8 +482,7 @@ fn windows_and_terminal_steps_say_where_and_how() {
                     sheet,
                     steps_note: String::new(),
                     check: String::new(),
-                    files: vec![("Laptop".into(), names)],
-                    not_saved: vec![],
+                    files: names,
                 }),
             }],
         },
@@ -522,7 +523,6 @@ fn volume_advice_and_do_not_stack_agree_across_pages() {
                 steps_note: String::new(),
                 check: String::new(),
                 files: vec![],
-                not_saved: vec![],
             }),
         });
     }
@@ -530,7 +530,10 @@ fn volume_advice_and_do_not_stack_agree_across_pages() {
         &root,
         &site::Site {
             readme_head: "# Flatfield correction\n",
-            sounds: vec![],
+            sound: site::Sound {
+                name: "Flat".into(),
+                sounds_like: "no tilt".into(),
+            },
             apps,
         },
     )
@@ -580,7 +583,10 @@ fn start_here_has_a_mac_line_for_soundsource() {
         &root,
         &site::Site {
             readme_head: "# Flatfield correction\n",
-            sounds: vec![],
+            sound: site::Sound {
+                name: "Flat".into(),
+                sounds_like: "no tilt".into(),
+            },
             apps: vec![site::App {
                 folder: p.id.clone(),
                 format: p.format,
@@ -591,7 +597,6 @@ fn start_here_has_a_mac_line_for_soundsource() {
                     steps_note: String::new(),
                     check: String::new(),
                     files: vec![],
-                    not_saved: vec![],
                 }),
             }],
         },

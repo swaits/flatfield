@@ -12,14 +12,14 @@ Status: **draft, spec phase**. Decisions so far are logged in §13.
 ## 1. Goals
 
 1. **Easy.** A guided wizard takes a non-expert from "plugged in a UMIK" to "corrected speakers" in ~10 minutes, with no DSP vocabulary required.
-2. **Correct by default.** The app makes the decisions an expert would: spatial averaging, frequency-dependent windowing, boost limits, no null-filling, clip-safe preamp, per-channel delay and level alignment, and minimum-phase correction plus timing correction within a user-chosen latency budget (§7.4.1).
+2. **Correct by default.** The app makes the decisions an expert would: spatial averaging, frequency-dependent windowing, boost limits, no null-filling, clip-safe preamp, per-channel level matching, and minimum-phase correction (§7.4.1).
 3. **Portable output.** One measurement session exports to many DSP hosts (Equalizer APO, CamillaDSP, PipeWire, EasyEffects, convolution engines, hardware DSPs) with each target's constraints respected *during* optimization, not by rounding afterward.
 4. **Native.** Single binary, fast startup, no JVM. **Linux first**, then Windows, then macOS. Code is cross-platform from day one; the order only sets testing and polish priority.
 5. **Export only.** The app never modifies system audio configuration. It writes files and clear instructions; the user installs them.
 
 ## 2. Non-goals (explicitly out of scope)
 
-Everything REW does that isn't on the critical path to "measure → correct → export → verify":
+Everything REW does that isn't on the critical path to "measure → correct → export":
 
 - RTA, signal generator, SPL meter (beyond the level-check step), oscilloscope
 - Room simulator, room-mode calculator, RT60/decay reports (may *display* a waterfall later; never a priority)
@@ -32,18 +32,17 @@ Everything REW does that isn't on the critical path to "measure → correct → 
 
 ## 3. Users & scenarios
 
-The first wizard screen offers **Laptop**, **Stereo**, and **Home theater** for new sessions. Choose the target curve independently of the setup. Existing sessions still open, including sessions saved as Desktop, Desktop workstation, Stereo room, Car, or Van.
+New measurements offer **Laptop** and **Stereo**. Choose the target curve independently of the setup. Saved Desktop, Desktop workstation, Car and Van sessions open as Stereo room, which keeps their original room-inclusive readings and channel layout.
 
 | Setup | Example | Positions | Default target |
 |---|---|---|---|
 | **Laptop** | Built-in laptop speakers | 3 at the left ear, right ear, and centre of the head | Laptop curve |
 | **Stereo** | Desk or room pair with optional subs | One or more seats (§3.2) | Harman room |
-| **Home theater** | Separate speakers or a soundbar | Setup preview | Harman room |
 
 ### 3.1 Laptop scenario (MVP)
 - Laptop speakers are tiny drivers in a fixed, known geometry: the speakers and the screen don't move relative to each other. Measure at the user's normal head position with the lid at its usual angle.
 - Low-frequency extension is poor and distortion rises fast, so the **distortion guard** (§7.2) and the **never boost below natural roll-off** rule matter most here. The sweep starts at a safe level and frequency.
-- Many laptops ship with a vendor DSP layer (Windows "enhancements", Dolby/Waves etc.), and on Linux often none at all. The system check (§4) detects what it can and tells the user what state they're measuring in.
+- On PipeWire, Connect reports when Flatfield can measure around active EQ or effects (§4).
 - Fan noise: the noise-floor check runs before measuring, with a hint to close heavy apps.
 - **Too quiet to measure**: any point under 10 dB over the room's noise is not drawn (a hatched "Too quiet to measure" band), not corrected, and sets no low end; distortion there is unknown (docs/dsp-rationale.md).
 - **Room-free**: a laptop's curves are time-gated before the first wall reflection (desk kept); every other setup keeps the room. When the ears' bass is too quiet, Measure ends with one close-mic sweep per speaker ("Hold the mic about 2 cm in front of the left speaker", then the right), joined below the gate, level-matched. The mic at each spot points at the middle between the two speakers (usually the front edge or keyboard), at ear height.
@@ -55,36 +54,30 @@ Stereo measures desk monitors or room speakers in place, with the room response 
 Choose the number of listening seats. For one seat, measure at the left ear, head centre and right ear. The relative weights are 1, 0.5 and 1. For multiple seats, measure once per seat at head centre, in any order. All seats have equal weight. Keep the mic at ear height throughout.
 
 ### 3.3 Home theater
-The setup preview counts physical speakers, including separate speakers used with a soundbar. Multichannel capture, level and delay alignment, and separate bass management are planned for M6.
+Saved Home theater sessions still open and can export multichannel corrections. A new measurement started from a saved Home theater session defaults to Stereo. New Home theater measurements are planned for M6.
 
 ## 4. User flow (wizard)
 
-The app shows a **visible path**, not a classic wizard: the steps are listed in a left rail with checkmarks, one screen per step with one thing to do and one primary "Next: …" button. Back always works, finished steps can be reopened, and nothing is locked once done. Stop is visible whenever sound can play. Steps not built yet (today: Verify) are listed, marked "Not built yet", and cannot be entered.
+Home lists recent sessions and starts a new measurement. The calibration rail shows each step, dimmed until it unlocks. Each completed step is checked off and can be reopened. Stop is visible whenever sound can play.
 
-1. **Setup** — pick Laptop, Stereo, or Home theater (§3). For Stereo, count seats and subwoofers. Choose the target curve before measuring.
-2. **Connect** — speakers and mic picked automatically (UMIK detected by name; plain device names); **calibration file supplied by the user** (drag-drop or file picker). No automatic download. Flatfield **remembers the calibration per mic**: the loaded file (0° and 90°) is copied into its own data store (`$XDG_DATA_HOME/flatfield/calibrations/<model>/<cal serial>/`), keyed by mic model + calibration serial (the file's `SERNO:`; the UMIK-2's USB serial is a shared "00000", so it is not used). When that mic model is plugged in again the stored calibration loads by itself and the screen says "Using calibration for UMIK-2 #8199999 · Change"; with several stored for one model, the last used loads. 0° vs 90° cal chosen automatically by scenario (90° when the mic points at the ceiling for room/HT; 0° for nearfield pointed at the speaker).
-3. **System check** — warn on detectable problems:
-   - Output sample rate ≠ input sample rate, or OS resampling in the path
-   - Existing EQ/effects active (EasyEffects running, APO config non-empty, PipeWire filter-chain loaded, Windows "enhancements") → "bypass it, or you'll correct a correction"
-   - Channel identification: play a short burst per channel, user confirms "heard it from Front Left" (catches swapped wiring)
-4. **Level** — guided, with the person turning the real volume control. The app never changes system volume; the person uses whatever controls the level in their setup (system volume on a laptop, the dials on powered speakers and sub, or the amplifier volume).
+1. **Setup** — pick Laptop or Stereo (§3). For Stereo, count seats and subwoofers. Choose the target curve before measuring.
+2. **Connect** — speakers and mic picked automatically (UMIK detected by name; plain device names); **calibration file supplied by the user** (drag-drop or file picker). No automatic download. Flatfield **remembers the calibration per mic**: the loaded file (0° and 90°) is copied into its own data store (`$XDG_DATA_HOME/flatfield/calibrations/<model>/<cal serial>/`), keyed by mic model + calibration serial (the file's `SERNO:`; the UMIK-2's USB serial is a shared "00000", so it is not used). When that mic model is plugged in again the stored calibration loads by itself and the screen says "Using calibration for UMIK-2 #8199999 · Change"; with several stored for one model, the last used loads. 0° vs 90° cal chosen automatically by scenario (90° when a saved Home theater setup uses a mic pointing at the ceiling; 0° for Laptop and Stereo).
+   - On PipeWire, Connect reports when the app can bypass an active EQ. Audio checks the actual input and output rates and guards the chosen route during measurement (§5.4, §9).
+3. **Level** — guided, with the person turning the real volume control. The app never changes system volume; the person uses whatever controls the level in their setup (system volume on a laptop, the dials on powered speakers and sub, or the amplifier volume).
    - **Noise floor first**: record silence, per band. If the room is too loud for a usable result at a safe level, say so in plain words before playing anything.
    - **Digital level**: the app plays its test signal at a fixed, safe digital level just below the hard output ceiling, so the person's volume control is the only variable.
    - **Live guidance**: the app plays one continuous, seamlessly looped broadband test signal (periodic pink noise) and shows one big live reading, updated about ten times a second, and a plain instruction ("Turn it up a little", "Good, leave it there", "Too loud, turn it down"), with a target window. Stop is always reachable.
    - **Smart about frequency**: loudness differs by frequency (driver physics, crossovers, a sub vs the mains, a tiny laptop with no bass). The same signal is analysed continuously in roughly octave bands across the scenario's sweep range, each read through the cal file and expressed as the level the sweep will reach in that band. The level is judged on the bands the speaker actually produces (bands far below the loudest are treated as outside its range, not as "too quiet"): the **loudest** band must stay under the scenario's maximum (protects drivers and keeps distortion low), and the **quietest in-range** band must clear the noise floor by enough for a clean sweep. If both can't be met, the app says which limit wins and why.
-   - Targets: ~75 dB SPL for rooms, ~70 dB at head for nearfield, as starting points per scenario. The chosen setting is noted so the person can return to it for Verify.
-5. **Measure** — the correction builds as it measures (owner, 2026-12-03). For each position, the app runs the whole sequence by itself once started, in **rounds**: Left sweep, Right sweep, then one **Both** sweep (every channel playing the same sweep at once, with the same timing reference); single-channel setups skip Both. Round 1 plays the plain sweep. After each round the app solves the correction again from everything measured so far (Review's own solve, off the UI thread), and from round 2 on every sweep is **played through that correction** (its exact quantized filters and preamp): each speaker through its own correction, Both through the part every speaker shares (one stimulus plays on every output, so Both cannot carry two different corrections yet). Each capture has the exact correction it was played through divided out (the filters are minimum phase, so the inverse is exact), giving a plain sample of the speaker as it behaves under the correction; the spot's estimate is the per-frequency median of all samples of that speaker at that spot. The capture through the correction is also the measured result: where it differs from the prediction by more than 1.5 dB in a 1/3-octave band, the app says so in plain words (the speaker compresses, distorts or rattles there), and since the samples are the speaker as it really plays, the next solve already takes it into account; there is no second correction layer.
+   - The app records the level used during measurement.
+4. **Measure** — the correction builds as it measures (owner, 2026-12-03). For each position, the app runs the whole sequence by itself once started, in **rounds**: Left sweep, Right sweep, then one **Both** sweep (every channel playing the same sweep at once, with the same timing reference); single-channel setups skip Both. Round 1 plays the plain sweep. After each round the app solves the correction again from everything measured so far (Review's own solve, off the UI thread), and from round 2 on every sweep is **played through that correction** (its exact quantized filters and preamp): each speaker through its own correction, Both through the part every speaker shares (one stimulus plays on every output, so Both cannot carry two different corrections yet). Each capture has the exact correction it was played through divided out (the filters are minimum phase, so the inverse is exact), giving a plain sample of the speaker as it behaves under the correction; the spot's estimate is the per-frequency median of all samples of that speaker at that spot. The capture through the correction is also the measured result: where it differs from the prediction by more than 1.5 dB in a 1/3-octave band, the app says so in plain words (the speaker compresses, distorts or rattles there), and since the samples are the speaker as it really plays, the next solve already takes it into account; there is no second correction layer.
    - **When a spot is done**: per 1/3-octave band inside the correction range, the standard error of the median over the rounds (from the median absolute deviation: 1.2533 × 1.4826 × MAD / √n) must be at most 0.5 dB in every band, for every speaker; at least 2 rounds, at most 6. A round spoiled by a noise is flagged, left out of the median and the stop rule, and another round is measured. Noise is judged at the level each sweep played: a sweep played through a quieter correction, with that correction divided back out, has the room's steady noise raised by as much, so its noise score is compared after taking off the level it played at (preamp, trim and the correction's mean gain over the scored band); a quiet room never reads as a noise. A noise that hides a sweep's timing chirp (or its end) spoils that sweep only: it is taken again, up to 2 times; after that the spot ends with the rounds already complete (in round 1, with a plain error). At 6 rounds without every band steady, the spot stops and the app names the bands that stayed unsteady and why that is acceptable (the median is robust; those bands are less certain).
    - **Start delay**: after pressing Measure, a countdown (3 s by default) with a visible timer and a short beep each second for the last 3 s, so the person can step away from the mic or out of the room. Stop stays reachable throughout. Guided one spot at a time with a drawing: "Spot 3 of 3 — mic where the middle of your head is, facing the screen". Laptop spots: 3 — at your left ear, at your right ear, and where the middle of your head is, facing the screen. The ears are the standard listener positions and weigh most in the solve (1.0 each, 0.5 for the centre, which guards against narrow one-point peaks); the owner chose three spots on 2026-12-02 over the earlier eight-spot grid around each ear, informed by the weighting study in docs/findings/2026-12-02-spot-weights.md.
    - **Live view**: one chart per speaker (Left, Right, Both; side by side in a wide window, stacked in a narrow one, always fitting the window), each on a log frequency axis: the latest sweep (thin, faint), the estimate so far (bold), the target (dashed), the prediction with the correction (accent) and, from round 2, the measurement through the correction; a strip under the curves fills in each 1/3-octave band once it is steady. A status line with a spinner names the real work as it happens ("Spot 2 of 3 · round 3 · Right speaker · sweep 7.4 kHz", "Separating harmonics and combining 3 rounds per speaker…", "Solving the correction: 2 speakers across 3 spots…") and how close the spot is ("14 of 18 bands steady"). Nothing on the screen changes height as data arrives. The time left counts every sweep still to come in the round, Both included; the target line is the one the last solve set. Stop works at any moment within 100 ms, also while the correction is being solved (the solve's result is then dropped). After a spot: "Next spot" or "Measure this spot again". A run of a spot counts only once it finishes: it then replaces that spot's recordings in the session as a whole, so takes from an earlier run never mix with it; a stopped or failed run leaves the earlier measurement (or none) as it was. A reopened session's measured spots show their stored curves on this screen. Live QA per sweep: clipping, SNR, a sweep spoiled by noise (re-measured by the next round).
-6. **Review** — one graph per channel: measured (spatially averaged), target, predicted corrected. The target curve stays locked to the measurement.
+5. **Review** — one graph per channel: measured (spatially averaged), target, predicted corrected. The target curve stays locked to the measurement.
    - "Change target & re-measure" returns to Setup to tune to a different curve.
-   - Max boost (default 6 dB nearfield / 3 dB rooms)
-   - Correction upper limit (Hz)
-   - Latency budget (0 ms / Medium ~20 ms / Max), shown with the actual added latency
-   - "Advanced" drawer exposes smoothing, window, filter counts, FIR length, pre-ringing limit.
-7. **Export** — always every format at once (owner 2026-12-02). The person gives the result a name (default "<date> <scenario>"); one "Save all formats" writes one subfolder per target (§8) plus one `README.md` at the top: what was measured, the summary result, and per target what it is for, how close it gets to the ideal, its files, the full step-by-step instructions, the round-trip check and any refusal in plain words. Channel mode is chosen in Review (§7.5.1). The app never installs anything itself.
-8. **Verify** — after the user installs the export, re-measure 1–3 positions with correction active; overlay before/after/predicted. This is the "it actually worked" moment, and it also catches installation mistakes. If the measured result doesn't match the prediction, the app says so and points at the likely cause (correction not active, applied twice, wrong channel mapping, wrong sample rate).
+   - Advanced settings include bass, treble tilt, maximum boost (default 12 dB, limited by what the speakers proved safe), the upper correction limit, and channel mode (§7.5.1).
+   - Latency is shown as “No added delay” (§7.4.1).
+6. **Export** — always every format at once (owner 2026-12-02). The person gives the result a name (default "<date> <scenario>"); one "Save all formats" writes one subfolder per target (§8) plus one `README.md` at the top: what was measured, the summary result, and per target what it is for, how close it gets to the ideal, its files, the full step-by-step instructions, the round-trip check and any refusal in plain words. Channel mode is chosen in Review (§7.5.1). The app never installs anything itself.
 
 Sessions save to disk (raw captures included), so users can re-analyze and re-export without re-measuring (§5.5). The app opens on a **Home** screen: "New measurement" plus a list of recent sessions. Opening a session jumps straight to Review, with the measurement steps marked complete.
 
@@ -92,22 +85,20 @@ Sessions save to disk (raw captures included), so users can re-analyze and re-ex
 
 **Why it matters:** measuring is the expensive part. It takes a quiet room, mic placement, and 10–100+ sweeps. Exporting is cheap and can always be redone from a measurement. So the measurement is the asset worth keeping. Reasons to reopen one:
 - Export to a target you didn't pick the first time (new DSP, new computer, a new device profile someone contributed).
-- Adjust the boost cap or latency budget, or change the target curve and re-measure.
+- Re-export the locked target with different Review settings, or choose a new target and re-measure.
 - **Re-analyze with a newer, better app version.** This is why we keep the *raw* recordings, not only the derived curves: future algorithms get the original data.
-- Compare over time (moved the speakers, added a rug), or re-verify months later.
+- Compare measurements over time after moving the speakers or changing the room.
 - Reproduce a bug report exactly.
 
 **Format:** one file per session (`.flatfield`), a zip container holding:
 - `manifest.json`: schema version (2 since recordings may be played through a correction, `played_through`, which a version-1 reader would ignore; version-1 files still open), app version, scenario, channel layout, devices (names and actual sample rates), timing-reference and drift data, positions, timestamps, user notes.
 - `captures/`: every raw mic recording exactly as captured, before any processing, as lossless FLAC (24-bit is far beyond any measurement mic's real dynamic range), one file per channel × position × take. Stimulus parameters are stored, not the stimulus audio, since it regenerates bit-exactly.
 - `calibration/`: a **copy of the mic cal file** used, so the session doesn't break if the original file is lost or the mic is re-calibrated.
-- `decisions.json`: target, knobs, channel mode, latency budget, and Advanced settings.
-- `exports/`: a record of each export (target, profile version, exact emitted parameters/FIR hashes, analysis-engine version). Re-exporting an old result reproduces it exactly, even after the algorithms improve. "Re-analyze with the current engine" is an explicit, separate action that shows the difference.
-- `verify/`: verify-step recordings, kept as a history (before → after → months later).
-- Derived data (IRs, averages, filters) is a **cache**, never the source of truth. It's rebuilt on open, and can optionally be stored to speed up opening big home-theater sessions.
+- `decisions.json`: the locked target, Review settings, and the measured boost limits.
+- Flatfield rebuilds the analysis from the recordings when it opens a session. Old export history, verification data and unrecognized recording kinds are ignored.
 
 **Robustness:**
-- **Autosave during measurement:** each capture is written as soon as it is recorded. A crash or a closed laptop lid halfway through 40 sweeps resumes where it stopped instead of starting over.
+- **Autosave during measurement:** Flatfield stages the sweeps for the current spot separately and publishes them as a unit when the spot completes. Recovery keeps completed spots and asks the listener to measure any interrupted spot again.
 - Schema-versioned. Newer apps open older sessions. Older apps refuse newer sessions with a clear message, never a half-load.
 
 **Size:** a laptop session contains measurements for 3 positions × 2 channels. A planned multichannel Home theater session could reach a few hundred MB. Captures are trimmed to sweep + decay tail to keep this down.
@@ -118,7 +109,7 @@ Sessions save to disk (raw captures included), so users can re-analyze and re-ex
 
 ### 5.1 Stimulus
 - **Exponential (log) sine sweep** (Farina). Default 48 kHz, 2^18–2^20 samples (≈5–22 s), with fade-in/out.
-- Sweep band: **10 Hz–20 kHz for every setup** (owner 2026-12-04), played 6 dB/octave quieter below 40 Hz to spare small drivers over-excursion; the measurement decides where each speaker stops. Nothing is corrected below 20 Hz, nor below where a saved session's sweep started. A separate 10–300 Hz subwoofer sweep is planned for Home theater.
+- Sweep band: **10 Hz–20 kHz for every setup** (owner 2026-12-04), played 6 dB/octave quieter below 40 Hz to spare small drivers over-excursion; the measurement decides where each speaker stops. Nothing is corrected below 20 Hz, nor below where a saved session's sweep started. The optional Laptop close-mic sweep ends at 2.5 kHz. In the CLI, `simulate --sweep laptop` and `simulate --sweep room` use the same full sweep. Hardware `measure` accepts `--sweep laptop`.
 - Deconvolution via precomputed inverse filter (time-reversed, amplitude-compensated sweep), FFT convolution. Yields the linear IR plus separated harmonic IRs → THD vs frequency for free.
 - **3 sweeps per channel per position** (adjustable), aligned to a common onset to a fraction of a sample, then combined by the **median at each frequency** (magnitude median, phase from the sweep holding it; 2 sweeps: coherent mean). Each sweep gets a noise score from the parts of its impulse response that should be silent; a sweep spoiled by a noise (door, dog, cough) is left out and re-taken automatically, up to 3 extra sweeps per channel, so the median is never taken over two or more spoiled sweeps. Each sweep's verdict (kept, or left out and why) is shown.
 
@@ -146,7 +137,7 @@ The mic (USB) and the playback DAC run on **different clocks**. No shared loopba
 1. **IR → windowed responses**
    - **Frequency-dependent window (FDW)**, default ~15 cycles for rooms (approximates perceived response, ignores late reflections at HF), ~6 cycles nearfield.
    - Below Schroeder (~200–300 Hz, estimated or default), use a long window → steady-state response, which is what bass correction must target.
-2. **Spatial averaging** — power (RMS) average of magnitude across positions, after level normalization. Track per-frequency **variance across positions**; high variance = position-dependent (nulls, local reflections) → de-weight in the optimizer. This is the key to never chasing a null. Phase/group delay is also compared across positions to find where timing is stable (input to §7.4.1).
+2. **Spatial averaging** — power (RMS) average of magnitude across positions, after level normalization. Track per-frequency **variance across positions**; high variance = position-dependent (nulls, local reflections) → de-weight in the optimizer. This is the key to never chasing a null.
 3. **Smoothing** — variable/psychoacoustic: ~1/48 oct in the bass rising to ~1/6 oct at HF for the optimizer's view; display smoothing separately selectable.
 4. **Derived values per channel**: LF −6 dB point (natural extension), distance (from onset), level (band-limited RMS 500 Hz–2 kHz, or 40–120 Hz for subs), THD vs frequency at the measured level, excess group delay vs frequency.
 
@@ -155,18 +146,13 @@ EQ cannot remove reflections: a reflection is a delayed copy of the sound, and t
 
 1. **Don't miscorrect them (always on).** FDW and spatial averaging separate position-dependent comb filtering from the speaker's real tonal balance. The optimizer gives near-zero weight to anything that varies across positions.
 2. **Correct what is correctable.** Below Schroeder, room modes behave as minimum-phase at a given seat. Cutting a modal peak with PEQ/FIR flattens the response *and* shortens its ringing. Done by default. Multiple subwoofers (§7.7) are the real fix for bass modes across many seats.
-3. **Diagnose and advise on what isn't** (the "Room report" panel):
-   - **Energy-time curve (ETC)**: detect early reflections in the first ~20 ms, with level relative to direct sound, and delay → extra path length.
-   - **Reflection source guess**: match the path-length difference to the likely surface using scenario geometry the user can optionally enter (desk, side wall, ceiling, front wall). Example: "−6 dB reflection at 1.1 ms (38 cm extra path): probably your desk. Raise or tilt the monitors, or move them to the desk's front edge."
-   - **SBIR** (speaker-boundary interference): spot the characteristic low-mid null from the front/rear wall distance and suggest a placement change in cm.
-   - **Modal decay**: highlight bass frequencies with long ringing and show the before/after decay of the correction.
-   - Advice only. The app never pretends EQ fixed a reflection.
+3. The planned Room report would show reflection timing, speaker-boundary effects and modal decay (§12).
 
 ## 7. Correction ("the right DSP, by default")
 
 ### 7.1 Targets
 - Built-in curves for new sessions: Laptop, Flat, Harman room, B&K, and Gentle tilt (see docs/curves.md).
-- User adjusts bass level and tilt only; custom target import (freq/dB text) in Advanced.
+- Advanced Review can adjust bass level and treble tilt on top of the locked target.
 - Target is auto-anchored to the measured mid-band level so correction is mostly cuts.
 
 ### 7.2 Rules (non-negotiable defaults)
@@ -176,7 +162,7 @@ EQ cannot remove reflections: a reflection is a delayed copy of the sound, and t
 - **Distortion guard**: a boost that makes THD exceed the limit above (and rise 3 dB over the speaker's own) is rolled back (laptops!).
 - **Correction range**: full correction below the upper limit; above it only broad (low-Q) tonal balance, if any.
 - **Clip safety**: preamp = −(max positive gain of the combined correction) − 0.5 dB margin. Always emitted.
-- **Channel matching**: level trims to match the quietest channel (or a reference); delays to align arrival at the main position.
+- **Channel matching**: level trims to match the quietest channel (or a reference); Review and Export use zero added alignment delay.
 
 ### 7.3 PEQ optimizer
 - **Objective = the whole listening region, not one averaged curve.** Error = weighted sum over every measured position (equal seat weights for Stereo) of the squared dB error between that position's smoothed response × correction and the target, on a log grid (48 pts/octave), with §7.2 limits as hard constraints. Positions are never collapsed into one average before optimizing. A dip that moves between positions cannot be fixed at all of them, so the joint optimum leaves it alone by itself; variance weighting (§6) stays only as a safeguard.
@@ -190,51 +176,33 @@ EQ cannot remove reflections: a reflection is a delayed copy of the sound, and t
 - Delay and level trims baked in or exported separately per the target's convention.
 - **Any tap count, with honest physics.** FIR frequency resolution ≈ sample rate / taps: 512 taps at 48 kHz resolves only ~94 Hz, so it is useless for bass. For short-FIR hardware the designer automatically goes **hybrid**: PEQ biquads for the bass, plus a short FIR for the mids and highs, all within the device's tap and biquad budget. The UI shows the predicted result at that tap count so the tradeoff is visible.
 
-### 7.4.1 Timing (excess-phase) correction with latency budgets
-Minimum-phase EQ fixes loudness errors and the timing errors tied to them. It cannot fix **excess-phase** errors: bass arriving late because of the box's roll-off, woofer and tweeter out of step around the crossover, and reflections. Timing correction adds an FIR stage that delays the early-arriving frequencies so everything arrives together.
-
-- **What gets corrected:** only the speaker's **own** excess phase (crossover region, LF roll-off group delay), and only in frequency bands where the multi-position measurements show the timing is **consistent across positions** (§6 item 2). Reflection-caused timing is never inverted; it changes every few centimetres.
-- **Latency budget** (user-selected per export, default per scenario):
-  - **0 ms** — minimum-phase only. Gaming, DAW monitoring, laptops by default, anything with lip-sync concerns.
-  - **Medium (~20 ms)** — corrects crossover timing and most bass group delay.
-  - **Max** — also corrects deep-bass group delay (can be 100+ ms). Music listening only.
-  - The exact added latency is shown and written into the instruction sheet; for home theater, it is flagged as needing an AV-sync offset.
-- **Pre-ringing control:** the correction is limited so any pre-ringing stays below audibility thresholds (time–frequency limited, stronger limit at low frequencies), and residual pre-ringing is shown in the Advanced view.
-- **Targets:** FIR-capable targets only. PEQ-only targets get minimum-phase correction; where a host supports all-pass biquads, a limited all-pass approximation of the crossover correction is offered.
-- **Verification:** the verify step checks the step response / group delay, not just magnitude, when timing correction is active.
+### 7.4.1 Timing correction and latency
+Review's “No added delay” refers to the correction's alignment delay. The exports use minimum-phase EQ. Excess-phase correction, selectable latency budgets and pre-ringing controls are planned (§12).
 
 ### 7.5 One correction, many representations
 **Perfection pipeline, for every output type:** (1) solve the **ideal** correction per channel: unconstrained, high resolution, optimized over all positions (§7.3); this is the best any device could do for that room and those seats. (2) For each output, **initialize** its parameters from the ideal (fit the ideal with that output's filter shapes, band centers, tap count). (3) **Re-optimize those parameters directly against the per-position measurements**, under the output's exact constraints and quantization (filter count, fixed band centers and their real overlapping shapes, gain steps, Q limits, coefficient format, tap count). Sampling the ideal is only the starting point; the final values are the best that output can physically do. (4) Round-trip check the emitted values (§8.1) and report the remaining error vs the ideal and vs the target. The optimizer first solves for an ideal correction per channel, then *realizes* it in whatever form the target accepts. Each realization is evaluated against the ideal and reported with an error figure, e.g. "10-band PEQ: ±0.8 dB from ideal; 31-band graphic: ±1.4 dB; 65k FIR: ±0.1 dB". Realizations:
 - Parametric EQ (any filter count, Q range, gain step, frequency grid)
 - Fixed-band graphic EQ (ISO 1/3-octave 31-band, 1/1-octave 10-band, arbitrary band sets): band gains are solved jointly with each band's real filter shape and overlap, not just sampled from the curve
-- Shelf/tilt-only (for devices with just bass/treble/tilt controls)
 - Biquad coefficients (float, or fixed-point such as SigmaDSP 5.23 / 8.24, with the vendor's sign and normalization)
 - FIR (any length, rate, format, latency budget), and hybrid PEQ+FIR
-- **Unknown tone controls** (see 7.6)
 
-### 7.5.1 Channel modes: per-channel, global, or both
-Every export can be produced in any of these modes. The user can tick several and get them all in one export:
+### 7.5.1 Channel modes
+Review offers one selection at a time:
 
-| Mode | What it is | When it's right |
-|---|---|---|
-| **Per-channel** | Independent correction for each channel (EQ + level + delay) | Home theater; any DSP host with per-channel filters |
-| **Global** | One EQ applied to all channels, solved against the level-matched average of all channels (each channel weighted equally) | Devices/apps with a single EQ: phone EQ apps, Bluetooth speakers, most head units and TVs, Wavelet |
-| **Linked-HF** *(default for stereo)* | Independent below a link frequency (~500 Hz, near Schroeder), identical above it | Stereo pairs. Room modes differ per channel, so fix them independently. Above the link point, mismatched L/R EQ shifts the stereo image, and real L/R speaker differences are small there anyway. Where the two channels' boost limits differ (one channel's spots agree, the other's disagree), the channels are untied there: each reaches its own limit, and a dip that varies between one channel's spots stays unfilled on that channel only |
-| **Global + residual** | One shared EQ plus small per-channel trims | Hosts with a master EQ and a limited per-channel filter budget (some AVRs, miniDSP input+output PEQ). Puts most of the filter budget where it's shared |
+| Review choice | Correction |
+|---|---|
+| **Bass separate, treble shared (default)** | Fits each speaker to the shared target, with symmetrical pairs balanced against their common achievable range. |
+| **Each speaker separately** | Fits independent filters for each speaker. |
+| **One correction for both speakers** | Fits one set of filters jointly for the speakers. |
 
-- Level trims and delays are always per-channel when the target supports them. Otherwise they're dropped and reported ("this device can't apply delay; L/R arrive 0.4 ms apart").
-- Every mode shows its predicted per-channel result, so the cost of "global" is visible (e.g., "global EQ leaves the left channel ±2.1 dB from target vs ±0.9 dB per-channel").
-- File layout per target follows its convention: one APO `config.txt` with `Channel:` sections, or one CamillaDSP config with per-channel pipelines. Standalone outputs get one file per channel, named by channel (`FL.wav`, `FR.wav`, `C_peq.txt` …) plus `ALL.*` for the global version.
+Where supported, export writes a separate one-EQ variant beside a per-speaker preset when the filters differ. One-EQ-only formats get the shared fit.
 
-### 7.6 Knob characterization (for controls with unknown behavior)
-Many devices (TVs, soundbars, cheap AVRs, powered speakers) have controls like "Bass / Mid / Treble, −7…+7" with no published center frequency, Q, or dB per step. Instead of guessing, the app **measures the controls**:
-1. Measure with all controls at 0 (baseline).
-2. For each control, the wizard says "set Bass to +7", then measures again. The difference from baseline is that control's actual filter shape at full scale. Optionally measure the mid-scale step too, to check whether the steps are linear in dB.
-3. Fit a model per control (shelf/peak, frequency, Q, dB per step). Save it as a reusable **device profile** so the next person with the same device can skip characterization. Profiles can be shared and upstreamed.
-4. Solve for the best **integer step setting** of each control (a small discrete search, done exhaustively since the space is tiny) to minimize weighted error against the target.
-5. Output a plain-language sheet: "Bass +2, Mid −1, Treble +3, Balance L1", plus the predicted result and an honest error figure. A 3-band control can only do so much, and the app says so.
+### 7.6 Knob characterization
+Characterizing and correcting through undocumented bass, mid or treble controls is outside the app's scope.
 
-### 7.7 Subwoofers & bass management (full, in the Home theater milestone)
+### 7.7 Subwoofers & bass management
+Stereo measures the mains and any subs through their existing crossover (§3.2). Separate sub/LFE capture, alignment and tuning are planned for Home theater.
+
 - **Per-sub correction**: level, delay, EQ like any channel, with the sub sweep band (§5.1).
 - **Sub-to-mains integration**: measure each main alone, the sub alone, and (where possible) both together at every position. Choose crossover frequency/slope (if the host owns the crossover), sub **delay and polarity** to maximize the summed response through the crossover region and minimize its variance across positions. Verify by measuring the sum.
 - **When the AVR owns bass management**: measure through the AVR's own crossover and output recommended AVR settings (sub distance/delay, level trim, crossover choice) as a manual-entry sheet, plus EQ for whatever DSP sits before or after it.
@@ -263,7 +231,7 @@ Each target = **constraint profile** + **serializer** + **instruction sheet**.
 | Monoprice HTP-1, other AVRs w/ manual PEQ | hardware | JSON where supported; else printable manual-entry sheet under that AVR's constraints | Home theater milestone |
 | Closed ecosystems (Dirac, Audyssey, ARC, YPAO, Trinnov, Genelec GLM, Sonarworks) | — | **Cannot import external profiles.** Supported only via (a) their manual PEQ, if they expose one, using a manual-entry sheet, or (b) putting our DSP before them in the chain (HTPC, miniDSP, CamillaDSP box) | sheet only |
 
-Instruction sheet = step-by-step "copy file X to Y, restart Z, then come back and run Verify", plus the predicted curve image and the added latency.
+Each instruction sheet names the measured target and the files to install, then walks through installation in the receiving app. The README and web pages report the round-trip checks.
 
 ### 8.1 "Works with anything" — extensibility model
 The goal is that *any* software or hardware that accepts a correction profile is supported, including ones we never shipped a writer for. So targets are **data, not code**:
@@ -286,8 +254,6 @@ The goal is that *any* software or hardware that accepts a correction profile is
 | Channel level match | ±0.1 dB | synthetic |
 | Biquad coefficients | match RBJ cookbook to 1e-9 at all supported rates | unit tests |
 | Exported vs predicted response | ±0.05 dB after target quantization | round-trip check (§8.1) |
-| Timing correction (synthetic speaker with known crossover/LF group delay) | residual excess group delay within budget-dependent tolerance; pre-ringing below set limit | synthetic harness |
-| Verify step: corrected vs target (spatial avg, within correction range, excluding de-weighted regions) | ≤ ±1 dB nearfield, ≤ ±1.5 dB rooms | real-world acceptance |
 
 Principles behind the defaults (why minimum-phase base, why spatial averaging, why no null-filling, why only position-stable timing is corrected) are written into `docs/dsp-rationale.md` with references, so every default is defensible. Precision: all DSP in `f64`; `f32` only at the audio device boundary and in emitted WAVs.
 
@@ -306,12 +272,13 @@ crates/
   flatfield-export   constraint profiles + serializers for every target in §8.
   flatfield-session  session model and the `.flatfield` file format (§5.5).
   flatfield-app      egui/eframe wizard UI, egui_plot graphs. Binary: `flatfield`.
-  flatfield-cli      headless measure/analyze/export (scripting, CI, debugging).
+  flatfield-cli      simulate, devices, record-noise and measure.
+                     Session analysis and export run in flatfield-app.
 ```
 
 Candidate crates (all permissively licensed, checked by `cargo-deny`): `eframe`/`egui`/`egui_plot`, `cpal`, `realfft`/`rustfft`, `rubato`, `hound`, `serde` + `toml`/`serde_json`/`serde_yaml`, `minijinja`, `argmin` or hand-rolled LM, `thiserror`/`anyhow`.
 
-Performance: every milestone includes profiling and optimizing its hot paths with **gungraun** (deterministic, Valgrind-based instruction counts), not wall-clock benchmarks. Benchmarks live in `crates/*/benches/`, and CI fails on a large instruction-count regression against the stored baseline.
+Performance: every milestone includes profiling and optimizing its hot paths with **gungraun** (deterministic, Valgrind-based instruction counts), not wall-clock benchmarks. Benchmarks live in `crates/*/benches/` and run with `just bench`. The instruction-count gate is not wired into CI.
 
 Threading: audio callbacks never allocate or lock; the UI thread never blocks on DSP (analysis runs on a worker, results posted back).
 
@@ -360,13 +327,12 @@ We should be able to show where every algorithm and line of code came from. Rule
 
 1. **M0 — DSP core**: sweep, deconvolution, IR, FDW, smoothing, synthetic-loopback test harness. CLI only.
 2. **M1 — Real measurement**: cpal I/O (Linux first), UMIK cal, level step, timing reference, drift handling, single-channel measure → plot in egui.
-3. **M2 — Laptop MVP**: full wizard for the Laptop scenario (stereo L/R), multi-position spatial averaging, PEQ optimizer with all §7.2 rules, channel modes, MVP exports (PipeWire, EasyEffects, APO, CamillaDSP, generic PEQ, GraphicEQ), instruction sheets, verify step. **Ships when the §8.5 bars it touches are met.**
+3. **M2 — Laptop MVP**: full wizard for the Laptop scenario (stereo L/R), multi-position spatial averaging, PEQ optimizer with all §7.2 rules, channel modes, MVP exports (PipeWire, EasyEffects, APO, CamillaDSP, generic PEQ, GraphicEQ), instruction sheets and export round-trip checks. **Ships when the §8.5 bars it touches are met.**
 4. **M3 — Stereo + FIR**: Stereo setup, minimum-phase FIR, FIR WAV/convolver exports, hybrid PEQ+FIR.
 5. **M4 — Timing correction**: latency budgets, excess-phase correction (§7.4.1), pre-ringing control, DAW IR export, latency reporting.
 6. **M5 — Room report**: diagnostics for Stereo (ETC, reflection guesses, SBIR, modal decay).
 7. **M6 — Home theater** (planned): multichannel, delay/level alignment, full subwoofer integration and multi-sub (§7.7), AVR manual-entry sheets, HTP-1.
 8. **M7 — Platforms & hardware**: Windows and macOS polish (macOS exports: CamillaDSP + virtual device, third-party EQ apps), hardware DSP exports (miniDSP, SigmaDSP, short-FIR), packaging (AppImage/Flatpak/AUR, .msi, .dmg).
-9. **M8 — Knob characterization**: characterize-the-controls flow, shared device-profile library.
 
 ## 13. Decisions log
 
@@ -374,7 +340,7 @@ We should be able to show where every algorithm and line of code came from. Rule
 |---|---|---|
 | 1 | Platform priority | **Linux first**, then Windows, then macOS. Cross-platform code from day one. |
 | 2 | macOS export path | **Both**: CamillaDSP + virtual audio device, and third-party Mac EQ apps via their documented import formats. |
-| 3 | Apply or export | **Export only.** The app never installs or loads configs; it writes files + instructions, then verifies. |
+| 3 | Apply or export | **Export only.** The app never installs or loads configs; it writes files and instructions, and checks the files by reading them back. |
 | 4 | Subwoofers | **Full sub integration** (sub-to-mains alignment, multi-sub), delivered in the Home theater milestone. |
 | 5 | Scenario priority | Laptop → Stereo → Home theater. |
 | 6 | Mixed-phase / timing correction | **Yes, with latency budgets** (0 ms / Medium / Max). Speaker's own position-stable timing only, never reflections; pre-ringing capped. Built right after the MVP (M4). |
@@ -389,8 +355,8 @@ We should be able to show where every algorithm and line of code came from. Rule
 
 ### House curves
 - **What.** Offer several target (house) curves instead of one: Flat, Harman in-room loudspeaker, the Laptop curve below, and a handful of other popular ones (for example the B&K 1974 house curve and a plain −1 dB/octave tilt). Each curve is built from its published description (papers, public docs), never from another tool's data files (§11.5).
-- **Delivery.** Export the correction measured and tuned to the chosen curve in every supported format. The README says what each one sounds like and which one to start with.
-- **Default by setup.** Laptop defaults to the Laptop curve. Stereo and Home theater default to Harman room. Choose the curve independently of the setup.
+- **Delivery.** Export the correction measured and tuned to the chosen curve in every supported format. The README describes the measured target and names the files to install.
+- **Default by setup.** Laptop defaults to Laptop and Stereo defaults to Harman room. Saved Home theater sessions also default to Harman room.
 - **Laptop curve** (owner, 2026-12-04: "I really wanted the 'Laptop' curve to be a modified Harman curve. Just take Harman, and make it more suitable for laptops."). It is Harman in-room, exactly, from 250 Hz up. Below that, Harman's bass rise is halved (+3.25 dB at 20–50 Hz, +3.1 at 63 Hz, +2 at 100 Hz), joining Harman's own points from 200 Hz up. A laptop at arm's length gets no room gain and can't play deep bass, so Harman's full bass rise only wastes headroom. Below the speaker's usable low end the curve stays as defined, but the solver does not correct there (no boost below the low end), so it never asks for bass the speaker can't make. Most laptops can't play 100 Hz, and many can't reach 250 Hz. The low end is found from the measurement (where the in-room response falls below the mid-band level by more than the boost cap), not from a fixed number. Any bass lift is limited to the range the speaker can already play, and stays inside the §7.2 boost cap.
 - **Distortion guard.** The sweeps already measure harmonic distortion: an exponential sweep separates the harmonics in time (Farina's method). Where distortion at the measured level rises above a set limit, no boost is allowed. This lowers the risk of distortion. It cannot guarantee none: playback louder than the measurement level can still distort. The README says so.
 - **Measure and Review.** Measure tunes toward the chosen curve, and Review shows that curve and the result. Changing the target starts a new measurement.
@@ -401,7 +367,7 @@ We should be able to show where every algorithm and line of code came from. Rule
 - Needs: per-ear calibration files for the rig, a reseat prompt in place of the spot diagram, a target set for headphones, and leak checks (a poor seal shows as missing bass across reseats).
 
 ### Ideas to critique later (not scheduled)
-- **Hear the difference (owner, 2026-12-02).** After Measure, let the person play short audio samples (several kinds of music, spoken voice, whatever shows it best) and switch between without and with the correction, to really hear what it does. Questions to settle before building: sample licensing (we must own or freely license every clip); A/B at matched loudness (the corrected version is quieter by the preamp, and louder always sounds "better", so level-match or the comparison misleads); instant switching without a gap; which correction is played (the refined one for the chosen output); routing exactly as Measure (straight to the hardware, around EasyEffects); and where it lives (Review, or after Refine).
+- **Hear the difference (owner, 2026-12-02).** After Measure, let the person play short audio samples (several kinds of music, spoken voice, whatever shows it best) and switch between without and with the correction, to really hear what it does. Questions to settle before building: sample licensing (we must own or freely license every clip); A/B at matched loudness (the corrected version is quieter by the preamp, and louder always sounds "better", so level-match or the comparison misleads); instant switching without a gap; which correction is played (the refined one for the chosen output); routing exactly as Measure (straight to the hardware, around EasyEffects); and where it lives in Review.
 
 ### Still open
 - Nothing blocking. Trademark search for "Flatfield" in audio/software classes before any commercial use.

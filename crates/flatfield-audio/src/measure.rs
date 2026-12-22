@@ -40,10 +40,10 @@ pub const CLOSE_MIC_SWEEP_LEN: usize = 190_464;
 /// Sweep preset for a measurement run (SPEC §5.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SweepPreset {
-    /// Laptop / nearfield sweep: 50 Hz–20 kHz, 2^18 samples.
+    /// Full sweep: 10 Hz–20 kHz, 2^18 samples.
     #[default]
     Laptop,
-    /// Room sweep: 15 Hz–20 kHz, 2^18 samples.
+    /// Room sweep: same as the full sweep.
     Room,
     /// Close-mic bass sweep, the mic ~2 cm from a speaker: the full sweep's low start
     /// to [`CLOSE_MIC_F2_HZ`], [`CLOSE_MIC_SWEEP_LEN`] samples.

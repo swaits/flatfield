@@ -17,7 +17,7 @@
 
 use crate::icons::{paint_status_dot, paint_warn_glyph};
 use crate::review::{
-    CurveSet, SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, one_eq_for_save,
+    SolvedReview, WORK_ROW_H, WORKING_TITLE, lower_thread_priority, one_eq_for_save,
     realize_one_eq_until, realize_profiles_until, working_label,
 };
 use crate::theme::{
@@ -63,13 +63,8 @@ pub struct SavedProfileSuccess {
     pub written_files: Vec<PathBuf>,
     pub verification: Result<VerificationReport, String>,
     pub instructions_markdown: String,
-    /// Curves that could not be saved for this app: `(curve name, plain reason)`.
-    pub refused_curves: Vec<(String, String)>,
-    /// Name of the curve whose file(s) `instructions_markdown` uses.
-    pub steps_curve: String,
-    /// The output gain each saved sound was written at for this app, dB:
-    /// `(curve name, gain)` ([`flatfield_export::with_output_gain`]).
-    pub output_gains_db: Vec<(String, f64)>,
+    /// Output gain written for this app, dB.
+    pub output_gain_db: f64,
 }
 
 /// Everything the background save needs, copied off the UI thread.
@@ -77,10 +72,11 @@ struct SaveJob {
     root: PathBuf,
     /// The device every file is named for.
     device: String,
-    /// The README's opening, up to where the recommended file is named, and the list of
-    /// sounds after it.
+    /// The README's opening, up to where the files are named.
     readme_intro: String,
-    readme_sounds: String,
+    curve: HouseCurve,
+    high_pass: Option<Vec<HighPassGate>>,
+    speaker: Option<flatfield_dsp::volume::Speaker>,
     apps: Vec<AppJob>,
     delay: Duration,
 }
@@ -88,19 +84,10 @@ struct SaveJob {
 struct AppJob {
     profile: Profile,
     folder_name: String,
-    /// One correction per house curve, the recommended one first.
-    corrections: Vec<(HouseCurve, Correction)>,
-    /// One EQ for every speaker, per house curve, for the curves whose per-speaker
-    /// correction differs between speakers (written beside it, see
-    /// [`flatfield_export::export_one_eq`]).
-    one_eq: BTreeMap<HouseCurve, Correction>,
-    /// Each speaker's high-pass evidence per house curve, for every format's
-    /// steep high-pass; the low ends are decided in the save from the gain
-    /// actually written ([`written_low_ends`]).
-    high_pass: BTreeMap<HouseCurve, Vec<HighPassGate>>,
-    /// The measured speakers per house curve ([`measured_speaker`]): each sound's
-    /// loudness is judged through them.
-    speakers: BTreeMap<HouseCurve, flatfield_dsp::volume::Speaker>,
+    correction: Correction,
+    /// One EQ for every speaker, if the per-speaker correction differs and the format
+    /// supports a separate one-EQ file.
+    one_eq: Option<Correction>,
     closeness: String,
 }
 
@@ -126,23 +113,20 @@ struct Saved {
     took: Duration,
 }
 
-/// One curve's realizations under every app's limits, keyed by profile id.
+/// Realizations under each app's limits, keyed by profile id.
 #[derive(Clone, Debug, Default)]
-struct CurveFits {
+struct ExportFits {
     per_app: BTreeMap<String, Realized>,
     /// One EQ for every speaker under each app's limits (`None` for one speaker).
     one_eq: Option<BTreeMap<String, Correction>>,
 }
-
-/// Each curve's realizations under every app's limits.
-type CurveRealizations = BTreeMap<HouseCurve, CurveFits>;
 
 /// A background realization in flight. Dropping it (the correction changed, the person
 /// left Export or started afresh) tells its threads to stop.
 struct Pending {
     /// The Review solve it belongs to.
     generation: u64,
-    job: Worker<Option<CurveRealizations>>,
+    job: Worker<Option<ExportFits>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -152,47 +136,26 @@ impl Drop for Pending {
     }
 }
 
-/// Fit every one of `curves` to each app's limits, with its one EQ for both speakers:
-/// two threads per curve, since each realization is independent. `None` once `stop`
-/// returns true (every thread looks at it inside the solver's loops).
-fn fit_curves(
-    curves: &[SolvedReview],
-    profiles: &[Profile],
-    stop: Stop<'_>,
-) -> Option<CurveRealizations> {
-    let map: CurveRealizations = std::thread::scope(|sc| {
-        let handles: Vec<_> = curves
-            .iter()
-            .map(|c| {
-                let one_eq = sc.spawn(move || {
-                    lower_thread_priority();
-                    realize_one_eq_until(c, profiles, stop)
-                });
-                let per_app = sc.spawn(move || {
-                    lower_thread_priority();
-                    realize_profiles_until(c, profiles, stop)
-                });
-                (c.curve(), per_app, one_eq)
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|(curve, per_app, one_eq)| {
-                // Propagate either panic to the worker. Cancellation is
-                // separate: no partial map may reach Save in either case.
-                let per_app = per_app.join().expect("per-app fit failed");
-                let one_eq = one_eq.join().expect("one-EQ fit failed");
-                Some((
-                    curve,
-                    CurveFits {
-                        per_app: per_app?,
-                        one_eq: one_eq?,
-                    },
-                ))
-            })
-            .collect::<Option<_>>()
-    })?;
-    (!stop()).then_some(map)
+/// Fit the correction to each app's limits, in parallel with the one-EQ fit.
+fn fit_export(solved: &SolvedReview, profiles: &[Profile], stop: Stop<'_>) -> Option<ExportFits> {
+    std::thread::scope(|sc| {
+        let one_eq = sc.spawn(|| {
+            lower_thread_priority();
+            realize_one_eq_until(solved, profiles, stop)
+        });
+        let per_app = sc.spawn(|| {
+            lower_thread_priority();
+            realize_profiles_until(solved, profiles, stop)
+        });
+        // Both workers must finish. A cancelled or panicking fit cannot reach Save.
+        let per_app = per_app.join().expect("per-app fit failed");
+        let one_eq = one_eq.join().expect("one-EQ fit failed");
+        let fits = ExportFits {
+            per_app: per_app?,
+            one_eq: one_eq?,
+        };
+        (!stop()).then_some(fits)
+    })
 }
 
 /// State of the Export step screen.
@@ -220,19 +183,7 @@ pub struct ExportState {
     readme_heights: Option<(f32, Vec<f32>)>,
     /// Heights still being measured, a few blocks per frame, off screen.
     readme_measuring: Option<(f32, Vec<f32>)>,
-    /// Each app's own realization of the solved correction (its limits, §7.5), with the
-    /// Review solve it belongs to.
-    realized: BTreeMap<String, Realized>,
-    /// Every curve's realizations (the shown curve's are also in `realized`), the
-    /// recommended curve first in `curve_order`.
-    all_realized: CurveRealizations,
-    curve_order: Vec<HouseCurve>,
-    /// The curve set `all_realized` belongs to: switching curves within it reuses them.
-    realized_set: Option<Arc<CurveSet>>,
-    /// The curve whose entry in `all_realized` is Refine's fine-tuned version (and the
-    /// same for the realization in flight).
-    refined_curve: Option<HouseCurve>,
-    pending_refined: Option<HouseCurve>,
+    fits: ExportFits,
     realized_for: Option<u64>,
     /// A background realization in flight.
     pending: Option<Pending>,
@@ -269,12 +220,7 @@ impl ExportState {
             readme_blocks: Vec::new(),
             readme_heights: None,
             readme_measuring: None,
-            realized: BTreeMap::new(),
-            all_realized: BTreeMap::new(),
-            curve_order: Vec::new(),
-            realized_set: None,
-            refined_curve: None,
-            pending_refined: None,
+            fits: ExportFits::default(),
             realized_for: None,
             pending: None,
             failed_fit: None,
@@ -360,7 +306,7 @@ impl ExportState {
         self.results.iter().any(|r| r.outcome.is_ok())
     }
 
-    /// True when the last save wrote the README and every curve of every app with no
+    /// True when the last save wrote the README and every app with no
     /// refusals, check failures, or problems.
     #[must_use]
     pub fn all_saved_cleanly(&self) -> bool {
@@ -371,9 +317,9 @@ impl ExportState {
             && self.has_saved()
             && saved.problems.is_empty()
             && self.results.iter().all(|r| {
-                r.outcome.as_ref().is_ok_and(|o| {
-                    o.refused_curves.is_empty() && o.verification.as_ref().is_ok_and(|v| v.passed)
-                })
+                r.outcome
+                    .as_ref()
+                    .is_ok_and(|o| o.verification.as_ref().is_ok_and(|v| v.passed))
             })
     }
 
@@ -392,7 +338,7 @@ impl ExportState {
     /// The realization of the solved correction under one app's limits, once worked out.
     #[must_use]
     pub fn realization(&self, profile_id: &str) -> Option<&Realized> {
-        self.realized.get(profile_id)
+        self.fits.per_app.get(profile_id)
     }
 
     /// Test hook: add `db` to the last speaker's level in every app's own fitted
@@ -429,7 +375,6 @@ impl ExportState {
 
     /// Collect a finished background realization and start one when the correction changed.
     /// Runs on the Export screen only, so Review's own solve never competes with it.
-    /// Waits until Review has solved every house curve, then realizes all of them.
     pub fn poll(&mut self, ctx: &egui::Context, solved: &SolvedReview) {
         // A fit for a correction that is no longer shown: stop it.
         self.pending.take_if(|p| p.generation != solved.generation);
@@ -449,78 +394,23 @@ impl ExportState {
                 return;
             };
             // Cancelled: a later poll starts the fit again.
-            let Some(map) = result else {
+            let Some(fits) = result else {
                 return;
             };
-            self.realized = map
-                .get(&solved.curve())
-                .map(|f| f.per_app.clone())
-                .unwrap_or_default();
-            self.all_realized = map;
-            self.curve_order = export_curves(solved);
-            self.realized_set = Some(Arc::clone(&solved.curves));
-            self.refined_curve = self.pending_refined;
+            self.fits = fits;
             self.realized_for = Some(solved.generation);
         }
         if self.is_ready_for(solved) {
             return;
         }
-        if !solved.curves.order.is_empty() && !solved.curves.all_ready() {
-            // Review is still working out the other curves.
-            ctx.request_repaint_after(Duration::from_millis(50));
-            return;
-        }
-        // Within the same curve set only the shown curve can have changed (a switch, or
-        // Refine's fine-tuning): keep every other curve's realizations, except one that
-        // was Refine's version of a curve no longer shown.
-        let same_set = self
-            .realized_set
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &solved.curves));
-        let mut keep = if same_set {
-            self.all_realized.clone()
-        } else {
-            CurveRealizations::new()
-        };
-        let shown = solved.curve();
-        let refined_now = !solved
-            .curves
-            .get(shown)
-            .is_some_and(|c| c.primary.correction == solved.primary.correction);
-        if refined_now {
-            keep.remove(&shown);
-        }
-        if let Some(c) = self.refined_curve
-            && (c != shown || !refined_now)
-        {
-            keep.remove(&c);
-        }
-        self.pending_refined = refined_now.then_some(shown);
-        if same_set && export_curves(solved).iter().all(|c| keep.contains_key(c)) {
-            self.realized = keep
-                .get(&shown)
-                .map(|f| f.per_app.clone())
-                .unwrap_or_default();
-            self.all_realized = keep;
-            self.refined_curve = None;
-            self.realized_for = Some(solved.generation);
-            return;
-        }
-        let curves: Vec<SolvedReview> = export_curves(solved)
-            .into_iter()
-            .filter(|c| !keep.contains_key(c))
-            .filter_map(|c| solved.for_curve(c))
-            .collect();
+        let solved = solved.clone();
         let profiles = self.profiles.clone();
         let generation = solved.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let job = Worker::start(ctx, move || {
             lower_thread_priority();
-            let stop = || cancelled.load(Ordering::Relaxed);
-            let mut map = fit_curves(&curves, &profiles, &stop)?;
-            map.extend(keep);
-            Some(map)
+            fit_export(&solved, &profiles, &|| cancelled.load(Ordering::Relaxed))
         });
         self.pending = Some(Pending {
             generation,
@@ -611,6 +501,16 @@ impl ExportState {
 
     fn save_job(&self, solved: &SolvedReview) -> SaveJob {
         let mut used: Vec<String> = Vec::new();
+        let curve = solved.curve();
+        let speaker = measured_speaker(&solved.freqs, &solved.regions);
+        // With a subwoofer the low end belongs to the speaker system and is never cut.
+        let high_pass = (!self.has_subwoofer).then(|| {
+            solved
+                .regions
+                .iter()
+                .map(|r| high_pass_gate(&solved.freqs, r, &solved.decisions.limits_for(&r.name)))
+                .collect::<Vec<_>>()
+        });
         let apps = self
             .profiles
             .iter()
@@ -621,84 +521,29 @@ impl ExportState {
                     folder_name = format!("{folder_name} ({})", clean_name(&profile.id));
                 }
                 used.push(folder_name.clone());
-                let corrections: Vec<(HouseCurve, Correction)> = self
-                    .export_order(solved)
-                    .into_iter()
-                    .filter_map(|curve| {
-                        let mut correction = self
-                            .all_realized
-                            .get(&curve)
-                            .and_then(|m| m.per_app.get(&profile.id))
-                            .map(|r| r.correction.clone())
-                            .or_else(|| solved.for_curve(curve).map(|s| s.primary.correction))?;
-                        if profile.takes_one_eq_only() {
-                            // One EQ for both speakers: the level difference is not written
-                            // (it is said in the guide), so the file stays one EQ.
-                            let joint = self
-                                .all_realized
-                                .get(&curve)
-                                .and_then(|m| m.one_eq.as_ref())
-                                .and_then(|m| m.get(&profile.id));
-                            return Some((curve, one_eq_for_save(&correction, joint)));
-                        }
-                        if correction.channels.len() > 1
-                            && let Some(last) = correction.channels.last_mut()
-                        {
-                            last.gain_db += self.level_difference_db;
-                        }
-                        Some((curve, correction))
-                    })
-                    .collect();
-                // Only where the per-speaker file is not already one EQ for every speaker,
-                // and the app gets one-EQ files at all.
-                let one_eq = corrections
-                    .iter()
+                let mut correction = self
+                    .realization(&profile.id)
+                    .unwrap_or(&solved.primary)
+                    .correction
+                    .clone();
+                let joint = self.fits.one_eq.as_ref().and_then(|m| m.get(&profile.id));
+                if profile.takes_one_eq_only() {
+                    // A one-EQ-only file cannot apply a different gain to each speaker.
+                    correction = one_eq_for_save(&correction, joint);
+                } else if correction.channels.len() > 1
+                    && let Some(last) = correction.channels.last_mut()
+                {
+                    last.gain_db += self.level_difference_db;
+                }
+                let one_eq = joint
                     .filter(|_| flatfield_export::has_one_eq_file(profile.format))
-                    .filter(|(_, c)| !flatfield_export::is_one_eq(c))
-                    .filter_map(|(curve, _)| {
-                        let c = self
-                            .all_realized
-                            .get(curve)?
-                            .one_eq
-                            .as_ref()?
-                            .get(&profile.id)?;
-                        Some((*curve, c.clone()))
-                    })
-                    .collect();
-                // No evidence, no high-pass: with a subwoofer the low end belongs to
-                // the speaker system and is never cut; otherwise every format gets the
-                // same steep high-pass below the evidenced playable low edge when
-                // out-of-band or real low-end strain is measured ([`written_low_ends`]).
-                let high_pass = corrections
-                    .iter()
-                    .filter(|_| !self.has_subwoofer)
-                    .filter_map(|(curve, _)| {
-                        let s = solved.for_curve(*curve)?;
-                        let gates: Vec<HighPassGate> = s
-                            .regions
-                            .iter()
-                            .map(|r| {
-                                let limits = s.decisions.limits_for(&r.name);
-                                high_pass_gate(&s.freqs, r, &limits)
-                            })
-                            .collect();
-                        Some((*curve, gates))
-                    })
-                    .collect();
-                let speakers = corrections
-                    .iter()
-                    .filter_map(|(curve, _)| {
-                        let s = solved.for_curve(*curve)?;
-                        Some((*curve, measured_speaker(&s.freqs, &s.regions)?))
-                    })
-                    .collect();
+                    .filter(|_| !flatfield_export::is_one_eq(&correction))
+                    .cloned();
                 AppJob {
                     profile: profile.clone(),
                     folder_name,
-                    corrections,
+                    correction,
                     one_eq,
-                    high_pass,
-                    speakers,
                     closeness: self.closeness_text(solved, profile),
                 }
             })
@@ -708,14 +553,12 @@ impl ExportState {
             .iter()
             .map(|p| p.name.as_str())
             .collect();
-        let curve = solved.curve();
         let curves_intro = format!(
             "## Target curve\n\nThis correction was measured and tuned to **{}** for your {}. \
              Every app's folder contains the files for this measured target curve.",
             curve.name(),
             self.kind.title().to_lowercase(),
         );
-        let curves_md = format!("- **{}**: {}.\n", curve.name(), curve.sounds_like());
         let sub_md = if self.has_subwoofer {
             "Keep your subwoofer on with the same volume and crossover settings you used \
              during measurement. The exported presets have **no high-pass filter** here.\n\n"
@@ -746,16 +589,12 @@ impl ExportState {
             root: self.folder(),
             device,
             readme_intro,
-            readme_sounds: curves_md,
+            curve,
+            high_pass,
+            speaker,
             apps,
             delay: self.save_delay,
         }
-    }
-
-    /// The single measured target curve to save.
-    fn export_order(&self, solved: &SolvedReview) -> Vec<HouseCurve> {
-        let _ = &self.curve_order;
-        export_curves(solved)
     }
 
     /// How close an app can get to the best possible correction, from `realize` with that
@@ -766,7 +605,8 @@ impl ExportState {
             return "One EQ for both speakers: a compromise when they measure differently".into();
         }
         let Some(realized) = self
-            .realized
+            .fits
+            .per_app
             .get(&profile.id)
             .filter(|_| self.is_ready_for(solved))
         else {
@@ -1014,21 +854,6 @@ impl ExportState {
             let ok = saved.readme_written && self.has_saved();
             let clean_ok = self.all_saved_cleanly();
             let refused = self.results.iter().filter(|r| r.outcome.is_err()).count();
-            let partial_curves: usize = self
-                .results
-                .iter()
-                .filter_map(|r| r.outcome.as_ref().ok())
-                .map(|o| o.refused_curves.len())
-                .sum();
-            let partial_apps = self
-                .results
-                .iter()
-                .filter(|r| {
-                    r.outcome
-                        .as_ref()
-                        .is_ok_and(|o| !o.refused_curves.is_empty())
-                })
-                .count();
             ui.add_space(gutter);
             card_frame(tokens, pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1093,23 +918,6 @@ impl ExportState {
                         } else {
                             format!(
                                 "{refused} apps could not be saved. The reasons are in their sections below."
-                            )
-                        })
-                        .color(tokens.accent_text),
-                    );
-                }
-                if partial_curves > 0 {
-                    ui.label(
-                        RichText::new(if partial_curves == 1 {
-                            "1 sound could not be saved. The reason is in its section below."
-                                .to_string()
-                        } else if partial_apps == 1 {
-                            format!(
-                                "{partial_curves} sounds could not be saved for 1 app. The reasons are in its section below."
-                            )
-                        } else {
-                            format!(
-                                "{partial_curves} sounds could not be saved across {partial_apps} apps. The reasons are in their sections below."
                             )
                         })
                         .color(tokens.accent_text),
@@ -1193,11 +1001,6 @@ fn status_row(ui: &mut egui::Ui, tokens: &Tokens, working: Option<(&str, &str)>)
         });
 }
 
-/// The single empirically measured target curve to export (never unmeasured curves).
-fn export_curves(solved: &SolvedReview) -> Vec<HouseCurve> {
-    vec![solved.curve()]
-}
-
 /// Write every app's files, check each, then write the web pages and the README. Runs off
 /// the UI thread.
 fn run_save(job: SaveJob) -> SaveOutcome {
@@ -1209,11 +1012,11 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     let mut results = Vec::with_capacity(job.apps.len());
     // One section per app, put after the opening once it is known what saved.
     let mut readme = String::new();
-    let mut sounds: Vec<site::Sound> = Vec::new();
     let mut page_apps: Vec<site::App> = Vec::with_capacity(job.apps.len());
-    // The recommended sound, and the EasyEffects preset to load for it.
-    let mut recommended: Option<&str> = None;
-    let mut recommended_preset: Option<String> = None;
+    let name = job.curve.name();
+    let file_name = flatfield_export::export_name(&job.device, name);
+    let mut any_saved = false;
+    let mut easyeffects_preset = None;
 
     for app in job.apps {
         let dir = root.join(&app.folder_name);
@@ -1223,214 +1026,111 @@ fn run_save(job: SaveJob) -> SaveOutcome {
             plain_profile_description(&app.profile),
             app.closeness,
         ));
-        // One file (or preset) per curve; the recommended curve's steps go in the README
-        // (or the first curve that saved if the recommended one failed).
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut reports: Vec<VerificationReport> = Vec::new();
-        let mut check_problem: Option<String> = None;
-        let mut steps: Option<site::Sheet> = None;
-        let mut page_files: Vec<(String, Vec<String>)> = Vec::new();
-        let mut steps_curve: Option<(String, bool)> = None;
-        let mut refused_curves: Vec<(String, String)> = Vec::new();
-        let mut output_gains_db: Vec<(String, f64)> = Vec::new();
-        let mut curve_lines = String::new();
-        let mut both_kinds = false;
-        let single = app.corrections.len() == 1;
-        for (idx, (curve, correction)) in app.corrections.iter().enumerate() {
-            let name = curve.name();
-            let file_name = flatfield_export::export_name(&job.device, name);
-            if !sounds.iter().any(|s| s.name == name) {
-                sounds.push(site::Sound {
-                    name: name.to_string(),
-                    sounds_like: curve.sounds_like().to_string(),
-                });
-            }
-            // The sound's one volume setting: every format is written at its output gain
-            // (computed once per sound and kept). The high-pass low ends are decided
-            // here, from that written gain.
-            let speaker = app.speakers.get(curve);
-            let low_ends = written_low_ends(app.high_pass.get(curve), correction, speaker);
-            let correction =
-                &flatfield_export::with_output_gain(correction, &app.profile, &low_ends, speaker);
-            match flatfield_export::export_preset(
-                correction,
-                &app.profile,
-                &dir,
-                Some(&file_name),
-                &low_ends,
-                speaker,
-            ) {
-                Ok(written) => {
-                    output_gains_db.push((name.to_string(), correction.preamp_db));
-                    // Named at the top only once a file of it is really there.
-                    if idx == 0 {
-                        recommended.get_or_insert(name);
-                    }
-                    let verification = flatfield_export::verify_with_high_pass(
-                        correction,
+        let speaker = job.speaker.as_ref();
+        let low_ends = written_low_ends(job.high_pass.as_ref(), &app.correction, speaker);
+        let correction =
+            flatfield_export::with_output_gain(&app.correction, &app.profile, &low_ends, speaker);
+        let (outcome, saved_page) = match flatfield_export::export_preset(
+            &correction,
+            &app.profile,
+            &dir,
+            Some(&file_name),
+            &low_ends,
+            speaker,
+        ) {
+            Ok(written) => {
+                any_saved = true;
+                let verification = flatfield_export::verify_with_high_pass(
+                    &correction,
+                    &app.profile,
+                    &written,
+                    &low_ends,
+                )
+                .map_err(|e| e.to_string());
+                let mut one_eq_files = Vec::new();
+                let mut verification_all = verification.clone();
+                if let Some(one) = &app.one_eq {
+                    let one_low_ends = written_low_ends(job.high_pass.as_ref(), one, speaker);
+                    let one = flatfield_export::with_output_gain(
+                        one,
                         &app.profile,
-                        &written,
-                        &low_ends,
+                        &one_low_ends,
+                        speaker,
+                    );
+                    let one_check = flatfield_export::export_one_eq_preset(
+                        &one,
+                        &app.profile,
+                        &dir,
+                        Some(&file_name),
+                        &one_low_ends,
                     )
-                    .map_err(|e| e.to_string());
-                    // The one-EQ file beside it, checked the same way (its steps are not
-                    // the per-speaker file's: `written` stays the per-speaker files).
-                    let mut one_eq_files = Vec::new();
-                    if let Some(one) = app.one_eq.get(curve) {
-                        let one_low_ends = written_low_ends(app.high_pass.get(curve), one, speaker);
-                        let one = &flatfield_export::with_output_gain(
-                            one,
+                    .and_then(|files| {
+                        one_eq_files = files;
+                        flatfield_export::verify_with_high_pass(
+                            &one,
                             &app.profile,
-                            &one_low_ends,
-                            speaker,
-                        );
-                        let check = flatfield_export::export_one_eq_preset(
-                            one,
-                            &app.profile,
-                            &dir,
-                            Some(&file_name),
+                            &one_eq_files,
                             &one_low_ends,
                         )
-                        .and_then(|files| {
-                            one_eq_files = files;
-                            flatfield_export::verify_with_high_pass(
-                                one,
-                                &app.profile,
-                                &one_eq_files,
-                                &one_low_ends,
-                            )
+                    })
+                    .map_err(|e| e.to_string());
+                    verification_all = one_check.and_then(|one_report| {
+                        verification.clone().map(|report| {
+                            let passed = report.passed && one_report.passed;
+                            let mut worst = if report
+                                .max_error_db
+                                .total_cmp(&one_report.max_error_db)
+                                .is_lt()
+                            {
+                                one_report
+                            } else {
+                                report
+                            };
+                            worst.passed = passed;
+                            worst
                         })
-                        .map_err(|e| e.to_string());
-                        match check {
-                            Ok(r) => reports.push(r),
-                            Err(e) => {
-                                check_problem.get_or_insert(e);
-                            }
-                        }
-                    }
-                    if steps.is_none() {
-                        steps = Some(site::sheet(
-                            correction,
-                            &app.profile,
-                            &written,
-                            Some(&file_name),
-                        ));
-                        steps_curve = Some((name.to_string(), idx == 0));
-                    }
-                    both_kinds |= !one_eq_files.is_empty();
-                    if idx == 0 && app.profile.format == FormatId::Easyeffects {
-                        recommended_preset = written
-                            .first()
-                            .and_then(|f| f.file_name())
-                            .map(|f| format!("{}/{}", app.folder_name, f.to_string_lossy()));
-                    }
-                    let listing: Vec<&PathBuf> = written.iter().chain(&one_eq_files).collect();
-                    page_files.push((
-                        name.to_string(),
-                        listing
-                            .iter()
-                            .filter_map(|f| f.file_name())
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .collect(),
-                    ));
-                    let rels: Vec<String> = listing
-                        .iter()
-                        .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
-                        .collect();
-                    curve_lines.push_str(&format!(
-                        "- {name}{}: {} (check: {})\n",
-                        if !single && idx == 0 {
-                            " (recommended)"
-                        } else {
-                            ""
-                        },
-                        rels.iter()
-                            .map(|r| format!("`{r}`"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        plain_verification_text(&verification),
-                    ));
-                    for rel in rels {
-                        if !listed.contains(&rel) {
-                            listed.push(rel);
-                        }
-                    }
-                    match verification {
-                        Ok(r) => reports.push(r),
-                        Err(e) => {
-                            check_problem.get_or_insert(e);
-                        }
-                    }
-                    files.extend(written);
-                    files.extend(one_eq_files);
+                    });
                 }
-                Err(e) => {
-                    let reason = match e {
-                        ExportError::UnsupportedCorrection { reason, .. } => reason,
-                        other => other.to_string(),
-                    };
-                    curve_lines.push_str(&format!("- {name}: not saved: {reason}\n"));
-                    refused_curves.push((name.to_string(), reason));
+                let sheet = site::sheet(&correction, &app.profile, &written, Some(&file_name));
+                if app.profile.format == FormatId::Easyeffects {
+                    easyeffects_preset = written
+                        .first()
+                        .and_then(|f| f.file_name())
+                        .map(|f| (app.folder_name.clone(), f.to_string_lossy().into_owned()));
                 }
-            }
-        }
-        let outcome = if files.is_empty() {
-            match refused_curves.first() {
-                Some((_, refusal)) => Err(refusal.clone()),
-                None => Err("No correction to save.".to_string()),
-            }
-        } else {
-            let verification = match check_problem {
-                Some(e) => Err(e),
-                None => Ok(combine_reports(reports)),
-            };
-            Ok(SavedProfileSuccess {
-                written_files: files,
-                verification,
-                instructions_markdown: steps
-                    .as_ref()
-                    .map(site::Sheet::to_markdown)
-                    .unwrap_or_default(),
-                refused_curves,
-                steps_curve: steps_curve
-                    .as_ref()
-                    .map(|(c, _)| c.clone())
-                    .unwrap_or_default(),
-                output_gains_db,
-            })
-        };
-        let saved_page = match &outcome {
-            Ok(ok) => {
-                readme.push_str("Files:\n");
-                readme.push_str(&curve_lines);
+                let both_kinds = !one_eq_files.is_empty();
+                let written_files: Vec<_> = written.into_iter().chain(one_eq_files).collect();
+                let page_files = written_files
+                    .iter()
+                    .filter_map(|f| f.file_name())
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .collect();
+                let rels: Vec<_> = written_files
+                    .iter()
+                    .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+                    .collect();
+                readme.push_str(&format!(
+                    "Files:\n- {name}: {} (check: {})\n",
+                    rels.iter()
+                        .map(|r| format!("`{r}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    plain_verification_text(&verification),
+                ));
                 if both_kinds {
                     readme.push_str(&format!("\n{WHICH_KIND}\n"));
                 }
-                let check_note = if ok.refused_curves.is_empty() {
-                    plain_verification_text(&ok.verification)
-                } else {
-                    let failed: Vec<&str> =
-                        ok.refused_curves.iter().map(|(c, _)| c.as_str()).collect();
-                    format!(
-                        "{}; could not save: {}",
-                        plain_verification_text(&ok.verification),
-                        failed.join(", ")
-                    )
-                };
-                let steps_note = match &steps_curve {
-                    Some((c, true)) if single => {
-                        format!("The steps below use your measured **{c}** target curve.")
+                for rel in rels {
+                    if !listed.contains(&rel) {
+                        listed.push(rel);
                     }
-                    Some((c, true)) => format!(
-                        "The steps below use **{c}** (recommended); for another sound, use its file instead in the same way."
-                    ),
-                    Some((c, false)) => format!(
-                        "The steps below use **{c}** (the recommended sound could not be saved for this app); for another sound, use its file instead in the same way."
-                    ),
-                    None => String::new(),
-                };
+                }
+                let check_note = plain_verification_text(&verification_all);
+                let steps_note =
+                    format!("The steps below use your measured **{name}** target curve.");
+                let instructions_markdown = sheet.to_markdown();
                 readme.push_str(&format!("\nCheck: {check_note}.\n\n{steps_note}\n\n"));
-                readme.push_str(&demote_headings(&ok.instructions_markdown));
+                readme.push_str(&demote_headings(&instructions_markdown));
                 // Recorded after every app, so an interrupted save can still be cleaned up.
                 if let Err(e) = write_saved_list(&root, &listed) {
                     let msg = format!(
@@ -1440,20 +1140,28 @@ fn run_save(job: SaveJob) -> SaveOutcome {
                         problems.push(msg);
                     }
                 }
-                match steps {
-                    Some(sheet) => Ok(site::Saved {
+                (
+                    Ok(SavedProfileSuccess {
+                        written_files,
+                        verification: verification_all,
+                        instructions_markdown,
+                        output_gain_db: correction.preamp_db,
+                    }),
+                    Ok(site::Saved {
                         sheet,
                         steps_note,
                         check: check_note,
                         files: page_files,
-                        not_saved: ok.refused_curves.clone(),
                     }),
-                    None => Err("No correction to save.".to_string()),
-                }
+                )
             }
-            Err(refusal) => {
-                readme.push_str(&format!("Not saved: {refusal}\n"));
-                Err(refusal.clone())
+            Err(e) => {
+                let reason = match e {
+                    ExportError::UnsupportedCorrection { reason, .. } => reason,
+                    other => other.to_string(),
+                };
+                readme.push_str(&format!("Not saved: {reason}\n"));
+                (Err(reason.clone()), Err(reason))
             }
         };
         page_apps.push(site::App {
@@ -1473,27 +1181,24 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     }
 
     let mut head = job.readme_intro;
-    if let Some(sound) = recommended {
-        let start = flatfield_export::export_name(&job.device, sound);
+    if any_saved {
         head.push_str(&format!(
-            " Its files are the ones whose names start with `{start}`."
+            " Its files are the ones whose names start with `{file_name}`."
         ));
-        if let Some(preset) = recommended_preset
-            .as_deref()
-            .and_then(|p| p.split_once('/'))
-        {
+        if let Some((folder, preset)) = easyeffects_preset {
             head.push_str(&format!(
-                " With EasyEffects, load `{}` from the {} folder.",
-                preset.1, preset.0
+                " With EasyEffects, load `{preset}` from the {folder} folder.",
             ));
         }
     }
-    head.push_str("\n\n");
-    head.push_str(&job.readme_sounds);
+    head.push_str(&format!("\n\n- **{name}**: {}.\n", job.curve.sounds_like()));
     readme.insert_str(0, &head);
     let pages = site::Site {
         readme_head: &head,
-        sounds,
+        sound: site::Sound {
+            name: name.into(),
+            sounds_like: job.curve.sounds_like().into(),
+        },
         apps: page_apps,
     };
 
@@ -1534,27 +1239,6 @@ fn run_save(job: SaveJob) -> SaveOutcome {
         pages_written,
         problems,
         took: started.elapsed(),
-    }
-}
-
-/// One report for all of an app's files: passed only when every file passed, with the
-/// largest error of any of them.
-fn combine_reports(reports: Vec<VerificationReport>) -> VerificationReport {
-    let passed = reports.iter().all(|r| r.passed);
-    let worst = reports
-        .into_iter()
-        .max_by(|a, b| a.max_error_db.total_cmp(&b.max_error_db));
-    match worst {
-        Some(mut r) => {
-            r.passed = passed;
-            r
-        }
-        None => VerificationReport {
-            passed,
-            tolerance_db: flatfield_export::ROUND_TRIP_TOLERANCE_DB,
-            max_error_db: 0.0,
-            channels: Vec::new(),
-        },
     }
 }
 
@@ -1885,7 +1569,7 @@ pub fn plain_profile_name(profile: &Profile) -> &str {
 
 /// Plain one-line description of what an export profile is for.
 #[must_use]
-pub fn plain_profile_description(profile: &Profile) -> &'static str {
+pub(crate) fn plain_profile_description(profile: &Profile) -> &'static str {
     match profile.format {
         FormatId::Pipewire => "built into Linux, works with every app",
         FormatId::Easyeffects => "desktop sound effects app for Linux",
@@ -2243,12 +1927,8 @@ mod tests {
         }
     }
 
-    /// B7: When one curve fails to save (e.g. recommended Laptop refused by EasyEffects
-    /// while Flat succeeds), saving must report the refusal (not a green success) and the
-    /// README must name which curve its install steps use instead of mislabelling Flat as
-    /// the recommended sound.
     #[test]
-    fn partial_curve_failure_is_reported_and_readme_names_steps_curve() {
+    fn refusal_names_no_file_and_success_names_the_measured_curve() {
         let profile = flatfield_export::builtin_profiles()
             .into_iter()
             .find(|p| p.id == "easyeffects")
@@ -2256,137 +1936,52 @@ mod tests {
         let root = std::env::temp_dir().join(format!("flatfield-b7-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 
-        // Curve 0 (Laptop, recommended) has a 40 dB L/R level diff so EasyEffects refuses
-        // it; Curve 1 (Flat) has 0 dB diff and saves cleanly.
-        let job = SaveJob {
-            root: root.clone(),
-            device: "Test".to_string(),
-            readme_intro: "# Test\n".to_string(),
-            readme_sounds: String::new(),
-            apps: vec![AppJob {
-                profile,
-                folder_name: "EasyEffects".to_string(),
-                corrections: vec![
-                    (HouseCurve::Laptop, make_correction(40.0)),
-                    (HouseCurve::Flat, make_correction(0.0)),
-                ],
-                one_eq: BTreeMap::new(),
-                high_pass: BTreeMap::new(),
-                speakers: BTreeMap::new(),
-                closeness: "Within ±0.1 dB of the best possible correction".to_string(),
-            }],
-            delay: Duration::ZERO,
-        };
-
-        let outcome = run_save(job);
+        for (gain, saves) in [(40.0, false), (0.0, true)] {
+            let outcome = run_save(SaveJob {
+                root: root.clone(),
+                device: "Test".into(),
+                readme_intro: "# Test\n".into(),
+                curve: HouseCurve::Laptop,
+                high_pass: None,
+                speaker: None,
+                apps: vec![AppJob {
+                    profile: profile.clone(),
+                    folder_name: "EasyEffects".into(),
+                    correction: make_correction(gain),
+                    one_eq: None,
+                    closeness: String::new(),
+                }],
+                delay: Duration::ZERO,
+            });
+            assert_eq!(outcome.results[0].outcome.is_ok(), saves);
+            assert_eq!(outcome.readme.contains("Not saved:"), !saves);
+            assert_eq!(outcome.readme.contains("names start with"), saves);
+            assert_eq!(
+                outcome
+                    .readme
+                    .contains("The steps below use your measured **Laptop** target curve."),
+                saves
+            );
+            assert_eq!(
+                outcome.readme.contains(
+                    "With EasyEffects, load `Test – Laptop sound.json` from the EasyEffects folder."
+                ),
+                saves
+            );
+            let mut ex = ExportState::new(ScenarioKind::Laptop);
+            ex.results = outcome.results;
+            ex.saved = Some(Saved {
+                dir: outcome.root,
+                readme_written: outcome.readme_written,
+                pages_written: outcome.pages_written,
+                problems: outcome.problems,
+                took: outcome.took,
+            });
+            assert_eq!(ex.all_saved_cleanly(), saves);
+        }
         let _ = std::fs::remove_dir_all(&root);
-        let ex_readme = outcome.readme.clone();
-        let outcome_head_names_a_file =
-            |r: &str| r.contains("names start with") || r.contains("With EasyEffects, load");
-
-        // README must name Flat (not claim "the recommended sound") and must flag Laptop.
-        assert!(
-            outcome.readme.contains("The steps below use **Flat**"),
-            "README must name Flat as the curve used for install steps:\n{}",
-            outcome.readme
-        );
-        assert!(
-            !outcome
-                .readme
-                .contains("The steps below use the recommended sound"),
-            "README must not falsely claim Flat is the recommended sound:\n{}",
-            outcome.readme
-        );
-        assert!(
-            outcome.readme.contains("could not save: Laptop"),
-            "README Check line must report the failed Laptop curve:\n{}",
-            outcome.readme
-        );
-
-        let ok = outcome.results[0]
-            .outcome
-            .as_ref()
-            .expect("Flat still saved");
-        assert!(
-            !outcome_head_names_a_file(&ex_readme),
-            "the refused recommended sound has no file to name:\n{ex_readme}"
-        );
-        assert_eq!(ok.steps_curve, "Flat");
-        assert_eq!(ok.refused_curves.len(), 1);
-        assert_eq!(ok.refused_curves[0].0, "Laptop");
-
-        let mut ex = ExportState::new(ScenarioKind::Laptop);
-        ex.results = outcome.results;
-        ex.readme = outcome.readme;
-        ex.saved = Some(Saved {
-            dir: outcome.root,
-            readme_written: outcome.readme_written,
-            pages_written: outcome.pages_written,
-            problems: outcome.problems,
-            took: outcome.took,
-        });
-        assert!(
-            !ex.all_saved_cleanly(),
-            "partial curve refusal must not report a clean green success"
-        );
-
-        // Normal case (recommended Laptop succeeds): clean green success, README names Laptop.
-        let profile = flatfield_export::builtin_profiles()
-            .into_iter()
-            .find(|p| p.id == "easyeffects")
-            .expect("easyeffects profile");
-        let root_ok = std::env::temp_dir().join(format!("flatfield-b7-ok-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root_ok);
-        let outcome_ok = run_save(SaveJob {
-            root: root_ok.clone(),
-            device: "Test".to_string(),
-            readme_intro: "# Test\n".to_string(),
-            readme_sounds: String::new(),
-            apps: vec![AppJob {
-                profile,
-                folder_name: "EasyEffects".to_string(),
-                corrections: vec![
-                    (HouseCurve::Laptop, make_correction(0.0)),
-                    (HouseCurve::Flat, make_correction(0.0)),
-                ],
-                one_eq: BTreeMap::new(),
-                high_pass: BTreeMap::new(),
-                speakers: BTreeMap::new(),
-                closeness: "Within ±0.1 dB of the best possible correction".to_string(),
-            }],
-            delay: Duration::ZERO,
-        });
-        let _ = std::fs::remove_dir_all(&root_ok);
-        assert!(
-            outcome_ok
-                .readme
-                .contains("The steps below use **Laptop** (recommended)"),
-            "README must name Laptop when recommended succeeds:\n{}",
-            outcome_ok.readme
-        );
-        assert!(
-            outcome_ok.readme.contains(
-                "With EasyEffects, load `Test – Laptop sound.json` from the EasyEffects folder."
-            ),
-            "{}",
-            outcome_ok.readme
-        );
-        let mut ex_ok = ExportState::new(ScenarioKind::Laptop);
-        ex_ok.results = outcome_ok.results;
-        ex_ok.readme = outcome_ok.readme;
-        ex_ok.saved = Some(Saved {
-            dir: outcome_ok.root,
-            readme_written: outcome_ok.readme_written,
-            pages_written: outcome_ok.pages_written,
-            problems: outcome_ok.problems,
-            took: outcome_ok.took,
-        });
-        assert!(ex_ok.all_saved_cleanly());
     }
 
-    /// The export is named for the session's own setup: a Stereo room (which shares its
-    /// measuring steps with desktop speakers) says "Stereo room" in the default folder
-    /// name and the README, a desktop never does.
     #[test]
     fn stereo_room_export_is_named_stereo_room() {
         use crate::review::ReviewState;
@@ -2417,12 +2012,6 @@ mod tests {
         for (kind, want, never) in [
             (ScenarioKind::Stereo, "Stereo", "Desktop"),
             (ScenarioKind::StereoRoom, "Stereo room", "Desktop"),
-            (ScenarioKind::Desktop, "Desktop speakers", "Stereo room"),
-            (
-                ScenarioKind::DesktopWorkstation,
-                "Desktop workstation",
-                "Stereo room",
-            ),
             (ScenarioKind::HomeTheater, "Home theater", "Stereo room"),
         ] {
             let mut review = ReviewState::new();
@@ -2452,17 +2041,9 @@ mod tests {
             );
             // A name the person typed is theirs.
             ex.set_name("My den");
-            ex.sync_scenario(ScenarioKind::Car);
+            ex.sync_scenario(ScenarioKind::Stereo);
             ex.poll(&ctx, solved);
             assert_eq!(ex.name(), "My den");
-            while !review.all_curves_ready() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(120),
-                    "curves never finished"
-                );
-                review.poll(&ctx, &spots, &[1.0], None);
-                std::thread::sleep(Duration::from_millis(10));
-            }
         }
     }
 
@@ -2477,7 +2058,7 @@ mod tests {
         // panic the unjoined second thread would also unwind the scope.
         let caller = std::thread::current().id();
         let result = std::panic::catch_unwind(|| {
-            fit_curves(&[solved], &[], &|| {
+            fit_export(&solved, &[], &|| {
                 assert_eq!(std::thread::current().id(), caller, "forced fit failure");
                 false
             })
@@ -2510,8 +2091,8 @@ mod tests {
         let profiles = flatfield_export::builtin_profiles();
         let checks = AtomicUsize::new(0);
         let stop = || checks.fetch_add(1, Ordering::SeqCst) >= 10;
-        assert!(fit_curves(std::slice::from_ref(&solved), &profiles, &stop).is_none());
-        // Two speaker threads plus outer profile/fit_curves checks on the way out.
+        assert!(fit_export(&solved, &profiles, &stop).is_none());
+        // Two speaker threads plus outer profile fit checks on the way out.
         let after = checks.load(Ordering::SeqCst) - 10;
         assert!(after <= 12, "{after} checks after the stop");
     }

@@ -94,8 +94,10 @@ fn one_laptop_in_two_rooms_reads_the_same() {
     let a = spot(measure(&room_a, 0.5, 1), "Left");
     let b = spot(measure(&room_b, 0.5, 2), "Left");
 
-    // A saved Desktop keeps the original short ungated reading.
-    let legacy = a.clone().for_scenario(ScenarioKind::Desktop, &close, None);
+    // A saved Stereo room keeps the original short ungated reading.
+    let legacy = a
+        .clone()
+        .for_scenario(ScenarioKind::StereoRoom, &close, None);
     assert_eq!(
         legacy.curves[0].curve.uncalibrated_db,
         a.curves[0].curve.uncalibrated_db

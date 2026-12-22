@@ -13,7 +13,7 @@ use flatfield_audio::{
 use flatfield_dsp::curves::HouseCurve;
 use flatfield_dsp::sim::SimSystem;
 use flatfield_session::model::ScenarioKind;
-use flatfield_session::{ChannelLayout, Manifest, Session};
+use flatfield_session::{ChannelSpec, Session};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -212,9 +212,7 @@ fn review_solved_with_curve(h: &mut Harness<'_, FlatfieldApp>, pick_curve: Optio
     assert_eq!(h.state().measured_spots(), total);
     click(h, "Next: Review", true);
     assert_eq!(h.state().screen(), Screen::Review);
-    step_until(h, |s| {
-        !s.is_solving() && s.solved_review().is_some() && s.review_state().all_curves_ready()
-    });
+    step_until(h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
 }
 
@@ -231,19 +229,14 @@ fn definition(curve: HouseCurve, freqs: &[f64]) -> Vec<f64> {
     freqs.iter().map(|&f| curve.shape_db(f) - mid).collect()
 }
 
-/// Each scenario starts on its own default curve: Laptop → Laptop, Desktop workstation →
-/// Flat, Stereo room → Harman room, Car → Car, and Flat is always offered.
+/// Laptop defaults to Laptop, every room setup defaults to Harman room, and Flat is always offered.
 #[test]
 fn scenario_defaults() {
     for (sc, want) in [
         (ScenarioKind::Laptop, HouseCurve::Laptop),
         (ScenarioKind::Stereo, HouseCurve::HarmanRoom),
-        (ScenarioKind::Desktop, HouseCurve::Laptop),
-        (ScenarioKind::DesktopWorkstation, HouseCurve::Flat),
         (ScenarioKind::StereoRoom, HouseCurve::HarmanRoom),
         (ScenarioKind::HomeTheater, HouseCurve::HarmanRoom),
-        (ScenarioKind::Car, HouseCurve::Car),
-        (ScenarioKind::Van, HouseCurve::Car),
     ] {
         assert_eq!(default_curve(sc), want, "{sc:?}");
         assert!(curves_for(sc).contains(&HouseCurve::Flat), "{sc:?}");
@@ -260,7 +253,6 @@ fn scenario_defaults() {
             TargetPreset::from_curve(want),
             "{sc:?}"
         );
-        assert_eq!(r.curves()[0], want);
     }
 }
 
@@ -293,9 +285,7 @@ fn scenario_preselects_recommended_curve_and_override_carries_into_measure_and_r
     assert!(has_button(&h, "Gentle tilt"));
     assert!(!has_button(&h, "Car"));
 
-    click(&mut h, "Home theater", false);
-    assert_eq!(h.state().decisions().target, TargetPreset::HarmanRoom);
-    assert!(has_button(&h, "Harman room (recommended)"));
+    assert!(!has_button(&h, "Home theater"));
 
     click(&mut h, "Laptop", false);
     assert_eq!(h.state().decisions().target, TargetPreset::Laptop);
@@ -348,25 +338,11 @@ fn scenario_preselects_recommended_curve_and_override_carries_into_measure_and_r
     // Review shows Flat locked and verified, and solves ONLY Flat.
     click(&mut h, "Next: Review", true);
     assert_eq!(h.state().screen(), Screen::Review);
-    step_until(&mut h, |s| {
-        !s.is_solving() && s.solved_review().is_some() && s.review_state().all_curves_ready()
-    });
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
 
     let shown = h.state().solved_review().expect("solved").clone();
     assert_eq!(shown.curve(), HouseCurve::Flat);
-    assert_eq!(
-        shown.curves.order,
-        vec![HouseCurve::Flat],
-        "CurveSet must only solve the single active target curve"
-    );
-    assert!(h.state().review_state().is_curve_ready(HouseCurve::Flat));
-    assert!(!h.state().review_state().is_curve_ready(HouseCurve::Laptop));
-    assert!(
-        !h.state()
-            .review_state()
-            .is_curve_ready(HouseCurve::HarmanRoom)
-    );
     assert!(
         h.query_by_label("Target: Flat — measured & verified")
             .is_some(),
@@ -544,7 +520,7 @@ fn export_writes_only_single_measured_curve_and_cleans_up_on_resave() {
     assert!(ex.all_saved_cleanly());
     assert!(!ex.results().is_empty());
 
-    let unmeasured_names = ["Laptop", "Harman room", "B&K", "Gentle tilt", "Car"];
+    let unmeasured_names = ["Laptop", "Harman room", "B&K", "Gentle tilt"];
     for res in ex.results() {
         let ok = res
             .outcome
@@ -708,22 +684,85 @@ fn opening_saved_session_loads_saved_target_curve_locked_on_review() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Ensure scenario manifest round-trip with explicit `ScenarioKind::HomeTheater` / `Car`.
+/// An existing multichannel measurement can still be opened, solved and exported.
 #[test]
-fn opened_empty_session_keeps_scenario_recommended_curve() {
+fn saved_home_theater_opens_and_exports_all_channels() {
     let dir = std::env::temp_dir().join(format!("flatfield-reopen-kind-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("ht.flatfield");
-    Session::new(Manifest::new(
-        ScenarioKind::HomeTheater,
-        ChannelLayout::stereo(),
-    ))
-    .save(&path)
-    .unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old_session_2spot.flatfield");
+    let mut session = Session::open(fixture).unwrap().session;
+    session.manifest.scenario = ScenarioKind::HomeTheater;
+    session.manifest.channel_layout.channels.push(ChannelSpec {
+        index: 2,
+        id: "center".into(),
+        label: "Center".into(),
+    });
+    session.decisions = serde_json::json!({});
+    // Reuse the recorded Left takes as a third channel with the same response.
+    let center: Vec<_> = session
+        .captures
+        .iter()
+        .filter(|capture| capture.entry.target_label == "Left")
+        .cloned()
+        .map(|mut capture| {
+            capture.entry.target_label = "Center".into();
+            capture.entry.file = capture.entry.file.replace("-left-", "-center-");
+            capture.entry.channels_played = vec![2];
+            capture
+        })
+        .collect();
+    assert!(!center.is_empty());
+    for capture in center {
+        session.push_capture(capture);
+    }
+    session.save(&path).unwrap();
+
     let mut h = app(Laptop::new());
     h.state_mut().open_session(&path);
+    assert_eq!(h.state().error_message(), None);
     assert_eq!(h.state().decisions().target, TargetPreset::HarmanRoom);
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
+    let names: Vec<_> = h
+        .state()
+        .solved_review()
+        .unwrap()
+        .primary
+        .correction
+        .channels
+        .iter()
+        .map(|channel| channel.name.clone())
+        .collect();
+    assert_eq!(names.len(), 3);
+    assert!(names.iter().any(|name| name == "Center"));
+
+    click(&mut h, "Next: Export", true);
+    h.state_mut().export_state_mut().set_parent_folder(&dir);
+    step_until(&mut h, |s| {
+        s.solved_review()
+            .is_some_and(|r| s.export_state().is_ready_for(r))
+    });
+    click(&mut h, "Save all formats", true);
+    step_until(&mut h, |s| !s.export_state().is_saving());
+    let exports = h.state().export_state();
+    let pipewire = exports
+        .results()
+        .iter()
+        .find(|result| result.profile_id == "pipewire")
+        .unwrap();
+    let saved = pipewire.outcome.as_ref().unwrap();
+    assert!(saved.verification.as_ref().unwrap().passed);
+    let profile = exports
+        .profiles()
+        .iter()
+        .find(|profile| profile.id == "pipewire")
+        .unwrap();
+    let primary = std::slice::from_ref(saved.written_files.first().unwrap());
+    let decoded =
+        flatfield_export::read_back_response_db(profile, primary, &names, &[1_000.0]).unwrap();
+    assert_eq!(decoded.len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -743,9 +782,7 @@ fn real_laptop_session_every_curve() {
     step_until(&mut h, |s| s.measured_spots() > 0 && !s.is_saving_session());
     click(&mut h, "Review", false);
     let t0 = Instant::now();
-    step_until(&mut h, |s| {
-        !s.is_solving() && s.solved_review().is_some() && s.review_state().all_curves_ready()
-    });
+    step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     let took = t0.elapsed();
     let s = h.state().solved_review().unwrap();
     println!(

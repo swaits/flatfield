@@ -191,7 +191,10 @@ fn only_the_easyeffects_sheets_explain_the_limiter() {
             &root,
             &site::Site {
                 readme_head: "# Flatfield correction\n",
-                sounds: vec![],
+                sound: site::Sound {
+                    name: "Flat".into(),
+                    sounds_like: "no tilt".into(),
+                },
                 apps: vec![site::App {
                     folder: profile.id.clone(),
                     format: profile.format,
@@ -202,7 +205,6 @@ fn only_the_easyeffects_sheets_explain_the_limiter() {
                         steps_note: String::new(),
                         check: String::new(),
                         files: vec![],
-                        not_saved: vec![],
                     }),
                 }],
             },

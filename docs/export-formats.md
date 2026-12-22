@@ -32,7 +32,7 @@ on Linux is proven by a real engine run (`crates/flatfield-app/tests/export_conv
 
 Measured errors against Review's correction, read back from the files (worst over every
 case, curve, mode and speaker of `export_conv`: the recorded laptop with every curve and
-mode, simulated laptop, car, stereo room and home theater fixtures with every curve, and one
+mode, simulated laptop, stereo with a strong bass mode, stereo room and home theater, and one
 speaker; 28 sounds), 2026-12-04:
 
 | Size | Rate | From the speaker's low end | From 20 Hz |
@@ -42,7 +42,7 @@ speaker; 28 sounds), 2026-12-04:
 | 24576 taps | 48000 Hz | 0.0082 dB | 0.0082 dB |
 | 24576 taps | 44100 Hz | 0.0082 dB | 0.0082 dB |
 
-Save's own check (`verify`) holds every file of every sound to 0.05 dB from 20 Hz, and
+Save's round-trip check (`verify`) holds every file of the measured target to 0.05 dB from 20 Hz, and
 `export_qc` runs the convolver profile through its whole matrix (40 solves) like every
 other format.
 

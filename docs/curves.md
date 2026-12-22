@@ -38,7 +38,6 @@ the measured correction in each format. Curve tables live in
 | **Harman room** | bass shelf: +6.5 from 20 to 50 Hz, +6.2 at 63 Hz, +4 at 100 Hz, +1 at 200 Hz, +0.3 at 500 Hz, 0 at 1 kHz, −2.2 at 5 kHz, −5 at 20 kHz | full, warm bass and smooth treble; the shape most listeners preferred in Harman's blind tests | S. Olive, T. Welti, E. McMullin, "Listener Preferences for In-Room Loudspeaker and Headphone Target Responses", AES 135th Convention, paper 8994 (2013): preferred in-room target is a smooth downward slope with a bass rise below ~200 Hz. Values approximate the published description; they are not traced from any data file |
 | **B&K** | +1.5 at 20 Hz, +2 at 63 Hz, +1.3 at 250 Hz, 0 at 1 kHz, −1.4 at 5 kHz, −3 at 20 kHz | a touch of extra bass and gently softened treble; a classic from 1974 listening tests | H. Møller, "Relevant loudspeaker tests in studios, in Hi-Fi dealers' demo rooms, in the home etc., using 1/3 octave, pink-weighted, random noise", Brüel & Kjær application note 17-197 (AES 47th Convention, 1974), Fig. 5 "Optimum curve for HiFi equipment measured in the actual listening room": "the curve should boost a little at low frequencies and roll off a little at high frequencies", at half the high-frequency roll-off of an average concert hall. Values read off that figure |
 | **Gentle tilt** | −1 dB per octave through 1 kHz (+3 at 125 Hz, −3 at 8 kHz) | evenly a bit darker from bottom to top; relaxed for long listening | the common plain-slope house curve |
-| **Car** (legacy sessions) | +9 at 20 Hz, +6.5 at 80 Hz, +2.5 at 160 Hz, +0.5 at 300 Hz, 0 at 1 kHz, −2 at 5 kHz, −4.5 at 20 kHz | strong bass and soft treble, made for a car cabin | Retained for saved sessions |
 
 The Harman room treble follows the measured in-room fall of a well-behaved speaker
 (−5 dB at 20 kHz), not a separate treble shelf.
@@ -48,9 +47,8 @@ Harman's headphone targets belong to the later headphone scenario and are not of
 ## Choosing a target
 
 The setup suggests a default. Choose the target curve separately before measuring.
-Laptop defaults to the Laptop curve. Stereo defaults to Harman room. Home theater
-also defaults to Harman room, with multichannel calibration still pending. The Car
-curve is retained for existing sessions.
+Laptop defaults to the Laptop curve and Stereo defaults to Harman room. Saved Home theater sessions
+also default to Harman room. A saved Car target is read as Harman room.
 
 ## Export
 
@@ -58,8 +56,5 @@ The export folder contains the correction for the chosen curve in each supported
 format. Each file gets its own round-trip check. Use "Change target & re-measure"
 on Review to tune to another curve.
 
-## Not yet
-
-- **Distortion guard** (SPEC): the DSP crate can separate harmonics from a sweep
-  (`deconv::harmonic_irs`, `thd_vs_freq`), but the measurement step does not run it or keep
-  its result, so no curve uses it yet.
+The Measure loop uses harmonics that stand out from room noise and follow the sweep to
+limit boosts in bands that distort.

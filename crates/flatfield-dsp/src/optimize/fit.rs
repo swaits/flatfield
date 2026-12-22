@@ -940,10 +940,8 @@ pub(super) fn refine(
             .filter(|&f| f > top),
     );
     let guarded = |r: &Region| guarded(r, &guard, first, top);
-    let trace = std::env::var_os("FLATFIELD_FIT_TRACE").is_some();
     let bank: &[Filt] = fl;
     let one = |part: &Part| -> Option<(Vec<[f64; 3]>, bool)> {
-        let started = std::time::Instant::now();
         let slots: Vec<Filt> = part.filters.iter().map(|&k| bank[k]).collect();
         let on_engine = |engine: Engine, f: &[f64], r: Vec<Region>| Evaluator {
             engine,
@@ -995,13 +993,12 @@ pub(super) fn refine(
         let previous = job
             .previous
             .and_then(|(p, floor)| Some((Seed::previous(&slots, p)?, floor)));
-        let mut seeds = vec![("greedy", Seed::greedy(&slots)), ("bank", fit.bank())];
-        seeds.extend(previous.iter().map(|(s, _)| ("previous", s.clone())));
+        let mut seeds = vec![Seed::greedy(&slots), fit.bank()];
+        seeds.extend(previous.iter().map(|(s, _)| s.clone()));
         let mut cands: Vec<Cand> = seeds
             .par_iter()
-            .map(|(_, s)| fit.run(s, stop))
+            .map(|s| fit.run(s, stop))
             .collect::<Option<_>>()?;
-        let mut names: Vec<&str> = seeds.iter().map(|s| s.0).collect();
         // The lowest cost against the measurements; among those within [`TIE_DB`] of
         // it, the one closest to the ideal curve.
         let lowest = |cands: &[Cand]| {
@@ -1029,30 +1026,8 @@ pub(super) fn refine(
         if y != b.x {
             let c = fit.finish(y, b.lo.clone(), b.hi.clone(), stop)?;
             cands.push(c);
-            names.push("search");
         }
         let best = lowest(&cands);
-        if trace {
-            let all: Vec<String> = names
-                .iter()
-                .zip(&cands)
-                .map(|(n, c)| {
-                    format!(
-                        "{n} {:.3} ({:.3} from the ideal, cost {:.1})",
-                        fit.dense.rms(&c.x),
-                        fit.aim.rms(&c.x),
-                        c.cost
-                    )
-                })
-                .collect();
-            eprintln!(
-                "fit, {} filters, dB RMS: {}; kept {}; {:.0} ms",
-                slots.len(),
-                all.join(", "),
-                names[best],
-                started.elapsed().as_secs_f64() * 1e3
-            );
-        }
         let x = cands.swap_remove(best).x;
         // Hysteresis: the previous solution stays, exactly, unless it now passes a limit,
         // violates the low-band Q bound, or the fit is better by more than the repeatability floor.
@@ -1070,12 +1045,6 @@ pub(super) fn refine(
                         || v[0] >= LOW_BAND_HZ
                         || v[2] <= low_band_q_max(v[0], job.fs) + 1e-6
                 });
-            if trace {
-                eprintln!(
-                    "fit: previous {before:.3} dB RMS, new {after:.3}, floor {floor:.3}, \
-                     previous within limits: {within}"
-                );
-            }
             if within && low_ok && before - after <= *floor {
                 let vals = seed.vals.iter().zip(&seed.placed);
                 return Some((

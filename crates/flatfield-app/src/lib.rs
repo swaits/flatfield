@@ -12,7 +12,6 @@ mod setup;
 pub mod spot_diagram;
 mod spots;
 pub mod sub;
-mod theater;
 pub mod theme;
 mod worker;
 

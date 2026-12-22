@@ -28,6 +28,7 @@ use crate::theme::{
     CARD_GUTTER, CARD_PADDING, MIN_HIT_TARGET, RADIUS_CARD, RADIUS_CHIP, SPACE_MD, SPACE_SM,
     SPACE_XS, Tokens, heading_style,
 };
+use crate::worker::Worker;
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Slider, Stroke, TextStyle, vec2,
 };
@@ -46,8 +47,8 @@ use flatfield_export::Profile;
 use flatfield_session::model::ScenarioKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What every screen says while the correction is being worked out.
@@ -76,7 +77,7 @@ pub(crate) fn working_label(ui: &mut egui::Ui, tokens: &Tokens, title: &str, det
 }
 
 /// Debounce window after a slider drag before launching a background solve.
-pub const DEBOUNCE_MS: u64 = 120;
+pub(crate) const DEBOUNCE_MS: u64 = 120;
 
 /// The house curve chosen on Review, as stored in `decisions.json` (SPEC §5.5, §7.1).
 /// Sessions saved before house curves name `nearfield` and `room`: they open as the
@@ -88,11 +89,10 @@ pub enum TargetPreset {
     #[serde(alias = "nearfield")]
     Laptop,
     Flat,
-    #[serde(alias = "room")]
+    #[serde(alias = "room", alias = "car")]
     HarmanRoom,
     Bk1974,
     GentleTilt,
-    Car,
 }
 
 impl TargetPreset {
@@ -108,7 +108,6 @@ impl TargetPreset {
             Self::HarmanRoom => HouseCurve::HarmanRoom,
             Self::Bk1974 => HouseCurve::Bk1974,
             Self::GentleTilt => HouseCurve::GentleTilt,
-            Self::Car => HouseCurve::Car,
         }
     }
 
@@ -120,33 +119,20 @@ impl TargetPreset {
             HouseCurve::HarmanRoom => Self::HarmanRoom,
             HouseCurve::Bk1974 => Self::Bk1974,
             HouseCurve::GentleTilt => Self::GentleTilt,
-            HouseCurve::Car => Self::Car,
         }
     }
 }
 
-/// The house curves offered for a scenario, its default first (SPEC "house curves", §3):
-/// Laptop and legacy Desktop start from the Laptop curve, legacy Desktop workstation from
-/// Flat, Stereo, legacy Stereo room and Home theater from Harman room, legacy Car and Van
-/// from Car. Flat is always offered; each scenario leaves out the other scenarios' special
-/// curve (no Car curve for Laptop or Stereo, and so on).
+/// The house curves offered for a scenario, its default first (SPEC §7.1).
 #[must_use]
 pub fn curves_for(scenario: ScenarioKind) -> Vec<HouseCurve> {
-    use HouseCurve::{Bk1974, Car, Flat, GentleTilt, HarmanRoom, Laptop};
+    use HouseCurve::{Bk1974, Flat, GentleTilt, HarmanRoom, Laptop};
     match scenario {
-        ScenarioKind::Laptop | ScenarioKind::Desktop => {
-            vec![Laptop, Flat, HarmanRoom, Bk1974, GentleTilt]
-        }
-        ScenarioKind::DesktopWorkstation => {
-            vec![Flat, Laptop, HarmanRoom, Bk1974, GentleTilt]
-        }
+        ScenarioKind::Laptop => vec![Laptop, Flat, HarmanRoom, Bk1974, GentleTilt],
         ScenarioKind::Stereo | ScenarioKind::HomeTheater => {
             vec![HarmanRoom, Flat, Bk1974, GentleTilt, Laptop]
         }
-        ScenarioKind::StereoRoom => {
-            vec![HarmanRoom, Flat, Bk1974, GentleTilt]
-        }
-        ScenarioKind::Car | ScenarioKind::Van => vec![Car, Flat, HarmanRoom, Bk1974, GentleTilt],
+        ScenarioKind::StereoRoom => vec![HarmanRoom, Flat, Bk1974, GentleTilt],
     }
 }
 
@@ -154,56 +140,6 @@ pub fn curves_for(scenario: ScenarioKind) -> Vec<HouseCurve> {
 #[must_use]
 pub fn default_curve(scenario: ScenarioKind) -> HouseCurve {
     curves_for(scenario)[0]
-}
-
-/// The single measured target curve's solve for one set of measurements and knobs,
-/// filled in the background. Review locks to this curve and Export writes only this curve.
-#[derive(Debug, Default)]
-pub struct CurveSet {
-    /// Monotonic id assigned when the set is created (never reused across clears).
-    id: u64,
-    /// The single active target curve being solved.
-    pub order: Vec<HouseCurve>,
-    /// The active target curve.
-    pub recommended: Option<HouseCurve>,
-    done: Mutex<BTreeMap<HouseCurve, SolvedReview>>,
-    cancel: AtomicBool,
-}
-
-impl CurveSet {
-    fn new(id: u64, order: Vec<HouseCurve>, recommended: HouseCurve) -> Self {
-        Self {
-            id,
-            order,
-            recommended: Some(recommended),
-            ..Self::default()
-        }
-    }
-
-    /// The solve for `curve`, once it is ready (its own `curves` field is empty).
-    #[must_use]
-    pub fn get(&self, curve: HouseCurve) -> Option<SolvedReview> {
-        self.done.lock().ok()?.get(&curve).cloned()
-    }
-
-    #[must_use]
-    pub fn is_ready(&self, curve: HouseCurve) -> bool {
-        self.done.lock().is_ok_and(|d| d.contains_key(&curve))
-    }
-
-    /// Every curve in [`Self::order`] is solved.
-    #[must_use]
-    pub fn all_ready(&self) -> bool {
-        self.done
-            .lock()
-            .is_ok_and(|d| self.order.iter().all(|c| d.contains_key(c)))
-    }
-
-    fn put(&self, s: SolvedReview) {
-        if let Ok(mut d) = self.done.lock() {
-            d.insert(s.decisions.target.curve(), s);
-        }
-    }
 }
 
 /// How the correction is shared between channels (`decisions.json`, SPEC §7.5.1).
@@ -445,10 +381,9 @@ impl<'de> Deserialize<'de> for Decisions {
         let (target, legacy) = match raw.target {
             RawTarget::Laptop => (TargetPreset::Laptop, false),
             RawTarget::Flat => (TargetPreset::Flat, false),
-            RawTarget::HarmanRoom => (TargetPreset::HarmanRoom, false),
+            RawTarget::HarmanRoom | RawTarget::Car => (TargetPreset::HarmanRoom, false),
             RawTarget::Bk1974 => (TargetPreset::Bk1974, false),
             RawTarget::GentleTilt => (TargetPreset::GentleTilt, false),
-            RawTarget::Car => (TargetPreset::Car, false),
             // Pre-house-curve files stored the preset's tilt/bass in these knobs;
             // reset them to 0 so the house curve is not double-applied.
             RawTarget::Nearfield => (TargetPreset::Laptop, true),
@@ -684,7 +619,7 @@ pub struct SolvedReview {
     /// when its per-app numbers are out of date.
     pub generation: u64,
     /// Id of the export profile `primary` was realized for.
-    pub primary_profile_id: String,
+    pub(crate) primary_profile_id: String,
     /// Realized correction shown on Review (the PipeWire profile's limits).
     pub primary: Realized,
     /// Plot data per speaker channel.
@@ -695,9 +630,6 @@ pub struct SolvedReview {
     pub after_error_db: f64,
     /// Summary sentence shown at the top of Review.
     pub summary_sentence: String,
-    /// Every curve's solve for the same measurements and knobs (empty inside the set's
-    /// own entries).
-    pub curves: Arc<CurveSet>,
 }
 
 /// A session's one distance from its target, before and after, dB: each speaker's
@@ -724,15 +656,17 @@ impl SolvedReview {
     pub fn curve(&self) -> HouseCurve {
         self.decisions.target.curve()
     }
+}
 
-    /// The solve for `curve` from the same set: this one for its own curve (so a
-    /// refined copy keeps its refined correction), else the set's, once ready.
-    #[must_use]
-    pub fn for_curve(&self, curve: HouseCurve) -> Option<SolvedReview> {
-        if curve == self.curve() {
-            return Some(self.clone());
-        }
-        self.curves.get(curve)
+/// An in-flight solve. When its inputs change or Review is dropped, stop the worker.
+struct PendingSolve {
+    job: Worker<Option<SolvedReview>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PendingSolve {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -741,13 +675,8 @@ pub struct ReviewState {
     decisions: Decisions,
     advanced_open: bool,
     solved: Option<SolvedReview>,
-    /// The curve set being filled (or filled) for the current measurements and knobs.
-    set: Option<Arc<CurveSet>>,
-    /// Monotonic id for the next curve set started.
-    next_set_id: u64,
-    /// Which set id and curve `solved` was landed from.
-    landed: Option<(u64, HouseCurve)>,
-    /// Increases every time a different solve lands on screen (a new set or a switch).
+    pending: Option<PendingSolve>,
+    /// Increases every time a solve lands on screen.
     generation: u64,
     /// Background solves started (one per change of measurements, target, or knobs).
     solves_started: usize,
@@ -790,9 +719,7 @@ impl ReviewState {
             decisions: Decisions::default(),
             advanced_open: false,
             solved: None,
-            set: None,
-            next_set_id: 1,
-            landed: None,
+            pending: None,
             generation: 0,
             solves_started: 0,
             last_key: None,
@@ -817,37 +744,13 @@ impl ReviewState {
     #[must_use]
     /// The curve shown is still being worked out (or a dragged knob has not settled).
     pub fn is_solving(&self) -> bool {
-        // Until the selected curve's solve from the current set is the one on screen.
-        self.debounce_until.is_some()
-            || self
-                .set
-                .as_ref()
-                .is_some_and(|s| self.landed != Some((s.id, self.decisions.target.curve())))
+        self.debounce_until.is_some() || self.pending.is_some()
     }
 
-    /// Every offered curve is solved for the current measurements and knobs.
-    #[must_use]
-    pub fn all_curves_ready(&self) -> bool {
-        !self.is_solving() && self.set.as_ref().is_some_and(|s| s.all_ready())
-    }
-
-    /// How many background solves have started (one per set of measurements and knobs,
-    /// covering every curve). Picking a curve never adds one.
+    /// How many background solves have started.
     #[must_use]
     pub fn solves_started(&self) -> usize {
         self.solves_started
-    }
-
-    /// The curves offered, the scenario default first.
-    #[must_use]
-    pub fn curves(&self) -> Vec<HouseCurve> {
-        curves_for(self.decisions.scenario)
-    }
-
-    /// Whether `curve`'s solve is ready to show.
-    #[must_use]
-    pub fn is_curve_ready(&self, curve: HouseCurve) -> bool {
-        self.set.as_ref().is_some_and(|s| s.is_ready(curve))
     }
 
     /// The scenario whose curves Review offers.
@@ -878,25 +781,6 @@ impl ReviewState {
         if self.decisions.target != preset {
             self.decisions.target = preset;
             self.debounce_until = None;
-        }
-    }
-
-    /// Put the selected curve's solve on screen once the set has it.
-    fn land_selected(&mut self) {
-        let Some(set) = &self.set else {
-            return;
-        };
-        let want = self.decisions.target.curve();
-        let id = (set.id, want);
-        if self.landed == Some(id) {
-            return;
-        }
-        if let Some(mut res) = set.get(want) {
-            self.generation += 1;
-            res.generation = self.generation;
-            res.curves = Arc::clone(set);
-            self.solved = Some(res);
-            self.landed = Some(id);
         }
     }
 
@@ -932,22 +816,26 @@ impl ReviewState {
     ) {
         self.decisions.swept_from_hz = swept_from_hz(spots);
         self.decisions.room_free_from_hz = room_free_from_hz(spots);
-        self.land_selected();
-        let filling = self.set.as_ref().is_some_and(|s| !s.all_ready());
-        if filling {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if let Some(result) = self.pending.as_ref().and_then(|pending| pending.job.poll()) {
+            self.pending = None;
+            match result {
+                Ok(Some(mut solved)) if solved.curve() == self.decisions.target.curve() => {
+                    self.generation += 1;
+                    solved.generation = self.generation;
+                    self.solved = Some(solved);
+                }
+                Err(()) => self.solved = None,
+                Ok(_) => {}
+            }
         }
-        let selected_ready = !self.is_solving();
-        let want = self.decisions.target.curve();
-        let curve_missing = self.set.as_ref().is_none_or(|s| !s.order.contains(&want));
         let state_changed = self.measurements_dirty
-            || curve_missing
             || spots.iter().all(Option::is_none)
             || self
                 .last_key
                 .as_ref()
                 .is_none_or(|k| k.decisions != self.decisions);
-        if filling && !selected_ready && self.debounce_until.is_none() && !state_changed {
+        if self.pending.is_some() && self.debounce_until.is_none() && !state_changed {
+            ctx.request_repaint_after(Duration::from_millis(50));
             // The shown curve is on its way and nothing in Review's inputs changed:
             // rebuilding the inputs every frame would cost allocations for nothing;
             // the frame it lands on re-checks them.
@@ -957,10 +845,8 @@ impl ReviewState {
 
         let channels = build_channel_measurements(spots, spot_weights, cal);
         if channels.is_empty() {
-            self.cancel_set();
+            self.pending = None;
             self.solved = None;
-            self.set = None;
-            self.landed = None;
             self.last_key = None;
             return;
         }
@@ -976,16 +862,9 @@ impl ReviewState {
         }
 
         let key = make_solve_key(&self.decisions, &solver_channels, cal);
-        if curve_missing || self.last_key.as_ref() != Some(&key) {
-            self.cancel_set();
+        if self.last_key.as_ref() != Some(&key) {
+            self.pending = None;
             self.start_solve(ctx, key, channels, solver_channels);
-        }
-    }
-
-    /// Stop the set being filled.
-    fn cancel_set(&self) {
-        if let Some(set) = &self.set {
-            set.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -998,44 +877,38 @@ impl ReviewState {
     ) {
         self.solves_started += 1;
         self.last_key = Some(key);
-        // Solve ONLY the single active target curve: never background-solve unmeasured curves.
-        let want = self.decisions.target.curve();
-        let set_id = self.next_set_id;
-        self.next_set_id += 1;
-        let set = Arc::new(CurveSet::new(set_id, vec![want], want));
-        self.set = Some(Arc::clone(&set));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
         let decisions = self.decisions.clone();
         let delay_ms = self.solve_delay_ms;
         let ctx_clone = ctx.clone();
-
-        std::thread::spawn(move || {
+        let job = Worker::start(ctx, move || {
             lower_thread_priority();
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
-            if set.cancel.load(Ordering::Relaxed) {
-                return;
+            let stop = || cancelled.load(Ordering::Relaxed);
+            if stop() {
+                return None;
             }
-            let Some(s) = compute_solve_with_solver_until(
+            let solved = compute_solve_with_solver_until(
                 &decisions,
                 &channels,
                 &solver_channels,
                 None,
                 REPEAT_FLOOR_DB,
-                &|| set.cancel.load(Ordering::Relaxed),
-            ) else {
-                return;
-            };
+                &stop,
+            )?;
             // The new numbers' glyphs are drawn here, off the UI thread, so the
             // frame the solve lands on only lays them out.
-            for sp in &s.speaker_plots {
-                if let Some(h) = speaker_chart(sp, s.curve().name()).header {
+            for sp in &solved.speaker_plots {
+                if let Some(h) = speaker_chart(sp, solved.curve().name()).header {
                     h.prewarm(&ctx_clone);
                 }
             }
-            set.put(s);
-            ctx_clone.request_repaint();
+            Some(solved)
         });
+        self.pending = Some(PendingSolve { job, cancel });
     }
 
     /// Draw the Review screen content. Returns `true` when the user clicked
@@ -1978,7 +1851,6 @@ pub fn compute_solve_with_solver_until(
         before_error_db,
         after_error_db,
         summary_sentence,
-        curves: Arc::default(),
     })
 }
 
@@ -2045,7 +1917,7 @@ fn capitalized(s: &str) -> String {
 
 /// Make the calling thread (and the threads it spawns) yield to the UI thread: the
 /// optimizer uses every core for seconds, and the window must stay smooth meanwhile.
-pub fn lower_thread_priority() {
+pub(crate) fn lower_thread_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: `setpriority` only changes the scheduling niceness of the calling
     // thread (who = 0 with PRIO_PROCESS is the calling thread on Linux); it touches
@@ -2069,9 +1941,7 @@ fn effective_mode(c: &Constraints, mode: ChannelMode) -> ChannelMode {
 
 /// Realize the solved ideal under each profile's own limits (SPEC §7.5 steps 2–4). Profiles
 /// with identical limits share one realization, and the profile Review already shows
-/// reuses it — and so does every profile with its limits, so a fine-tuned (Refine)
-/// correction goes into all of them, never a fresh one beside it. Heavy (seconds): run it
-/// off the UI thread.
+/// reuses it, as do the profiles with the same limits. Run off the UI thread.
 #[must_use]
 pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap<String, Realized> {
     realize_profiles_until(solved, profiles, &never).expect("a fit that never stops ends")
@@ -2080,7 +1950,7 @@ pub fn realize_profiles(solved: &SolvedReview, profiles: &[Profile]) -> BTreeMap
 /// [`realize_profiles`] that gives up as soon as `stop` returns true (checked before each
 /// profile and inside the solver's iteration loops); `None` when it gave up.
 #[must_use]
-pub fn realize_profiles_until(
+pub(crate) fn realize_profiles_until(
     solved: &SolvedReview,
     profiles: &[Profile],
     stop: Stop<'_>,
@@ -2144,7 +2014,7 @@ pub fn realize_profiles_until(
 /// players and apps that have a single EQ for everything: the correction Review shows for
 /// "One correction for both speakers" (one filter set fitted jointly to every speaker's
 /// measurements, from the same ideal; when `solved` already is that mode, its own possibly
-/// fine-tuned correction), made into a single EQ by [`one_eq`]. `None` for one speaker.
+/// realized correction), made into a single EQ by [`one_eq`]. `None` for one speaker.
 /// Heavy (one realization per distinct set of limits): run it off the UI thread.
 #[must_use]
 pub fn realize_one_eq(
@@ -2157,7 +2027,7 @@ pub fn realize_one_eq(
 /// [`realize_one_eq`] that gives up as soon as `stop` returns true; the outer `None` when
 /// it gave up.
 #[must_use]
-pub fn realize_one_eq_until(
+pub(crate) fn realize_one_eq_until(
     solved: &SolvedReview,
     profiles: &[Profile],
     stop: Stop<'_>,
@@ -2512,6 +2382,7 @@ mod tests {
     use flatfield_cal::CalPoint;
     use std::collections::HashMap;
     use std::hint::black_box;
+    use std::sync::Mutex;
 
     /// Full-grid dB curve: flat `base_db` plus a triangular bump of `bump_db`
     /// spread over `width_oct` octaves around `bump_hz` (in log-frequency, like
@@ -2786,12 +2657,6 @@ mod tests {
         assert!(rs.is_solving(), "the new solve is in flight");
         wait_until_solved(&mut rs, &ctx, &spots_b, cal.as_ref());
         assert_eq!(rs.solved().map(|s| s.generation), Some(2));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !rs.all_curves_ready() {
-            assert!(Instant::now() < deadline, "curves did not finish");
-            rs.poll(&ctx, &spots_b, &[], cal.as_ref());
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     /// CPU time of the calling thread, ms (0 where it cannot be read). Unlike the clock
@@ -2983,8 +2848,6 @@ mod tests {
             rs.poll(ctx, spots, &[], cal);
             std::thread::sleep(Duration::from_millis(10));
         }
-        // The finished solve is put on screen by the next poll.
-        rs.poll(ctx, spots, &[], cal);
     }
 
     /// The key is rebuilt on the UI thread whenever `poll` runs, so its cost
@@ -3019,10 +2882,9 @@ mod tests {
         );
     }
 
-    /// B2: When channels go empty, `landed` must be cleared so a subsequent solve
-    /// never mistakes a new `CurveSet` for the old landed one.
+    /// Clearing measurements discards the solve. The next solve gets a new generation.
     #[test]
-    fn clearing_measurements_clears_landed_and_next_solve_lands() {
+    fn clearing_measurements_discards_the_solve_and_the_next_one_lands() {
         let _pool_guard = pool_test_read();
         let ctx = egui::Context::default();
         let cal = Some(flat_cal());
@@ -3033,32 +2895,21 @@ mod tests {
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         wait_until_solved(&mut rs, &ctx, &spots, cal.as_ref());
         assert!(rs.solved().is_some());
-        assert!(rs.landed.is_some());
 
         // Clear all measurements (like clicking "New measurement").
         rs.poll(&ctx, &[], &[], cal.as_ref());
         assert!(rs.solved().is_none());
-        assert!(rs.set.is_none());
-        assert!(
-            rs.landed.is_none(),
-            "landed must be cleared when channels go empty"
-        );
+        assert!(rs.pending.is_none());
+        assert!(!rs.is_solving());
 
         // Start a fresh solve and verify it lands cleanly.
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert!(rs.is_solving(), "new solve after clear must be solving");
         wait_until_solved(&mut rs, &ctx, &spots, cal.as_ref());
         assert_eq!(rs.solved().map(|s| s.generation), Some(2));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !rs.all_curves_ready() {
-            assert!(Instant::now() < deadline, "curves did not finish");
-            rs.poll(&ctx, &spots, &[], cal.as_ref());
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
-    /// B3: Selecting a curve outside the current set's `order` via `set_decisions`
-    /// must start a solve and finish instead of deadlocking `is_solving() == true`.
+    /// Loading a target outside the setup's picker still starts and finishes a solve.
     #[test]
     fn selecting_curve_outside_scenario_order_starts_solve_and_finishes() {
         let _pool_guard = pool_test_read();
@@ -3067,34 +2918,28 @@ mod tests {
         let flat = || db_curve(80.0, 1_000.0, 1.0, 0.0);
         let spots = two_spots(flat(), flat());
         let mut rs = ReviewState::new();
+        rs.set_scenario(ScenarioKind::StereoRoom);
+        assert!(!curves_for(rs.scenario()).contains(&HouseCurve::Laptop));
 
         rs.poll(&ctx, &spots, &[], cal.as_ref());
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !rs.all_curves_ready() {
-            assert!(Instant::now() < deadline, "initial curves did not finish");
-            rs.poll(&ctx, &spots, &[], cal.as_ref());
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until_solved(&mut rs, &ctx, &spots, cal.as_ref());
         assert_eq!(rs.solves_started(), 1);
 
         let mut d = rs.decisions().clone();
-        d.target = TargetPreset::Car;
+        d.target = TargetPreset::Laptop;
         rs.set_decisions(d);
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert_eq!(
             rs.solves_started(),
             2,
-            "picking a curve missing from set.order must start a solve"
+            "a changed target must start a solve"
         );
         wait_until_solved(&mut rs, &ctx, &spots, cal.as_ref());
         assert!(!rs.is_solving());
-        assert_eq!(rs.solved().map(SolvedReview::curve), Some(HouseCurve::Car));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !rs.all_curves_ready() {
-            assert!(Instant::now() < deadline, "curves did not finish");
-            rs.poll(&ctx, &spots, &[], cal.as_ref());
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(
+            rs.solved().map(SolvedReview::curve),
+            Some(HouseCurve::Laptop)
+        );
     }
 
     /// B4: Knob, channel-mode, reset, and scenario changes mid-solve must cancel the
@@ -3113,7 +2958,7 @@ mod tests {
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert_eq!(rs.solves_started(), 1);
         assert!(rs.is_solving());
-        let set1 = Arc::clone(rs.set.as_ref().expect("set 1"));
+        let cancel1 = Arc::clone(&rs.pending.as_ref().expect("solve 1").cancel);
 
         // 1) Knob change mid-solve.
         let mut d = rs.decisions().clone();
@@ -3121,15 +2966,15 @@ mod tests {
         rs.set_decisions(d);
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert!(
-            set1.cancel.load(Ordering::Relaxed),
-            "knob change mid-solve must cancel stale set at once"
+            cancel1.load(Ordering::Relaxed),
+            "knob change mid-solve must cancel stale solve at once"
         );
         assert_eq!(
             rs.solves_started(),
             2,
             "knob change mid-solve must start a new solve immediately"
         );
-        let set2 = Arc::clone(rs.set.as_ref().expect("set 2"));
+        let cancel2 = Arc::clone(&rs.pending.as_ref().expect("solve 2").cancel);
 
         // 2) Channel-mode change mid-solve.
         let mut d = rs.decisions().clone();
@@ -3137,32 +2982,32 @@ mod tests {
         rs.set_decisions(d);
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert!(
-            set2.cancel.load(Ordering::Relaxed),
-            "channel-mode change mid-solve must cancel stale set at once"
+            cancel2.load(Ordering::Relaxed),
+            "channel-mode change mid-solve must cancel stale solve at once"
         );
         assert_eq!(rs.solves_started(), 3);
-        let set3 = Arc::clone(rs.set.as_ref().expect("set 3"));
+        let cancel3 = Arc::clone(&rs.pending.as_ref().expect("solve 3").cancel);
 
         // 3) Reset mid-solve.
         rs.set_decisions(Decisions::for_scenario(ScenarioKind::Laptop));
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert!(
-            set3.cancel.load(Ordering::Relaxed),
-            "reset mid-solve must cancel stale set at once"
+            cancel3.load(Ordering::Relaxed),
+            "reset mid-solve must cancel stale solve at once"
         );
         assert_eq!(rs.solves_started(), 4);
-        let set4 = Arc::clone(rs.set.as_ref().expect("set 4"));
+        let cancel4 = Arc::clone(&rs.pending.as_ref().expect("solve 4").cancel);
 
         // 4) Scenario change mid-solve.
-        rs.set_scenario(ScenarioKind::Car);
+        rs.set_scenario(ScenarioKind::Stereo);
         rs.poll(&ctx, &spots, &[], cal.as_ref());
         assert!(
-            set4.cancel.load(Ordering::Relaxed),
-            "scenario change mid-solve must cancel stale set at once"
+            cancel4.load(Ordering::Relaxed),
+            "scenario change mid-solve must cancel stale solve at once"
         );
         assert_eq!(rs.solves_started(), 5);
         // Cancel final delayed worker so the test finishes cleanly.
-        rs.cancel_set();
+        drop(rs);
     }
 
     /// N1: Legacy `decisions.json` with `"nearfield"` or `"room"` must reset bass and
@@ -3217,18 +3062,21 @@ mod tests {
         assert_eq!(d.target, TargetPreset::Laptop);
         assert_eq!(d.bass_db, 2.0);
         assert_eq!(d.treble_tilt_db_per_oct, -0.5);
+
+        let car = current_laptop.replace("\"laptop\"", "\"car\"");
+        let d: Decisions = serde_json::from_str(&car).expect("parse retired Car target");
+        assert_eq!(d.target, TargetPreset::HarmanRoom);
+        assert_eq!(d.bass_db, 2.0);
     }
 
-    /// B1 readiness: `set_scenario` accepts any `ScenarioKind` (preserving `StereoRoom`
-    /// and `DesktopWorkstation` directly) and calling `set_scenario` before `set_decisions`
-    /// keeps the loaded decisions while offering the scenario's curves.
+    /// Setting the saved scenario before the saved decisions preserves both.
     #[test]
     fn set_scenario_before_set_decisions_preserves_scenario_and_decisions() {
         let mut rs = ReviewState::new();
         rs.set_scenario(ScenarioKind::StereoRoom);
         assert_eq!(rs.scenario(), ScenarioKind::StereoRoom);
         assert_eq!(rs.decisions().target, TargetPreset::HarmanRoom);
-        assert_eq!(rs.curves()[0], HouseCurve::HarmanRoom);
+        assert_eq!(default_curve(rs.scenario()), HouseCurve::HarmanRoom);
 
         let custom = Decisions {
             target: TargetPreset::Bk1974,

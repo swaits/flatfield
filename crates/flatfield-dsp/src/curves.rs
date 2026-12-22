@@ -22,8 +22,6 @@ pub enum HouseCurve {
     Bk1974,
     /// A plain −1 dB per octave straight line through 1 kHz.
     GentleTilt,
-    /// Car cabin: large bass rise, gentle treble tilt (SPEC §7.1 `Car`).
-    Car,
 }
 
 /// `(Hz, dB relative to 1 kHz)`.
@@ -82,28 +80,14 @@ const BK_1974: Table = &[
     (20_000.0, -3.0),
 ];
 
-/// Car: about 9 dB of bass rise below ~60 Hz, gone by 300 Hz, and a gentle treble fall.
-const CAR: Table = &[
-    (20.0, 9.0),
-    (40.0, 8.5),
-    (80.0, 6.5),
-    (160.0, 2.5),
-    (300.0, 0.5),
-    (1_000.0, 0.0),
-    (5_000.0, -2.0),
-    (10_000.0, -3.0),
-    (20_000.0, -4.5),
-];
-
 impl HouseCurve {
     /// Every curve, in the order Review and the README show them (after the default).
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Laptop,
         Self::Flat,
         Self::HarmanRoom,
         Self::Bk1974,
         Self::GentleTilt,
-        Self::Car,
     ];
 
     /// Plain name for buttons, file names and the README.
@@ -115,7 +99,6 @@ impl HouseCurve {
             Self::HarmanRoom => "Harman room",
             Self::Bk1974 => "B&K",
             Self::GentleTilt => "Gentle tilt",
-            Self::Car => "Car",
         }
     }
 
@@ -128,7 +111,6 @@ impl HouseCurve {
             Self::HarmanRoom => "Harman-room",
             Self::Bk1974 => "BK-1974",
             Self::GentleTilt => "Gentle-tilt",
-            Self::Car => "Car",
         }
     }
 
@@ -150,7 +132,6 @@ impl HouseCurve {
             Self::GentleTilt => {
                 "evenly a bit darker from bottom to top; relaxed for long listening"
             }
-            Self::Car => "strong bass and soft treble, made for a car cabin",
         }
     }
 
@@ -163,7 +144,6 @@ impl HouseCurve {
             Self::Laptop => interp(LAPTOP, f),
             Self::HarmanRoom => interp(HARMAN_ROOM, f),
             Self::Bk1974 => interp(BK_1974, f),
-            Self::Car => interp(CAR, f),
         }
     }
 }
@@ -283,19 +263,9 @@ mod tests {
         }
     }
 
-    /// Car: about +9 dB at 20 Hz, +6.5 dB at 80 Hz, nearly flat by 300 Hz, −4.5 at 20 kHz.
-    #[test]
-    fn car_shape() {
-        let c = HouseCurve::Car;
-        assert!(close(c.shape_db(20.0), 9.0));
-        assert!(close(c.shape_db(80.0), 6.5));
-        assert!(close(c.shape_db(300.0), 0.5));
-        assert!(close(c.shape_db(20_000.0), -4.5));
-    }
-
     #[test]
     fn beyond_the_ends_is_held_flat() {
-        assert!(close(HouseCurve::Car.shape_db(10.0), 9.0));
-        assert!(close(HouseCurve::Car.shape_db(24_000.0), -4.5));
+        assert!(close(HouseCurve::HarmanRoom.shape_db(10.0), 6.5));
+        assert!(close(HouseCurve::HarmanRoom.shape_db(24_000.0), -5.0));
     }
 }

@@ -1471,7 +1471,8 @@ fn synthetic_cleaner_case() -> SyntheticCase {
         sim_channel(&left, "Left", 0.0, 3),
         sim_channel(&right, "Right", -0.8, 3),
     ];
-    let mut decisions = Decisions::for_scenario(ScenarioKind::Desktop);
+    let mut decisions = Decisions::for_scenario(ScenarioKind::StereoRoom);
+    decisions.target = flatfield_app::TargetPreset::Laptop;
     decisions.channel_mode = ChannelModeChoice::PerSpeaker;
     let lim = limits_to_ceiling();
     decisions.set_proven(
