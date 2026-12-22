@@ -894,7 +894,8 @@ mod tests {
         out: LevelOutcome,
         /// Sample-clock time of the first settled reading at the measuring level, s.
         settled_s: Option<f64>,
-        /// Any update asked for more volume while nothing was heard.
+        /// An update while the sound played asked for more volume with nothing
+        /// heard (no band over the room noise, so no reading).
         turn_up_on_silence: bool,
     }
 
@@ -945,9 +946,9 @@ mod tests {
         let mut turn_up_on_silence = false;
         let out = run_level(&be, req, &mut |u| {
             if let Some(a) = &u.assessment {
-                if a.reading_spl.is_none() && matches!(a.instruction, Instruction::TurnUp { .. }) {
-                    turn_up_on_silence |= u.ended.is_none() && false;
-                }
+                turn_up_on_silence |= u.ended.is_none()
+                    && a.reading_spl.is_none()
+                    && matches!(a.instruction, Instruction::TurnUp { .. });
                 if settled_s.is_none()
                     && u.quieter_db == 0.0
                     && (a.instruction.is_settled() || a.usable)
@@ -1012,22 +1013,7 @@ mod tests {
     #[test]
     fn silence_ends_by_itself_without_asking_for_more() {
         for (ambient, name) in [(0.0, "muted"), (1e-5, "wrong input")] {
-            let mut asked = false;
-            let s = simulate(
-                f64::NEG_INFINITY,
-                85.0,
-                ambient,
-                |u| {
-                    if let Some(a) = &u.assessment
-                        && matches!(a.instruction, Instruction::TurnUp { .. })
-                        && a.reading_spl.is_none()
-                    {
-                        asked = true;
-                    }
-                    None
-                },
-                |_| {},
-            );
+            let s = simulate(f64::NEG_INFINITY, 85.0, ambient, never, |_| {});
             eprintln!(
                 "LEVEL-SIM {name}: ended {:?} at {:.1} s",
                 ended(&s),
@@ -1035,7 +1021,10 @@ mod tests {
             );
             assert_eq!(ended(&s), Some(LevelEnd::NotHeard), "{name}");
             assert!(s.out.last.t_s < 6.0, "{name}: {}", s.out.last.t_s);
-            let _ = asked;
+            assert!(
+                !s.turn_up_on_silence,
+                "{name} asked for more volume on silence"
+            );
         }
     }
 
@@ -1044,29 +1033,16 @@ mod tests {
     #[test]
     fn quiet_and_normal_speakers_settle() {
         for (room, name) in [(60.0, "quiet"), (70.0, "normal")] {
-            let mut stopped_at = None;
-            let s = simulate(
-                room,
-                85.0,
-                1e-4,
-                |u| {
-                    if stopped_at.is_none()
-                        && u.quieter_db == 0.0
-                        && u.assessment.as_ref().is_some_and(|a| a.usable)
-                    {
-                        stopped_at = Some(u.t_s);
-                    }
-                    None
-                },
-                |r| r.max_updates = Some(80),
-            );
+            let s = simulate(room, 85.0, 1e-4, never, |r| r.max_updates = Some(80));
             let a = s.out.last.assessment.clone().unwrap();
             eprintln!(
                 "LEVEL-SIM {name} speaker: settled at {:?} s, {:?}, loudest {:.1}",
                 s.settled_s, a.instruction, s.loudest_spl
             );
             assert!(a.usable, "{name}: {a:?}");
+            assert!(s.settled_s.is_some(), "{name} never opened Next");
             assert_eq!(s.out.last.quieter_db, 0.0);
+            assert!(!s.turn_up_on_silence);
             assert!(s.over_s == 0.0);
         }
     }
@@ -1084,7 +1060,7 @@ mod tests {
         );
         static WALL: AtomicU64 = AtomicU64::new(0);
         fn wall() -> f64 {
-            // One second of wall time per call; jumps 30 s after the 100th call.
+            // 1 ms of wall time per chunk; jumps 30 s after the 100th chunk.
             let n = WALL.fetch_add(1, Ordering::SeqCst);
             n as f64 * 0.001 + if n > 100 { 30.0 } else { 0.0 }
         }

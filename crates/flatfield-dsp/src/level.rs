@@ -138,6 +138,9 @@ pub struct BandReading {
 pub enum Instruction {
     /// Turn the volume up by about `by_db`.
     TurnUp { by_db: f64 },
+    /// Nothing is heard over the room noise: never a reason to ask for more volume
+    /// (the microphone may be muted or the wrong one).
+    NotHeard,
     /// Turn the volume down by about `by_db`.
     TurnDown { by_db: f64 },
     /// Leave it there.
@@ -160,6 +163,7 @@ impl Instruction {
             Self::TurnDown { by_db } if *by_db >= 6.0 => "Too loud — turn it down".to_string(),
             Self::TurnDown { .. } => "Too loud — turn it down a little".to_string(),
             Self::Good => "Good — leave it there".to_string(),
+            Self::NotHeard => "Listening for the speakers…".to_string(),
             Self::BandTooWeak {
                 band_hz,
                 loudest_hz,
@@ -335,7 +339,7 @@ impl LevelJudge {
         let Some((loud_i, loud_spl)) = loudest else {
             self.was_good = false;
             return LevelAssessment {
-                instruction: Instruction::TurnUp { by_db: 10.0 },
+                instruction: Instruction::NotHeard,
                 reading_spl: None,
                 bands,
                 usable: false,
@@ -585,10 +589,11 @@ mod tests {
     }
 
     #[test]
-    fn silence_means_turn_up() {
+    fn silence_is_not_heard_never_turn_up() {
+        // AUDIO-1: silence once read as "turn it up", forever.
         let mut j = LevelJudge::new(LevelTargets::nearfield());
         let a = j.assess(&readings(&[None; 9], 25.0));
-        assert!(matches!(a.instruction, Instruction::TurnUp { .. }));
+        assert_eq!(a.instruction, Instruction::NotHeard);
         assert_eq!(a.reading_spl, None);
     }
 

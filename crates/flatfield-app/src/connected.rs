@@ -36,7 +36,9 @@ pub fn level_reading_valid(update: &LevelUpdate) -> bool {
             && match a.instruction {
                 Instruction::Good | Instruction::BandTooWeak { .. } => true,
                 Instruction::TurnUp { .. } => a.usable,
-                Instruction::TurnDown { .. } | Instruction::RoomTooLoud => false,
+                Instruction::TurnDown { .. } | Instruction::RoomTooLoud | Instruction::NotHeard => {
+                    false
+                }
             }
     })
 }

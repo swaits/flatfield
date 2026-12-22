@@ -4988,10 +4988,6 @@ impl FlatfieldApp {
             None if view.quieter_db > 0.0 => "Starting quietly…".to_string(),
             None => "Listening to the test sound…".to_string(),
             Some(a) => match &a.instruction {
-                // Never more volume on silence: the sound ends by itself if it stays unheard.
-                Instruction::TurnUp { .. } if a.reading_spl.is_none() => {
-                    "Listening for the speakers…".to_string()
-                }
                 Instruction::RoomTooLoud => format!(
                     "{}. Turn off fans or wait for quiet, then press Start again.",
                     room_noise_text(view)
