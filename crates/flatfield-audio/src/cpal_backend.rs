@@ -52,7 +52,7 @@ const RECHECK_EVERY: Duration = Duration::from_secs(2);
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum PwCb {
     Input(InputCb),
-    Output(OutputCb),
+    Output(OutputCb, crate::StopHandle),
 }
 type InputCb = Box<dyn FnMut(&[f32]) + Send>;
 type OutputCb = Box<dyn FnMut(&mut [f32]) + Send>;
@@ -319,6 +319,13 @@ impl RouteWatch {
         }
     }
 
+    /// A cancelled run has no result to certify. Let an in-flight graph
+    /// read and the monitor processes finish off the stop path.
+    fn cancel(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take();
+    }
+
     /// A sound-server dropout seen so far in this sweep, as an error.
     fn dropout(&self) -> Option<AudioError> {
         let x = self.xruns.as_ref()?;
@@ -516,6 +523,7 @@ where
 struct OutputState {
     consumer: rtrb::Consumer<f32>,
     safety: SafetyProcessor,
+    rendered: Arc<AtomicUsize>,
     scratch: Vec<f32>,
     silent: Arc<AtomicBool>,
     /// Callbacks that found the ring empty while the run was live.
@@ -564,6 +572,7 @@ where
             }
             done += n;
         }
+        state.rendered.fetch_add(frames, Ordering::Relaxed);
         if missed && !state.stop.is_stopped() {
             state.underruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -748,8 +757,10 @@ fn open_output(
         };
         let n = pw_node(g, name, node)?;
         let rate = pw_rate(g, n, rate)?;
-        let make: MakeCb<'_> =
-            Box::new(move |ch| PwCb::Output(Box::new(output_cb::<f32>(ch as usize, play, state))));
+        let stop = state.stop.clone();
+        let make: MakeCb<'_> = Box::new(move |ch| {
+            PwCb::Output(Box::new(output_cb::<f32>(ch as usize, play, state)), stop)
+        });
         let (stream, ch) = pw_open(node, false, rate, n.channels.max(min_ch), make, errored)?;
         return Ok(Opened {
             stream,
@@ -801,8 +812,42 @@ fn drain(consumer: &mut rtrb::Consumer<f32>, out: &mut Vec<f64>) {
     }
 }
 
+/// Check both callbacks on the controller thread. A working mic says
+/// nothing about whether the playback stream is still being serviced.
+struct Watchdog {
+    last: Instant,
+    input: usize,
+    output: usize,
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            input: 0,
+            output: 0,
+        }
+    }
+
+    fn check(&mut self, flags: &Flags, playback: bool) -> Result<()> {
+        let input = flags.pushed.load(Ordering::Relaxed);
+        let output = flags.rendered.load(Ordering::Relaxed);
+        if input != self.input && (!playback || output != self.output) {
+            self.input = input;
+            self.output = output;
+            self.last = Instant::now();
+        } else if self.last.elapsed() > Duration::from_secs(1) {
+            return Err(AudioError::Backend(
+                "the sound system stopped responding".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Flags {
     pushed: Arc<AtomicUsize>,
+    rendered: Arc<AtomicUsize>,
     errored: Arc<AtomicBool>,
     overflowed: Arc<AtomicBool>,
     silent: Arc<AtomicBool>,
@@ -812,6 +857,7 @@ impl Flags {
     fn new() -> Self {
         Self {
             pushed: Arc::new(AtomicUsize::new(0)),
+            rendered: Arc::new(AtomicUsize::new(0)),
             errored: Arc::new(AtomicBool::new(false)),
             overflowed: Arc::new(AtomicBool::new(false)),
             silent: Arc::new(AtomicBool::new(false)),
@@ -837,6 +883,7 @@ impl Flags {
             underruns,
             stop: stop.clone(),
             safety: SafetyProcessor::new(ceiling_dbfs, stop),
+            rendered: self.rendered.clone(),
             scratch: vec![0.0; SCRATCH],
             silent: self.silent.clone(),
         }
@@ -1034,10 +1081,14 @@ impl Backend for CpalBackend {
         let mut reported = 0usize;
         let mut playback_start: Option<usize> = None;
         let mut stopped = false;
+        let mut watchdog = Watchdog::new();
         let result = loop {
             if let Some(m) = watch.failed() {
                 // Moved or changed: stop the sound now, not at the end.
                 break Err(AudioError::NotDirect(m));
+            }
+            if let Err(e) = watchdog.check(&flags, true) {
+                break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
                 // Samples lost or late in our own stream: this sweep is
@@ -1057,7 +1108,7 @@ impl Backend for CpalBackend {
             drain(&mut in_cons, &mut samples);
             if req.stop.is_stopped() {
                 stopped = true;
-                if flags.silent.load(Ordering::Relaxed) {
+                if out_stream.is_pw() || flags.silent.load(Ordering::Relaxed) {
                     break Ok(());
                 }
                 std::thread::sleep(CONTROLLER_POLL);
@@ -1085,16 +1136,25 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
-        // A dropout in the sweep's last second shows in the server's next
-        // count; the sound has finished, so waiting for it is silent.
-        let result = result.and_then(|()| watch.finish().map_or(Ok(()), Err));
-        drop(watch);
-        let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
-        out_stream.stop();
-        in_stream.stop();
-        result?;
-        flags.check_overflow()?;
+        if stopped || result.is_err() {
+            out_stream.stop();
+            in_stream.stop();
+            watch.cancel();
+            result?;
+            samples.clear();
+            playback_start = None;
+        } else {
+            // Only a completed sweep needs the next dropout counts and
+            // a final route check, while both streams are still linked.
+            let dropout = watch.finish();
+            drop(watch);
+            let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
+            let result = dropout.map_or_else(|| self.recheck(&expect, &routes, &used), Err);
+            out_stream.stop();
+            in_stream.stop();
+            result?;
+            flags.check_overflow()?;
+        }
         Ok(Capture {
             samples,
             input_sample_rate: in_rate,
@@ -1158,7 +1218,6 @@ impl Backend for CpalBackend {
         if req.loop_samples.is_empty() {
             return Ok(());
         }
-        let (in_rate, out_rate) = (input.rate, output.rate);
         let (mut in_stream, mut out_stream) = (input.stream, output.stream);
         let loop_f32: Vec<f32> = req.loop_samples.iter().map(|&s| s as f32).collect();
         let mut at = 0usize;
@@ -1187,10 +1246,14 @@ impl Backend for CpalBackend {
         req.underruns.store(0, Ordering::Relaxed);
 
         let mut chunk: Vec<f64> = Vec::with_capacity(8192);
+        let mut watchdog = Watchdog::new();
         let result = loop {
             if let Some(m) = watch.failed() {
                 // Moved or changed: stop the sound now, not at the end.
                 break Err(AudioError::NotDirect(m));
+            }
+            if let Err(e) = watchdog.check(&flags, true) {
+                break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
@@ -1201,7 +1264,7 @@ impl Backend for CpalBackend {
                 on_chunk(&chunk);
             }
             if req.stop.is_stopped() {
-                if flags.silent.load(Ordering::Relaxed) {
+                if out_stream.is_pw() || flags.silent.load(Ordering::Relaxed) {
                     break Ok(());
                 }
             } else {
@@ -1213,11 +1276,11 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
-        drop(watch);
-        let used = [(input_name, true, in_rate), (output_name, false, out_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
+        // This loop ends only on Stop or a fault. Discard playback
+        // before waiting for anything else.
         out_stream.stop();
         in_stream.stop();
+        watch.cancel();
         result?;
         flags.check_overflow()
     }
@@ -1253,9 +1316,13 @@ impl Backend for CpalBackend {
             + Duration::from_secs_f64(req.samples as f64 / req.sample_rate as f64)
             + TIMEOUT_SLACK;
         let mut stopped = false;
+        let mut watchdog = Watchdog::new();
         let result = loop {
             if let Some(m) = watch.failed() {
                 break Err(AudioError::NotDirect(m));
+            }
+            if let Err(e) = watchdog.check(&flags, false) {
+                break Err(e);
             }
             if flags.errored.load(Ordering::Relaxed) {
                 break Err(AudioError::Backend("audio stream reported an error".into()));
@@ -1275,11 +1342,15 @@ impl Backend for CpalBackend {
             }
             std::thread::sleep(CONTROLLER_POLL);
         };
-        drop(watch);
-        let used = [(input_name, true, in_rate)];
-        let result = result.and_then(|()| self.recheck(&expect, &routes, &used));
-        in_stream.stop();
-        result?;
+        if stopped || result.is_err() {
+            in_stream.stop();
+            watch.cancel();
+            result?;
+        } else {
+            drop(watch);
+            self.recheck(&expect, &routes, &[(input_name, true, in_rate)])?;
+            in_stream.stop();
+        }
         flags.check_overflow()?;
         samples.truncate(target);
         Ok(Capture {
@@ -1350,7 +1421,7 @@ pub(crate) mod tests {
                 while run.load(Ordering::Relaxed) {
                     match &mut cb {
                         PwCb::Input(f) => f(&buf),
-                        PwCb::Output(f) => f(&mut buf),
+                        PwCb::Output(f, _) => f(&mut buf),
                     }
                     std::thread::sleep(period);
                 }
@@ -1634,6 +1705,43 @@ pub(crate) mod tests {
         let be = fake_backend(FakeServer::new(Shows::Direct, Shows::Quieter, 2));
         let err = be.play_record(SPK, MIC, short_sweep()).unwrap_err();
         assert_eq!(refusal(err), pipewire::VOLUME_CHANGED);
+    }
+
+    #[test]
+    fn stop_abandons_the_capture_before_slow_final_checks() {
+        // The first two snapshots open and verify. A cancelled run has
+        // no result to validate, so it must not need a third snapshot.
+        let backend = || fake_backend(FakeServer::new(Shows::Direct, Shows::Unreadable, 2));
+        let mut sweep = short_sweep();
+        let stop = sweep.stop.clone();
+        sweep.progress = Some(crate::CaptureProgress(Arc::new(move |_, _| stop.stop())));
+        let cap = backend().play_record(SPK, MIC, sweep).unwrap();
+        assert!(cap.stopped && cap.samples.is_empty());
+        let level = LoopStreamRequest::new(vec![0.1; 480], 48_000);
+        let stop = level.stop.clone();
+        backend()
+            .play_loop(SPK, MIC, level, &mut |_| stop.stop())
+            .unwrap();
+    }
+
+    #[test]
+    fn missing_output_callbacks_fail_even_if_input_keeps_running() {
+        // A later route refusal bounds the test if the watchdog is broken.
+        let mut be = fake_backend(FakeServer::new(Shows::Direct, Shows::ThroughEffects, 2));
+        be.pw_open = |name, input, rate, channels, make, errors| {
+            let make: MakeCb<'_> = if input {
+                make
+            } else {
+                Box::new(|_| PwCb::Input(Box::new(|_| {})))
+            };
+            fake_open(name, input, rate, channels, make, errors)
+        };
+        let req = LoopStreamRequest::new(vec![0.1; 480], 48_000);
+        let err = be.play_loop(SPK, MIC, req, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(&err, AudioError::Backend(m) if m.contains("stopped responding")),
+            "{err}"
+        );
     }
 
     /// A graph source whose snapshot panics (the watcher thread dies).
