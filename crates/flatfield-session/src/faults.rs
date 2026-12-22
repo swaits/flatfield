@@ -354,7 +354,11 @@ fn every_save_step_survives_disk_full_and_process_death() {
                     });
                     let result = record(&path);
                     assert_eq!(TRACE.take().calls[..n], calls[..n], "operation {n}");
-                    assert!(result.is_err(), "lost the error at {n} ({call})");
+                    let error = result.expect_err("a failed save must never report success");
+                    assert!(
+                        matches!(&error, SessionError::Io(e) if e.kind() == io::ErrorKind::StorageFull),
+                        "lost the full-disk error at {n} ({call}): {error:?}"
+                    );
                     no_temps(&root);
                     failures += 1;
                 } else {
@@ -382,6 +386,47 @@ fn every_save_step_survives_disk_full_and_process_death() {
 }
 
 #[test]
+fn disk_full_while_writing_a_large_zip_directory_preserves_the_previous_file() {
+    let dir = std::env::temp_dir().join(format!("flatfield-pack-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.flatfield");
+    prepare(&path, true);
+    let mut session = Session::open(&path).unwrap().session;
+    // Force the ZIP directory itself to spill beyond the file buffer.
+    for i in 1..160 {
+        let mut export = session.exports[0].clone();
+        export.id = format!("export-{i}");
+        session.exports.push(export);
+    }
+    TRACE.take();
+    session.save(&path).unwrap();
+    let calls = TRACE.take().calls;
+    prepare(&path, true);
+    let original = fs::read(&path).unwrap();
+    let mut writes = 0;
+    for (i, &call) in calls.iter().enumerate() {
+        if call != "write" {
+            continue;
+        }
+        TRACE.replace(Trace {
+            fail_at: i + 1,
+            ..Trace::default()
+        });
+        let error = session.save(&path).unwrap_err();
+        assert!(
+            matches!(&error, SessionError::Io(e) if e.kind() == io::ErrorKind::StorageFull),
+            "lost the full-disk error at write {i}: {error:?}"
+        );
+        no_temps(&dir);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        writes += 1;
+    }
+    eprintln!("large archive: {writes} failed writes");
+    assert!(writes > 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn read_limits_are_checked_before_consuming_the_data() {
     struct NeverRead;
     impl io::Read for NeverRead {
@@ -405,7 +450,7 @@ fn read_limits_are_checked_before_consuming_the_data() {
     let mut bytes = io::Cursor::new(Vec::new());
     crate::encode_flac_24bit(&mut bytes, 48_000, &[0.25; 128]).unwrap();
     let mut left = 128;
-    crate::flac_io::decode_bounded(bytes.get_ref(), &mut left).unwrap();
+    crate::flac_io::decode_cap(bytes.get_ref(), &mut left).unwrap();
     assert_eq!(left, 0);
-    assert!(crate::flac_io::decode_bounded(bytes.get_ref(), &mut left).is_err());
+    assert!(crate::flac_io::decode_cap(bytes.get_ref(), &mut left).is_err());
 }

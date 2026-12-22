@@ -85,12 +85,10 @@ pub fn encode_flac_24bit<W: Write + Seek>(
     let opts = Options::default().no_padding().no_seektable();
     let mut flac =
         FlacSampleWriter::new(writer, opts, sample_rate_hz, 24, 1, Some(pcm.len() as u64))
-            .map_err(|e| SessionError::Flac(e.to_string()))?;
+            .map_err(std::io::Error::from)?;
 
-    flac.write(&pcm)
-        .map_err(|e| SessionError::Flac(e.to_string()))?;
-    flac.finalize()
-        .map_err(|e| SessionError::Flac(e.to_string()))?;
+    flac.write(&pcm).map_err(std::io::Error::from)?;
+    flac.finalize().map_err(std::io::Error::from)?;
     Ok(())
 }
 
@@ -111,13 +109,10 @@ pub fn write_flac_file_sync(
 /// and exact sample count) a 24-bit mono FLAC byte slice.
 pub fn decode_flac_24bit(bytes: &[u8]) -> Result<(u32, Vec<f32>), SessionError> {
     let mut left = u64::MAX;
-    decode_bounded(bytes, &mut left)
+    decode_cap(bytes, &mut left)
 }
 
-pub(crate) fn decode_bounded(
-    bytes: &[u8],
-    left: &mut u64,
-) -> Result<(u32, Vec<f32>), SessionError> {
+pub(crate) fn decode_cap(bytes: &[u8], left: &mut u64) -> Result<(u32, Vec<f32>), SessionError> {
     if bytes.is_empty() {
         return Err(SessionError::Flac("empty FLAC stream".to_string()));
     }

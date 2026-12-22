@@ -14,7 +14,7 @@ use serde::Deserialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::flac_io::{decode_bounded, encode_flac_24bit, write_flac_file_sync};
+use crate::flac_io::{decode_cap, encode_flac_24bit, write_flac_file_sync};
 use crate::model::{
     CURRENT_SCHEMA_VERSION, CalibrationCopy, CalibrationFile, CalibrationManifest, CaptureEntry,
     CaptureKind, ExportRecord, Manifest, OpenedSession, Session, SessionCapture, SessionError,
@@ -113,8 +113,7 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, SessionError> {
         });
     }
     let manifest: Manifest = serde_json::from_slice(bytes)?;
-    // The setup screen allows up to 999 seats. Old files can omit the plan
-    // or list sparse, one-based IDs, so check membership rather than length.
+    // Setup allows 999 seats. Legacy plans may be absent or use sparse one-based IDs.
     let invalid = || SessionError::Corrupt("Invalid listening positions or sweep settings.".into());
     let spots: BTreeSet<_> = manifest.spots.iter().map(|s| s.index).collect();
     if spots.len() != manifest.spots.len() || spots.iter().any(|s| !(1..=999).contains(s)) {
@@ -230,7 +229,10 @@ impl Session {
             fs::create_dir_all(parent)?;
         }
 
-        atomic(path, |f| self.pack(ZipWriter::new_stream(f)))
+        match atomic(path, |f| self.pack(ZipWriter::new_stream(f))) {
+            Err(SessionError::Zip(zip::result::ZipError::Io(e))) => Err(e.into()),
+            result => result,
+        }
     }
 
     fn pack<W: Write + std::io::Seek>(&self, mut zip: ZipWriter<W>) -> Result<(), SessionError> {
@@ -446,9 +448,7 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
             Err(e) => Err(SessionError::Zip(e)),
         };
     if archive.len() > 16_384 {
-        return Err(SessionError::Corrupt(
-            "Too many files in this measurement.".into(),
-        ));
+        return Err(SessionError::Corrupt("Too many session files.".into()));
     }
 
     let manifest_bytes = read_zip_bytes(&mut archive, "manifest.json")?.ok_or_else(|| {
@@ -482,7 +482,7 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
         let bytes = read_zip_bytes(&mut archive, &zip_path)?.ok_or_else(|| {
             SessionError::Corrupt(format!("Missing capture file in archive: {zip_path}"))
         })?;
-        let (rate, samples) = decode_bounded(&bytes, &mut samples_left)?;
+        let (rate, samples) = decode_cap(&bytes, &mut samples_left)?;
         if rate != entry.input_sample_rate_hz {
             return Err(SessionError::Corrupt(format!(
                 "Sample rate mismatch in {zip_path}: FLAC header says {rate} Hz, manifest says {} Hz",
@@ -538,7 +538,7 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
             let flac_bytes = read_zip_bytes(&mut archive, &cap_path)?.ok_or_else(|| {
                 SessionError::Corrupt(format!("Missing verify capture in archive: {cap_path}"))
             })?;
-            let (rate, samples) = decode_bounded(&flac_bytes, &mut samples_left)?;
+            let (rate, samples) = decode_cap(&flac_bytes, &mut samples_left)?;
             if rate != entry.input_sample_rate_hz {
                 return Err(SessionError::Corrupt(format!(
                     "Verify capture sample rate mismatch in {cap_path}: {rate} vs {}",
@@ -604,7 +604,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
         referenced.insert(entry.file.clone());
         let cap_path = captures_dir.join(&entry.file);
         match read(&cap_path).and_then(|b| {
-            let (rate, samples) = decode_bounded(&b, &mut samples_left)?;
+            let (rate, samples) = decode_cap(&b, &mut samples_left)?;
             if rate != entry.input_sample_rate_hz {
                 return Err(SessionError::Corrupt("rate mismatch".to_string()));
             }
@@ -668,7 +668,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
                     break;
                 }
                 match read(&verify_dir.join(&entry.file))
-                    .and_then(|b| decode_bounded(&b, &mut samples_left))
+                    .and_then(|b| decode_cap(&b, &mut samples_left))
                 {
                     Ok((rate, samples)) if rate == entry.input_sample_rate_hz => {
                         run_caps.push(SessionCapture { entry, samples });
@@ -812,7 +812,7 @@ impl AutosaveSession {
             session: opened.session.clone(),
             _lock,
         };
-        if unpack {
+        if unpack || me.session.manifest.schema_version == 1 {
             me.persist_exports_and_verify()?;
             me.set_decisions(opened.session.decisions.clone())?;
             me.set_calibration(opened.session.calibration.clone())?;

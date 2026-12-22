@@ -282,6 +282,27 @@ fn simultaneous_creates_and_resumes_have_one_writer() {
 }
 
 #[test]
+fn resuming_legacy_work_installs_settings_before_upgrading_its_manifest() {
+    let dir = TempDir::new("v1-work");
+    let path = dir.path().join("legacy.flatfield");
+    let work = work_dir_for(&path);
+    let mut legacy = rich_manifest();
+    legacy.schema_version = 1;
+    fs::create_dir(&work).unwrap();
+    fs::write(
+        work.join("manifest.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let (mut writer, _) = AutosaveSession::resume(&path).unwrap();
+    writer.update_manifest(|m| m.notes.clear()).unwrap();
+    drop(writer);
+    let recovered = Session::open(&path).unwrap().session;
+    assert_eq!(recovered.manifest.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(recovered.decisions, json!({}));
+}
+
+#[test]
 fn damaged_or_missing_settings_do_not_silently_reset() {
     let dir = TempDir::new("settings");
     let path = dir.path().join("settings.flatfield");
