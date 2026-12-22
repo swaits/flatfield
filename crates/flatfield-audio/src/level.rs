@@ -685,7 +685,7 @@ pub fn run_level(
                     .filter_map(|b| b.signal_spl)
                     .fold(f64::NEG_INFINITY, f64::max);
                 quiet.seen += 1;
-                quiet.best = quiet.best.max(snr);
+                quiet.below = if snr < HEARD_DB { quiet.below + 1 } else { 0 };
                 let waking = end < woken;
                 // Our sound is in the microphone: found, or past any wake when it cannot
                 // be looked for (another rate).
@@ -739,8 +739,9 @@ pub fn run_level(
                 } else if heard {
                     // Heard and under the limit: straight to the measuring level.
                     (decided && loudest.is_finite()).then_some(0.0)
-                } else if (found || !waking) && quiet.seen >= 2 && quiet.best < HEARD_DB {
-                    // Unheard all step: one step up is no louder than the noise bound allows.
+                } else if (found || !waking) && quiet.below >= DECIDE_UPDATES {
+                    // Unheard for three readings: one step up is no louder than the noise
+                    // bound allows.
                     if rise < 1.0 {
                         ended(&mut update, LevelEnd::NotHeard, &stop);
                         None
@@ -876,8 +877,8 @@ struct Step {
     from: usize,
     settle: usize,
     seen: usize,
-    /// The best signal over the room noise read at this step, dB.
-    best: f64,
+    /// Readings in a row not heard over the room noise.
+    below: usize,
     unheard_from: Option<usize>,
     /// Stepped down to check the loud sound follows the test sound: its level at
     /// the ear one step louder, dB.
@@ -891,7 +892,7 @@ impl Step {
             from,
             settle,
             seen: 0,
-            best: f64::NEG_INFINITY,
+            below: 0,
             unheard_from: None,
             check,
         }
@@ -904,6 +905,14 @@ mod tests {
     use crate::FakeBackend;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    /// A request for a simulated room: its audio runs ahead of real time, so no wall
+    /// clock (a busy test machine must not read as a pause; one test sets its own).
+    fn sim_req(o: &str, i: &str) -> LevelRequest {
+        let mut r = LevelRequest::new(o, i);
+        r.wall_s = || 0.0;
+        r
+    }
 
     /// Deterministic white noise at linear RMS `rms`.
     fn white(len: usize, rms: f64) -> Vec<f64> {
@@ -978,7 +987,7 @@ mod tests {
         });
         be.ambient = white(48_000, 1e-4);
         be.loop_speedup = 0.0;
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.ear_limit_spl = limit;
         req.max_updates = Some(150);
         let out = run_level(&be, req, &mut |u| {
@@ -1049,7 +1058,7 @@ mod tests {
             |r| r.noise_s = f64::NAN,
         ];
         for (i, bad) in cases.iter().enumerate() {
-            let mut req = LevelRequest::new("o", "i");
+            let mut req = sim_req("o", "i");
             req.ear_limit_spl = 85.0;
             req.max_updates = Some(30);
             bad(&mut req);
@@ -1140,7 +1149,7 @@ mod tests {
         let gain = Arc::new(AtomicU64::new(0.01f64.to_bits())); // ~58 dB SPL per band
         let plays = Arc::new(AtomicUsize::new(0));
         let be = knob_backend(Arc::clone(&gain), Arc::clone(&plays), 1e-4);
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.max_updates = Some(400);
         let stop = req.stop.clone();
         let mut seen: Vec<Instruction> = Vec::new();
@@ -1178,7 +1187,7 @@ mod tests {
         let gain = Arc::new(AtomicU64::new(0.04f64.to_bits()));
         let plays = Arc::new(AtomicUsize::new(0));
         let be = knob_backend(gain, plays, 1e-4);
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.max_updates = Some(60);
         let mut times: Vec<f64> = Vec::new();
         run_level(&be, req, &mut |u| {
@@ -1201,7 +1210,7 @@ mod tests {
     fn noise_plays_on_every_measured_channel_at_equal_level() {
         let gain = Arc::new(AtomicU64::new(0.04f64.to_bits()));
         let be = knob_backend(gain, Arc::new(AtomicUsize::new(0)), 1e-4);
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.output_channels = vec![0, 1];
         // Past the quiet start, at the measuring level.
         req.max_updates = Some(40);
@@ -1219,7 +1228,7 @@ mod tests {
         let plays = Arc::new(AtomicUsize::new(0));
         // White noise at -40 dBFS RMS: ~62 dB SPL broadband, ~50+ per octave.
         let be = knob_backend(gain, Arc::clone(&plays), 0.01);
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.max_updates = Some(5);
         let out = run_level(&be, req, &mut |_| {}).unwrap();
         assert!(out.room_too_loud);
@@ -1240,7 +1249,7 @@ mod tests {
         for (i, s) in be.ambient.iter_mut().take(2_400).enumerate() {
             *s += 0.3 * (i as f64 * 0.37).sin() * (-(i as f64) / 600.0).exp();
         }
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.max_updates = Some(1);
         let out = run_level(&be, req, &mut |_| {}).unwrap();
         assert!(!out.room_too_loud, "{:?}", out.last.noise_spl);
@@ -1251,7 +1260,7 @@ mod tests {
         let gain = Arc::new(AtomicU64::new(0.04f64.to_bits()));
         let plays = Arc::new(AtomicUsize::new(0));
         let be = knob_backend(gain, plays, 1e-4);
-        let req = LevelRequest::new("o", "i");
+        let req = sim_req("o", "i");
         let stop = req.stop.clone();
         let mut count = 0;
         let out = run_level(&be, req, &mut |u| {
@@ -1288,7 +1297,7 @@ mod tests {
         });
         be.ambient = white(48_000, 1e-4);
         be.loop_speedup = 0.0;
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.max_updates = Some(24);
         let out = run_level(&be, req, &mut |_| {}).unwrap();
         let a = out.last.assessment.unwrap();
@@ -1355,7 +1364,7 @@ mod tests {
         });
         be.ambient = white(48_000, ambient);
         be.loop_speedup = 0.0;
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.ear_limit_spl = ear_limit;
         tweak(&mut req);
         let stop = req.stop.clone();
@@ -1538,7 +1547,7 @@ mod tests {
         });
         be.ambient = white(48_000, 1e-4);
         be.loop_speedup = 0.0;
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.ear_limit_spl = 79.0;
         req.max_updates = Some(120);
         run_level(&be, req, &mut |_| {}).unwrap()
@@ -1608,7 +1617,7 @@ mod tests {
         });
         speech.ambient = white(48_000, 1e-4);
         speech.loop_speedup = 0.0;
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.ear_limit_spl = 79.0;
         let out = run_level(&speech, req, &mut |_| {}).unwrap();
         eprintln!(
@@ -1632,7 +1641,7 @@ mod tests {
             });
             agc.ambient = white(48_000, 1e-4);
             agc.loop_speedup = 0.0;
-            let mut req = LevelRequest::new("o", "i");
+            let mut req = sim_req("o", "i");
             req.ear_limit_spl = 79.0;
             let out = run_level(&agc, req, &mut |_| {}).unwrap();
             let end = out.last.ended;
@@ -1661,7 +1670,7 @@ mod tests {
         let mut be = FakeBackend::delay_gain(240, 0.01).with_rates(44_100, 44_100);
         be.ambient = white(48_000, 1e-4);
         be.loop_speedup = 0.0;
-        let mut req = LevelRequest::new("o", "i");
+        let mut req = sim_req("o", "i");
         req.allow_rate_mismatch = true;
         req.wall_s = wall;
         req.max_updates = Some(400);
@@ -1703,7 +1712,7 @@ mod tests {
         }
         let mut be = FakeBackend::delay_gain(0, 0.1);
         be.ambient = white(48_000, 1e-4);
-        let req = LevelRequest::new("o", "i");
+        let req = sim_req("o", "i");
         let stop = req.stop.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1716,7 +1725,7 @@ mod tests {
     }
 
     fn req_noise() -> f64 {
-        LevelRequest::new("o", "i").noise_s
+        sim_req("o", "i").noise_s
     }
 
     /// The amplifier turned up 20 dB while the sound plays at the measuring level:
