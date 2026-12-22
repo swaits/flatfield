@@ -329,11 +329,7 @@ pub fn probe(
         let drive = drive_db(base, Some(&f), lift);
         let mut r = base.clone();
         r.level_dbfs = level + lift;
-        let m = match play(&r, Some(&f)) {
-            Ok(m) => m,
-            Err(MeasureError::Clipped) => break,
-            Err(e) => return Err(e),
-        };
+        let m = play(&r, Some(&f))?;
         let l = levels(&remove(&m.ir, &f.filters, f.gain_db), &centres, base.preset);
         // A level change either way is the speaker not following what it was given:
         // compressing (a driver at its limit) or rattling (louder than played).
@@ -342,6 +338,9 @@ pub fn probe(
         lim.learn(&drive, &short, &thd, &thd0);
         for (m, d) in most.iter_mut().zip(&drive) {
             *m = m.max(*d);
+        }
+        if m.clipping {
+            break;
         }
     }
     let held_by = (0..n)

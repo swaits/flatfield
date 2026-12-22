@@ -713,7 +713,7 @@ fn bark(y: &mut [f64]) {
     let at = y.len() / 2;
     let mut rng = Rng::new(99);
     for v in &mut y[at..at + 9_600] {
-        *v += 0.3 * rng.gaussian();
+        *v += 0.15 * rng.gaussian();
     }
 }
 

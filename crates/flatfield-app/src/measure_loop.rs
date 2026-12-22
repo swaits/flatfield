@@ -583,6 +583,82 @@ fn play_channel(
         .ok_or(MeasureError::Stopped)
 }
 
+/// Play one sweep (either all speakers together or a temporary probe push step) with
+/// dropout retakes. Probe push steps never keep takes so they allow inspecting clipped
+/// probe output to record the distortion/clip ceiling.
+fn play_one(
+    backend: &dyn Backend,
+    r: &MeasureRequest,
+    also: &[usize],
+    target_label: &str,
+    round: usize,
+    refuse_clipping: bool,
+    events: &Sender<SpotEvent>,
+) -> Result<MeasureResult, MeasureError> {
+    let fs = f64::from(r.sample_rate);
+    let p = r.preset.params(fs, 1.0);
+    let tail = batch_tail_samples(r);
+    let mut dropouts = 0;
+    let send = |phase: Phase, peak: Option<f64>, left_s: f64| {
+        let _ = events.send(SpotEvent {
+            target: target_label.into(),
+            repeat: round,
+            of: round,
+            phase,
+            input_peak_dbfs: peak,
+            overall: 0.0,
+            total_remaining_s: left_s,
+        });
+    };
+    loop {
+        let tx = events.clone();
+        let rp = RefParams::default_at(fs);
+        let plan = StimulusPlan::new(1, 0, 0, &Sweep::new(p), &rp, r.tail_s);
+        let label = target_label.to_string();
+        let progress = CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
+            let phase = if pos >= plan.sweep_pos && pos < plan.sweep_pos + p.len {
+                let m = pos - plan.sweep_pos;
+                Phase::Sweep {
+                    freq_hz: p.freq_at(m as f64),
+                    progress: m as f64 / p.len as f64,
+                    elapsed_s: m as f64 / fs,
+                    remaining_s: (p.len - m) as f64 / fs,
+                }
+            } else {
+                Phase::TimingChirp
+            };
+            let _ = tx.send(SpotEvent {
+                target: label.clone(),
+                repeat: round,
+                of: round,
+                phase,
+                input_peak_dbfs: Some(20.0 * peak.max(1e-12).log10()),
+                overall: 0.0,
+                total_remaining_s: (plan.len.saturating_sub(pos) + tail) as f64 / fs,
+            });
+        }));
+        match play_takes(backend, r.clone(), also, 1, Some(progress)) {
+            Ok(batch) => {
+                send(Phase::Analyzing, None, 0.0);
+                let res = analyze_batch(&batch, r)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Err(MeasureError::Stopped))?;
+                if refuse_clipping && res.clipping {
+                    return Err(MeasureError::Clipped);
+                }
+                return Ok(res);
+            }
+            Err(MeasureError::Audio(AudioError::Backend(m)))
+                if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
+            {
+                dropouts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Play the sweep on every speaker at once (one stimulus on every output) through
 /// `filter` (`None`: the plain sweep).
 fn play_together(
@@ -599,67 +675,7 @@ fn play_together(
     r.ref_channel = primary;
     r.sweep_filter = filter.cloned();
     let also: Vec<usize> = req.channels[1..].iter().map(|c| c.index).collect();
-    let fs = f64::from(r.sample_rate);
-    let p = r.preset.params(fs, 1.0);
-    let tail = batch_tail_samples(&r);
-    let mut dropouts = 0;
-    let send = |phase: Phase, peak: Option<f64>, left_s: f64| {
-        let _ = events.send(SpotEvent {
-            target: TOGETHER_LABEL.into(),
-            repeat: round,
-            of: round,
-            phase,
-            input_peak_dbfs: peak,
-            overall: 0.0,
-            total_remaining_s: left_s,
-        });
-    };
-    loop {
-        let tx = events.clone();
-        let rp = RefParams::default_at(fs);
-        let plan = StimulusPlan::new(1, 0, 0, &Sweep::new(p), &rp, r.tail_s);
-        let progress = CaptureProgress(Arc::new(move |pos: usize, peak: f64| {
-            let phase = if pos >= plan.sweep_pos && pos < plan.sweep_pos + p.len {
-                let m = pos - plan.sweep_pos;
-                Phase::Sweep {
-                    freq_hz: p.freq_at(m as f64),
-                    progress: m as f64 / p.len as f64,
-                    elapsed_s: m as f64 / fs,
-                    remaining_s: (p.len - m) as f64 / fs,
-                }
-            } else {
-                Phase::TimingChirp
-            };
-            let _ = tx.send(SpotEvent {
-                target: TOGETHER_LABEL.into(),
-                repeat: round,
-                of: round,
-                phase,
-                input_peak_dbfs: Some(20.0 * peak.max(1e-12).log10()),
-                overall: 0.0,
-                total_remaining_s: (plan.len.saturating_sub(pos) + tail) as f64 / fs,
-            });
-        }));
-        match play_takes(backend, r.clone(), &also, 1, Some(progress)) {
-            Ok(batch) => {
-                send(Phase::Analyzing, None, 0.0);
-                let res = analyze_batch(&batch, &r)
-                    .into_iter()
-                    .next()
-                    .unwrap_or(Err(MeasureError::Stopped))?;
-                if res.clipping {
-                    return Err(MeasureError::Clipped);
-                }
-                return Ok(res);
-            }
-            Err(MeasureError::Audio(AudioError::Backend(m)))
-                if is_dropout(&m) && dropouts < MAX_DROPOUT_RETAKES =>
-            {
-                dropouts += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    play_one(backend, &r, &also, TOGETHER_LABEL, round, true, events)
 }
 
 /// Run `take` again while it fails on a timing error (up to [`MAX_TIMING_RETAKES`] times)
@@ -947,11 +963,20 @@ pub fn run_spot(
             let mut play = |r: &MeasureRequest, f: Option<&SweepFilter>| {
                 let beeps = std::mem::take(&mut first);
                 let mut r_try = r.clone();
-                r_try.level_dbfs = r_try.level_dbfs.min(play_level);
+                if f.is_none() {
+                    r_try.level_dbfs = r_try.level_dbfs.min(play_level);
+                }
                 let m =
                     with_spoiled_retakes(req, &sh, &mut r_try, f.is_none(), |req_try, attempt| {
                         let lead = beeps && attempt == 0;
                         let delay = if lead { req.countdown_s } else { 0.0 };
+                        if let Some(sf) = f {
+                            let mut rp = req_try.clone();
+                            rp.output_channel = ch.index;
+                            rp.ref_channel = ch.index;
+                            rp.sweep_filter = Some(sf.clone());
+                            return play_one(backend, &rp, &[], &ch.label, 1, false, events);
+                        }
                         play_channel(backend, req_try, ch, f, delay, lead, 0.0, events)
                     })?;
                 if f.is_none() {
