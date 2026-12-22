@@ -453,8 +453,7 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     }
     assert!(
         h.query_by_label_contains(
-            "Hold the mic about 2 cm from the left speaker — a finger's width — pointing at \
-             the grille"
+            "Hold the mic 2 cm from the left speaker, then press Measure left speaker up close"
         )
         .is_some(),
         "the card asks for the left speaker up close"
@@ -477,7 +476,7 @@ fn quiet_laptop_bass_is_measured_up_close_and_joined() {
     assert_eq!(h.state().error_message(), None);
     h.run_steps(2);
     assert!(
-        h.query_by_label_contains("Hold the mic about 2 cm from the right speaker")
+        h.query_by_label_contains("Hold the mic 2 cm from the right speaker")
             .is_some(),
         "then the right"
     );
@@ -907,7 +906,7 @@ fn each_speaker_up_close_is_one_check_and_one_sweep_that_is_kept() {
         h.run_steps(2);
         assert!(
             h.query_by_label_contains(
-                "A quick level check, then one sweep: about 15 seconds with the countdown"
+                "Takes about 15 s"
             )
             .is_some(),
             "the card says how long it takes"
@@ -991,8 +990,7 @@ fn heard_db(c: &flatfield_session::SessionCapture) -> f64 {
 }
 
 fn card_says_speaker(h: &Harness<'_, FlatfieldApp>) -> bool {
-    h.query_by_label_contains("Hold the mic about 2 cm")
-        .is_some()
+    h.query_by_label_contains("Bass up close").is_some()
 }
 
 /// Press `button`, then do what the screen says before the first sound: put the mic at the
