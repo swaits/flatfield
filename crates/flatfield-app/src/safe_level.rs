@@ -22,6 +22,7 @@
 use crate::plot::{MeasuredCurve, NEARFIELD_F1_HZ};
 use flatfield_audio::level::LevelUpdate;
 use flatfield_audio::{MeasureError, MeasureRequest, MeasureResult, SweepFilter, SweepPreset};
+use flatfield_cal::Calibration;
 use flatfield_dsp::biquad::{Cascade, FilterSpec};
 use flatfield_dsp::level::LevelTargets;
 use flatfield_dsp::push::{self, Limits};
@@ -36,6 +37,18 @@ pub const EAR_LIMIT_SPL: f64 = 85.0;
 /// Held back when the mic has no calibration file, dB: its sensitivity is a typical
 /// figure, not this mic's.
 pub const UNCALIBRATED_MARGIN_DB: f64 = 6.0;
+/// The mic's sensitivity (RMS dBFS at 94 dB SPL) when the loudness it reads can be
+/// trusted; `None` makes the Level step take the uncalibrated path with its stricter
+/// margin. Trusted: a UMIK-2 file on Linux, where the sound server is asked to show
+/// the mic unmuted and at full volume before every run. A UMIK-1's absolute figure is
+/// not established (see [`Calibration::sensitivity_dbfs_at_94`]), and on Mac and
+/// Windows nothing yet checks the system's input volume, so those read as unknown.
+#[must_use]
+pub fn trusted_sensitivity(cal: &Calibration) -> Option<f64> {
+    cal.sensitivity_dbfs_at_94()
+        .filter(|_| cfg!(target_os = "linux"))
+}
+
 /// The probe's step, dB.
 pub const PROBE_STEP_DB: f64 = push::STEP_DB;
 /// A held band's filter width (about two thirds of an octave, so the whole band is cut).
@@ -381,6 +394,29 @@ mod tests {
         };
         let (db, _) = pre_ceiling(Some(&r), &base);
         assert!(db.iter().all(|d| *d < 1e-9), "{db:?}");
+    }
+
+    /// Item 2.3: a UMIK-1 header, with or without `AGain`, takes the stricter uncalibrated
+    /// margin at the same reading; a UMIK-2 file keeps its calibrated one.
+    #[test]
+    fn a_umik1_takes_the_uncalibrated_margin_and_a_umik2_does_not() {
+        let base = MeasureRequest::new("o", "i");
+        let ceiling = |header: &str| {
+            let cal = Calibration::parse(&format!("\"{header}\"\n20 0\n20000 0\n")).unwrap();
+            let r = LevelReading {
+                bands: vec![(100.0, 80.0), (1_000.0, 80.0)],
+                calibrated: trusted_sensitivity(&cal).is_some(),
+            };
+            pre_ceiling(Some(&r), &base).0
+        };
+        let umik2 = ceiling("Sens Factor =-10.73dB, AGain =18dB, SERNO: 8107550");
+        let with_gain = ceiling("Sens Factor =4.758dB, AGain =18dB, SERNO: 7076138");
+        let without = ceiling("Sens Factor =-23.07dB, SERNO: 7000461");
+        assert_eq!(with_gain, without);
+        for (u2, u1) in umik2.iter().zip(&without) {
+            assert!((u2 - 5.0).abs() < 1e-9, "UMIK-2: {u2}");
+            assert!(*u1 < 1e-9, "UMIK-1: {u1}");
+        }
     }
 
     #[test]

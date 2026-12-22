@@ -1441,6 +1441,14 @@ pub enum Refusal {
         was: Option<String>,
         now: Option<String>,
     },
+    /// The chosen microphone is muted in the person's sound settings.
+    SourceMuted { id: u64 },
+    /// The chosen microphone's own volume is not at 100 % (`level` is the
+    /// linear factor the server reports).
+    SourceNotFull { id: u64, level: f64 },
+    /// The microphone's mute or volume changed during a run (the inner cause
+    /// says how).
+    SourceChanged(Box<Refusal>),
     /// The graph could not be read during or at the end of a run.
     UnreadableDuringRun,
     /// The route changed during a run (the inner cause says how).
@@ -1481,6 +1489,9 @@ impl Refusal {
             Self::WrongPeer { capture, peer, .. } => wrong_route(peer, *capture),
             Self::NotHardware { capture, name, .. } => wrong_route(name, *capture),
             Self::VolumeNotUnity { .. } | Self::VolumeUnknown { .. } => CANNOT_SET_VOLUME.into(),
+            Self::SourceMuted { .. } => MIC_MUTED.into(),
+            Self::SourceNotFull { .. } => MIC_TURNED_DOWN.into(),
+            Self::SourceChanged(_) => MIC_CHANGED.into(),
             Self::UnreadableDuringRun => CHECK_FAILED.into(),
             Self::RouteChanged(_) => ROUTE_CHANGED.into(),
             Self::VolumeChanged(_) => VOLUME_CHANGED.into(),
@@ -1549,6 +1560,12 @@ impl std::fmt::Display for Refusal {
                 was.as_deref().unwrap_or("no card"),
                 now.as_deref().unwrap_or("no card")
             ),
+            Self::SourceMuted { id } => write!(f, "microphone node {id} is muted"),
+            Self::SourceNotFull { id, level } => write!(
+                f,
+                "microphone node {id} is at {level:.3} of full volume (linear)"
+            ),
+            Self::SourceChanged(r) => write!(f, "microphone changed during the run: {r}"),
             Self::UnreadableDuringRun => {
                 f.write_str("sound server graph unreadable during the run")
             }
@@ -1611,6 +1628,23 @@ pub const CANNOT_SET_VOLUME: &str = "Flatfield couldn't confirm that its own vol
 pub const CHECK_FAILED: &str = "Flatfield couldn't check where its sound went during the \
      measurement, so the result was thrown away. Press Try again; if it keeps happening, \
      restart your computer's sound (or log out and in).";
+
+/// Plain message when the chosen microphone is muted. Flatfield never changes
+/// the person's volume, so it says where to turn it up.
+pub const MIC_MUTED: &str = "Your microphone is muted in your computer's sound settings, so it \
+     can't hear the speakers. Unmute it, then press Try again. Flatfield never changes your \
+     volume.";
+
+/// Plain message when the microphone's volume is below full: its readings would \
+/// not be the real loudness.
+pub const MIC_TURNED_DOWN: &str = "Your microphone's volume is turned down in your computer's \
+     sound settings, so the loudness it reads would be wrong. Turn it up to 100 %, then press \
+     Try again. Flatfield never changes your volume.";
+
+/// Plain message when the microphone was muted or turned down during a run.
+pub const MIC_CHANGED: &str = "The microphone's volume or mute changed during the measurement, \
+     so the result was thrown away. Leave the microphone's volume at 100 % while it measures, \
+     then press Try again.";
 
 /// Plain message when the route changed during a run.
 pub const ROUTE_CHANGED: &str = "Another app moved Flatfield's sound during the measurement, \
@@ -1722,6 +1756,57 @@ pub fn gain(n: &PwNode) -> Gain {
     }
 }
 
+/// A capture source's own volume, as the person's sound settings leave it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SourceGain {
+    /// Unmuted and within half a dB of 100 %.
+    Full,
+    Muted,
+    /// Reported below (or above) 100 %: the linear factor.
+    NotFull(f64),
+    /// Neither volume nor channel volumes reported: not judged either way.
+    Unknown,
+}
+
+/// A source at a factor within this many dB of 1 counts as full.
+const SOURCE_FULL_TOLERANCE_DB: f64 = 0.5;
+
+/// The microphone node's gain: mute, then the quietest channel times the node
+/// volume. The volume on a node with a hardware slider shows in
+/// `channelVolumes` too.
+#[must_use]
+pub fn source_gain(n: &PwNode) -> SourceGain {
+    if n.mute == Some(true) {
+        return SourceGain::Muted;
+    }
+    if n.volume.is_none() && n.channel_volumes.is_empty() {
+        return SourceGain::Unknown;
+    }
+    let quietest = n
+        .channel_volumes
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let level = n.volume.unwrap_or(1.0) * if quietest.is_finite() { quietest } else { 1.0 };
+    if level.abs() > 0.0 && (20.0 * level.log10()).abs() <= SOURCE_FULL_TOLERANCE_DB {
+        SourceGain::Full
+    } else {
+        SourceGain::NotFull(level)
+    }
+}
+
+/// The refusal for a chosen microphone that is muted or turned down, if any.
+fn source_refusal(g: &PwGraph, expect: &[(u64, bool)]) -> Option<Refusal> {
+    expect
+        .iter()
+        .filter(|&&(_, capture)| capture)
+        .find_map(|&(id, _)| match source_gain(g.node_by_id(id)?) {
+            SourceGain::Muted => Some(Refusal::SourceMuted { id }),
+            SourceGain::NotFull(level) => Some(Refusal::SourceNotFull { id, level }),
+            SourceGain::Full | SourceGain::Unknown => None,
+        })
+}
+
 /// The refusal for a stream not shown at unity, if any.
 fn gain_refusal(n: &PwNode) -> Option<Refusal> {
     let (stream, volume, mute, channels) = (n.id, n.volume, n.mute, n.channel_volumes.clone());
@@ -1776,6 +1861,10 @@ pub fn verify_streams_for(
             Route::Wrong(r) => return Err(r),
             Route::Pending(r) => r,
             Route::Direct => {
+                // The person's own volume: refused, never set.
+                if let Some(r) = source_refusal(&g, expect) {
+                    return Err(r);
+                }
                 let mut off = None;
                 for n in g.streams_of(pid) {
                     if let Some(r) = gain_refusal(n) {
@@ -1838,6 +1927,9 @@ pub fn recheck_streams_for(
                 now,
             })));
         }
+    }
+    if let Some(r) = source_refusal(&g, expect) {
+        return Err(Refusal::SourceChanged(Box::new(r)));
     }
     if let Some(r) = g.streams_of(pid).find_map(gain_refusal) {
         debug_assert!(r.is_volume());
@@ -2131,6 +2223,54 @@ mod tests {
                 "{class}"
             );
         }
+    }
+
+    /// The microphone's own volume (the person's sound settings, never ours to
+    /// change): muted or turned down is refused at the start and during a run, at
+    /// 100 % passes, and an unreported volume is not refused. Audit AUDIO-2: the
+    /// source at 1, 0.5, 0.125 and mute all passed before.
+    #[test]
+    fn a_muted_or_turned_down_microphone_is_refused() {
+        let g = parse_dump(FRESH).unwrap();
+        let pid = pid_of(&g, "Stream/Input/Audio");
+        let mic = hw(&g, MIC);
+        let expect = [(mic, true)];
+        let routes = g.card_routes_of(&expect);
+        let cases = [
+            // (source volume, channel volumes, mute, passes)
+            (Some(1.0), vec![1.0, 1.0], false, true),
+            (Some(1.0), vec![0.5, 0.5], false, false),
+            (Some(1.0), vec![0.125, 0.125], false, false),
+            (Some(1.0), vec![1.0, 0.5], false, false),
+            (Some(0.5), vec![1.0, 1.0], false, false),
+            (Some(1.0), vec![1.0, 1.0], true, false),
+            (Some(1.0), vec![0.97, 0.97], false, true), // within half a dB
+            (None, vec![], false, true),                // not reported: not refused
+        ];
+        for (volume, channels, mute, passes) in cases {
+            let mut q = g.clone();
+            let n = q.nodes.iter_mut().find(|n| n.id == mic).unwrap();
+            (n.volume, n.channel_volumes, n.mute) = (volume, channels.clone(), Some(mute));
+            let src = Settable::new(Some(q), true);
+            let start = verify_streams_for(&src, pid, &expect, SHORT);
+            let during = recheck_streams_for(&src, pid, &expect, &routes);
+            let what = format!("{volume:?} {channels:?} mute {mute}");
+            assert_eq!(start.is_ok(), passes, "start: {what}: {start:?}");
+            assert_eq!(during.is_ok(), passes, "during: {what}: {during:?}");
+            if !passes {
+                let text = start.unwrap_err().message();
+                assert!(text.contains("microphone"), "{text}");
+                assert!(text.contains("Try again"), "{text}");
+                assert_eq!(during.unwrap_err().message(), MIC_CHANGED, "{what}");
+                assert_eq!(src.sets(), 0, "never changes the person's volume: {what}");
+            }
+        }
+        // The refusals say which: muted is not turned down.
+        let mut q = g.clone();
+        let n = q.nodes.iter_mut().find(|n| n.id == mic).unwrap();
+        n.mute = Some(true);
+        let r = verify_streams_for(&Settable::new(Some(q), true), pid, &expect, SHORT).unwrap_err();
+        assert!(r.message().contains("muted"), "{}", r.message());
     }
 
     /// Every refusal path keeps refusing, each with its own cause, and no

@@ -252,7 +252,7 @@ fn level_request_in_bands(
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
     req.sensitivity_dbfs_at_94 = cal
-        .and_then(Calibration::sensitivity_dbfs_at_94)
+        .and_then(crate::safe_level::trusted_sensitivity)
         .unwrap_or(NOMINAL_SENSITIVITY_DBFS);
     req.cal_db = req
         .bands
@@ -2451,9 +2451,9 @@ impl FlatfieldApp {
                 .map(|u| {
                     crate::safe_level::LevelReading::from_update(
                         u,
-                        self.calibration
-                            .as_ref()
-                            .is_some_and(|c| c.cal.sensitivity_dbfs_at_94().is_some()),
+                        self.calibration.as_ref().is_some_and(|c| {
+                            crate::safe_level::trusted_sensitivity(&c.cal).is_some()
+                        }),
                     )
                 })
                 .or_else(|| self.assumed_reading.clone()),
@@ -4834,7 +4834,7 @@ impl FlatfieldApp {
                 let calibrated = self
                     .calibration
                     .as_ref()
-                    .is_some_and(|c| c.cal.sensitivity_dbfs_at_94().is_some());
+                    .is_some_and(|c| crate::safe_level::trusted_sensitivity(&c.cal).is_some());
                 let reading = crate::safe_level::LevelReading::from_update(v, calibrated);
                 let mut base = MeasureRequest::new("", "");
                 base.level_dbfs = v.digital_dbfs;
