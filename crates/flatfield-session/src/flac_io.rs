@@ -15,8 +15,7 @@
 //!   `8_388_607 / 8_388_608`; `< -1.0` (including `-inf`) clamps to `-1.0`.
 //! - **`NaN` and `-0.0`**: both decode as `+0.0`.
 
-use std::fs::File;
-use std::io::{BufWriter, Cursor, Seek, Write};
+use std::io::{Cursor, Seek, Write};
 use std::path::Path;
 
 use flac_codec::decode::{FlacSampleReader, Metadata, Verified, verify_reader};
@@ -86,12 +85,10 @@ pub fn encode_flac_24bit<W: Write + Seek>(
     let opts = Options::default().no_padding().no_seektable();
     let mut flac =
         FlacSampleWriter::new(writer, opts, sample_rate_hz, 24, 1, Some(pcm.len() as u64))
-            .map_err(|e| SessionError::Flac(e.to_string()))?;
+            .map_err(std::io::Error::from)?;
 
-    flac.write(&pcm)
-        .map_err(|e| SessionError::Flac(e.to_string()))?;
-    flac.finalize()
-        .map_err(|e| SessionError::Flac(e.to_string()))?;
+    flac.write(&pcm).map_err(std::io::Error::from)?;
+    flac.finalize().map_err(std::io::Error::from)?;
     Ok(())
 }
 
@@ -105,29 +102,17 @@ pub fn write_flac_file_sync(
     sample_rate_hz: u32,
     samples: &[f32],
 ) -> Result<(), SessionError> {
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_os);
-    let result = (|| -> Result<(), SessionError> {
-        let file = File::create(&tmp)?;
-        let mut writer = BufWriter::new(file);
-        encode_flac_24bit(&mut writer, sample_rate_hz, samples)?;
-        writer.flush()?;
-        let file = writer.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    crate::archive::atomic(path, |f| encode_flac_24bit(f, sample_rate_hz, samples))
 }
 
 /// Decode and integrity-check (frame CRC-8/CRC-16, finalized STREAMINFO MD5 presence,
 /// and exact sample count) a 24-bit mono FLAC byte slice.
 pub fn decode_flac_24bit(bytes: &[u8]) -> Result<(u32, Vec<f32>), SessionError> {
+    let mut left = u64::MAX;
+    decode_cap(bytes, &mut left)
+}
+
+pub(crate) fn decode_cap(bytes: &[u8], left: &mut u64) -> Result<(u32, Vec<f32>), SessionError> {
     if bytes.is_empty() {
         return Err(SessionError::Flac("empty FLAC stream".to_string()));
     }
@@ -163,17 +148,23 @@ pub fn decode_flac_24bit(bytes: &[u8]) -> Result<(u32, Vec<f32>), SessionError> 
 
     let cap = usize::try_from(total_samples)
         .map_err(|_| SessionError::Flac("FLAC sample count exceeds addressable memory".into()))?;
+    let max = (*left).min(60 * u64::from(sample_rate));
+    if sample_rate > 384_000 || total_samples > max {
+        return Err(SessionError::Corrupt("The recording is too long.".into()));
+    }
     let mut pcm = Vec::with_capacity(cap);
-    reader
-        .read_to_end(&mut pcm)
-        .map_err(|e| SessionError::Flac(e.to_string()))?;
-
-    if pcm.len() as u64 != total_samples {
-        return Err(SessionError::Flac(format!(
-            "truncated FLAC stream: decoded {} of {} samples",
-            pcm.len(),
-            total_samples
-        )));
+    let mut frame = [0; 8192];
+    loop {
+        let n = reader
+            .read(&mut frame)
+            .map_err(|e| SessionError::Flac(e.to_string()))?;
+        if n == 0 && pcm.len() == cap {
+            break;
+        }
+        if n == 0 || pcm.len() + n > cap {
+            return Err(SessionError::Flac("Incorrect recording length.".into()));
+        }
+        pcm.extend_from_slice(&frame[..n]);
     }
 
     match verify_reader(Cursor::new(bytes)).map_err(|e| SessionError::Flac(e.to_string()))? {
@@ -190,6 +181,7 @@ pub fn decode_flac_24bit(bytes: &[u8]) -> Result<(u32, Vec<f32>), SessionError> 
         }
     }
 
+    *left -= total_samples;
     let samples = pcm.into_iter().map(i24_to_f32).collect();
     Ok((sample_rate, samples))
 }

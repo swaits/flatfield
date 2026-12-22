@@ -1,7 +1,12 @@
 //! Saving, opening, crash-safe autosave, and Share-for-support export for `.flatfield` files.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+#[cfg(not(test))]
+use std::fs;
+use std::fs::File;
+#[cfg(test)]
+#[path = "faults.rs"]
+mod fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +14,7 @@ use serde::Deserialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::flac_io::{decode_flac_24bit, encode_flac_24bit, write_flac_file_sync};
+use crate::flac_io::{decode_cap, encode_flac_24bit, write_flac_file_sync};
 use crate::model::{
     CURRENT_SCHEMA_VERSION, CalibrationCopy, CalibrationFile, CalibrationManifest, CaptureEntry,
     CaptureKind, ExportRecord, Manifest, OpenedSession, Session, SessionCapture, SessionError,
@@ -43,36 +48,35 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn sync_dir(dir: &Path) {
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
+    fs::File::open(dir.join("."))?.sync_all()?;
+    Ok(())
 }
 
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), SessionError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+pub(crate) fn atomic(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<fs::File>) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
     let tmp = tmp_path_for(path);
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let mut file = BufWriter::new(fs::File::create_new(&tmp)?);
+    let result = (|| {
+        write(&mut file)?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        sync_dir(path.parent().unwrap())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        sync_dir(parent);
-    }
-    Ok(())
+    result
+}
+
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), SessionError> {
+    atomic(path, |f| Ok(f.write_all(bytes)?))
 }
 
 fn to_pretty_json_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, SessionError> {
@@ -109,7 +113,47 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, SessionError> {
         });
     }
     let manifest: Manifest = serde_json::from_slice(bytes)?;
+    // Setup allows 999 seats. Legacy plans may be absent or use sparse one-based IDs.
+    let invalid = || SessionError::Corrupt("Invalid listening positions or sweep settings.".into());
+    let spots: BTreeSet<_> = manifest.spots.iter().map(|s| s.index).collect();
+    if spots.len() != manifest.spots.len() || spots.iter().any(|s| !(1..=999).contains(s)) {
+        return Err(invalid());
+    }
+    for entry in manifest.captures.iter().chain(&manifest.unfinished) {
+        validate_flat_filename(&entry.file, "recording")?;
+        if entry
+            .spot_index
+            .is_some_and(|s| !(1..=999).contains(&s) || (!spots.is_empty() && !spots.contains(&s)))
+        {
+            return Err(invalid());
+        }
+        if let Some(stim) = entry.stimulus {
+            let s = stim.sweep;
+            if !(16..=4_194_304).contains(&s.len_samples)
+                || s.fade_in_samples.saturating_add(s.fade_out_samples) > s.len_samples
+                || !(2..=384_000).contains(&stim.timing_ref.len_samples)
+                || !(0.0..=60.0).contains(&stim.tail_s)
+                || !(1.0..=384_000.0).contains(&s.sample_rate_hz)
+                || !(s.f1_hz > 0.0
+                    && s.f1_hz < s.f2_hz
+                    && s.f2_hz <= s.sample_rate_hz / 2.0
+                    && s.amplitude > 0.0)
+            {
+                return Err(invalid());
+            }
+        }
+    }
     Ok(manifest)
+}
+
+fn decisions(bytes: Option<Vec<u8>>, version: u32) -> Result<serde_json::Value, SessionError> {
+    if version == 1 && bytes.is_none() {
+        return Ok(serde_json::json!({}));
+    }
+    bytes
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| SessionError::Corrupt("The saved settings are missing or damaged.".into()))
 }
 
 fn build_calibration_copy(
@@ -148,6 +192,8 @@ impl Session {
         let mut m = self.manifest.clone();
         // Whatever this build writes is in its own schema.
         m.schema_version = m.schema_version.max(CURRENT_SCHEMA_VERSION);
+        m.alternate_settings = false;
+        m.unfinished.clear();
         m.captures = self.captures.iter().map(|c| c.entry.clone()).collect();
         m.calibration = self.calibration.as_ref().map(CalibrationCopy::to_manifest);
         m
@@ -183,10 +229,13 @@ impl Session {
             fs::create_dir_all(parent)?;
         }
 
-        let tmp = tmp_path_for(path);
-        let file = File::create(&tmp)?;
-        let mut zip = ZipWriter::new(BufWriter::new(file));
+        match atomic(path, |f| self.pack(ZipWriter::new_stream(f))) {
+            Err(SessionError::Zip(zip::result::ZipError::Io(e))) => Err(e.into()),
+            result => result,
+        }
+    }
 
+    fn pack<W: Write + std::io::Seek>(&self, mut zip: ZipWriter<W>) -> Result<(), SessionError> {
         let deflated = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .unix_permissions(0o644);
@@ -252,16 +301,7 @@ impl Session {
             }
         }
 
-        let mut buf_writer = zip.finish()?;
-        buf_writer.flush()?;
-        let file = buf_writer.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-
-        fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            sync_dir(parent);
-        }
+        zip.finish()?;
         Ok(())
     }
 
@@ -273,7 +313,7 @@ impl Session {
             return open_work_dir(path);
         }
         let work = work_dir_for(path);
-        if work.is_dir() {
+        if work.join("manifest.json").try_exists()? {
             return open_work_dir(&work);
         }
         open_zip_file(path)
@@ -375,34 +415,51 @@ impl Session {
     }
 }
 
-fn read_zip_bytes(
-    archive: &mut ZipArchive<File>,
-    name: &str,
-) -> Result<Option<Vec<u8>>, SessionError> {
-    match archive.by_name(name) {
-        Ok(mut entry) => {
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut buf)?;
-            Ok(Some(buf))
-        }
-        Err(zip::result::ZipError::FileNotFound) => Ok(None),
-        Err(e) => Err(SessionError::Zip(e)),
+// In addition to 512 MiB of decoded mono samples, allow 16 MiB of metadata
+// in total. Check both the advertised and the actual decompressed sizes.
+fn bounded(r: impl Read, len: u64, left: &mut u64, audio: bool) -> Result<Vec<u8>, SessionError> {
+    let max_mib = if audio { 80 } else { 4 };
+    let oversized = SessionError::Corrupt("This measurement is too large to open.".into());
+    if len > max_mib << 20 || (!audio && len > *left) {
+        return Err(oversized);
     }
+    let mut bytes = Vec::new();
+    r.take(len + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(oversized);
+    }
+    if !audio {
+        *left -= len;
+    }
+    Ok(bytes)
 }
 
 fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;
+    let (mut left, mut samples_left) = (16 << 20, 128 << 20);
+    let mut read_zip_bytes =
+        |archive: &mut ZipArchive<File>, name: &str| match archive.by_name(name) {
+            Ok(entry) => {
+                let size = entry.size();
+                bounded(entry, size, &mut left, name.ends_with(".flac")).map(Some)
+            }
+            Err(zip::result::ZipError::FileNotFound) => Ok(None),
+            Err(e) => Err(SessionError::Zip(e)),
+        };
+    if archive.len() > 16_384 {
+        return Err(SessionError::Corrupt("Too many session files.".into()));
+    }
 
     let manifest_bytes = read_zip_bytes(&mut archive, "manifest.json")?.ok_or_else(|| {
         SessionError::Corrupt("This .flatfield file is missing manifest.json.".to_string())
     })?;
     let manifest = parse_manifest_bytes(&manifest_bytes)?;
 
-    let decisions = match read_zip_bytes(&mut archive, "decisions.json")? {
-        Some(bytes) => serde_json::from_slice(&bytes)?,
-        None => serde_json::json!({}),
-    };
+    let decisions = decisions(
+        read_zip_bytes(&mut archive, "decisions.json")?,
+        manifest.schema_version,
+    )?;
 
     let zero_raw = read_zip_bytes(&mut archive, &format!("calibration/{CAL_0DEG_FILE}"))?
         .map(String::from_utf8)
@@ -425,7 +482,7 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
         let bytes = read_zip_bytes(&mut archive, &zip_path)?.ok_or_else(|| {
             SessionError::Corrupt(format!("Missing capture file in archive: {zip_path}"))
         })?;
-        let (rate, samples) = decode_flac_24bit(&bytes)?;
+        let (rate, samples) = decode_cap(&bytes, &mut samples_left)?;
         if rate != entry.input_sample_rate_hz {
             return Err(SessionError::Corrupt(format!(
                 "Sample rate mismatch in {zip_path}: FLAC header says {rate} Hz, manifest says {} Hz",
@@ -481,7 +538,7 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
             let flac_bytes = read_zip_bytes(&mut archive, &cap_path)?.ok_or_else(|| {
                 SessionError::Corrupt(format!("Missing verify capture in archive: {cap_path}"))
             })?;
-            let (rate, samples) = decode_flac_24bit(&flac_bytes)?;
+            let (rate, samples) = decode_cap(&flac_bytes, &mut samples_left)?;
             if rate != entry.input_sample_rate_hz {
                 return Err(SessionError::Corrupt(format!(
                     "Verify capture sample rate mismatch in {cap_path}: {rate} vs {}",
@@ -514,45 +571,36 @@ fn open_zip_file(path: &Path) -> Result<OpenedSession, SessionError> {
 }
 
 fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
-    let manifest_path = work_dir.join("manifest.json");
-    let manifest_tmp = tmp_path_for(&manifest_path);
-    let manifest_bytes = if manifest_path.is_file() {
-        fs::read(&manifest_path)?
-    } else if manifest_tmp.is_file() {
-        fs::read(&manifest_tmp)?
-    } else {
-        return Err(SessionError::Corrupt(
-            "Autosave folder is missing manifest.json.".to_string(),
-        ));
+    let (mut left, mut samples_left) = (16 << 20, 128 << 20);
+    let mut read = |path: &Path| {
+        let f = File::open(path)?;
+        let size = f.metadata()?.len();
+        let audio = path.extension().is_some_and(|e| e == "flac");
+        bounded(f, size, &mut left, audio)
     };
-
-    let mut manifest = parse_manifest_bytes(&manifest_bytes)?;
-
-    let decisions_path = work_dir.join("decisions.json");
-    let decisions = fs::read(&decisions_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-
+    let mut manifest = parse_manifest_bytes(&read(&work_dir.join("manifest.json"))?)?;
+    let settings = work_dir.join(SETTINGS[manifest.alternate_settings as usize]);
+    let raw = settings
+        .try_exists()?
+        .then(|| read(&settings))
+        .transpose()?;
+    let decisions = decisions(raw, manifest.schema_version)?;
     let cal_dir = work_dir.join("calibration");
-    let zero_raw = fs::read_to_string(cal_dir.join(CAL_0DEG_FILE)).ok();
-    let ninety_raw = fs::read_to_string(cal_dir.join(CAL_90DEG_FILE)).ok();
+    let mut cal = |name| String::from_utf8(read(&cal_dir.join(name)).ok()?).ok();
+    let zero_raw = cal(CAL_0DEG_FILE);
+    let ninety_raw = cal(CAL_90DEG_FILE);
     let calibration = build_calibration_copy(manifest.calibration.as_ref(), zero_raw, ninety_raw);
 
     let captures_dir = work_dir.join("captures");
-    let mut referenced = BTreeSet::new();
+    let mut referenced: BTreeSet<_> = manifest.unfinished.iter().map(|c| c.file.clone()).collect();
     let mut kept_captures = Vec::with_capacity(manifest.captures.len());
     let mut unfinished = 0usize;
 
     for entry in &manifest.captures {
-        if validate_flat_filename(&entry.file, "capture").is_err() {
-            unfinished += 1;
-            continue;
-        }
         referenced.insert(entry.file.clone());
         let cap_path = captures_dir.join(&entry.file);
-        match fs::read(&cap_path).map_err(SessionError::Io).and_then(|b| {
-            let (rate, samples) = decode_flac_24bit(&b)?;
+        match read(&cap_path).and_then(|b| {
+            let (rate, samples) = decode_cap(&b, &mut samples_left)?;
             if rate != entry.input_sample_rate_hz {
                 return Err(SessionError::Corrupt("rate mismatch".to_string()));
             }
@@ -562,9 +610,9 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
                 entry: entry.clone(),
                 samples,
             }),
-            Err(_) => {
-                unfinished += 1;
-            }
+            Err(SessionError::Flac(_)) => unfinished += 1,
+            Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => unfinished += 1,
+            Err(e) => return Err(e),
         }
     }
 
@@ -590,11 +638,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
             .collect();
         paths.sort();
         for p in paths {
-            if let Ok(bytes) = fs::read(&p)
-                && let Ok(exp) = serde_json::from_slice::<ExportRecord>(&bytes)
-            {
-                exports.push(exp);
-            }
+            exports.push(serde_json::from_slice::<ExportRecord>(&read(&p)?)?);
         }
     }
 
@@ -608,7 +652,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
             .collect();
         paths.sort();
         for p in paths {
-            let Ok(bytes) = fs::read(&p) else { continue };
+            let bytes = read(&p)?;
             let Ok(meta) = serde_json::from_slice::<VerifyRunMeta>(&bytes) else {
                 continue;
             };
@@ -619,13 +663,13 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
                     all_ok = false;
                     break;
                 }
-                match fs::read(verify_dir.join(&entry.file))
-                    .map_err(SessionError::Io)
-                    .and_then(|b| decode_flac_24bit(&b))
+                match read(&verify_dir.join(&entry.file))
+                    .and_then(|b| decode_cap(&b, &mut samples_left))
                 {
                     Ok((rate, samples)) if rate == entry.input_sample_rate_hz => {
                         run_caps.push(SessionCapture { entry, samples });
                     }
+                    Err(e @ SessionError::Corrupt(_)) => return Err(e),
                     _ => {
                         all_ok = false;
                         break;
@@ -647,7 +691,12 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
 
     let kept = kept_captures.len();
     let rec_word = if kept == 1 { "recording" } else { "recordings" };
-    let notice = if unfinished > 0 {
+    let notice = if let Some(take) = manifest.unfinished.first() {
+        format!(
+            "Recovered {kept} completed {rec_word}. Spot {} was interrupted. Its sweeps are saved separately. Measure that spot again.",
+            take.spot_index.unwrap_or(1)
+        )
+    } else if unfinished > 0 {
         let unfin_phrase = if unfinished == 1 {
             "1 unfinished recording was skipped"
         } else {
@@ -682,12 +731,15 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
     })
 }
 
+const SETTINGS: [&str; 2] = ["decisions.json", "decisions-next.json"];
+
 /// Crash-safe incremental writer used during live measurement (SPEC §5.5 Autosave).
 #[derive(Debug)]
 pub struct AutosaveSession {
     target_path: PathBuf,
     work_dir: PathBuf,
     session: Session,
+    _lock: File,
 }
 
 impl AutosaveSession {
@@ -698,18 +750,21 @@ impl AutosaveSession {
     ) -> Result<Self, SessionError> {
         let target_path = session_path.as_ref().to_path_buf();
         let work_dir = work_dir_for(&target_path);
-        if work_dir.exists() {
-            fs::remove_dir_all(&work_dir)?;
-        }
-        Self::init_dirs(&work_dir)?;
-
+        fs::create_dir_all(work_dir.parent().unwrap())?;
+        fs::create_dir(&work_dir)?;
         let session = Session::new(manifest);
-        let me = Self {
+        let mut me = Self {
             target_path,
+            _lock: Self::init_dirs(&work_dir)?,
             work_dir,
             session,
         };
-        me.persist_manifest_and_decisions()?;
+        if me.target_path.try_exists()? {
+            fs::remove_dir_all(&me.work_dir)?;
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        me.set_decisions(serde_json::json!({}))?;
+        me.update_manifest(|_| {})?;
         Ok(me)
     }
 
@@ -718,19 +773,21 @@ impl AutosaveSession {
     pub fn resume(session_path: impl AsRef<Path>) -> Result<(Self, OpenedSession), SessionError> {
         let target_path = session_path.as_ref().to_path_buf();
         let work_dir = work_dir_for(&target_path);
+        fs::create_dir_all(&work_dir)?;
+        let _lock = Self::init_dirs(&work_dir)?;
+        let _ = fs::remove_file(tmp_path_for(&target_path));
         let opened = Session::open(&target_path)?;
-
-        Self::init_dirs(&work_dir)?;
+        let unpack = opened.recovery_notice.is_none();
         let captures_dir = work_dir.join("captures");
 
         // Ensure every kept capture exists as a valid .flac in `<work_dir>/captures/`
         // (covers both resuming `.work/` and unpacking an already-finished `.flatfield` zip).
-        let mut valid_names = BTreeSet::new();
+        let pending = &opened.session.manifest.unfinished;
+        let mut valid_names: BTreeSet<_> = pending.iter().map(|c| c.file.clone()).collect();
         for cap in &opened.session.captures {
-            validate_flat_filename(&cap.entry.file, "capture")?;
             valid_names.insert(cap.entry.file.clone());
             let flac_path = captures_dir.join(&cap.entry.file);
-            if !flac_path.is_file() {
+            if unpack {
                 write_flac_file_sync(&flac_path, cap.entry.input_sample_rate_hz, &cap.samples)?;
             }
         }
@@ -744,28 +801,40 @@ impl AutosaveSession {
                 }
             }
         }
-        sync_dir(&captures_dir);
+        sync_dir(&captures_dir)?;
 
         let mut me = Self {
             target_path,
             work_dir,
             session: opened.session.clone(),
+            _lock,
         };
-        if let Some(cal) = opened.session.calibration.clone() {
-            me.set_calibration(Some(cal))?;
+        if unpack || me.session.manifest.schema_version == 1 {
+            me.persist_exports_and_verify()?;
+            me.set_decisions(opened.session.decisions.clone())?;
+            me.set_calibration(opened.session.calibration.clone())?;
         }
-        me.persist_manifest_and_decisions()?;
-        me.persist_exports_and_verify()?;
         Ok((me, opened))
     }
 
-    fn init_dirs(work_dir: &Path) -> Result<(), SessionError> {
-        fs::create_dir_all(work_dir.join("captures"))?;
-        fs::create_dir_all(work_dir.join("calibration"))?;
-        fs::create_dir_all(work_dir.join("exports"))?;
-        fs::create_dir_all(work_dir.join("verify"))?;
-        sync_dir(work_dir);
-        Ok(())
+    fn init_dirs(work_dir: &Path) -> Result<File, SessionError> {
+        let lock = fs::File::create(work_dir.join(".lock"))?;
+        let busy = "This measurement is already open. Close it and try again.";
+        lock.try_lock()
+            .map_err(|_| SessionError::Corrupt(busy.into()))?;
+        for name in ["", "captures", "calibration", "exports", "verify"] {
+            let dir = work_dir.join(name);
+            fs::create_dir_all(&dir)?;
+            for file in fs::read_dir(&dir)? {
+                let file = file?.path();
+                if file.extension().is_some_and(|ext| ext == "tmp") {
+                    fs::remove_file(file)?;
+                }
+            }
+        }
+        sync_dir(work_dir)?;
+        sync_dir(work_dir.parent().unwrap())?;
+        Ok(lock)
     }
 
     /// Write export records and verify history into the work dir, so a second
@@ -811,19 +880,6 @@ impl AutosaveSession {
         Ok(())
     }
 
-    fn persist_manifest_and_decisions(&self) -> Result<(), SessionError> {
-        let manifest = self.session.synced_manifest();
-        write_bytes_atomic(
-            &self.work_dir.join("manifest.json"),
-            &to_pretty_json_bytes(&manifest)?,
-        )?;
-        write_bytes_atomic(
-            &self.work_dir.join("decisions.json"),
-            &to_pretty_json_bytes(&self.session.decisions)?,
-        )?;
-        Ok(())
-    }
-
     #[must_use]
     pub fn target_path(&self) -> &Path {
         &self.target_path
@@ -853,9 +909,6 @@ impl AutosaveSession {
         let cal_dir = self.work_dir.join("calibration");
         let p0 = cal_dir.join(CAL_0DEG_FILE);
         let p90 = cal_dir.join(CAL_90DEG_FILE);
-        let _ = fs::remove_file(&p0);
-        let _ = fs::remove_file(&p90);
-
         if let Some(cal) = &calibration {
             if let Some(z) = &cal.zero_deg {
                 write_bytes_atomic(&p0, z.raw_text.as_bytes())?;
@@ -864,42 +917,38 @@ impl AutosaveSession {
                 write_bytes_atomic(&p90, n.raw_text.as_bytes())?;
             }
         }
-        self.session.set_calibration(calibration);
-        self.session.manifest.updated_at = now_utc_iso8601();
-        let manifest = self.session.synced_manifest();
-        write_bytes_atomic(
-            &self.work_dir.join("manifest.json"),
-            &to_pretty_json_bytes(&manifest)?,
-        )
+        self.update_manifest(|m| {
+            m.calibration = calibration.as_ref().map(CalibrationCopy::to_manifest)
+        })?;
+        self.session.calibration = calibration;
+        Ok(())
     }
 
-    /// Update `decisions.json` durably in the working directory.
+    /// Write settings on their own, for example on leaving Review.
     pub fn set_decisions(&mut self, decisions: serde_json::Value) -> Result<(), SessionError> {
+        self.write_settings(self.session.manifest.alternate_settings, &decisions)?;
         self.session.decisions = decisions;
-        write_bytes_atomic(
-            &self.work_dir.join("decisions.json"),
-            &to_pretty_json_bytes(&self.session.decisions)?,
-        )
+        Ok(())
     }
 
-    /// Update manifest metadata (e.g. devices, level, spots, notes) durably in `manifest.json`.
+    fn write_settings(&self, slot: bool, value: &serde_json::Value) -> Result<(), SessionError> {
+        let path = self.work_dir.join(SETTINGS[slot as usize]);
+        write_bytes_atomic(&path, &to_pretty_json_bytes(value)?)
+    }
+
+    /// Publish one complete checkpoint. On a failed write keep the last in-memory version.
     pub fn update_manifest(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), SessionError> {
-        f(&mut self.session.manifest);
-        self.session.manifest.updated_at = now_utc_iso8601();
-        let manifest = self.session.synced_manifest();
-        write_bytes_atomic(
-            &self.work_dir.join("manifest.json"),
-            &to_pretty_json_bytes(&manifest)?,
-        )
+        let mut m = self.session.manifest.clone();
+        f(&mut m);
+        m.schema_version = m.schema_version.max(CURRENT_SCHEMA_VERSION);
+        m.updated_at = now_utc_iso8601();
+        let path = self.work_dir.join("manifest.json");
+        write_bytes_atomic(&path, &to_pretty_json_bytes(&m)?)?;
+        self.session.manifest = m;
+        Ok(())
     }
 
-    /// Write one capture's 24-bit FLAC file, `fsync` it, and atomically update `manifest.json`.
-    /// Returns the path of the written `.flac` file in `<work_dir>/captures/`.
-    pub fn record_capture(
-        &mut self,
-        mut entry: CaptureEntry,
-        samples: &[f32],
-    ) -> Result<PathBuf, SessionError> {
+    fn write_fresh(&self, entry: &mut CaptureEntry, pcm: &[f32]) -> Result<PathBuf, SessionError> {
         if entry.file.is_empty() {
             entry.file = capture_filename(
                 entry.kind,
@@ -909,49 +958,75 @@ impl AutosaveSession {
             );
         }
         validate_flat_filename(&entry.file, "capture")?;
+        let base = entry.file.clone();
+        let mut generation = 1;
+        while self.capture_path(&entry.file).try_exists()? {
+            entry.file = format!("g{generation}-{base}");
+            generation += 1;
+        }
+        let path = self.capture_path(&entry.file);
+        write_flac_file_sync(&path, entry.input_sample_rate_hz, pcm)?;
+        Ok(path)
+    }
 
-        let captures_dir = self.work_dir.join("captures");
-        let flac_path = captures_dir.join(&entry.file);
-        write_flac_file_sync(&flac_path, entry.input_sample_rate_hz, samples)?;
-        sync_dir(&captures_dir);
-
-        // Store the exact quantized samples in memory so `self.session` matches what is on disk.
+    /// An individually complete recording (room noise or a close-mic sweep).
+    pub fn record_capture(
+        &mut self,
+        mut entry: CaptureEntry,
+        samples: &[f32],
+    ) -> Result<PathBuf, SessionError> {
+        let path = self.write_fresh(&mut entry, samples)?;
+        let old = self.session.captures.iter().position(|c| {
+            let e = &c.entry;
+            e.kind == entry.kind
+                && e.spot_index == entry.spot_index
+                && e.take == entry.take
+                && e.target_label == entry.target_label
+        });
         let quantized_samples: Vec<f32> = samples
             .iter()
             .copied()
             .map(|s| crate::flac_io::i24_to_f32(crate::flac_io::f32_to_i24(s)))
             .collect();
         let cap = SessionCapture::new(entry.clone(), quantized_samples);
-
-        if let Some(pos) = self
-            .session
-            .captures
-            .iter()
-            .position(|c| c.entry.file == entry.file)
-        {
-            self.session.captures[pos] = cap;
-        } else {
-            self.session.captures.push(cap);
+        self.update_manifest(|m| {
+            if let Some(i) = old {
+                m.captures.remove(i);
+            }
+            m.captures.push(entry);
+        })?;
+        if let Some(i) = old {
+            let old = self.session.captures.remove(i);
+            let _ = fs::remove_file(self.capture_path(&old.entry.file));
         }
-
-        self.session.manifest.updated_at = now_utc_iso8601();
-        let manifest = self.session.synced_manifest();
-        write_bytes_atomic(
-            &self.work_dir.join("manifest.json"),
-            &to_pretty_json_bytes(&manifest)?,
-        )?;
-        Ok(flac_path)
+        self.session.captures.push(cap);
+        Ok(path)
     }
 
-    /// Replace every sweep capture of spot `spot_index` (channel and together sweeps)
-    /// with `captures`, as a whole: a finished measurement of a spot is the only thing
-    /// that counts for it, so takes from an earlier run never mix with a new one. The
-    /// new files are written first, then `manifest.json` (one atomic write), then the
-    /// earlier run's files no longer listed are removed.
-    pub fn replace_spot_captures(
+    /// Durably record a sweep without counting it toward a completed spot.
+    pub fn stage_sweep(&mut self, q: &mut SessionCapture, first: bool) -> Result<(), SessionError> {
+        self.write_fresh(&mut q.entry, &q.samples)?;
+        self.update_manifest(|m| {
+            if first {
+                m.unfinished.retain(|c| c.spot_index != q.entry.spot_index);
+            }
+            if let Some(input) = &mut m.devices.input {
+                input.actual_sample_rate_hz = q.entry.input_sample_rate_hz;
+            }
+            if let Some(output) = &mut m.devices.output {
+                output.actual_sample_rate_hz = q.entry.output_sample_rate_hz;
+            }
+            m.unfinished.push(q.entry.clone());
+        })
+    }
+
+    /// Promote the finished rounds and their settings with a single manifest rename.
+    pub fn complete_spot(
         &mut self,
         spot_index: usize,
-        captures: Vec<(CaptureEntry, Vec<f32>)>,
+        new: Vec<SessionCapture>,
+        settings: serde_json::Value,
+        error_db: Option<f64>,
     ) -> Result<(), SessionError> {
         let is_spot_sweep = |e: &CaptureEntry| {
             e.spot_index == Some(spot_index)
@@ -960,63 +1035,54 @@ impl AutosaveSession {
                     CaptureKind::ChannelSweep | CaptureKind::TogetherSweep
                 )
         };
-        let captures_dir = self.work_dir.join("captures");
+        let slot = !self.session.manifest.alternate_settings;
+        self.write_settings(slot, &settings)?;
+        self.update_manifest(|m| {
+            m.captures.retain(|e| !is_spot_sweep(e));
+            m.unfinished.retain(|e| !is_spot_sweep(e));
+            m.captures.extend(new.iter().map(|c| c.entry.clone()));
+            m.alternate_settings = slot;
+            m.error_db = error_db;
+        })?;
+        let dir = self.work_dir.join("captures");
+        let captures = &mut self.session.captures;
+        for cap in captures.extract_if(.., |c| is_spot_sweep(&c.entry)) {
+            let _ = fs::remove_file(dir.join(cap.entry.file));
+        }
+        captures.extend(new);
+        self.session.decisions = settings;
+        Ok(())
+    }
+
+    /// Replace the sweeps of one spot from a batch.
+    pub fn replace_spot_captures(
+        &mut self,
+        spot_index: usize,
+        captures: Vec<(CaptureEntry, Vec<f32>)>,
+    ) -> Result<(), SessionError> {
         let mut new = Vec::with_capacity(captures.len());
-        for (mut entry, samples) in captures {
-            if entry.file.is_empty() {
-                entry.file = capture_filename(
-                    entry.kind,
-                    entry.spot_index,
-                    &entry.target_label,
-                    entry.take,
-                );
-            }
-            validate_flat_filename(&entry.file, "capture")?;
-            write_flac_file_sync(
-                &captures_dir.join(&entry.file),
-                entry.input_sample_rate_hz,
-                &samples,
-            )?;
+        for (entry, samples) in captures {
             let quantized: Vec<f32> = samples
                 .iter()
                 .map(|&s| crate::flac_io::i24_to_f32(crate::flac_io::f32_to_i24(s)))
                 .collect();
-            new.push(SessionCapture::new(entry, quantized));
+            let mut cap = SessionCapture::new(entry, quantized);
+            self.stage_sweep(&mut cap, new.is_empty())?;
+            new.push(cap);
         }
-        sync_dir(&captures_dir);
-        let old: Vec<String> = self
-            .session
-            .captures
-            .iter()
-            .filter(|c| is_spot_sweep(&c.entry))
-            .map(|c| c.entry.file.clone())
-            .collect();
-        let new_files: BTreeSet<String> = new.iter().map(|c| c.entry.file.clone()).collect();
-        self.session
-            .captures
-            .retain(|c| !is_spot_sweep(&c.entry) && !new_files.contains(&c.entry.file));
-        self.session.captures.extend(new);
-        self.session.manifest.updated_at = now_utc_iso8601();
-        let manifest = self.session.synced_manifest();
-        write_bytes_atomic(
-            &self.work_dir.join("manifest.json"),
-            &to_pretty_json_bytes(&manifest)?,
-        )?;
-        for file in old.iter().filter(|f| !new_files.contains(*f)) {
-            let _ = fs::remove_file(captures_dir.join(file));
-        }
-        sync_dir(&captures_dir);
-        Ok(())
+        let settings = self.session.decisions.clone();
+        self.complete_spot(spot_index, new, settings, self.session.manifest.error_db)
     }
 
-    /// Package the working directory into the final `.flatfield` zip, `fsync` it, and remove `.work/`.
+    /// Keep incomplete sweeps in the resumable work folder. After packing, retire
+    /// the manifest first so interrupted cleanup can never shadow the archive.
     pub fn finish(self) -> Result<PathBuf, SessionError> {
-        self.session.save(&self.target_path)?;
-        if self.work_dir.exists() {
+        if self.session.manifest.unfinished.is_empty() {
+            self.session.save(&self.target_path)?;
+            fs::remove_file(self.work_dir.join("manifest.json"))?;
+            sync_dir(&self.work_dir)?;
             fs::remove_dir_all(&self.work_dir)?;
-            if let Some(parent) = self.work_dir.parent() {
-                sync_dir(parent);
-            }
+            sync_dir(self.work_dir.parent().unwrap())?;
         }
         Ok(self.target_path)
     }

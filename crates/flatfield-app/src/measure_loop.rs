@@ -846,8 +846,8 @@ pub fn view_of_measured(m: &SpotMeasurement) -> LoopView {
 }
 
 /// Measure one spot until it is steady. Runs on a worker thread; `view` is what the
-/// screen draws, `events` the live sweep status. Takes reach `req.record` a round at a
-/// time, once every sweep of that round is in.
+/// screen draws, `events` the live sweep status. Save each finished sweep immediately,
+/// including a partial last round. Only whole rounds enter the estimate.
 ///
 /// # Errors
 ///
@@ -1029,12 +1029,11 @@ pub fn run_spot(
                     let delay = if first { req.countdown_s } else { 0.0 };
                     play_channel(backend, played_base, ch, f, delay, first, extra, events)
                 })?;
-                pending_takes.push((
-                    ch.label.clone(),
-                    vec![ch.index],
-                    m.clone(),
-                    f.map(|f| played(base, f)),
-                ));
+                let through = f.map(|f| played(base, f));
+                if let Some((rec, _)) = &req.record {
+                    rec(&ch.label, &[ch.index], round, &m, through.clone());
+                }
+                pending_takes.push((ch.label.clone(), vec![ch.index], m.clone(), through));
                 // The boost is tried in full however loud the sweep played; when the
                 // ceiling holds the sweep under the louder test level, each band is
                 // driven that much less hard.
@@ -1066,12 +1065,12 @@ pub fn run_spot(
                 let m = with_timing_retakes(req, &sh, |_| {
                     play_together(backend, req, base, together.as_ref(), round, events)
                 })?;
-                pending_takes.push((
-                    TOGETHER_LABEL.to_string(),
-                    req.channels.iter().map(|c| c.index).collect(),
-                    m.clone(),
-                    together.as_ref().map(|f| played(base, f)),
-                ));
+                let outputs: Vec<_> = req.channels.iter().map(|c| c.index).collect();
+                let through = together.as_ref().map(|f| played(base, f));
+                if let Some((rec, _)) = &req.record {
+                    rec(TOGETHER_LABEL, &outputs, round, &m, through.clone());
+                }
+                pending_takes.push((TOGETHER_LABEL.to_string(), outputs, m.clone(), through));
                 let lift = base.level_dbfs - req.base.level_dbfs;
                 new.push(take_of(base, &m, together.as_ref(), lift));
             }
@@ -1119,9 +1118,6 @@ pub fn run_spot(
             takes[slot].push(t);
         }
         for (label, out, m, p) in &pending_takes {
-            if let Some((rec, _)) = &req.record {
-                rec(label, out, round, m, p.clone());
-            }
             session_captures.push(session_capture_of(
                 req.spot + 1,
                 label,
