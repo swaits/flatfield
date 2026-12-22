@@ -105,6 +105,9 @@ pub struct SpotRequest {
     /// Set the sweeps' level from a short check first ([`LevelCheck`]); `None` (the
     /// default) plays them at `base.level_dbfs`.
     pub level_check: Option<LevelCheck>,
+    /// Hand back a sweep the microphone clipped (its `clipping` set) instead of
+    /// [`MeasureError::Clipped`], so the caller can judge it first.
+    pub keep_clipped: bool,
 }
 
 impl SpotRequest {
@@ -121,6 +124,7 @@ impl SpotRequest {
             observer: None,
             sweep_filters: None,
             level_check: None,
+            keep_clipped: false,
         }
     }
 
@@ -605,7 +609,7 @@ pub fn measure_spot(
                         }
                         res => res?,
                     };
-                    if res.clipping {
+                    if res.clipping && !req.keep_clipped {
                         return Err(MeasureError::Clipped);
                     }
                     known_latency.set(Some(
