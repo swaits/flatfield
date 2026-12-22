@@ -23,7 +23,11 @@ fn umik2_is_trusted_only_where_its_volume_is_checked() {
             0,
             Some(&cal),
             bands.clone(),
-            checked,
+            crate::safe_level::MicTrust::decide(
+                Some(&cal),
+                &["pipewire:NODE=alsa_input.usb-miniDSP_UMIK-2"],
+                checked,
+            ),
         )
     };
     let raw = req(false);

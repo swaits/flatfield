@@ -188,8 +188,9 @@ pub(crate) struct ActiveLevel {
     pub(crate) stop: StopHandle,
     pub(crate) latest: Arc<Mutex<Option<LevelUpdate>>>,
     pub(crate) done: Worker<Result<LevelOutcome, AudioError>>,
-    /// Stopped because the person pressed Next (not Stop / Esc).
-    pub(crate) continue_after: bool,
+    /// Stopped because the person pressed Next; Stop sound or Esc clears it, even
+    /// while the sound winds down (N1).
+    pub(crate) continue_after: std::cell::Cell<bool>,
 }
 
 /// A spot being measured on a worker thread.
@@ -846,6 +847,7 @@ impl FlatfieldApp {
             run.stop.stop();
         }
         if let Some(active) = &self.active_level {
+            active.continue_after.set(false);
             active.stop.stop();
         }
     }

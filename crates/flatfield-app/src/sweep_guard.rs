@@ -173,6 +173,13 @@ impl Guard {
                 spl_from_dbfs(db + played_dbfs - SINE_RMS_DB, self.sensitivity) - cal
             })
             .fold(f64::NEG_INFINITY, f64::max);
+        // A sample that is not a number reads as nothing at all: never safe (N10).
+        let finite = through
+            .samples
+            .iter()
+            .chain(&raw.samples)
+            .all(|v| v.is_finite());
+        let at_ear = if finite { at_ear } else { f64::NAN };
         let now = octaves(raw, &MID_HZ);
         let earlier = self.seen.iter().position(|(l, ..)| l == label);
         // The rise over each sweep this one is compared with, dB.
@@ -206,8 +213,9 @@ impl Guard {
         if at_ear.is_nan() || at_ear > self.ear_limit || !played_dbfs.is_finite() {
             return Err((VolumeChange::TooLoud, seen));
         }
-        let last = rises.last().copied();
-        match (rise.map(|r| compare(0.0, r)), last.map(|r| compare(0.0, r))) {
+        // Quieter than the first sweep or the last one: a slow creep counts too (N9).
+        let fall = rises.iter().copied().reduce(f64::min);
+        match (rise.map(|r| compare(0.0, r)), fall.map(|r| compare(0.0, r))) {
             (Some(Verdict::Louder(_)), _) => Err((VolumeChange::Louder, seen)),
             // Not dangerous, but takes either side of it must not be combined (a
             // speaker quieter than Level heard them all together is just weaker here).
@@ -263,6 +271,14 @@ mod tests {
         };
         assert!(sweep(0.0).is_ok() && sweep(5.0).is_ok());
         assert_eq!(sweep(10.0), Err(VolumeChange::Louder));
+        // N9: and -5 dB a sweep is caught once it is 10 under the first.
+        let mut g = Guard::new(None, None, -40.0, 2);
+        let mut sweep = |db: f64| {
+            let ir = delta(1e-3 * 10f64.powf(db / 20.0));
+            g.check_irs("Left", &ir, &ir, -40.0).map_err(|e| e.0)
+        };
+        assert!(sweep(0.0).is_ok() && sweep(-5.0).is_ok());
+        assert_eq!(sweep(-10.0), Err(VolumeChange::Quieter));
     }
 
     /// 2.4-F4: a played level that is not a number stops.
@@ -273,6 +289,12 @@ mod tests {
             let r = g.check_irs("Left", &delta(1e-3), &delta(1e-3), bad);
             assert_eq!(r.map_err(|e| e.0), Err(VolumeChange::TooLoud), "{bad}");
         }
+        // N10: a sample that is not a number read as -202 dB and passed.
+        let mut nan = delta(10f64.powf(-0.5));
+        nan.samples[7] = f64::NAN;
+        let mut g = Guard::new(None, None, -11.0, 2);
+        let r = g.check_irs("Left", &nan, &nan, -11.0);
+        assert_eq!(r.map_err(|e| e.0), Err(VolumeChange::TooLoud));
     }
 
     /// With no Level reading to compare with, only the ear rule can stop a sweep: a
