@@ -602,9 +602,18 @@ fn measure_close_mic(
             max_level_dbfs,
             min_level_dbfs: MIN_LEVEL_DBFS,
         });
-        let r = flatfield_audio::spot::measure_spot(backend, &sr, events)?;
-        let Some(take) = r.channels.first().and_then(|t| t.takes.last()).cloned() else {
-            return Err(MeasureError::SolveFailed);
+        let (r, take) = match flatfield_audio::spot::measure_spot(backend, &sr, events) {
+            Ok(r) => {
+                let Some(take) = r.channels.first().and_then(|t| t.takes.last()).cloned() else {
+                    return Err(MeasureError::SolveFailed);
+                };
+                (r, take)
+            }
+            Err(MeasureError::Clipped) if attempt < 2 => {
+                base.level_dbfs = (base.level_dbfs - 10.0).max(MIN_LEVEL_DBFS);
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let louder = (CLOSE_MIC_PEAK_DBFS - take.peak_dbfs)
             .min(max_level_dbfs - take.effective_level_dbfs)
@@ -1503,6 +1512,7 @@ impl FlatfieldApp {
             let mut d = self.review.decisions().clone();
             d.target = saved.target;
             d.proven = saved.proven;
+            d.close_mic_skipped = saved.close_mic_skipped;
             self.review.set_decisions(d);
         }
         self.rebuild_overall();
@@ -2591,6 +2601,7 @@ impl FlatfieldApp {
     #[must_use]
     pub fn close_mic_next(&self) -> Option<String> {
         if self.kind != ScenarioKind::Laptop
+            || self.review.decisions().close_mic_skipped
             || self.spots.iter().any(Option::is_none)
             || !crate::spots::bass_too_quiet(&self.spots)
         {
@@ -2649,6 +2660,17 @@ impl FlatfieldApp {
         let countdown = self.countdown_s;
         let plain = ready.digital_dbfs();
         self.spot_status = Some(SpotStatus::new(std::slice::from_ref(&label), 1, countdown));
+        let ears: Vec<crate::plot::MeasuredCurve> = self
+            .spots
+            .iter()
+            .flatten()
+            .filter_map(|m| {
+                m.curves
+                    .iter()
+                    .find(|c| c.label == label)
+                    .map(|c| c.curve.clone())
+            })
+            .collect();
         let backend = Arc::clone(&self.backend);
         let (tx, rx) = channel();
         let who = label.clone();
@@ -2663,7 +2685,19 @@ impl FlatfieldApp {
                 let wait = std::mem::take(&mut countdown);
                 measure_close_mic(&*backend, quiet, plain, &ch, wait, &tx)
             })
-            .map(|(m, r)| {
+            .and_then(|(m, r)| {
+                let ear_refs: Vec<&crate::plot::MeasuredCurve> = ears.iter().collect();
+                let f1 = base.preset.params(f64::from(r.output_sample_rate), 1.0).f1;
+                let close_curve = crate::plot::MeasuredCurve::from_ir_band(
+                    &r.ir,
+                    cal.as_ref(),
+                    f1.max(crate::plot::NEARFIELD_F1_HZ),
+                );
+                if !crate::spots::close_mic_agrees(&ear_refs, &close_curve) {
+                    return Err(MeasureError::WrongSpeaker {
+                        expected: who.clone(),
+                    });
+                }
                 if let Some(auto) = &autosave
                     && let Ok(mut g) = auto.lock()
                 {
@@ -2672,7 +2706,7 @@ impl FlatfieldApp {
                         failed.get_or_init(|| e);
                     }
                 }
-                SpotMeasurement::from_result(&m, cal.as_ref())
+                Ok(SpotMeasurement::from_result(&m, cal.as_ref()))
             })
         });
         self.spot_run = Some(SpotRun {
@@ -4879,9 +4913,26 @@ impl FlatfieldApp {
             .draw(ui, tokens, self.review.solved(), busy, compact);
     }
 
-    /// Draws the banner; returns true when "Try again" was pressed.
-    fn draw_error_banner(&self, ui: &mut egui::Ui, tokens: &Tokens, msg: &str) -> bool {
+    fn skip_close_mic(&mut self) {
+        let mut d = self.review.decisions().clone();
+        d.close_mic_skipped = true;
+        self.review.set_decisions(d.clone());
+        if let Some(auto) = &self.autosave
+            && let Ok(mut g) = auto.lock()
+        {
+            let _ = g.set_decisions(serde_json::to_value(&d).unwrap_or_default());
+        }
+        self.error_message = None;
+        self.retry = None;
+        self.spot_status = None;
+        self.rebuild_overall();
+    }
+
+    /// Draws the banner; returns which action button was pressed.
+    fn draw_error_banner(&self, ui: &mut egui::Ui, tokens: &Tokens, msg: &str) -> (bool, bool) {
         let busy = self.is_playing() || self.devices_loading();
+        let close_mic_retry = self.retry == Some(Retry::CloseMic);
+        let narrow = ui.available_width() < 560.0;
         Frame::new()
             .fill(tokens.accent_tint)
             .stroke(Stroke::new(1.0, tokens.border))
@@ -4889,26 +4940,63 @@ impl FlatfieldApp {
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    paint_warn_glyph(ui, 16.0, tokens.warn);
-                    let mut pressed = false;
-                    if self.retry.is_some() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btn =
-                                egui::Button::new("Try again").min_size(vec2(96.0, MIN_HIT_TARGET));
-                            pressed = ui.add_enabled(!busy, btn).clicked();
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(msg).color(tokens.text)).wrap(),
-                                );
-                            });
-                        });
-                    } else {
+                let (mut again, mut skip) = (false, false);
+                let draw_msg = |ui: &mut egui::Ui| {
+                    ui.vertical(|ui| {
                         ui.add(egui::Label::new(RichText::new(msg).color(tokens.text)).wrap());
-                    }
-                    pressed
-                })
-                .inner
+                        if close_mic_retry {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "If you continue, the deepest bass is left as it is.",
+                                    )
+                                    .color(tokens.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                };
+                if self.retry.is_some() && narrow {
+                    ui.horizontal_top(|ui| {
+                        paint_warn_glyph(ui, 16.0, tokens.warn);
+                        draw_msg(ui);
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let try_btn =
+                            egui::Button::new("Try again").min_size(vec2(96.0, MIN_HIT_TARGET));
+                        again = ui.add_enabled(!busy, try_btn).clicked();
+                        if close_mic_retry {
+                            let skip_btn = egui::Button::new("Continue without it")
+                                .min_size(vec2(148.0, MIN_HIT_TARGET));
+                            skip = ui.add_enabled(!busy, skip_btn).clicked();
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        paint_warn_glyph(ui, 16.0, tokens.warn);
+                        if self.retry.is_some() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if close_mic_retry {
+                                    let skip_btn = egui::Button::new("Continue without it")
+                                        .min_size(vec2(148.0, MIN_HIT_TARGET));
+                                    skip = ui.add_enabled(!busy, skip_btn).clicked();
+                                }
+                                let btn = egui::Button::new("Try again")
+                                    .min_size(vec2(96.0, MIN_HIT_TARGET));
+                                again = ui.add_enabled(!busy, btn).clicked();
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    draw_msg(ui);
+                                });
+                            });
+                        } else {
+                            draw_msg(ui);
+                        }
+                    });
+                }
+                (again, skip)
             })
             .inner
     }
@@ -5361,8 +5449,11 @@ impl eframe::App for FlatfieldApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if let Some(msg) = self.error_message.clone() {
-                                    if self.draw_error_banner(ui, &tokens, &msg) {
+                                    let (again, skip) = self.draw_error_banner(ui, &tokens, &msg);
+                                    if again {
                                         self.try_again(&ctx);
+                                    } else if skip {
+                                        self.skip_close_mic();
                                     }
                                     ui.add_space(SPACE_SM);
                                 }

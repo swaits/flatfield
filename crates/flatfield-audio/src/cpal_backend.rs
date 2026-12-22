@@ -543,6 +543,10 @@ struct OutputState {
     silent: Arc<AtomicBool>,
     /// Callbacks that found the ring empty while the run was live.
     underruns: Arc<std::sync::atomic::AtomicU64>,
+    /// True once at least one sample has been popped (startup pre-fill doesn't count).
+    primed: bool,
+    /// Set once the capture loop finishes so teardown drain doesn't count.
+    done: Arc<AtomicBool>,
     stop: crate::StopHandle,
 }
 
@@ -562,7 +566,10 @@ where
             let n = (frames - done).min(state.scratch.len());
             for slot in state.scratch[..n].iter_mut() {
                 *slot = match state.consumer.pop() {
-                    Ok(v) => v,
+                    Ok(v) => {
+                        state.primed = true;
+                        v
+                    }
                     Err(_) => {
                         missed = true;
                         0.0
@@ -588,7 +595,8 @@ where
             done += n;
         }
         state.rendered.fetch_add(frames, Ordering::Relaxed);
-        if missed && !state.stop.is_stopped() {
+        if missed && state.primed && !state.stop.is_stopped() && !state.done.load(Ordering::Relaxed)
+        {
             state.underruns.fetch_add(1, Ordering::Relaxed);
         }
         if state.safety.is_silent_after_stop() {
@@ -879,6 +887,7 @@ struct Flags {
     errored: Arc<AtomicBool>,
     overflowed: Arc<AtomicBool>,
     silent: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
 }
 
 impl Flags {
@@ -889,6 +898,7 @@ impl Flags {
             errored: Arc::new(AtomicBool::new(false)),
             overflowed: Arc::new(AtomicBool::new(false)),
             silent: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
         }
     }
     fn input_io(&self, producer: rtrb::Producer<f32>, channel: usize) -> InputIo {
@@ -909,6 +919,8 @@ impl Flags {
         OutputState {
             consumer,
             underruns,
+            primed: false,
+            done: self.done.clone(),
             stop: stop.clone(),
             safety: SafetyProcessor::new(ceiling_dbfs, stop),
             rendered: self.rendered.clone(),
@@ -918,9 +930,9 @@ impl Flags {
     }
     fn check_overflow(&self) -> Result<()> {
         if self.overflowed.load(Ordering::Relaxed) {
-            return Err(AudioError::Backend(
-                "capture ring buffer overflowed (samples dropped)".into(),
-            ));
+            return Err(AudioError::Backend(format!(
+                "{DROPOUT}: capture ring buffer overflowed (samples dropped)"
+            )));
         }
         Ok(())
     }
@@ -1070,13 +1082,19 @@ impl Backend for CpalBackend {
             flags.input_io(in_prod, req.input_channel),
             flags.errored.clone(),
         )?;
+        let underruns: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         let output = open_output(
             self.pw_open,
             graph.as_ref(),
             output_name,
             req.sample_rate,
             &play_on,
-            flags.output_state(out_cons, req.ceiling_dbfs, req.stop.clone(), Arc::default()),
+            flags.output_state(
+                out_cons,
+                req.ceiling_dbfs,
+                req.stop.clone(),
+                underruns.clone(),
+            ),
             flags.errored.clone(),
         )?;
         let (in_rate, out_rate) = (input.rate, output.rate);
@@ -1145,6 +1163,11 @@ impl Backend for CpalBackend {
             if let Some(e) = watch.dropout() {
                 break Err(e);
             }
+            if underruns.load(Ordering::Relaxed) > 0 {
+                break Err(AudioError::Backend(format!(
+                    "{DROPOUT}: output ring underrun"
+                )));
+            }
             if Instant::now() > deadline {
                 break Err(AudioError::Backend(
                     "timed out waiting for audio devices".into(),
@@ -1175,6 +1198,9 @@ impl Backend for CpalBackend {
                 while fed < req.stimulus.len() && out_prod.push(req.stimulus[fed] as f32).is_ok() {
                     fed += 1;
                 }
+                if fed >= req.stimulus.len() {
+                    while !out_prod.is_full() && out_prod.push(0.0).is_ok() {}
+                }
                 if fed >= req.stimulus.len() && samples.len() >= start + after_start {
                     break Ok(());
                 }
@@ -1189,6 +1215,7 @@ impl Backend for CpalBackend {
             samples.clear();
             playback_start = None;
         } else {
+            flags.done.store(true, Ordering::Relaxed);
             // Only a completed sweep needs the next dropout counts and
             // a final route check, while both streams are still linked.
             let dropout = watch.finish();
@@ -1212,6 +1239,11 @@ impl Backend for CpalBackend {
             out_stream.stop();
             in_stream.stop();
             result?;
+            if underruns.load(Ordering::Relaxed) > 0 {
+                return Err(AudioError::Backend(format!(
+                    "{DROPOUT}: output ring underrun"
+                )));
+            }
             flags.check_overflow()?;
         }
         Ok(Capture {
@@ -1456,6 +1488,31 @@ pub(crate) mod tests {
         assert_eq!(underruns.load(Ordering::Relaxed), 0);
         cb(&mut data); // ring now empty
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
+
+        // Pre-fill stall before first sample is pushed never counts as an underrun;
+        // overflow reports DROPOUT prefix.
+        let (mut prod2, cons2) = rtrb::RingBuffer::<f32>::new(4096);
+        let flags2 = Flags::new();
+        let u2: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let mut cb2 = output_cb::<f32>(
+            1,
+            vec![0],
+            flags2.output_state(cons2, -10.0, crate::StopHandle::new(), u2.clone()),
+        );
+        let mut mono = vec![0.0f32; 256];
+        cb2(&mut mono);
+        assert_eq!(u2.load(Ordering::Relaxed), 0, "not primed yet");
+        for _ in 0..256 {
+            prod2.push(0.01).unwrap();
+        }
+        cb2(&mut mono);
+        assert_eq!(u2.load(Ordering::Relaxed), 0);
+        cb2(&mut mono);
+        assert_eq!(u2.load(Ordering::Relaxed), 1);
+
+        flags2.overflowed.store(true, Ordering::Relaxed);
+        let msg = flags2.check_overflow().unwrap_err().to_string();
+        assert!(msg.contains(DROPOUT), "unexpected overflow msg: {msg}");
     }
 
     const DUMP: &str = include_str!("../tests/fixtures/pw-dump-easyeffects.json");
