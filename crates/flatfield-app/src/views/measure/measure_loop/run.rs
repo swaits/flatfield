@@ -61,13 +61,15 @@ pub fn run_spot(
     let mut session_captures: Vec<SessionCapture> = Vec::new();
     let fs = f64::from(req.base.sample_rate);
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
-    // Every sweep is checked against the last of its speaker and what Level heard.
-    let guard = Mutex::new(crate::sweep_guard::Guard::new(
-        req.reading.as_ref(),
-        cal,
-        level_dbfs,
-        req.channels.len(),
-    ));
+    // Every sweep is checked against the first and last of its speaker and what Level
+    // heard; Level read the room where the first spot (the one probed) is measured.
+    let guard =
+        crate::sweep_guard::Guard::new(req.reading.as_ref(), cal, level_dbfs, req.channels.len());
+    let guard = Mutex::new(if req.ceiling.is_some() {
+        guard.moved()
+    } else {
+        guard
+    });
     let guarded = |label: &str, m: MeasureResult, f: Option<&SweepFilter>, r: &MeasureRequest| {
         // As played: the level, less the clip-safety scale a boosting correction takes.
         let at =

@@ -1,12 +1,17 @@
 //! Volume changes after Level are noticed (AUDIO-4): every sweep of a spot is
-//! compared with the one before it of the same speaker (or all together), and the
-//! first with what the Level step heard; an unexplained rise, or a sweep that is
-//! itself over the ear limit, ends the run before another sweep plays.
+//! compared with the first and the last of the same speaker (or all together) there,
+//! so a slow creep adds up, and the first with what the Level step heard; an
+//! unexplained rise, or a sweep that is itself over the ear limit, ends the run
+//! before another sweep plays.
 //!
 //! Like is compared with like: each sweep's impulse response is already divided by
 //! the level it played at and by the correction it played through, so what is left
 //! is the speaker, room and microphone — what an amplifier knob changes. Different
 //! spots, speakers and the all-together sweep are never compared with each other.
+//!
+//! At a spot the microphone moved to after Level, a speaker's first sweep is judged
+//! by its smallest rise over the mid octaves: a turned-up volume lifts every band by
+//! about the same amount, a move lifts some bands and not others.
 
 use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB};
 use flatfield_audio::spot::TOGETHER_LABEL;
@@ -81,21 +86,20 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// The level of a speaker's transfer (correction already divided out), dB.
-#[must_use]
-pub fn mid_db(raw: &Ir) -> f64 {
-    median(octaves(raw, &MID_HZ))
-}
-
-/// One spot's guard: the Level step's expectation and each speaker's last sweep.
+/// One spot's guard: the Level step's expectation and each speaker's first and last
+/// sweep there.
 #[derive(Clone, Debug)]
 pub struct Guard {
-    /// What Level heard, as a transfer level ([`mid_db`]'s scale).
-    level_db: Option<f64>,
+    /// What Level heard per [`MID_HZ`] band, as a transfer level ([`octaves`]' scale;
+    /// NaN where it read nothing).
+    level_db: Vec<f64>,
     /// Speakers Level played at once: one alone is expected about 3 dB per halving
     /// under them (their sum, as rooms add speakers' sound by power).
     speakers: usize,
-    last: Vec<(String, f64)>,
+    /// Per speaker: its first and its last sweep here, per [`MID_HZ`] band.
+    seen: Vec<(String, Vec<f64>, Vec<f64>)>,
+    /// The microphone is not where Level read the room.
+    moved: bool,
     sensitivity: f64,
     ear_limit: f64,
     cal: Option<Calibration>,
@@ -117,23 +121,31 @@ impl Guard {
             .filter(|_| trusted)
             .unwrap_or(NOMINAL_SENSITIVITY_DBFS);
         // SPL = transfer + level − 3 dB (rms) − sensitivity + 94, so back again.
-        let level_db = reading.map(|r| {
-            let mid: Vec<f64> = r
-                .bands
-                .iter()
-                .filter(|(f, _)| MID_HZ.contains(f))
-                .map(|(_, spl)| spl - spl_from_dbfs(0.0, sensitivity) - level_dbfs + SINE_RMS_DB)
-                .collect();
-            median(mid)
-        });
+        let level_db = MID_HZ
+            .iter()
+            .map(|f| {
+                let spl = reading.and_then(|r| r.bands.iter().find(|b| b.0 == *f));
+                spl.map_or(f64::NAN, |(_, spl)| {
+                    spl - spl_from_dbfs(0.0, sensitivity) - level_dbfs + SINE_RMS_DB
+                })
+            })
+            .collect();
         Self {
-            level_db: level_db.filter(|v| v.is_finite()),
+            level_db,
             speakers: speakers.max(1),
-            last: Vec::new(),
+            seen: Vec::new(),
+            moved: false,
             sensitivity,
             ear_limit: EAR_LIMIT_SPL - if trusted { 0.0 } else { UNCALIBRATED_MARGIN_DB },
             cal: cal.cloned(),
         }
+    }
+
+    /// The guard of a spot the microphone moved to after Level read the room.
+    #[must_use]
+    pub fn moved(mut self) -> Self {
+        self.moved = true;
+        self
     }
 
     /// Check one sweep of `label` that played at `played_dbfs` through `filter`.
@@ -175,33 +187,60 @@ impl Guard {
                 spl_from_dbfs(db + played_dbfs - SINE_RMS_DB, self.sensitivity) - cal
             })
             .fold(f64::NEG_INFINITY, f64::max);
-        let now = mid_db(raw);
-        let earlier = self.last.iter().position(|(l, _)| l == label);
-        let before = match earlier {
-            Some(i) => Some(std::mem::replace(&mut self.last[i].1, now)),
+        let now = octaves(raw, &MID_HZ);
+        let earlier = self.seen.iter().position(|(l, ..)| l == label);
+        // The rise over each sweep this one is compared with, dB.
+        let rises: Vec<f64> = match earlier {
+            Some(i) => {
+                let (_, first, last) = &mut self.seen[i];
+                let m = median(now.clone());
+                let r = vec![m - median(first.clone()), m - median(last.clone())];
+                *last = now;
+                r
+            }
             None => {
-                self.last.push((label.to_string(), now));
+                self.seen
+                    .push((label.to_string(), now.clone(), now.clone()));
                 let alone = if label == TOGETHER_LABEL {
                     0.0
                 } else {
                     10.0 * (self.speakers as f64).log10()
                 };
-                self.level_db.map(|l| l - alone)
+                let by_band: Vec<f64> = now
+                    .iter()
+                    .zip(&self.level_db)
+                    .map(|(n, l)| n - (l - alone))
+                    .collect();
+                let rise = if self.moved {
+                    by_band
+                        .iter()
+                        .copied()
+                        .filter(|d| d.is_finite())
+                        .reduce(f64::min)
+                } else {
+                    Some(median(now) - median(self.level_db.iter().map(|l| l - alone).collect()))
+                };
+                rise.filter(|d| d.is_finite()).into_iter().collect()
             }
         };
+        let rise = rises.iter().copied().reduce(f64::max);
         let seen = Seen {
             at_ear,
             ear_limit: self.ear_limit,
-            change_db: before.map(|b| now - b),
+            change_db: rise,
         };
-        if at_ear > self.ear_limit {
+        // A level that is not a number is never a safe one.
+        if !(at_ear <= self.ear_limit) || !played_dbfs.is_finite() {
             return Err((VolumeChange::TooLoud, seen));
         }
-        match before.map(|b| compare(b, now)) {
-            Some(Verdict::Louder(_)) => Err((VolumeChange::Louder, seen)),
+        let last = rises.last().copied();
+        match (rise.map(|r| compare(0.0, r)), last.map(|r| compare(0.0, r))) {
+            (Some(Verdict::Louder(_)), _) => Err((VolumeChange::Louder, seen)),
             // Not dangerous, but takes either side of it must not be combined (a
             // speaker quieter than Level heard them all together is just weaker here).
-            Some(Verdict::Quieter(_)) if earlier.is_some() => Err((VolumeChange::Quieter, seen)),
+            (_, Some(Verdict::Quieter(_))) if earlier.is_some() => {
+                Err((VolumeChange::Quieter, seen))
+            }
             _ => Ok(seen),
         }
     }
@@ -230,19 +269,43 @@ mod tests {
         assert_eq!(compare(f64::NAN, -10.0), Verdict::Same);
     }
 
+    fn delta(a: f64) -> Ir {
+        let mut samples = vec![0.0; 4096];
+        samples[0] = a;
+        Ir {
+            samples,
+            fs: 48_000.0,
+            t0: 0.0,
+        }
+    }
+
+    /// 2.4-F3: +5 dB a sweep never rises 6 over the last, but the third is 10 over the
+    /// first.
+    #[test]
+    fn a_slow_creep_adds_up() {
+        let mut g = Guard::new(None, None, -40.0, 2);
+        let mut sweep = |db: f64| {
+            let ir = delta(1e-3 * 10f64.powf(db / 20.0));
+            g.check_irs("Left", &ir, &ir, -40.0).map_err(|e| e.0)
+        };
+        assert!(sweep(0.0).is_ok() && sweep(5.0).is_ok());
+        assert_eq!(sweep(10.0), Err(VolumeChange::Louder));
+    }
+
+    /// 2.4-F4: a played level that is not a number stops.
+    #[test]
+    fn a_level_that_is_not_a_number_stops() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut g = Guard::new(None, None, -40.0, 2);
+            let r = g.check_irs("Left", &delta(1e-3), &delta(1e-3), bad);
+            assert_eq!(r.map_err(|e| e.0), Err(VolumeChange::TooLoud), "{bad}");
+        }
+    }
+
     /// With no Level reading to compare with, only the ear rule can stop a sweep: a
     /// flat 0 dB transfer at −11 dBFS reads 98 dB on the nominal mic, over its 79.
     #[test]
     fn a_sweep_over_the_ear_limit_stops_without_any_jump() {
-        let delta = |a: f64| {
-            let mut samples = vec![0.0; 4096];
-            samples[0] = a;
-            Ir {
-                samples,
-                fs: 48_000.0,
-                t0: 0.0,
-            }
-        };
         let mut g = Guard::new(None, None, -11.0, 2);
         let quiet = g.check_irs("Left", &delta(1e-3), &delta(1e-3), -11.0);
         assert!(
