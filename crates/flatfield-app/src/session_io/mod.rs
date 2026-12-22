@@ -1,13 +1,16 @@
 //! Session files: open, save, autosave, recents, and session files to app state and back.
 
+pub(crate) mod trash;
+pub(crate) use trash::RemovedRecent;
+
 use crate::review::Decisions;
 use crate::spots::{LAPTOP_SPOTS, SpeakerCurve, SpotMeasurement, spot_table_for, spot_weights};
 use crate::worker::Worker;
 use flatfield_session::{
-    AutosaveSession, CalibrationCopy, CaptureEntry, CaptureKind, ChannelLayout, ChannelSpec,
-    DeviceRecord, LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session,
-    SessionCapture, SessionDevices, SessionError, SessionLock, SpotSpec, SubwooferQuestion,
-    lock_path_for, work_dir_for,
+    AutosaveSession, CalibrationCopy, CaptureEntry, ChannelLayout, ChannelSpec, DeviceRecord,
+    LevelRecord, Manifest, RecentEntry, RecentSessions, ScenarioKind, Session, SessionCapture,
+    SessionDevices, SessionError, SessionLock, SpotSpec, SubwooferQuestion, lock_path_for,
+    work_dir_for,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,60 +35,96 @@ impl FlatfieldApp {
     }
 
     /// Reload the recent sessions list (and scan `sessions_dir` for any
-    /// unfinished `.flatfield.work` autosaves not yet listed).
+    /// `.flatfield` / `.flatfield.work` measurements not yet listed).
     pub fn refresh_recents(&mut self) {
-        let mut list = self
+        let (mut list, set_aside) = self
             .recent_sessions
             .as_ref()
-            .and_then(|r| r.list().ok())
+            .and_then(|r| r.list_or_set_aside().ok())
             .unwrap_or_default();
+        if set_aside.is_some() && self.recovery_notice.is_none() {
+            self.recovery_notice =
+                Some("Your saved history file was damaged, set aside safely, and rebuilt.".into());
+        }
 
-        if let Some(dir) = &self.sessions_dir
-            && let Ok(rd) = std::fs::read_dir(dir)
-        {
-            for item in rd.flatten() {
-                let path = item.path();
-                let name = item.file_name().to_string_lossy().into_owned();
-                if path.is_dir() && name.ends_with(".flatfield.work") {
-                    let target_name = name.trim_end_matches(".work");
-                    let target_path = dir.join(target_name);
-                    if !list.iter().any(|e| e.path == target_path)
-                        && let Ok(opened) = Session::open(&target_path)
-                    {
-                        if let Some(r) = &self.recent_sessions {
-                            let _ = r.record(&target_path, &opened.session);
-                        } else {
-                            let spots_measured = opened
-                                .session
-                                .manifest
-                                .captures
-                                .iter()
-                                .filter(|c| c.kind != CaptureKind::NoiseFloor)
-                                .filter_map(|c| c.spot_index)
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .len();
-                            list.insert(
-                                0,
-                                RecentEntry {
-                                    path: target_path.clone(),
-                                    title: target_name.trim_end_matches(".flatfield").to_string(),
-                                    scenario: opened.session.manifest.scenario,
-                                    spots_measured,
-                                    last_opened_at: opened.session.manifest.updated_at.clone(),
-                                    error_db: opened.session.manifest.error_db,
-                                },
-                            );
-                        }
+        if let Some(dir) = &self.sessions_dir {
+            trash::prune_expired_trash(dir);
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for item in rd.flatten() {
+                    let path = item.path();
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    let target_path = if path.is_dir() && name.ends_with(".flatfield.work") {
+                        dir.join(name.trim_end_matches(".work"))
+                    } else if path.is_file() && name.ends_with(".flatfield") {
+                        path
+                    } else {
+                        continue;
+                    };
+                    if list.iter().any(|e| e.path == target_path) {
+                        continue;
+                    }
+                    let Ok(manifest) = Session::peek_manifest(&target_path) else {
+                        continue;
+                    };
+                    if let Some(r) = &self.recent_sessions {
+                        let _ = r.record(&target_path, &Session::new(manifest));
                     }
                 }
             }
             if let Some(r) = &self.recent_sessions
-                && let Ok(updated) = r.list()
+                && let Ok((updated, _)) = r.list_or_set_aside()
             {
                 list = updated;
             }
         }
+        list.retain(|e| e.spots_measured > 0);
         self.recent_list = list;
+    }
+
+    /// Hide `path` from the Home list (moving files inside `sessions_dir` to trash with Undo).
+    pub(crate) fn remove_recent(&mut self, path: &Path) {
+        let Some(entry) = self.recent_list.iter().find(|e| e.path == path).cloned() else {
+            return;
+        };
+        if self.active_session_path.as_deref() == Some(path) {
+            self.wait_for_packing(None);
+            self.session_lock = None;
+            self.autosave = None;
+            self.active_session_path = None;
+            self.has_active_session = false;
+            self.opened_from_disk = false;
+        }
+        let moved = match &self.sessions_dir {
+            Some(dir) if trash::is_in_sessions_dir(path, dir) => {
+                match trash::move_to_trash(path, dir) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return self.show_error(save_error(&SessionError::Io(e)), None);
+                    }
+                }
+            }
+            _ => Vec::new(),
+        };
+        if let Some(r) = &self.recent_sessions {
+            let _ = r.remove(path);
+        }
+        self.removed_undo = Some(RemovedRecent { entry, moved });
+        self.refresh_recents();
+    }
+
+    /// Restore the most recently removed session from trash / Undo bar.
+    pub(crate) fn undo_remove_recent(&mut self) {
+        let Some(removed) = self.removed_undo.take() else {
+            return;
+        };
+        if let Err(e) = trash::restore_from_trash(&removed.moved) {
+            self.removed_undo = Some(removed);
+            return self.show_error(save_error(&SessionError::Io(e)), None);
+        }
+        if let Some(r) = &self.recent_sessions {
+            let _ = r.restore(removed.entry);
+        }
+        self.refresh_recents();
     }
 
     /// Record `session` in the recents list. An autosave's in-memory

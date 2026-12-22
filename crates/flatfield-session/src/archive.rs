@@ -460,6 +460,28 @@ impl Session {
         open_zip_file(path)
     }
 
+    /// Read only `manifest.json` from a `.flatfield` archive or `.flatfield.work` dir.
+    pub fn peek_manifest(path: impl AsRef<Path>) -> Result<Manifest, SessionError> {
+        let path = path.as_ref();
+        let mut left = 4 << 20;
+        let bytes = if path.is_dir() || work_dir_for(path).join("manifest.json").try_exists()? {
+            let dir = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                work_dir_for(path)
+            };
+            let f = File::open(dir.join("manifest.json"))?;
+            let size = f.metadata()?.len();
+            bounded(f, size, &mut left, false)?
+        } else {
+            let mut archive = ZipArchive::new(File::open(path)?)?;
+            let entry = archive.by_name("manifest.json")?;
+            let size = entry.size();
+            bounded(entry, size, &mut left, false)?
+        };
+        parse_manifest_bytes(&bytes).map(|(m, _)| m)
+    }
+
     /// Describe what [`Session::export_for_support`] will include and strip.
     #[must_use]
     pub fn describe_support_export(&self, opts: &SupportExportOptions) -> SupportSummary {

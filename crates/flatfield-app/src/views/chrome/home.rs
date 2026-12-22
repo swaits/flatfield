@@ -16,6 +16,8 @@ impl FlatfieldApp {
         let pad = if compact { 12 } else { CARD_PADDING as i8 };
         let mut start_new = false;
         let mut open: Option<PathBuf> = None;
+        let mut remove: Option<PathBuf> = None;
+        let mut undo = false;
 
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -56,8 +58,32 @@ impl FlatfieldApp {
                 .text_style(heading_style())
                 .color(tokens.text),
         );
+        ui.label(
+            RichText::new("Recordings stay on this computer. Nothing ever leaves this computer.")
+                .text_style(TextStyle::Small)
+                .color(tokens.text_muted),
+        );
+        if let Some(removed) = &self.removed_undo {
+            ui.add_space(SPACE_XS);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Removed {}.", removed.entry.title))
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                );
+                if ui.button("Undo").clicked() {
+                    undo = true;
+                }
+            });
+        }
         ui.add_space(SPACE_SM);
-        if self.recent_list.is_empty() {
+        let visible: Vec<_> = self
+            .recent_list
+            .iter()
+            .filter(|e| e.spots_measured > 0)
+            .cloned()
+            .collect();
+        if visible.is_empty() {
             ui.add(
                 egui::Label::new(
                     RichText::new(
@@ -69,7 +95,7 @@ impl FlatfieldApp {
                 .wrap(),
             );
         }
-        for entry in self.recent_list.clone() {
+        for entry in visible {
             let unfinished = work_dir_for(&entry.path).is_dir();
             card_frame(tokens, pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -111,6 +137,9 @@ impl FlatfieldApp {
                         if ui.add_enabled(free, btn).clicked() {
                             open = Some(entry.path.clone());
                         }
+                        if ui.add_enabled(free, egui::Button::new("Remove")).clicked() {
+                            remove = Some(entry.path.clone());
+                        }
                         if this_one {
                             ui.add(egui::Spinner::new().color(tokens.accent_text));
                         }
@@ -128,6 +157,14 @@ impl FlatfieldApp {
         }
         if let Some(path) = open {
             self.begin_open_session(path);
+            ui.ctx().request_discard("home action");
+        }
+        if let Some(path) = remove {
+            self.remove_recent(&path);
+            ui.ctx().request_discard("home action");
+        }
+        if undo {
+            self.undo_remove_recent();
             ui.ctx().request_discard("home action");
         }
     }

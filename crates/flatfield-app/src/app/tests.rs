@@ -816,3 +816,67 @@ fn reopen_restores_every_setting_and_opens_at_the_right_step() {
     drop(hr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn home_hides_zero_spot_and_remove_undo_and_privacy_line() {
+    use egui_kittest::kittest::Queryable as _;
+    let dir = std::env::temp_dir().join(format!("flatfield-home-tidy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (sdir, ext) = (dir.join("sessions"), dir.join("outside.flatfield"));
+    std::fs::create_dir_all(&sdir).unwrap();
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    let (zero_p, one_p) = (sdir.join("zero.flatfield"), sdir.join("one.flatfield"));
+    let stim = flatfield_session::StimulusParams::standard(
+        flatfield_dsp::sweep::SweepParams::laptop(48_000.0),
+        RefParams::default_at(48_000.0),
+        1.0,
+        -14.0,
+        -10.0,
+    );
+    for (p, spots) in [(&zero_p, 0), (&one_p, 1), (&ext, 1)] {
+        let mut s = Session::new(Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo()));
+        if spots > 0 {
+            let e = flatfield_session::CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
+            s.manifest.captures.push(e.clone());
+            s.captures
+                .push(flatfield_session::SessionCapture::new(e, vec![0.0; 64]));
+        }
+        s.save(p).unwrap();
+        recents.record(p, &s).unwrap();
+    }
+    let (orig_bytes, ext_bytes) = (std::fs::read(&one_p).unwrap(), std::fs::read(&ext).unwrap());
+    let mut h = egui_kittest::Harness::builder().build_eframe({
+        let (sdir, recents) = (sdir.clone(), recents.clone());
+        move |cc| {
+            let mut a = FlatfieldApp::new(
+                cc,
+                Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+                true,
+            );
+            a.set_session_store(Some(sdir), Some(recents));
+            a
+        }
+    });
+    h.step();
+    assert!(h.query_by_label_contains("Nothing ever leaves").is_some());
+    assert_eq!(h.state().recent_entries().len(), 2);
+    assert!(!h.state().recent_entries().iter().any(|e| e.path == zero_p));
+    h.query_all_by_label("Remove").next().unwrap().click();
+    h.step();
+    assert_eq!(std::fs::read(&ext).unwrap(), ext_bytes);
+    assert!(!h.state().recent_entries().iter().any(|e| e.path == ext));
+    h.get_by_label("Remove").click();
+    h.step();
+    assert!(!one_p.exists());
+    h.get_by_label("Undo").click();
+    h.step();
+    assert_eq!(std::fs::read(&one_p).unwrap(), orig_bytes);
+    std::fs::write(recents.path(), "{damaged").unwrap();
+    h.state_mut().refresh_recents();
+    assert_eq!(
+        std::fs::read(dir.join("recent.json.damaged")).unwrap(),
+        b"{damaged"
+    );
+    assert!(h.state().recent_entries().iter().any(|e| e.path == one_p));
+    let _ = std::fs::remove_dir_all(&dir);
+}

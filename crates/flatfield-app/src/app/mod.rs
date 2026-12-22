@@ -304,6 +304,7 @@ pub struct FlatfieldApp {
     pub(crate) recent_sessions: Option<RecentSessions>,
     /// Cached recent sessions shown on Home.
     pub(crate) recent_list: Vec<RecentEntry>,
+    pub(crate) removed_undo: Option<RemovedRecent>,
     /// Active incremental autosave session while measuring.
     pub(crate) autosave: Option<Arc<Mutex<AutosaveSession>>>,
     /// Advisory writer lock on an opened packed `.flatfield` file.
@@ -428,6 +429,7 @@ impl FlatfieldApp {
                 RecentSessions::default_location()
             },
             recent_list: Vec::new(),
+            removed_undo: None,
             autosave: None,
             session_lock: None,
             read_only_session: false,
@@ -649,6 +651,7 @@ impl FlatfieldApp {
         self.saved_channel_layout = None;
         self.last_saved_decisions = None;
         self.error_db_noted = None;
+        self.removed_undo = None;
         self.active_session_path = None;
         self.has_active_session = true;
         self.opened_from_disk = false;
