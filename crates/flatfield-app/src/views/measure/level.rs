@@ -54,8 +54,21 @@ impl FlatfieldApp {
     pub(crate) fn clear_level_ui(&mut self) {
         self.level_confirmed = false;
         self.level_view = None;
+        self.level_heard = None;
         self.safe_ceiling = None;
         self.noise_capture = None;
+    }
+
+    /// Whether what the last level sound was started on is still what is chosen.
+    fn level_still_selected(&self) -> bool {
+        self.level_heard
+            .as_ref()
+            .is_some_and(|h| self.connected.still_selected(h))
+    }
+
+    /// Whether the reading on screen is good, and of the chosen devices.
+    fn level_reading_usable(&self) -> bool {
+        self.level_view.as_ref().is_some_and(level_reading_valid) && self.level_still_selected()
     }
 
     pub(crate) fn level_bands(&self) -> Vec<f64> {
@@ -102,6 +115,7 @@ impl FlatfieldApp {
             self.level_bands(),
             self.spot_channels().iter().map(|ch| ch.index).collect(),
         );
+        self.level_heard = Some(ready);
         let stop = req.stop.clone();
         let latest = Arc::new(Mutex::new(None));
         let tx = Arc::clone(&latest);
@@ -129,8 +143,7 @@ impl FlatfieldApp {
     pub(crate) fn can_continue_from_level(&self) -> bool {
         self.stereo_output_problem().is_none()
             && self.connected.ready_for_level().is_ok()
-            && (self.level_view.as_ref().is_some_and(level_reading_valid)
-                || self.connected.has_valid_level())
+            && (self.level_reading_usable() || self.connected.has_valid_level())
     }
 
     /// Note the validated level setting and move on to Measure at the same digital
@@ -140,16 +153,15 @@ impl FlatfieldApp {
         if !self.can_continue_from_level() {
             return;
         }
+        let usable = self.level_reading_usable();
         if let Some(active) = &mut self.active_level {
-            if self.level_view.as_ref().is_some_and(level_reading_valid) {
+            if usable {
                 active.continue_after = true;
                 active.stop.stop();
             }
             return;
         }
-        if let Some(view) = self.level_view.clone()
-            && level_reading_valid(&view)
-        {
+        if usable && let Some(view) = self.level_view.clone() {
             if self.connected.record_level(view).is_ok() {
                 self.safe_ceiling = None;
                 self.level_confirmed = true;
@@ -162,13 +174,22 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn poll_level(&mut self, ctx: &egui::Context) {
-        let Some(active) = &self.active_level else {
+        let current = self.level_still_selected();
+        let Some(active) = &mut self.active_level else {
             return;
         };
+        // Leaving the page takes back the wish to go on to Measure.
+        active.continue_after &= self.screen == Screen::Level;
+        // Sound for devices that are no longer the chosen ones ends, and counts for nothing.
+        if !current {
+            active.stop.stop();
+        }
         let latest = active.latest.lock().ok().and_then(|mut g| g.take());
         let done = active.done.audio_result();
         let continue_after = active.continue_after;
-        if let Some(u) = latest {
+        if let Some(u) = latest
+            && current
+        {
             self.level_view = Some(u);
         }
         let Some(res) = done else {
@@ -176,6 +197,12 @@ impl FlatfieldApp {
             return;
         };
         self.active_level = None;
+        if !current {
+            if self.screen == Screen::Level {
+                self.level_note = Some("Test sound stopped.".to_string());
+            }
+            return;
+        }
         match res {
             Ok(out) => {
                 // Kept so the first spot's autosave includes the raw
