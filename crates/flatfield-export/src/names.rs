@@ -55,6 +55,39 @@ pub fn device_name(typed: &str) -> String {
     out.trim_matches([' ', '.']).to_string()
 }
 
+/// A folder name that is safe to create on Windows, macOS and Linux, from the name typed
+/// for the export: the characters Windows forbids become `-`, trailing blanks and dots
+/// (which Windows drops) go, and a name Windows reserves (`CON`, `NUL`, `COM1`, ...) gets
+/// a `-` after its first part. Everything else, an en-dash included, stays. Empty when
+/// nothing usable is left.
+#[must_use]
+pub fn folder_name(typed: &str) -> String {
+    let name: String = typed
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let name = name.trim_matches([' ', '.']);
+    let (stem, rest) = name.split_at(name.find('.').unwrap_or(name.len()));
+    let upper = stem.trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        upper
+            .strip_prefix(prefix)
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+    };
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || numbered("COM")
+        || numbered("LPT");
+    if reserved {
+        format!("{stem}-{rest}")
+    } else {
+        name.to_string()
+    }
+}
+
 /// `<Device> – <Sound> sound`: the `name` every export function takes.
 #[must_use]
 pub fn export_name(device: &str, sound: &str) -> String {

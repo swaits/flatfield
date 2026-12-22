@@ -239,7 +239,7 @@ fn write(
     }
 }
 
-pub use names::{SAME_EQ, device_name, export_name};
+pub use names::{SAME_EQ, device_name, export_name, folder_name};
 
 pub use easyeffects::{
     HIGH_PASS_BELOW_LOW_END, LIMITER_OVERSAMPLING, LIMITER_THRESHOLD_DB, Limiting,
