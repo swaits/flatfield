@@ -285,7 +285,7 @@ fn synthetic_cal(serial: &str, db_at_16k: f64) -> String {
 }
 
 /// 2.1 (AUDIO-3, UX-4): Before Level, at 100 dB (TurnDown, calibrated & uncalibrated),
-/// at TurnUp, and when unheard, Next: Measure stays disabled and Measure stays locked.
+/// and when unheard, Next: Measure stays disabled and Measure stays locked.
 #[test]
 fn level_blocks_next_and_rail_unless_reading_is_valid() {
     // Gain 2.95 -> ~100 dB SPL (TurnDown by ~30 dB) with UMIK-2 cal.
@@ -336,18 +336,21 @@ fn level_blocks_next_and_rail_unless_reading_is_valid() {
     );
     assert_eq!(rig.sweep_count(), 0);
 
-    // Quiet (TurnUp): Next stays disabled.
+    // Quiet but clear of the room noise (a speaker already at full volume): may continue,
+    // as the page says.
     rig.set_gain(0.002);
     click_button(&mut h, "Start again");
     assert!(until(&mut h, 20.0, |s| {
         s.level_view()
             .and_then(|v| v.assessment.as_ref())
-            .is_some_and(|a| matches!(a.instruction, flatfield_audio::Instruction::TurnUp { .. }))
+            .is_some_and(|a| {
+                matches!(a.instruction, flatfield_audio::Instruction::TurnUp { .. }) && a.usable
+            })
     }));
     h.step();
     assert!(
-        !button_enabled(&h, "Next: Measure"),
-        "Next disabled on TurnUp"
+        button_enabled(&h, "Next: Measure"),
+        "Next enabled on a usable TurnUp"
     );
     h.key_press(egui::Key::Escape);
     assert!(until(&mut h, 20.0, |s| !s.is_level_running()));

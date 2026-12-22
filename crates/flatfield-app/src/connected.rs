@@ -21,17 +21,19 @@ use flatfield_session::{CalibrationCopy, CalibrationFile, CalibrationOrientation
 pub struct DeviceId(pub String);
 
 /// Single validity gate for live Level readings (extended by later Level work).
-/// Accepts settled readings (`Good` / `BandTooWeak`) with a finite heard SPL,
-/// calibrated or uncalibrated; rejects `TurnUp`, `TurnDown`, `RoomTooLoud`, and
-/// unheard / missing readings.
+/// Accepts settled readings (`Good` / `BandTooWeak`) with a finite heard SPL, and a
+/// `TurnUp` whose reading is already usable (a speaker at full volume that clears the
+/// room noise); rejects any other `TurnUp`, `TurnDown`, `RoomTooLoud`, and unheard or
+/// missing readings.
 #[must_use]
 pub fn level_reading_valid(update: &LevelUpdate) -> bool {
     update.assessment.as_ref().is_some_and(|a| {
         a.reading_spl.is_some_and(f64::is_finite)
-            && matches!(
-                a.instruction,
-                Instruction::Good | Instruction::BandTooWeak { .. }
-            )
+            && match a.instruction {
+                Instruction::Good | Instruction::BandTooWeak { .. } => true,
+                Instruction::TurnUp { .. } => a.usable,
+                Instruction::TurnDown { .. } | Instruction::RoomTooLoud => false,
+            }
     })
 }
 
@@ -820,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn level_reading_valid_accepts_good_and_rejects_turn_up_down_unheard() {
+    fn level_reading_valid_accepts_usable_and_rejects_too_loud_or_unheard() {
         assert!(level_reading_valid(&update_with(
             Instruction::Good,
             Some(70.0)
@@ -832,10 +834,13 @@ mod tests {
             },
             Some(70.0),
         )));
-        assert!(!level_reading_valid(&update_with(
-            Instruction::TurnUp { by_db: 5.0 },
-            Some(60.0),
-        )));
+        // At full volume and short of the target, but clear of the noise: may continue.
+        let mut quiet = update_with(Instruction::TurnUp { by_db: 5.0 }, Some(60.0));
+        assert!(level_reading_valid(&quiet));
+        if let Some(a) = &mut quiet.assessment {
+            a.usable = false;
+        }
+        assert!(!level_reading_valid(&quiet));
         assert!(!level_reading_valid(&update_with(
             Instruction::TurnDown { by_db: 30.0 },
             Some(100.0),
