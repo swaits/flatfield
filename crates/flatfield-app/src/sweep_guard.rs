@@ -155,8 +155,26 @@ impl Guard {
         filter: Option<&SweepFilter>,
         played_dbfs: f64,
     ) -> Result<(), MeasureError> {
-        let stop = |why: &str| Err(MeasureError::Audio(AudioError::NotDirect(why.into())));
-        let at_ear = octaves(&m.ir, &EAR_HZ)
+        let raw = filter.map_or_else(|| m.ir.clone(), |f| remove(&m.ir, &f.filters, f.gain_db));
+        self.check_irs(label, &m.ir, &raw, played_dbfs)
+            .map(|_| ())
+            .map_err(|(why, _)| MeasureError::Audio(AudioError::NotDirect(why.into())))
+    }
+
+    /// [`Self::check`] on the sweep as heard (`through`, the correction in it) and the
+    /// speaker alone (`raw`): what it read, and the sentence to stop with if any.
+    ///
+    /// # Errors
+    ///
+    /// [`TOO_LOUD`] or [`LOUDER`], with what it read.
+    pub fn check_irs(
+        &mut self,
+        label: &str,
+        through: &Ir,
+        raw: &Ir,
+        played_dbfs: f64,
+    ) -> Result<Seen, (&'static str, Seen)> {
+        let at_ear = octaves(through, &EAR_HZ)
             .iter()
             .zip(EAR_HZ)
             .map(|(db, f)| {
@@ -164,11 +182,7 @@ impl Guard {
                 spl_from_dbfs(db + played_dbfs - SINE_RMS_DB, self.sensitivity) - cal
             })
             .fold(f64::NEG_INFINITY, f64::max);
-        if at_ear > self.ear_limit {
-            return stop(TOO_LOUD);
-        }
-        let raw = filter.map_or_else(|| m.ir.clone(), |f| remove(&m.ir, &f.filters, f.gain_db));
-        let now = mid_db(&raw);
+        let now = mid_db(raw);
         let before = match self.last.iter().position(|(l, _)| l == label) {
             Some(i) => Some(std::mem::replace(&mut self.last[i].1, now)),
             None => {
@@ -181,11 +195,29 @@ impl Guard {
                 self.level_db.map(|l| l - alone)
             }
         };
+        let seen = Seen {
+            at_ear,
+            ear_limit: self.ear_limit,
+            change_db: before.map(|b| now - b),
+        };
+        if at_ear > self.ear_limit {
+            return Err((TOO_LOUD, seen));
+        }
         match before.map(|b| compare(b, now)) {
-            Some(Verdict::Louder(_)) => stop(LOUDER),
-            _ => Ok(()),
+            Some(Verdict::Louder(_)) => Err((LOUDER, seen)),
+            _ => Ok(seen),
         }
     }
+}
+
+/// What one sweep read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seen {
+    /// Its loudest octave band at the ear, dB SPL (sine-equivalent).
+    pub at_ear: f64,
+    pub ear_limit: f64,
+    /// Its rise over the sweep (or Level reading) it was compared with, dB.
+    pub change_db: Option<f64>,
 }
 
 /// True when a run ended because the volume changed since Level.
