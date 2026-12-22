@@ -296,8 +296,6 @@ fn level_window() -> (f64, f64) {
 const METER_MIN: f64 = 40.0;
 const METER_MAX: f64 = 100.0;
 
-/// Hand-over slot for a background device enumeration.
-
 type FilePickFuture = Pin<Box<dyn Future<Output = Option<(String, Vec<u8>)>>>>;
 
 /// Repaint-notifying waker wrapping an `egui::Context` for polling async file dialogs
