@@ -82,7 +82,7 @@ impl FlatfieldApp {
                     // The whole row is the click target, registered up front so
                     // the very first click lands (no one-frame sense delay).
                     // Locked steps use hover-only sense so clicking them does nothing.
-                    let row_h = 40.0;
+                    let row_h = 40.0_f32.max(ui.text_style_height(&TextStyle::Body) + 16.0);
                     let row_w = ui.available_width();
                     let busy = self.is_measuring() || self.is_opening();
                     let clickable = !busy && unlocked;
@@ -92,12 +92,19 @@ impl FlatfieldApp {
                         egui::Sense::hover()
                     };
                     let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), sense);
-                    if collapsed {
-                        // Expanded rows are named by their visible label.
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, clickable, label)
-                        });
-                    }
+                    let a11y_label = if locked {
+                        format!("{label} (locked)")
+                    } else {
+                        label.to_string()
+                    };
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            clickable,
+                            active,
+                            &a11y_label,
+                        )
+                    });
                     let fill = if active {
                         tokens.accent_tint
                     } else if resp.hovered() && clickable {
@@ -167,13 +174,15 @@ impl FlatfieldApp {
                     } else {
                         "Dark mode"
                     };
+                    let btn_font = TextStyle::Small.resolve(ui.style());
+                    let btn_h = 32.0_f32.max(ui.text_style_height(&TextStyle::Body) + 10.0);
                     let btn_size = vec2(
                         if collapsed {
                             40.0
                         } else {
                             ui.available_width()
                         },
-                        32.0,
+                        btn_h,
                     );
                     let resp = ui.allocate_response(btn_size, egui::Sense::click());
                     resp.widget_info(|| {
@@ -209,7 +218,7 @@ impl FlatfieldApp {
                             resp.rect.left_center() + vec2(36.0, 0.0),
                             egui::Align2::LEFT_CENTER,
                             toggle_label,
-                            egui::FontId::proportional(13.0),
+                            btn_font,
                             tokens.text,
                         );
                     }
@@ -282,6 +291,7 @@ impl FlatfieldApp {
         // layout, so it neither covers the words below nor changes the page's size.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
         let playing = self.is_playing();
+        let stop_size = stop_sound_size(ui, narrow);
         let right = ui.available_rect_before_wrap().right();
         let title_rect = ui
             .horizontal(|ui| {
@@ -290,25 +300,27 @@ impl FlatfieldApp {
                         let heading =
                             egui::Label::new(RichText::new(title).heading().color(tokens.text));
                         let title = if playing && narrow {
-                            // A long title is cut short rather than covered.
                             ui.scope(|ui| {
                                 ui.set_max_width(
-                                    ui.available_width() - STOP_SOUND_NARROW.x - SPACE_SM,
+                                    (ui.available_width() - stop_size.x - SPACE_SM).max(80.0),
                                 );
-                                ui.add(heading.truncate())
+                                ui.add(heading.wrap())
                             })
                             .inner
                         } else {
-                            ui.add(heading)
+                            ui.add(heading.wrap())
                         };
-                        ui.label(
-                            RichText::new(subtitle)
-                                .text_style(if compact {
-                                    TextStyle::Small
-                                } else {
-                                    TextStyle::Body
-                                })
-                                .color(tokens.text_muted),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle)
+                                    .text_style(if compact {
+                                        TextStyle::Small
+                                    } else {
+                                        TextStyle::Body
+                                    })
+                                    .color(tokens.text_muted),
+                            )
+                            .wrap(),
                         );
                         title.rect
                     })
@@ -324,10 +336,10 @@ impl FlatfieldApp {
         if playing && narrow {
             let at = Rect::from_min_size(
                 egui::pos2(
-                    right - STOP_SOUND_NARROW.x,
-                    title_rect.center().y - STOP_SOUND_NARROW.y / 2.0,
+                    right - stop_size.x,
+                    title_rect.center().y - stop_size.y / 2.0,
                 ),
-                STOP_SOUND_NARROW,
+                stop_size,
             );
             let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at));
             self.draw_stop_sound(&mut slot, tokens, true);
@@ -335,14 +347,9 @@ impl FlatfieldApp {
     }
 
     /// The header's "Stop sound" button, shown while a sound plays.
-    /// The "Stop sound" button; `narrow` says just "Stop", so a page title beside it on
-    /// a phone-width window shows whole.
+    /// `narrow` says "Stop (Esc)" so a page title beside it on a phone-width window wraps cleanly.
     pub(crate) fn draw_stop_sound(&self, ui: &mut egui::Ui, tokens: &Tokens, narrow: bool) {
-        let size = if narrow {
-            STOP_SOUND_NARROW
-        } else {
-            STOP_SOUND_SIZE
-        };
+        let size = stop_sound_size(ui, narrow);
         let resp = ui.allocate_response(size, egui::Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop sound"));
         let fill = if resp.hovered() {
@@ -359,20 +366,36 @@ impl FlatfieldApp {
             egui::StrokeKind::Inside,
         );
         let glyph_rect = egui::Rect::from_center_size(
-            resp.rect.left_center() + vec2(22.0, 0.0),
+            resp.rect.left_center() + vec2(18.0, 0.0),
             Vec2::splat(16.0),
         );
         paint_stop_glyph(painter, glyph_rect, tokens.danger);
+        let font = egui::FontId::new(
+            TextStyle::Button.resolve(ui.style()).size,
+            egui::FontFamily::Name("semibold".into()),
+        );
         painter.text(
-            resp.rect.left_center() + vec2(38.0, 0.0),
+            resp.rect.left_center() + vec2(32.0, 0.0),
             egui::Align2::LEFT_CENTER,
-            if narrow { "Stop" } else { "Stop sound" },
-            egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into())),
+            if narrow {
+                "Stop (Esc)"
+            } else {
+                "Stop sound (Esc)"
+            },
+            font,
             tokens.danger,
         );
         if resp.clicked() {
             self.trigger_stop();
         }
+        resp.on_hover_text("Stop sound (Esc)");
+    }
+
+    /// Height needed by the bottom bar at the current text scale.
+    pub(crate) fn bottom_bar_height(&self, ui: &egui::Ui) -> f32 {
+        let btn_line_h = ui.text_style_height(&TextStyle::Button);
+        let btn_h = PRIMARY_BTN_HEIGHT.max(2.0 * btn_line_h + 10.0);
+        BOTTOM_BAR_HEIGHT.max(btn_h + 28.0)
     }
 
     /// Bottom bar: Back on the left, status in the middle, the one primary
@@ -382,6 +405,7 @@ impl FlatfieldApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         tokens: &Tokens,
+        rect: Rect,
     ) {
         let mut action: Option<Action> = None;
         let device_status = || match (self.connected.output_name(), self.connected.input_name()) {
@@ -397,11 +421,18 @@ impl FlatfieldApp {
         // Share the space that remains after the rail on narrow windows. Measure
         // may have three buttons, so allow two lines inside the same bar height.
         let narrow = ui.ctx().input(|i| i.viewport_rect().width()) < 700.0;
+        let btn_font = TextStyle::Button.resolve(ui.style());
+        let back_text_w = ui
+            .painter()
+            .layout_no_wrap("Back".to_string(), btn_font, tokens.text)
+            .size()
+            .x;
         let (back_w, primary_w) = if narrow {
-            (56.0, 0.0)
+            (56.0_f32.max(back_text_w + 18.0), 0.0)
         } else {
-            (120.0, PRIMARY_BTN_MIN_WIDTH)
+            (120.0_f32.max(back_text_w + 24.0), PRIMARY_BTN_MIN_WIDTH)
         };
+        let btn_h = PRIMARY_BTN_HEIGHT.max(2.0 * ui.text_style_height(&TextStyle::Button) + 10.0);
         let primary = self.primary();
         // Not beside a close-mic sweep that just failed: the one thing to press there
         // is that sweep again, never the whole spot.
@@ -423,121 +454,123 @@ impl FlatfieldApp {
                 "Measure again".to_string(),
             )
         };
-        egui::Panel::bottom("bottom_bar")
-            .exact_size(BOTTOM_BAR_HEIGHT)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(tokens.bg)
-                    .inner_margin(Margin::symmetric(if narrow { 12 } else { 24 }, 14)),
-            )
-            .show(ui, |ui| {
-                let r = ui
-                    .max_rect()
-                    .expand2(vec2(if narrow { 12.0 } else { 24.0 }, 14.0));
-                ui.painter().line_segment(
-                    [r.left_top(), r.right_top()],
-                    Stroke::new(1.0, tokens.border),
-                );
-                ui.horizontal_centered(|ui| {
-                    // Back, the primary button and the "again" button each wrap
-                    // to two lines (inside the 44 px height) and share the width left
-                    // after Back, so all three show whole.
-                    let mut widths = (0.0, 0.0);
-                    let mut again_label = again_label.as_str();
-                    let mut primary = primary.clone();
-                    if narrow {
-                        ui.spacing_mut().item_spacing.x = SPACE_XS;
-                        ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
-                        let labels = |again: &str, primary: &Option<(String, bool, Action)>| {
-                            [
-                                again_shown.then(|| again.to_string()),
-                                primary.as_ref().map(|p| p.0.clone()),
-                            ]
-                        };
-                        let gaps = SPACE_XS * (1 + usize::from(again_shown) + 1) as f32;
-                        let free = ui.available_width() - back_w - gaps;
-                        let mut fit = shared_button_widths(ui, labels(again_label, &primary), free);
-                        if !fit.1 {
-                            // Too narrow for the whole words on two lines: the shorter
-                            // wordings of the same two buttons.
-                            again_label = &again_short;
-                            if let Some((l, ..)) = primary.as_mut() {
-                                *l = short_primary(l);
-                            }
-                            fit = shared_button_widths(ui, labels(again_label, &primary), free);
-                        }
-                        widths = fit.0;
-                    }
-                    if let Some(prev) = self.screen.prev() {
-                        let back =
-                            egui::Button::new("Back").min_size(vec2(back_w, PRIMARY_BTN_HEIGHT));
-                        if ui.add_enabled(!self.is_measuring(), back).clicked() {
-                            action = Some(Action::Go(prev));
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some((label, enabled, a)) = primary {
-                            let btn = egui::Button::new(
-                                RichText::new(label).color(tokens.accent_on).strong(),
-                            )
-                            .fill(tokens.accent)
-                            .corner_radius(CornerRadius::same(RADIUS_CARD))
-                            .min_size(vec2(primary_w, PRIMARY_BTN_HEIGHT));
-                            let clicked = if narrow {
-                                ui.add_enabled_ui(enabled, |ui| {
-                                    ui.add_sized(vec2(widths.1, PRIMARY_BTN_HEIGHT), btn.wrap())
-                                })
-                                .inner
-                            } else {
-                                ui.add_enabled(enabled, btn)
-                            };
-                            if clicked.clicked() {
-                                action = Some(a);
-                            }
-                        }
-                        if again_shown {
-                            let again = egui::Button::new(again_label);
-                            let again = if narrow {
-                                ui.add_enabled_ui(again_ready, |ui| {
-                                    ui.add_sized(vec2(widths.0, PRIMARY_BTN_HEIGHT), again.wrap())
-                                })
-                                .inner
-                            } else {
-                                ui.add_space(SPACE_XS);
-                                let again = again.min_size(vec2(120.0, PRIMARY_BTN_HEIGHT));
-                                ui.add_enabled(again_ready, again)
-                            };
-                            if again.clicked() {
-                                action = Some(Action::MeasureSpot);
-                            }
-                        }
-                        // The device names on a narrow window only if they fit whole
-                        // (cut to nothing they leave a stray "…" against the button).
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            egui::Panel::bottom("bottom_bar")
+                .exact_size(rect.height())
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(tokens.bg)
+                        .inner_margin(Margin::symmetric(if narrow { 12 } else { 24 }, 14)),
+                )
+                .show(ui, |ui| {
+                    let r = ui
+                        .max_rect()
+                        .expand2(vec2(if narrow { 12.0 } else { 24.0 }, 14.0));
+                    ui.painter().line_segment(
+                        [r.left_top(), r.right_top()],
+                        Stroke::new(1.0, tokens.border),
+                    );
+                    ui.horizontal_centered(|ui| {
+                        // Back, the primary button and the "again" button each wrap
+                        // to two lines (inside `btn_h`) and share the width left
+                        // after Back, so all three show whole.
+                        let mut widths = (0.0, 0.0);
+                        let mut again_label = again_label.as_str();
+                        let mut primary = primary.clone();
                         if narrow {
-                            let font = TextStyle::Small.resolve(ui.style());
-                            let names =
-                                ui.painter()
-                                    .layout_no_wrap(status.clone(), font, tokens.text);
-                            if names.size().x + SPACE_MD + SPACE_SM > ui.available_width() {
-                                return;
+                            ui.spacing_mut().item_spacing.x = SPACE_XS;
+                            ui.spacing_mut().button_padding = vec2(SPACE_XS, 2.0);
+                            let labels = |again: &str, primary: &Option<(String, bool, Action)>| {
+                                [
+                                    again_shown.then(|| again.to_string()),
+                                    primary.as_ref().map(|p| p.0.clone()),
+                                ]
+                            };
+                            let gaps = SPACE_XS * (1 + usize::from(again_shown) + 1) as f32;
+                            let free = ui.available_width() - back_w - gaps;
+                            let mut fit =
+                                shared_button_widths(ui, labels(again_label, &primary), free);
+                            if !fit.1 {
+                                // Too narrow for the whole words on two lines: the shorter
+                                // wordings of the same two buttons.
+                                again_label = &again_short;
+                                if let Some((l, ..)) = primary.as_mut() {
+                                    *l = short_primary(l);
+                                }
+                                fit = shared_button_widths(ui, labels(again_label, &primary), free);
+                            }
+                            widths = fit.0;
+                        }
+                        if let Some(prev) = self.screen.prev() {
+                            let back = egui::Button::new("Back").min_size(vec2(back_w, btn_h));
+                            if ui.add_enabled(!self.is_measuring(), back).clicked() {
+                                action = Some(Action::Go(prev));
                             }
                         }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add_space(SPACE_MD);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(status)
-                                        .text_style(TextStyle::Small)
-                                        .color(tokens.text_muted),
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some((label, enabled, a)) = primary {
+                                let btn = egui::Button::new(
+                                    RichText::new(label).color(tokens.accent_on).strong(),
                                 )
-                                .truncate(),
-                            );
+                                .fill(tokens.accent)
+                                .corner_radius(CornerRadius::same(RADIUS_CARD))
+                                .min_size(vec2(primary_w, btn_h));
+                                let clicked = if narrow {
+                                    ui.add_enabled_ui(enabled, |ui| {
+                                        ui.add_sized(vec2(widths.1, btn_h), btn.wrap())
+                                    })
+                                    .inner
+                                } else {
+                                    ui.add_enabled(enabled, btn)
+                                };
+                                if clicked.clicked() {
+                                    action = Some(a);
+                                }
+                            }
+                            if again_shown {
+                                let again = egui::Button::new(again_label);
+                                let again = if narrow {
+                                    ui.add_enabled_ui(again_ready, |ui| {
+                                        ui.add_sized(vec2(widths.0, btn_h), again.wrap())
+                                    })
+                                    .inner
+                                } else {
+                                    ui.add_space(SPACE_XS);
+                                    let again = again.min_size(vec2(120.0, btn_h));
+                                    ui.add_enabled(again_ready, again)
+                                };
+                                if again.clicked() {
+                                    action = Some(Action::MeasureSpot);
+                                }
+                            }
+                            // The device names on a narrow window only if they fit whole
+                            // (cut to nothing they leave a stray "…" against the button).
+                            if narrow {
+                                let font = TextStyle::Small.resolve(ui.style());
+                                let names =
+                                    ui.painter()
+                                        .layout_no_wrap(status.clone(), font, tokens.text);
+                                if names.size().x + SPACE_MD + SPACE_SM > ui.available_width() {
+                                    return;
+                                }
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space(SPACE_MD);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status)
+                                            .text_style(TextStyle::Small)
+                                            .color(tokens.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
                 });
-            });
+        });
         if let Some(a) = action {
             self.run_action(a, ctx);
         }
@@ -756,21 +789,24 @@ pub(crate) fn shared_button_widths(
     ((share(a), share(p)), spare >= 0.0)
 }
 
-pub(crate) const STOP_SOUND_SIZE: Vec2 = Vec2::new(140.0, 38.0);
-
-pub(crate) const STOP_SOUND_NARROW: Vec2 = Vec2::new(84.0, 38.0);
-
-/// A row of small label widgets in a fixed-height slot above a picker.
-pub(crate) fn small_label_row(
-    ui: &mut egui::Ui,
-    w: f32,
-    add: impl FnOnce(&mut egui::Ui) -> egui::Response,
-) -> egui::Response {
-    ui.allocate_ui_with_layout(vec2(w, 18.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.spacing_mut().interact_size.y = 18.0;
-        add(ui)
-    })
-    .inner
+pub(crate) fn stop_sound_size(ui: &egui::Ui, narrow: bool) -> Vec2 {
+    let text = if narrow {
+        "Stop (Esc)"
+    } else {
+        "Stop sound (Esc)"
+    };
+    let font = egui::FontId::new(
+        TextStyle::Button.resolve(ui.style()).size,
+        egui::FontFamily::Name("semibold".into()),
+    );
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+        .size()
+        .x;
+    let min_w: f32 = if narrow { 84.0 } else { 140.0 };
+    let h = 38.0_f32.max(ui.text_style_height(&TextStyle::Button) + 14.0);
+    vec2(min_w.max(text_w + 46.0), h)
 }
 
 pub(crate) fn card_frame(tokens: &Tokens, pad: i8) -> Frame {
