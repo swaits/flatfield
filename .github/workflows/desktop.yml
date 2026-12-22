@@ -28,6 +28,8 @@ jobs:
     timeout-minutes: 55
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       RUSTUP_TOOLCHAIN: stable
