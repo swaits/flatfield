@@ -1939,6 +1939,13 @@ impl FlatfieldApp {
                     )
                 }
             }
+            #[cfg(target_os = "linux")]
+            MeasureError::Audio(AudioError::SampleRateMismatch { requested, .. }) => format!(
+                "The speakers and microphone need to support {requested} Hz. On PipeWire, run \
+                 `pw-metadata -n settings 0 clock.force-rate {requested}` in a terminal, then \
+                 press Try again. When you're done, run `pw-metadata -n settings 0 \
+                 clock.force-rate 0` to undo it. If a device can't use {requested} Hz, choose another."
+            ),
             // Already plain, with what to do; never measured.
             #[cfg(any(windows, target_os = "macos"))]
             MeasureError::Audio(AudioError::SampleRateMismatch { requested, .. }) => {

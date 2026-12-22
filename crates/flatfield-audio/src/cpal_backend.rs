@@ -145,12 +145,16 @@ impl CpalBackend {
     /// cannot be read refuses. `names` are `(name, is_capture)`.
     fn graph_for(&self, names: &[(&str, bool)]) -> Result<Option<PwGraph>> {
         let all_pw = names.iter().all(|(n, _)| pipewire::node_of(n).is_some());
-        match self.source.snapshot() {
+        let server = self.source.snapshot();
+        if let Some(problem) = self.source.startup_problem(&server) {
+            return Err(AudioError::NotDirect(problem));
+        }
+        match server {
             Server::Graph(g) if all_pw => Ok(Some(g)),
             Server::Graph(_) => Err(AudioError::NotDirect(pipewire::NOT_HARDWARE.into())),
             Server::Unverifiable => Err(AudioError::NotDirect(pipewire::CANNOT_VERIFY.into())),
             Server::None if names.iter().any(|(n, _)| pipewire::node_of(n).is_some()) => Err(
-                AudioError::Backend("the PipeWire sound server is not running".into()),
+                AudioError::NotDirect("PipeWire stopped. Start the PipeWire and WirePlumber services, then press Try again.".into()),
             ),
             Server::Native => {
                 let devices = (self.raw_devices)()?;
@@ -323,15 +327,25 @@ impl RouteWatch {
     /// A sound-server dropout seen so far in this sweep, as an error.
     fn dropout(&self) -> Option<AudioError> {
         let x = self.xruns.as_ref()?;
-        x.spoiled()
-            .map(|m| AudioError::Backend(format!("{DROPOUT}: {m}")))
+        x.spoiled().map(Self::xrun_error)
     }
 
     /// After a sweep: wait for the server's counters read after it.
     fn finish(&self) -> Option<AudioError> {
         let x = self.xruns.as_ref()?;
-        x.finish()
-            .map(|m| AudioError::Backend(format!("{DROPOUT}: {m}")))
+        x.finish().map(Self::xrun_error)
+    }
+
+    fn xrun_error(reason: String) -> AudioError {
+        if reason.starts_with("sound server dropout") {
+            AudioError::Backend(format!("{DROPOUT}: {reason}"))
+        } else {
+            Self::monitor_unavailable()
+        }
+    }
+
+    fn monitor_unavailable() -> AudioError {
+        AudioError::NotDirect("Flatfield couldn't check for dropouts with pw-top. Check that PipeWire is running with its profiler enabled, then press Try again.".into())
     }
 
     /// The route was verified and the run starts now: begin judging.
@@ -664,6 +678,9 @@ struct Opened {
     stream: Stream,
     rate: u32,
     channels: u16,
+    // Held after the stream closes and the final device check has run.
+    #[cfg(target_os = "macos")]
+    _input_rate: Option<crate::mac_rate::InputRate>,
 }
 
 /// The one hardware node `node` names (by name, resolved to its id).
@@ -707,12 +724,16 @@ fn open_input(
             stream,
             rate,
             channels: ch,
+            #[cfg(target_os = "macos")]
+            _input_rate: None,
         });
     }
     pipewire::prepare_env_once();
     let host = cpal::default_host();
     let dev = find_retry(&host, name, true)?;
     let (sup, got) = pick_config(&dev, true, rate, 1)?;
+    #[cfg(target_os = "macos")]
+    let input_rate = crate::mac_rate::InputRate::save(name, got)?;
     let cfg: cpal::StreamConfig = sup.clone().into();
     let stream = match sup.sample_format() {
         cpal::SampleFormat::F32 => build_input::<f32>(&dev, &cfg, io, errored),
@@ -728,6 +749,8 @@ fn open_input(
         stream: Stream::Cpal(stream),
         rate: got,
         channels: sup.channels(),
+        #[cfg(target_os = "macos")]
+        _input_rate: Some(input_rate),
     })
 }
 
@@ -756,6 +779,8 @@ fn open_output(
             stream,
             rate,
             channels: ch,
+            #[cfg(target_os = "macos")]
+            _input_rate: None,
         });
     }
     pipewire::prepare_env_once();
@@ -777,6 +802,8 @@ fn open_output(
         stream: Stream::Cpal(stream),
         rate: got,
         channels: sup.channels(),
+        #[cfg(target_os = "macos")]
+        _input_rate: None,
     })
 }
 
@@ -935,7 +962,11 @@ impl CpalBackend {
 
 impl Backend for CpalBackend {
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
-        let (devs, note) = match self.source.snapshot() {
+        let server = self.source.snapshot();
+        if let Some(problem) = self.source.startup_problem(&server) {
+            return Err(AudioError::NotDirect(problem));
+        }
+        let (devs, note) = match server {
             Server::Graph(g) => {
                 let devs = g.devices();
                 let note = self.verified_note(&g, &devs);
@@ -1018,6 +1049,11 @@ impl Backend for CpalBackend {
         // graph never lands while the signal plays; it judges once armed.
         let watch = self.watch(&expect, &routes, true, full_mic);
         self.start(&mut [&mut in_stream, &mut out_stream], &expect, full_mic)?;
+        // Some graphs report their counters only once streams run. The output
+        // ring remains empty until after the monitor has reported a table.
+        if watch.xruns.as_ref().is_some_and(|xruns| !xruns.ready()) {
+            return Err(RouteWatch::monitor_unavailable());
+        }
         watch.arm();
 
         let in_scale = in_rate as f64 / req.sample_rate as f64;
@@ -1738,6 +1774,29 @@ pub(crate) mod tests {
                 .record(i, RecordRequest::seconds(0.05, 48_000))
                 .unwrap_err();
             assert_eq!(refusal(err), pipewire::CANNOT_VERIFY, "{i}");
+        }
+    }
+
+    #[test]
+    fn missing_dropout_monitor_names_pw_top_instead_of_retrying_the_sweep() {
+        let watch = RouteWatch {
+            stop: Arc::default(),
+            armed: Arc::default(),
+            failed: Arc::default(),
+            thread: None,
+            xruns: Some(Arc::new(pipewire::XrunWatch::from_reader(&b""[..]))),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(err) = watch.dropout() {
+                assert!(
+                    matches!(err, AudioError::NotDirect(ref message) if message.contains("pw-top")),
+                    "{err}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "pw-top exit was missed");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

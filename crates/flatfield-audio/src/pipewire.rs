@@ -567,21 +567,24 @@ impl Server {
 }
 
 #[cfg(target_os = "linux")]
-fn find_setpriv(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+fn is_executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    let is_exec = |p: &std::path::Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-    };
-    if let Some(paths) = path_var {
-        for dir in std::env::split_paths(paths) {
-            let candidate = dir.join("setpriv");
-            if is_exec(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(target_os = "linux")]
+fn find_tool(path: &std::ffi::OsStr, tool: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(target_os = "linux")]
+fn find_setpriv(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
     let fallback = std::path::Path::new("/usr/bin/setpriv");
-    is_exec(fallback).then(|| fallback.to_path_buf())
+    path_var
+        .and_then(|path| find_tool(path, "setpriv"))
+        .or_else(|| is_executable(fallback).then(|| fallback.to_path_buf()))
 }
 
 #[cfg(target_os = "linux")]
@@ -730,6 +733,10 @@ pub fn detect() -> Server {
 pub trait GraphSource: Send + Sync {
     /// One snapshot of the sound server.
     fn snapshot(&self) -> Server;
+    /// A system prerequisite that prevents this server from being checked.
+    fn startup_problem(&self, _server: &Server) -> Option<String> {
+        None
+    }
     /// Set one of our own streams to 100 % and unmuted (that stream only;
     /// nothing system-wide changes).
     fn set_unity(&self, node: &PwNode);
@@ -752,6 +759,34 @@ pub struct LivePipeWire;
 impl GraphSource for LivePipeWire {
     fn snapshot(&self) -> Server {
         detect()
+    }
+    #[cfg(target_os = "linux")]
+    fn startup_problem(&self, server: &Server) -> Option<String> {
+        if !matches!(server, Server::Graph(_) | Server::Unverifiable) {
+            return None;
+        }
+        if !socket_present() && pulse_present() {
+            return Some("Your sound is using PulseAudio. Install PipeWire with WirePlumber, log out and back in, then press Try again.".into());
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for (tool, package) in [
+            ("pw-dump", "pipewire (pipewire-bin on Debian)"),
+            ("pw-cli", "pipewire (pipewire-bin on Debian)"),
+            ("pw-top", "pipewire (pipewire-bin on Debian)"),
+            ("stdbuf", "coreutils"),
+        ] {
+            if find_tool(&path, tool).is_none() {
+                return Some(format!(
+                    "Flatfield needs {tool} to check your sound. Install {package}, then press Try again."
+                ));
+            }
+        }
+        let batch = run_with_timeout("pw-top", &["--help"], TOOL_TIMEOUT)
+            .is_some_and(|help| String::from_utf8_lossy(&help).contains("--batch-mode"));
+        if !batch {
+            return Some("Flatfield needs a newer pw-top with batch mode (-b). Update PipeWire and its tools, then press Try again.".into());
+        }
+        None
     }
     fn set_unity(&self, n: &PwNode) {
         // One 1.0 per channel: the reported list if there is one, else the
@@ -922,6 +957,24 @@ impl XrunWatch {
         s.ended
             .as_ref()
             .map(|e| format!("cannot watch for dropouts: {e}"))
+    }
+
+    /// Require one usable table before the measurement plays anything.
+    pub(crate) fn ready(&self) -> bool {
+        let deadline = std::time::Instant::now() + XRUN_FINISH;
+        loop {
+            let Ok(state) = self.state.lock() else {
+                return false;
+            };
+            if state.ended.is_some() || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if !state.last.is_empty() {
+                return true;
+            }
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// After a sweep: wait until every watched node has been reported
