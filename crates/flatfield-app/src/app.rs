@@ -24,6 +24,7 @@ use crate::theme::{
     RAIL_COLLAPSED_WIDTH, RAIL_WIDTH, SPACE_MD, SPACE_SM, SPACE_XS, ThemeMode, Tokens, apply_theme,
     apply_theme_to_ui, heading_style, install_fonts, readout_xl_style,
 };
+use crate::worker::Worker;
 use egui::{
     Align, Color32, ComboBox, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
     Sense, Stroke, TextStyle, Vec2, pos2, vec2,
@@ -183,15 +184,10 @@ impl Scenario {
     }
 }
 
-#[derive(Default)]
-struct LevelShared {
-    latest: Option<LevelUpdate>,
-    done: Option<Result<LevelOutcome, AudioError>>,
-}
-
 struct ActiveLevel {
     stop: StopHandle,
-    shared: Arc<Mutex<LevelShared>>,
+    latest: Arc<Mutex<Option<LevelUpdate>>>,
+    done: Worker<Result<LevelOutcome, AudioError>>,
     /// Stopped because the person pressed Next (not Stop / Esc).
     continue_after: bool,
 }
@@ -203,7 +199,7 @@ struct SpotRun {
     close: Option<String>,
     stop: StopHandle,
     events: Receiver<SpotEvent>,
-    outcome: Arc<Mutex<Option<Result<SpotMeasurement, MeasureError>>>>,
+    outcome: Worker<Result<SpotMeasurement, MeasureError>>,
     /// The level now being tried, once the run was not heard and is trying louder.
     louder: Louder,
 }
@@ -2465,8 +2461,6 @@ impl FlatfieldApp {
         if let Ok(mut v) = view.lock() {
             *v = LoopView::default();
         }
-        let outcome = Arc::new(Mutex::new(None));
-        let outcome_tx = Arc::clone(&outcome);
         let backend = Arc::clone(&self.backend);
         let ctx_clone = ctx.clone();
         let (tx, rx) = channel();
@@ -2483,7 +2477,7 @@ impl FlatfieldApp {
         };
         let louder = Louder::default();
         let louder_tx = Arc::clone(&louder);
-        std::thread::spawn(move || {
+        let outcome = Worker::start(ctx, move || {
             let mut req = req;
             let reading = req.reading.clone();
             let stop = req.base.stop.clone();
@@ -2522,10 +2516,7 @@ impl FlatfieldApp {
                     let _ = g.replace_spot_captures(spot_idx, caps);
                 }
             }
-            if let Ok(mut g) = outcome_tx.lock() {
-                *g = Some(res);
-            }
-            ctx_clone.request_repaint();
+            res
         });
         self.spot_run = Some(SpotRun {
             spot: self.current_spot,
@@ -2597,18 +2588,15 @@ impl FlatfieldApp {
         let countdown = self.countdown_s;
         let plain = self.level_dbfs;
         self.spot_status = Some(SpotStatus::new(std::slice::from_ref(&label), 1, countdown));
-        let outcome = Arc::new(Mutex::new(None));
-        let outcome_tx = Arc::clone(&outcome);
         let backend = Arc::clone(&self.backend);
-        let ctx_clone = ctx.clone();
         let (tx, rx) = channel();
         let who = label.clone();
         let louder = Louder::default();
         let louder_tx = Arc::clone(&louder);
-        std::thread::spawn(move || {
+        let outcome = Worker::start(ctx, move || {
             // Not heard: the level check starts louder, up to the spots' plain level.
             let mut countdown = countdown;
-            let res = louder_until_heard(base.level_dbfs, plain, &base.stop, &louder_tx, |level| {
+            louder_until_heard(base.level_dbfs, plain, &base.stop, &louder_tx, |level| {
                 let mut quiet = base.clone();
                 quiet.level_dbfs = level;
                 let wait = std::mem::take(&mut countdown);
@@ -2622,11 +2610,7 @@ impl FlatfieldApp {
                     let _ = g.record_capture(q.entry, &q.samples);
                 }
                 SpotMeasurement::from_result(&m, cal.as_ref())
-            });
-            if let Ok(mut g) = outcome_tx.lock() {
-                *g = Some(res);
-            }
-            ctx_clone.request_repaint();
+            })
         });
         self.spot_run = Some(SpotRun {
             spot: self.current_spot,
@@ -2688,7 +2672,7 @@ impl FlatfieldApp {
         let finished = if silent_stop {
             Some(Err(MeasureError::Stopped))
         } else {
-            run.outcome.lock().ok().and_then(|mut g| g.take())
+            run.outcome.audio_result()
         };
         let Some(res) = finished else {
             ctx.request_repaint_after(Duration::from_millis(30));
@@ -2879,25 +2863,22 @@ impl FlatfieldApp {
         // Match the measured pair even on interfaces with extra outputs.
         req.output_channels = self.spot_channels().iter().map(|ch| ch.index).collect();
         let stop = req.stop.clone();
-        let shared = Arc::new(Mutex::new(LevelShared::default()));
-        let tx = Arc::clone(&shared);
+        let latest = Arc::new(Mutex::new(None));
+        let tx = Arc::clone(&latest);
         let backend = Arc::clone(&self.backend);
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
-            let res = run_level(&*backend, req, &mut |u| {
+        let done = Worker::start(ctx, move || {
+            run_level(&*backend, req, &mut |u| {
                 if let Ok(mut g) = tx.lock() {
-                    g.latest = Some(u.clone());
+                    *g = Some(u.clone());
                 }
                 ctx_clone.request_repaint();
-            });
-            if let Ok(mut g) = tx.lock() {
-                g.done = Some(res);
-            }
-            ctx_clone.request_repaint();
+            })
         });
         self.active_level = Some(ActiveLevel {
             stop,
-            shared,
+            latest,
+            done,
             continue_after: false,
         });
         ctx.request_repaint();
@@ -2926,10 +2907,8 @@ impl FlatfieldApp {
         let Some(active) = &self.active_level else {
             return;
         };
-        let (latest, done) = match active.shared.lock() {
-            Ok(mut g) => (g.latest.take(), g.done.take()),
-            Err(_) => (None, None),
-        };
+        let latest = active.latest.lock().ok().and_then(|mut g| g.take());
+        let done = active.done.audio_result();
         let continue_after = active.continue_after;
         if let Some(u) = latest {
             self.level_view = Some(u);
@@ -5297,6 +5276,7 @@ impl eframe::App for FlatfieldApp {
     }
 
     fn on_exit(&mut self) {
+        self.trigger_stop();
         // Zip the autosave into its `.flatfield` file; if this does not
         // run (crash, power loss) the unpacked autosave still resumes.
         self.finish_autosave();

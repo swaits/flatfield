@@ -14,6 +14,7 @@ mod spots;
 pub mod sub;
 mod theater;
 pub mod theme;
+mod worker;
 
 pub use app::{
     DEFAULT_COUNTDOWN_S, FlatfieldApp, LOUDER_NOTE, NOT_HEARD, Scenario, Screen, level_request,
