@@ -63,13 +63,6 @@ fn owner_sessions_never_stop() {
             .collect();
         spots.sort_unstable();
         spots.dedup();
-        // Level read the room where the first sweep played (the spot probed).
-        let level_spot = s
-            .captures
-            .iter()
-            .filter(|c| c.entry.spot_index.is_some() && c.entry.recorded_at.is_some())
-            .min_by_key(|c| c.entry.recorded_at.clone())
-            .and_then(|c| c.entry.spot_index);
         for spot in spots {
             let mut takes: Vec<_> = s
                 .captures
@@ -86,10 +79,6 @@ fn owner_sessions_never_stop() {
             // As played: round by round (take), each speaker then all together.
             takes.sort_by_key(|c| (c.entry.take, c.entry.kind == CaptureKind::TogetherSweep));
             let mut guard = Guard::new(Some(&reading), cal.as_ref(), level.digital_dbfs, speakers);
-            if Some(spot) != level_spot {
-                guard = guard.moved();
-                println!("  spot {spot}: moved since Level");
-            }
             let (mut loudest, mut rise, mut fall) =
                 (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY);
             for c in takes {

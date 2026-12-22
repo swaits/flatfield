@@ -12,8 +12,8 @@
 //! room modes. Then spots 2 and 3 again with the volume turned up 12 and 20 dB just
 //! before them: that spot must stop.
 //!
-//! `cargo test -p flatfield-app --test sweep_rooms` runs 20 rooms; the full table:
-//! `ROOMS=200 SEED=0 cargo test -p flatfield-app --test sweep_rooms -- --ignored --nocapture`.
+//! `cargo test -p flatfield-app --test sweep_rooms` runs 20 rooms; the full table of
+//! 400: `cargo test -p flatfield-app --test sweep_rooms -- --ignored --nocapture`.
 
 use flatfield_app::measure_loop::clip_scale;
 use flatfield_app::safe_level::{self, LevelReading};
@@ -332,7 +332,7 @@ fn one_room(seed: u64) -> Outcome {
     let at_spot = |n: usize, jump: f64| -> Option<String> {
         *room.here.lock().unwrap() = spots[n].clone();
         room.turn(jump);
-        let mut g = guard().moved();
+        let mut g = guard();
         let stop = LABELS.iter().find_map(|&(ch, label)| {
             sweep(&room, &mut g, label, &on(ch), None)
                 .err()
@@ -435,8 +435,15 @@ fn rooms(from: u64, n: u64) -> (usize, usize, [usize; 2], usize) {
     )
 }
 
-fn judge(from: u64, n: u64) {
-    let (measured, stops, caught, _) = rooms(from, n);
+/// Over every room of `batches` (`(first seed, rooms)`) together: at most 1% false
+/// stops, 95% of +12 dB jumps and every +20 dB jump caught.
+fn judge(batches: &[(u64, u64)]) {
+    let (mut measured, mut stops, mut caught) = (0, 0, [0, 0]);
+    for &(from, n) in batches {
+        let (m, s, c, _) = rooms(from, n);
+        (measured, stops) = (measured + m, stops + s);
+        caught = [caught[0] + c[0], caught[1] + c[1]];
+    }
     assert!(
         stops * 100 <= measured,
         "{stops} false stops in {measured} rooms"
@@ -450,13 +457,18 @@ fn judge(from: u64, n: u64) {
 
 #[test]
 fn twenty_rooms() {
-    judge(1, 20);
+    judge(&[(1, 20)]);
 }
 
+/// 400 rooms: seeds 1–200 and 1001–1200 (`ROOMS` and `SEED` run one batch instead).
 #[test]
 #[ignore = "minutes: the full table"]
 fn many_rooms() {
-    let n = std::env::var("ROOMS").map_or(200, |s| s.parse().unwrap());
-    let seed = std::env::var("SEED").map_or(0, |s| s.parse().unwrap());
-    judge(1 + seed, n);
+    match (std::env::var("ROOMS"), std::env::var("SEED")) {
+        (Err(_), Err(_)) => judge(&[(1, 200), (1001, 200)]),
+        (n, seed) => judge(&[(
+            1 + seed.map_or(0, |s| s.parse().unwrap()),
+            n.map_or(200, |s| s.parse().unwrap()),
+        )]),
+    }
 }

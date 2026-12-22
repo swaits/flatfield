@@ -8,10 +8,6 @@
 //! the level it played at and by the correction it played through, so what is left
 //! is the speaker, room and microphone — what an amplifier knob changes. Different
 //! spots, speakers and the all-together sweep are never compared with each other.
-//!
-//! At a spot the microphone moved to after Level, a speaker's first sweep is judged
-//! by its smallest rise over the mid octaves: a turned-up volume lifts every band by
-//! about the same amount, a move lifts some bands and not others.
 
 use crate::safe_level::{EAR_LIMIT_SPL, LevelReading, UNCALIBRATED_MARGIN_DB};
 use flatfield_audio::spot::TOGETHER_LABEL;
@@ -98,8 +94,6 @@ pub struct Guard {
     speakers: usize,
     /// Per speaker: its first and its last sweep here, per [`MID_HZ`] band.
     seen: Vec<(String, Vec<f64>, Vec<f64>)>,
-    /// The microphone is not where Level read the room.
-    moved: bool,
     sensitivity: f64,
     ear_limit: f64,
     cal: Option<Calibration>,
@@ -134,18 +128,10 @@ impl Guard {
             level_db,
             speakers: speakers.max(1),
             seen: Vec::new(),
-            moved: false,
             sensitivity,
             ear_limit: EAR_LIMIT_SPL - if trusted { 0.0 } else { UNCALIBRATED_MARGIN_DB },
             cal: cal.cloned(),
         }
-    }
-
-    /// The guard of a spot the microphone moved to after Level read the room.
-    #[must_use]
-    pub fn moved(mut self) -> Self {
-        self.moved = true;
-        self
     }
 
     /// Check one sweep of `label` that played at `played_dbfs` through `filter`.
@@ -206,21 +192,8 @@ impl Guard {
                 } else {
                     10.0 * (self.speakers as f64).log10()
                 };
-                let by_band: Vec<f64> = now
-                    .iter()
-                    .zip(&self.level_db)
-                    .map(|(n, l)| n - (l - alone))
-                    .collect();
-                let rise = if self.moved {
-                    by_band
-                        .iter()
-                        .copied()
-                        .filter(|d| d.is_finite())
-                        .reduce(f64::min)
-                } else {
-                    Some(median(now) - median(self.level_db.iter().map(|l| l - alone).collect()))
-                };
-                rise.filter(|d| d.is_finite()).into_iter().collect()
+                let rise = median(now) - median(self.level_db.iter().map(|l| l - alone).collect());
+                Some(rise).filter(|d| d.is_finite()).into_iter().collect()
             }
         };
         let rise = rises.iter().copied().reduce(f64::max);

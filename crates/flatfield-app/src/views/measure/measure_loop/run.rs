@@ -63,13 +63,12 @@ pub fn run_spot(
     let thd_sweep = Sweep::new(req.base.preset.params(fs, 0.5));
     // Every sweep is checked against the first and last of its speaker and what Level
     // heard; Level read the room where the first spot (the one probed) is measured.
-    let guard =
-        crate::sweep_guard::Guard::new(req.reading.as_ref(), cal, level_dbfs, req.channels.len());
-    let guard = Mutex::new(if req.ceiling.is_some() {
-        guard.moved()
-    } else {
-        guard
-    });
+    let guard = Mutex::new(crate::sweep_guard::Guard::new(
+        req.reading.as_ref(),
+        cal,
+        level_dbfs,
+        req.channels.len(),
+    ));
     // As played: the level, less the clip-safety scale a boosting correction takes.
     let at = |r: &MeasureRequest, f: Option<&SweepFilter>| {
         r.level_dbfs.min(r.ceiling_dbfs) + f.map_or(0.0, |f| 20.0 * clip_scale(r, f).log10())
