@@ -55,6 +55,9 @@ impl FlatfieldApp {
                 for item in rd.flatten() {
                     let path = item.path();
                     let name = item.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
                     let target_path = if path.is_dir() && name.ends_with(".flatfield.work") {
                         dir.join(name.trim_end_matches(".work"))
                     } else if path.is_file() && name.ends_with(".flatfield") {
@@ -96,35 +99,51 @@ impl FlatfieldApp {
             self.has_active_session = false;
             self.opened_from_disk = false;
         }
-        let moved = match &self.sessions_dir {
-            Some(dir) if trash::is_in_sessions_dir(path, dir) => {
-                match trash::move_to_trash(path, dir) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        return self.show_error(save_error(&SessionError::Io(e)), None);
-                    }
+        let inside_sessions_dir =
+            matches!(&self.sessions_dir, Some(dir) if trash::is_in_sessions_dir(path, dir));
+        let moved = if inside_sessions_dir {
+            let dir = self.sessions_dir.as_ref().expect("checked");
+            match trash::move_to_trash(path, dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    return self.show_error(save_error(&SessionError::Io(e)), None);
                 }
             }
-            _ => Vec::new(),
+        } else {
+            Vec::new()
         };
         if let Some(r) = &self.recent_sessions {
             let _ = r.remove(path);
         }
-        self.removed_undo = Some(RemovedRecent { entry, moved });
+        self.removed_notice = None;
+        self.removed_undo = Some(RemovedRecent {
+            entry,
+            moved,
+            inside_sessions_dir,
+        });
         self.refresh_recents();
     }
 
-    /// Restore the most recently removed session from trash / Undo bar.
+    /// Restore the most recently removed session from `.flatfield-removed` / Undo bar.
     pub(crate) fn undo_remove_recent(&mut self) {
         let Some(removed) = self.removed_undo.take() else {
             return;
         };
-        if let Err(e) = trash::restore_from_trash(&removed.moved) {
-            self.removed_undo = Some(removed);
-            return self.show_error(save_error(&SessionError::Io(e)), None);
-        }
+        let outcome = match trash::restore_from_trash(&removed.entry, &removed.moved) {
+            Ok(o) => o,
+            Err(e) => {
+                self.removed_undo = Some(removed);
+                return self.show_error(save_error(&SessionError::Io(e)), None);
+            }
+        };
+        self.removed_notice = outcome.renamed.then(|| {
+            format!(
+                "The old name was taken — restored as {}.",
+                outcome.entry.title
+            )
+        });
         if let Some(r) = &self.recent_sessions {
-            let _ = r.restore(removed.entry);
+            let _ = r.restore(outcome.entry);
         }
         self.refresh_recents();
     }

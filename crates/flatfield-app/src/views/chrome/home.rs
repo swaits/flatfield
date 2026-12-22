@@ -59,23 +59,46 @@ impl FlatfieldApp {
                 .text_style(heading_style())
                 .color(tokens.text),
         );
-        ui.label(
-            RichText::new("Recordings stay on this computer. Nothing ever leaves this computer.")
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Recordings stay on this computer. Nothing ever leaves this computer.",
+                )
                 .text_style(TextStyle::Small)
                 .color(tokens.text_muted),
+            )
+            .wrap(),
         );
         if let Some(removed) = &self.removed_undo {
+            let line = if removed.inside_sessions_dir {
+                format!("Removed {}. Kept for 30 days.", removed.entry.title)
+            } else {
+                "Taken off this list. The file stays where it is.".to_string()
+            };
             ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Removed {}.", removed.entry.title))
-                        .text_style(TextStyle::Small)
-                        .color(tokens.text_muted),
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line)
+                            .text_style(TextStyle::Small)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
                 );
                 if ui.button("Undo").clicked() {
                     undo = true;
                 }
             });
+        } else if let Some(note) = &self.removed_notice {
+            ui.add_space(SPACE_XS);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(note)
+                        .text_style(TextStyle::Small)
+                        .color(tokens.text_muted),
+                )
+                .wrap(),
+            );
         }
         ui.add_space(SPACE_SM);
         let visible: Vec<_> = self

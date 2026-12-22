@@ -882,6 +882,214 @@ fn home_hides_zero_spot_and_remove_undo_and_privacy_line() {
 }
 
 #[test]
+fn trash_pruning_rollback_safe_undo_and_remove_messages() {
+    use egui_kittest::kittest::Queryable as _;
+    use flatfield_audio::FakeBackend;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("flatfield-trash-hard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sdir = dir.join("sessions");
+    let ext = dir.join("outside.flatfield");
+    let decoy_trash = dir.join("trash");
+    let decoy_file = decoy_trash.join("my-note.txt");
+    let outside_target = dir.join("external-keep");
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::create_dir_all(&decoy_trash).unwrap();
+    std::fs::create_dir_all(&outside_target).unwrap();
+    std::fs::write(&decoy_file, b"keep my trash folder").unwrap();
+    std::fs::write(outside_target.join("keep.txt"), b"outside").unwrap();
+
+    // 1. Strange neighbours inside <sessions_dir>/.flatfield-removed with >30d age must survive.
+    let removed_dir = sdir.join(".flatfield-removed");
+    std::fs::create_dir_all(&removed_dir).unwrap();
+    let loose_file = removed_dir.join("loose.txt");
+    std::fs::write(&loose_file, b"keep").unwrap();
+    let outside_link = removed_dir.join("111-1");
+    std::os::unix::fs::symlink(&outside_target, &outside_link).unwrap();
+    let extra_box = removed_dir.join("222-2");
+    std::fs::create_dir_all(&extra_box).unwrap();
+    std::fs::write(extra_box.join("a.flatfield"), b"zip").unwrap();
+    std::fs::write(extra_box.join("extra.txt"), b"stray").unwrap();
+    let wrong_name_box = removed_dir.join("not-ours");
+    std::fs::create_dir_all(&wrong_name_box).unwrap();
+    std::fs::write(wrong_name_box.join("a.flatfield"), b"zip").unwrap();
+    let expired_box = removed_dir.join("333-3");
+    std::fs::create_dir_all(&expired_box).unwrap();
+    let expired_session = expired_box.join("old.flatfield");
+    std::fs::write(&expired_session, b"zip").unwrap();
+
+    // Backdate everything to 35 days ago.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let old_sec = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 35 * 86_400) as libc::time_t;
+        let ts = [
+            libc::timespec {
+                tv_sec: old_sec,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: old_sec,
+                tv_nsec: 0,
+            },
+        ];
+        for p in [
+            &decoy_file,
+            &decoy_trash,
+            &loose_file,
+            &outside_link,
+            &extra_box,
+            &wrong_name_box,
+            &expired_session,
+            &expired_box,
+        ] {
+            let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    c.as_ptr(),
+                    ts.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(rc, 0, "utimensat failed on {p:?}");
+        }
+    }
+
+    let stim = flatfield_session::StimulusParams::standard(
+        flatfield_dsp::sweep::SweepParams::laptop(48_000.0),
+        flatfield_dsp::timing::RefParams::default_at(48_000.0),
+        1.0,
+        -14.0,
+        -10.0,
+    );
+    let make_sess = |p: &Path, mark: f32| {
+        let mut s = Session::new(Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo()));
+        let e = flatfield_session::CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
+        s.manifest.captures.push(e.clone());
+        s.captures
+            .push(flatfield_session::SessionCapture::new(e, vec![mark; 64]));
+        s.save(p).unwrap();
+    };
+    let in_p = sdir.join("KeepName.flatfield");
+    let fail_p = sdir.join("RollbackTest.flatfield");
+    make_sess(&in_p, 0.25);
+    make_sess(&fail_p, 0.5);
+    let _ = AutosaveSession::resume(&fail_p).unwrap();
+    make_sess(&ext, 0.75);
+
+    let recents = RecentSessions::at(dir.join("recent.json"));
+    recents
+        .record(&ext, &Session::open(&ext).unwrap().session)
+        .unwrap();
+    recents
+        .record(&in_p, &Session::open(&in_p).unwrap().session)
+        .unwrap();
+    recents
+        .record(&fail_p, &Session::open(&fail_p).unwrap().session)
+        .unwrap();
+
+    let mut h = egui_kittest::Harness::builder().build_eframe({
+        let (sdir, recents) = (sdir.clone(), recents.clone());
+        move |cc| {
+            let mut a = FlatfieldApp::new(cc, Arc::new(FakeBackend::delay_gain(240, 0.1)), true);
+            a.set_session_store(Some(sdir), Some(recents));
+            a
+        }
+    });
+    h.step();
+
+    // Decoy <parent>/trash untouched; only valid old box in .flatfield-removed pruned; neighbours survive.
+    assert!(decoy_file.exists(), "must never touch <parent>/trash");
+    assert!(loose_file.exists(), "loose file must survive");
+    assert!(
+        outside_link.symlink_metadata().is_ok(),
+        "symlink must survive"
+    );
+    assert!(
+        outside_target.join("keep.txt").exists(),
+        "symlink target must survive"
+    );
+    assert!(
+        extra_box.join("extra.txt").exists(),
+        "folder with extra file must survive"
+    );
+    assert!(
+        wrong_name_box.exists(),
+        "non-<digits>-<digits> folder must survive"
+    );
+    assert!(
+        !expired_box.exists(),
+        "valid expired .flatfield-removed entry should be pruned"
+    );
+
+    // 2. If moving the .work dir (2nd move) fails, the .flatfield file (1st move) is put back.
+    let fail_work = flatfield_session::work_dir_for(&fail_p);
+    std::fs::set_permissions(&fail_work, std::fs::Permissions::from_mode(0o555)).unwrap();
+    h.state_mut().remove_recent(&fail_p);
+    std::fs::set_permissions(&fail_work, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        fail_p.exists(),
+        "first moved file must be rolled back when 2nd move fails"
+    );
+    assert!(fail_work.exists(), "work dir still present");
+    assert!(
+        h.state().error_message().is_some(),
+        "failure must be reported"
+    );
+
+    // 3. Remove inside sessions_dir -> exact message + file moved into .flatfield-removed.
+    h.state_mut().remove_recent(&in_p);
+    h.step();
+    assert!(!in_p.exists());
+    assert!(
+        h.query_by_label_contains("Removed KeepName. Kept for 30 days.")
+            .is_some(),
+        "expected exact Remove message with 30 days"
+    );
+
+    // 4. Undo when something now occupies the old path restores under a free name without overwriting.
+    make_sess(&in_p, 0.125);
+    let replacement = std::fs::read(&in_p).unwrap();
+    h.get_by_label("Undo").click();
+    h.step();
+    assert_eq!(
+        std::fs::read(&in_p).unwrap(),
+        replacement,
+        "Undo must never overwrite"
+    );
+    assert!(
+        h.state()
+            .recent_entries()
+            .iter()
+            .any(|e| e.path != in_p && e.path.exists() && e.title.contains("KeepName")),
+        "restored session must appear under a free name"
+    );
+    assert!(
+        h.query_by_label_contains("The old name was taken")
+            .is_some(),
+        "must tell user Undo restored under a free name"
+    );
+
+    // 5. Remove outside sessions_dir -> exact message, file untouched.
+    h.state_mut().remove_recent(&ext);
+    h.step();
+    assert!(ext.exists());
+    assert!(
+        h.query_by_label_contains("Taken off this list. The file stays where it is.")
+            .is_some(),
+        "expected outside-folder message"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn crash_and_support_file_show_version_steps_and_strip_serials_and_home() {
     use egui_kittest::kittest::Queryable as _;
     if std::env::var_os("FLATFIELD_CRASH_CHILD").is_some() {
