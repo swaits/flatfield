@@ -227,6 +227,9 @@ pub struct FlatfieldApp {
     pub(crate) stored_cals: Vec<StoredCal>,
     pub(crate) error_message: Option<String>,
     pub(crate) pending_file_pick: Option<FilePickFuture>,
+    pub(crate) pending_support_save: Option<support::SupportSaveFuture>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) last_crash: Option<String>,
     pub(crate) screen: Screen,
     /// The session's setup, exactly as saved (several kinds share a picker card).
     pub(crate) kind: ScenarioKind,
@@ -377,6 +380,11 @@ impl FlatfieldApp {
             stored_cals: Vec::new(),
             error_message: None,
             pending_file_pick: None,
+            pending_support_save: None,
+            state_dir: (!is_fake_audio || std::env::var_os("XDG_STATE_HOME").is_some())
+                .then(support::default_state_dir)
+                .flatten(),
+            last_crash: None,
             screen: Screen::Home,
             kind: ScenarioKind::Laptop,
             sub_count: Some(0),
@@ -446,6 +454,8 @@ impl FlatfieldApp {
             recovery_notice: None,
         };
         app.refresh_recents();
+        support::set_log_state_dir(app.state_dir.clone());
+        app.last_crash = support::read_last_crash(app.state_dir.as_deref());
         app.refresh_devices();
         if !is_fake_audio {
             spawn_device_watcher(&app.devices_changed, cc.egui_ctx.clone());
@@ -805,6 +815,7 @@ impl FlatfieldApp {
     }
 
     pub(crate) fn show_error(&mut self, msg: String, retry: Option<Retry>) {
+        support::record_error(&msg);
         self.error_message = Some(msg);
         self.retry = retry;
         self.disconnect_error = false;
@@ -923,6 +934,17 @@ impl FlatfieldApp {
                 Poll::Pending => {
                     self.pending_file_pick = Some(fut);
                 }
+            }
+        }
+        if let Some(mut fut) = self.pending_support_save.take() {
+            let waker = repaint_waker(ctx);
+            let mut task_ctx = Context::from_waker(&waker);
+            match fut.as_mut().poll(&mut task_ctx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => {
+                    self.show_error(format!("Couldn’t save support file: {e}"), None)
+                }
+                Poll::Pending => self.pending_support_save = Some(fut),
             }
         }
     }

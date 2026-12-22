@@ -23,6 +23,7 @@ pub use export_step::{ExportState, SavedProfileResult, SavedProfileSuccess};
 pub use flatfield_cal::CalStore;
 pub use flatfield_session::RecentSessions;
 pub use review::{ChannelModeChoice, Decisions, ReviewState, SolvedReview, TargetPreset};
+pub use session_io::install_crash_hook;
 pub use spots::{
     CLOSE_MIC_MAX_HZ, Dot, SpeakerCurve, SpotMeasurement, SpotStatus, close_mic_agrees,
     join_close_mic, max_difference_db,

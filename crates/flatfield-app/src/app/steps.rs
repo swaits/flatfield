@@ -191,6 +191,7 @@ impl FlatfieldApp {
         if screen == Screen::Home {
             self.refresh_recents();
         }
+        crate::session_io::support::record_step(format!("Screen -> {}", screen.label()));
         self.screen = screen;
     }
 

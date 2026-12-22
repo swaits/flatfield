@@ -18,6 +18,7 @@ impl FlatfieldApp {
         let mut open: Option<PathBuf> = None;
         let mut remove: Option<PathBuf> = None;
         let mut undo = false;
+        let mut save_support = false;
 
         card_frame(tokens, pad).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -149,8 +150,23 @@ impl FlatfieldApp {
             ui.add_space(SPACE_SM);
         }
 
+        ui.add_space(SPACE_SM);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Flatfield {}", env!("CARGO_PKG_VERSION")))
+                    .text_style(TextStyle::Small)
+                    .color(tokens.text_muted),
+            );
+            if ui.button("Save support file").clicked() {
+                save_support = true;
+            }
+        });
+
         // Like the rail and bottom bar: discard this pass so the new screen
         // (or the error banner) shows in this same frame, not the next one.
+        if save_support {
+            self.begin_save_support_file(ui.ctx());
+        }
         if start_new {
             self.start_new_measurement();
             ui.ctx().request_discard("home action");

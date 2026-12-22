@@ -296,6 +296,13 @@ impl FlatfieldApp {
             .use_stored(entry, self.cal_store.as_ref(), self.wants_ninety_deg())
         {
             Ok(()) => {
+                if let Some(s) = self
+                    .connected
+                    .mic_calibration()
+                    .and_then(|c| c.cal.serial.as_deref())
+                {
+                    crate::session_io::support::note_serial(s);
+                }
                 if !self.connected.has_valid_level() {
                     self.clear_level_ui();
                 }
@@ -323,6 +330,13 @@ impl FlatfieldApp {
             self.wants_ninety_deg(),
         ) {
             Ok(warning) => {
+                if let Some(s) = self
+                    .connected
+                    .mic_calibration()
+                    .and_then(|c| c.cal.serial.as_deref())
+                {
+                    crate::session_io::support::note_serial(s);
+                }
                 self.error_message = warning;
                 self.clear_level_ui();
                 if let (Some(store), Some(model)) = (&self.cal_store, model) {

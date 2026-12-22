@@ -880,3 +880,104 @@ fn home_hides_zero_spot_and_remove_undo_and_privacy_line() {
     assert!(h.state().recent_entries().iter().any(|e| e.path == one_p));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn crash_and_support_file_show_version_steps_and_strip_serials_and_home() {
+    use egui_kittest::kittest::Queryable as _;
+    if std::env::var_os("FLATFIELD_CRASH_CHILD").is_some() {
+        crate::install_crash_hook();
+        let mut h = egui_kittest::Harness::builder().build_eframe(|cc| {
+            let mut a = FlatfieldApp::new(
+                cc,
+                Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+                true,
+            );
+            a.load_cal_bytes(
+                "umik.txt",
+                include_bytes!("../../tests/fixtures/umik2_8199999.txt"),
+            );
+            a.start_new_measurement();
+            a.advance_screen(Screen::Connect);
+            a
+        });
+        h.step();
+        panic!(
+            "forced test crash 8199999 at {}",
+            std::env::var("HOME").unwrap_or_default()
+        );
+    }
+    let dir = std::env::temp_dir().join(format!("flatfield-support-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("state");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::tests::crash_and_support_file_show_version_steps_and_strip_serials_and_home",
+        ])
+        .env("FLATFIELD_CRASH_CHILD", "1")
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+
+    let sdir = state.join("flatfield");
+    assert!(sdir.join("last-crash.txt").is_file());
+    // Bounded log rotation keeps active + .old within size cap.
+    for _ in 0..2_500 {
+        crate::session_io::support::append_bounded_log(&sdir, &"x".repeat(120)).unwrap();
+    }
+    let log_sz = std::fs::metadata(sdir.join("flatfield.log")).unwrap().len();
+    let old_sz = std::fs::metadata(sdir.join("flatfield.log.old"))
+        .unwrap()
+        .len();
+    assert!(
+        log_sz + old_sz <= 300 * 1024,
+        "log exceeded cap: {}",
+        log_sz + old_sz
+    );
+
+    let mut h = egui_kittest::Harness::builder().build_eframe(|cc| {
+        let mut a = FlatfieldApp::new(
+            cc,
+            Arc::new(flatfield_audio::FakeBackend::delay_gain(240, 0.1)),
+            true,
+        );
+        a.set_state_dir(Some(sdir));
+        a.devices = a.backend.devices().unwrap();
+        let _ = a.connected.reconcile(&a.devices, &[], a.scenario(), false);
+        a.load_cal_bytes(
+            "umik.txt",
+            include_bytes!("../../tests/fixtures/umik2_8199999.txt"),
+        );
+        a.show_error(
+            format!(
+                "test error #8199999 at {}",
+                std::env::var("HOME").unwrap_or_default()
+            ),
+            None,
+        );
+        a.start_new_measurement();
+        a.set_screen(Screen::Home);
+        a
+    });
+    h.step();
+    assert!(
+        h.query_by_label_contains(env!("CARGO_PKG_VERSION"))
+            .is_some()
+    );
+    assert!(h.query_by_label("Save support file").is_some());
+    let out = dir.join("support.txt");
+    h.state().save_support_file_to(&out).unwrap();
+    let body = std::fs::read_to_string(&out).unwrap();
+    assert!(body.contains(env!("CARGO_PKG_VERSION")));
+    assert!(body.contains("Screen -> Connect"));
+    assert!(body.contains("forced test crash"));
+    assert!(body.contains("Devices:"));
+    assert!(!body.contains("8199999"), "serial leaked:\n{body}");
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        assert!(!body.contains(&home), "$HOME leaked:\n{body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

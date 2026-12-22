@@ -1,6 +1,8 @@
 //! Session files: open, save, autosave, recents, and session files to app state and back.
 
+pub(crate) mod support;
 pub(crate) mod trash;
+pub use support::install_crash_hook;
 pub(crate) use trash::RemovedRecent;
 
 use crate::review::Decisions;
@@ -354,6 +356,11 @@ impl FlatfieldApp {
         self.clear_level_ui();
         self.level_note = None;
         self.session_calibration = Some(loaded.calibration);
+        if let Some(SessionCalibration::Calibrated(c)) = &self.session_calibration
+            && let Some(s) = c.serial.as_deref()
+        {
+            support::note_serial(s);
+        }
         let labels: Vec<String> = session
             .manifest
             .spots
