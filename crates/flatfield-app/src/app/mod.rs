@@ -245,6 +245,7 @@ pub struct FlatfieldApp {
     pub(crate) export_unlocked: bool,
     pub(crate) active_level: Option<ActiveLevel>,
     pub(crate) level_view: Option<LevelUpdate>,
+    pub(crate) level_output_volume: Option<flatfield_audio::SinkGain>,
     /// What the last level sound was started on: its reading counts for nothing
     /// else. `None` once that reading is thrown away.
     pub(crate) level_heard: Option<ReadyForLevel>,
@@ -402,6 +403,7 @@ impl FlatfieldApp {
             export_unlocked: false,
             active_level: None,
             level_view: None,
+            level_output_volume: None,
             level_heard: None,
             safe_ceiling: None,
             level_note: None,

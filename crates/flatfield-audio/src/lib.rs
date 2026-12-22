@@ -39,7 +39,7 @@ pub use level::{
     Instruction, LEVEL_DIGITAL_DBFS, LevelAssessment, LevelOutcome, LevelRequest, LevelTargets,
     LevelUpdate, NOMINAL_SENSITIVITY_DBFS, run_level,
 };
-pub use listen::{ListenControls, ListenMixer, ListenStreamRequest};
+pub use listen::{ListenControls, ListenMixer, ListenStreamRequest, SinkGain};
 pub use measure::{
     DEFAULT_LEVEL_DBFS, DEFAULT_PLAN_TAIL_S, MeasureError, MeasureRequest, MeasureResult,
     SweepFilter, SweepPreset, VolumeChange, measure, measure_take, snr_estimate_db,

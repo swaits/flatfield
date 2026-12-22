@@ -39,6 +39,8 @@ pub struct FakeBackend {
     /// The answer to [`Backend::checks_mic_volume`]: true models PipeWire, which
     /// checks the microphone's volume; false models raw ALSA, which cannot.
     pub checks_mic_volume: bool,
+    /// Optional simulated output volume returned by [`Backend::output_volume`].
+    pub output_volume: std::sync::Mutex<Option<crate::listen::SinkGain>>,
 }
 
 impl FakeBackend {
@@ -71,6 +73,7 @@ impl FakeBackend {
             loop_peaks: std::sync::Mutex::new(Vec::new()),
             progress_pace: std::time::Duration::from_millis(1),
             checks_mic_volume: true,
+            output_volume: std::sync::Mutex::new(None),
         }
     }
 
@@ -85,6 +88,9 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     fn checks_mic_volume(&self, _input_name: &str) -> bool {
         self.checks_mic_volume
+    }
+    fn output_volume(&self, _output_name: &str) -> Option<crate::listen::SinkGain> {
+        self.output_volume.lock().ok().and_then(|v| v.clone())
     }
 
     fn devices_beside_sound(&self) -> Option<Result<Vec<DeviceInfo>>> {

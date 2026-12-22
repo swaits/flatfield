@@ -16,12 +16,14 @@ use egui::{
     Align, Color32, CornerRadius, Key, Layout, Modifiers, RichText, Stroke, TextStyle, WidgetInfo,
     vec2,
 };
-use flatfield_audio::{AudioError, ListenControls, ListenStreamRequest, StopHandle};
+use flatfield_audio::{AudioError, ListenControls, ListenStreamRequest, SinkGain, StopHandle};
 use std::sync::{Arc, atomic::Ordering};
 use std::task::{Context, Poll};
 
 const FILTER_WARN: &str = "A sound filter (such as EasyEffects or a filter chain) may already be \
     running. Turn it off while listening so the correction isn't applied twice.";
+const VOLUME_CHANGED_BEFORE_PLAY: &str =
+    "The volume changed since Level, so check it on the Level page before listening.";
 
 fn small_label(ui: &mut egui::Ui, text: &str, color: Color32) {
     let rich = RichText::new(text)
@@ -69,12 +71,36 @@ fn switch_button(
 }
 
 impl FlatfieldApp {
-    fn launch_listen(&mut self, ctx: &egui::Context, output_name: String, prep: PreparedListen) {
+    fn refuse_if_volume_moved(&mut self, output: &str, expected: Option<&SinkGain>) -> bool {
+        let moved = expected.is_some_and(|b| {
+            self.backend
+                .output_volume(output)
+                .is_some_and(|c| c.moved_from(b))
+        });
+        if moved {
+            self.invalidate_level_check();
+            self.listen.error = Some(VOLUME_CHANGED_BEFORE_PLAY.into());
+        }
+        moved
+    }
+
+    fn launch_listen(
+        &mut self,
+        ctx: &egui::Context,
+        ready: &crate::app::ReadyToMeasure,
+        prep: PreparedListen,
+    ) {
+        if self.refuse_if_volume_moved(ready.output_name(), ready.output_volume()) {
+            return;
+        }
         if prep.truncated {
             self.listen.note = Some("Playing the first minute.".into());
         }
         let stop = StopHandle::new();
-        let controls = Arc::new(ListenControls::new(self.listen.corrected));
+        let controls = Arc::new(
+            ListenControls::new(self.listen.corrected)
+                .with_expected_volume(ready.output_volume().cloned()),
+        );
         let request = ListenStreamRequest {
             dry: Arc::clone(&prep.dry),
             wet: Arc::clone(&prep.wet),
@@ -83,7 +109,7 @@ impl FlatfieldApp {
             stop: stop.clone(),
             controls: Arc::clone(&controls),
         };
-        let backend = Arc::clone(&self.backend);
+        let (backend, output_name) = (Arc::clone(&self.backend), ready.output_name().to_string());
         let done = Worker::start(ctx, move || backend.play_listen(&output_name, request));
         self.listen.mode = Mode::Playing {
             stop,
@@ -100,8 +126,13 @@ impl FlatfieldApp {
         if !matches!(self.listen.mode, Mode::Idle) {
             return;
         }
-        let (Ok(ready), Some(solved)) = (self.connected.ready_to_measure(), self.review.solved())
-        else {
+        let Ok(ready) = self.connected.ready_to_measure() else {
+            return;
+        };
+        if self.refuse_if_volume_moved(ready.output_name(), ready.output_volume()) {
+            return;
+        }
+        let Some(solved) = self.review.solved() else {
             return;
         };
         let sample_rate = self
@@ -126,7 +157,7 @@ impl FlatfieldApp {
             && *cached_key == key
         {
             let prepared = prepared.clone();
-            return self.launch_listen(ctx, ready.output_name().into(), prepared);
+            return self.launch_listen(ctx, &ready, prepared);
         }
         let source = self.listen.source.clone();
         let solved = solved.clone();
@@ -176,7 +207,7 @@ impl FlatfieldApp {
                             if std::mem::take(&mut self.listen.want_play)
                                 && let Some(proof) = &ready
                             {
-                                self.launch_listen(ctx, proof.output_name().into(), prepared);
+                                self.launch_listen(ctx, proof, prepared);
                             }
                         }
                         Ok(Err(message)) => {
@@ -194,6 +225,18 @@ impl FlatfieldApp {
                 if let Some(result) = done.audio_result() {
                     self.listen.mode = Mode::Idle;
                     if let Err(err) = result {
+                        let invalidates = match &err {
+                            AudioError::Backend(m) => {
+                                let l = m.to_ascii_lowercase();
+                                ["volume", "disconnect", "device", "stream error"]
+                                    .iter()
+                                    .any(|k| l.contains(k))
+                            }
+                            _ => true,
+                        };
+                        if invalidates {
+                            self.invalidate_level_check();
+                        }
                         let message = match err {
                             AudioError::Backend(msg) | AudioError::NotDirect(msg) => msg,
                             other => other.to_string(),
@@ -258,15 +301,33 @@ impl FlatfieldApp {
                     small_label(ui, &warning, tokens.warn);
                 });
             }
-            if let Err(not_ready) = ready {
-                let message = match not_ready {
-                    NotReady::LevelNotChecked => {
-                        "Check the volume on the Level page before listening.".into()
-                    }
-                    other => other.plain_message(),
-                };
+            if let Err(not_ready) = &ready {
+                let (msg, color) = self.listen.error.as_deref().map_or_else(
+                    || {
+                        let m = match not_ready {
+                            NotReady::LevelNotChecked => {
+                                "Check the volume on the Level page before listening.".into()
+                            }
+                            other => other.plain_message(),
+                        };
+                        (m, tokens.text_muted)
+                    },
+                    |e| (e.to_string(), tokens.danger),
+                );
                 ui.add_space(SPACE_XS);
-                ui.add(egui::Label::new(RichText::new(message).color(tokens.text_muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(msg).color(color)).wrap());
+                if matches!(not_ready, NotReady::LevelNotChecked)
+                    && self.step_unlocked(Screen::Level)
+                {
+                    ui.add_space(SPACE_XS);
+                    if ui
+                        .add(egui::Button::new("Go to Level").min_size(vec2(120.0, MIN_HIT_TARGET)))
+                        .clicked()
+                    {
+                        self.set_screen(Screen::Level);
+                        ctx.request_discard("go to level");
+                    }
+                }
                 return;
             }
             ui.add_space(SPACE_SM);
@@ -453,5 +514,73 @@ impl FlatfieldApp {
                 small_label(ui, message, color);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{FlatfieldApp, Screen, safe_level::LevelReading};
+    use egui_kittest::{Harness, kittest::Queryable as _};
+    use flatfield_audio::{Backend, FakeBackend, SinkGain};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn volume_changed_before_first_play_plays_nothing_and_offers_level() {
+        let dir = std::env::temp_dir().join(format!("ff-prevol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.flatfield");
+        let fix = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/old_session_2spot.flatfield");
+        std::fs::copy(fix, &path).unwrap();
+        let fake = Arc::new(FakeBackend::delay_gain(0, 1.0));
+        *fake.output_volume.lock().unwrap() = Some(SinkGain {
+            volume: Some(1.0),
+            mute: Some(false),
+            channel_volumes: vec![1.0, 1.0],
+        });
+        let (store, be) = (dir.clone(), Arc::clone(&fake) as Arc<dyn Backend>);
+        let mut h = Harness::builder()
+            .with_size(egui::Vec2::new(1280.0, 900.0))
+            .build_eframe(move |cc| {
+                let mut app = FlatfieldApp::new(cc, be, true);
+                app.set_session_store(Some(store), None);
+                app
+            });
+        let wait = |h: &mut Harness<'_, FlatfieldApp>, f: fn(&FlatfieldApp) -> bool| {
+            let t0 = Instant::now();
+            while !f(h.state()) {
+                assert!(t0.elapsed() < Duration::from_secs(60));
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut h, |s| !s.devices_loading());
+        h.state_mut().open_session(&path);
+        wait(&mut h, |s| s.solved_review().is_some());
+        h.state_mut().assume_level_reading(LevelReading {
+            bands: vec![(1_000.0, 72.0)],
+            calibrated: true,
+        });
+        h.run_steps(2);
+        fake.output_volume
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .channel_volumes = vec![0.5, 0.5];
+        h.get_by_label("With correction").click_accesskit();
+        h.run_steps(3);
+        assert!(fake.loop_peaks.lock().unwrap().is_empty());
+        assert!(h.state().connected().ready_to_measure().is_err());
+        assert!(
+            h.query_by_label_contains("The volume changed since Level")
+                .is_some()
+        );
+        h.get_by_label("Go to Level").click_accesskit();
+        h.run_steps(2);
+        assert_eq!(h.state().screen(), Screen::Level);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -180,6 +180,7 @@ impl FlatfieldApp {
         }
         if self.screen == Screen::Review {
             self.listen.stop();
+            self.listen.error = None;
             if self.autosave.is_some() && self.is_measured() {
                 self.start_packing();
             } else if self.autosave.is_some() {

@@ -643,11 +643,28 @@ fn listen_60s_uninterrupted_idle_and_loaded() {
         let (max_gap_frames, audible_frames) = *stats.lock().unwrap();
         let max_gap_ms = max_gap_frames as f64 / f64::from(rate) * 1000.0;
         let audible_secs = audible_frames as f64 / f64::from(rate);
-        eprintln!(
-            "60s ({tag}): elapsed={elapsed_s:.2} s, audible={audible_secs:.2} s, switches={switches}, max_gap={max_gap_ms:.2} ms (<=5.0 ms), ended_early={ended_early}, result={res:?}"
+        let (bsz, min_fill, xruns, written) = (
+            controls.buffer_frames.load(Ordering::Relaxed),
+            controls.min_fill_frames.load(Ordering::Relaxed),
+            controls.xruns.load(Ordering::Relaxed),
+            controls.frames_written.load(Ordering::Relaxed),
         );
-        assert!(!ended_early, "60s ({tag}): ended early");
-        assert!(res.is_ok(), "60s ({tag}): play_listen failed: {res:?}");
+        let min_fill_ms = if min_fill != usize::MAX {
+            min_fill as f64 / f64::from(rate) * 1000.0
+        } else {
+            -1.0
+        };
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        eprintln!(
+            "60s ({tag}): elapsed={elapsed_s:.2} s, audible={audible_secs:.2} s, switches={switches}, recorder_max_gap={max_gap_ms:.2} ms, buf={bsz} ({:.1} ms), min_fill={min_fill} ({min_fill_ms:.1} ms), xruns={xruns}, written={written}, load={}, ended_early={ended_early}, result={res:?}",
+            bsz as f64 / f64::from(rate) * 1000.0,
+            load.trim(),
+        );
+        assert!(!ended_early && res.is_ok(), "60s ({tag}): {res:?}");
+        assert!(
+            xruns == 0 && min_fill > 0 && min_fill < usize::MAX && written >= total_frames,
+            "60s ({tag}): xruns={xruns} min_fill={min_fill} written={written}/{total_frames}"
+        );
         assert!(
             max_gap_ms <= 5.0,
             "60s ({tag}): max_gap {max_gap_ms:.2} ms > 5.0 ms"
