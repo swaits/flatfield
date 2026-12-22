@@ -575,12 +575,8 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
     let mut read = |path: &Path| {
         let f = File::open(path)?;
         let size = f.metadata()?.len();
-        bounded(
-            f,
-            size,
-            &mut left,
-            path.extension().is_some_and(|e| e == "flac"),
-        )
+        let audio = path.extension().is_some_and(|e| e == "flac");
+        bounded(f, size, &mut left, audio)
     };
     let mut manifest = parse_manifest_bytes(&read(&work_dir.join("manifest.json"))?)?;
     let settings = work_dir.join(SETTINGS[manifest.alternate_settings as usize]);
@@ -614,9 +610,9 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
                 entry: entry.clone(),
                 samples,
             }),
-            Err(_) => {
-                unfinished += 1;
-            }
+            Err(SessionError::Flac(_)) => unfinished += 1,
+            Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => unfinished += 1,
+            Err(e) => return Err(e),
         }
     }
 
@@ -673,6 +669,7 @@ fn open_work_dir(work_dir: &Path) -> Result<OpenedSession, SessionError> {
                     Ok((rate, samples)) if rate == entry.input_sample_rate_hz => {
                         run_caps.push(SessionCapture { entry, samples });
                     }
+                    Err(e @ SessionError::Corrupt(_)) => return Err(e),
                     _ => {
                         all_ok = false;
                         break;

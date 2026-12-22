@@ -383,6 +383,26 @@ fn bounded_metadata_in_work_folders_and_archives() {
 }
 
 #[test]
+fn refusing_an_oversized_recording_never_deletes_it_during_recovery() {
+    let dir = TempDir::new("oversized-work");
+    let path = dir.path().join("test.flatfield");
+    let mut auto = AutosaveSession::create(&path, rich_manifest()).unwrap();
+    let file = auto
+        .record_capture(CaptureEntry::noise_floor(None, 1, 48_000), &[0.25; 128])
+        .unwrap();
+    drop(auto);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[22..26].copy_from_slice(&(60_u32 * 48_000 + 1).to_be_bytes());
+    fs::write(&file, &bytes).unwrap();
+    assert!(AutosaveSession::resume(&path).is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    let too_big = (80 << 20) + 1;
+    File::create(&file).unwrap().set_len(too_big).unwrap();
+    assert!(AutosaveSession::resume(&path).is_err());
+    assert_eq!(file.metadata().unwrap().len(), too_big);
+}
+
+#[test]
 fn a_failed_archive_save_removes_the_temporary_file() {
     let dir = TempDir::new("temporary");
     let path = dir.path().join("failed.flatfield");
