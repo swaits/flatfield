@@ -559,14 +559,26 @@ fn review_shows_loudness_cost_and_no_gap_reasons() {
 #[test]
 fn session_list_shows_each_sessions_error() {
     use flatfield_session::Session;
-    use flatfield_session::model::{ChannelLayout, Manifest, ScenarioKind};
+    use flatfield_session::model::{
+        CaptureEntry, ChannelLayout, Manifest, ScenarioKind, SessionCapture, StimulusParams,
+    };
     let dir = temp("list");
     let recents = RecentSessions::at(dir.join("recent.json"));
+    let stim = StimulusParams::standard(
+        flatfield_dsp::sweep::SweepParams::laptop(48_000.0),
+        flatfield_dsp::timing::RefParams::default_at(48_000.0),
+        1.0,
+        -14.0,
+        -10.0,
+    );
     for (name, err) in [("Measured", Some(1.43)), ("Old", None)] {
         let mut m = Manifest::new(ScenarioKind::Laptop, ChannelLayout::stereo());
         m.error_db = err;
+        let e = CaptureEntry::sweep(1, "Left", vec![0], 1, 48_000, stim);
+        m.captures.push(e.clone());
         let path = dir.join(format!("{name}.flatfield"));
-        let s = Session::new(m);
+        let mut s = Session::new(m);
+        s.captures.push(SessionCapture::new(e, vec![0.0; 64]));
         s.save(&path).unwrap();
         recents.record(&path, &s).unwrap();
     }
