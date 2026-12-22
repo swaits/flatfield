@@ -594,7 +594,7 @@ pub(crate) fn level_request_in_bands(
     req.bands = bands;
     req.targets = LEVEL_TARGETS;
     let trusted = cal
-        .filter(|c| crate::safe_level::mic_match(c, &req.input_device) != Some(false))
+        .filter(|c| crate::safe_level::mic_match(c, &req.input_device) == Some(true))
         .and_then(crate::safe_level::trusted_sensitivity)
         .filter(|_| mic_volume_checked);
     req.needs_full_mic_volume = trusted.is_some();
@@ -648,6 +648,9 @@ pub(crate) fn level_end_text(why: flatfield_audio::level::LevelEnd) -> String {
         LevelEnd::Paused => {
             "The test sound stopped because the computer paused. Press Start again.".into()
         }
+        LevelEnd::RoomLoud => "Other sound in the room is too loud to hear the test sound. \
+             Wait for quiet, then press Start again."
+            .to_string(),
     }
 }
 

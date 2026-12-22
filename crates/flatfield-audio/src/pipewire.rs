@@ -160,7 +160,8 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                     card_name: s(p, "api.alsa.card.name").or_else(|| s(p, "alsa.card_name")),
                     alsa_path: s(p, "api.alsa.path"),
                     // A stream's own channel count is in its running
-                    // format (ALSA-plugin streams carry no audio.channels).
+                    // format (ALSA-plugin streams carry no audio.channels); an
+                    // idle node's is in its channel volumes (set below).
                     channels: s(p, "audio.channels")
                         .and_then(|c| c.parse().ok())
                         .or_else(|| {
@@ -172,7 +173,7 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                                 .and_then(|c| u16::try_from(c).ok())
                                 .filter(|&c| c > 0)
                         })
-                        .unwrap_or(2),
+                        .unwrap_or(0),
                     pid: s(p, "application.process.id").and_then(|c| c.parse().ok()),
                     client_id: s(p, "client.id").and_then(|c| c.parse().ok()),
                     volume: None,
@@ -207,6 +208,12 @@ pub fn parse_dump(text: &str) -> Result<PwGraph> {
                             }
                         }
                     }
+                }
+                if node.channels == 0 {
+                    node.channels = u16::try_from(node.channel_volumes.len())
+                        .ok()
+                        .filter(|&c| c > 0)
+                        .unwrap_or(2);
                 }
                 g.nodes.push(node);
             }
@@ -1929,9 +1936,15 @@ impl PwNode {
 /// Whether a microphone's volume or mute moved by more than the tolerance: hardware
 /// rounds what it reports, and that must not end a run.
 fn gain_moved(was: &PwNode, now: &PwNode) -> bool {
+    // Software volumes appear when a stream starts, at full: none is all at 100 %.
     let levels = |n: &PwNode| {
+        let soft = if n.soft_volumes.is_empty() {
+            vec![1.0; n.channel_volumes.len()]
+        } else {
+            n.soft_volumes.clone()
+        };
         let all = n.volume.iter().chain(&n.channel_volumes);
-        all.chain(&n.soft_volumes).copied().collect::<Vec<f64>>()
+        all.chain(&soft).copied().collect::<Vec<f64>>()
     };
     let (a, b) = (levels(was), levels(now));
     was.mute != now.mute
@@ -2336,6 +2349,56 @@ mod tests {
             check_route(&g, inp, &[(ee, true)]),
             Route::Wrong(_)
         ));
+    }
+
+    /// A UMIK-2 source (id 10) with `props` and `channels` (`None`: not shown), read by
+    /// our stream (id 20, pid 4242).
+    fn mic_graph(channels: Option<u8>, props: &str) -> PwGraph {
+        let ch = channels.map_or(String::new(), |c| format!(r#", "audio.channels": {c}"#));
+        parse_dump(&format!(
+            r#"[{{"id": 10, "type": "PipeWire:Interface:Node", "info": {{
+                "props": {{"node.name": "alsa_input.usb-miniDSP_UMIK-2_8199999-00",
+                    "media.class": "Audio/Source", "device.api": "alsa",
+                    "factory.name": "api.alsa.pcm.source"{ch}}},
+                "params": {{"Props": [{props}]}}}}}},
+              {{"id": 20, "type": "PipeWire:Interface:Node", "info": {{
+                "props": {{"node.name": "flatfield", "media.class": "Stream/Input/Audio",
+                    "application.process.id": 4242}},
+                "params": {{"Props": [{{"volume": 1.0, "mute": false, "channelVolumes": [1.0]}}]}}}}}},
+              {{"id": 30, "type": "PipeWire:Interface:Link",
+                "info": {{"output-node-id": 10, "input-node-id": 20}}}}]"#
+        ))
+        .unwrap()
+    }
+
+    /// C1-F1: an idle mono microphone that reports no channel count is judged by the
+    /// volumes it does report.
+    #[test]
+    fn a_mic_without_a_channel_count_is_judged_by_its_volumes() {
+        let g = mic_graph(
+            None,
+            r#"{"volume": 1.0, "mute": false, "channelVolumes": [1.0]}"#,
+        );
+        let mic = g.node_by_id(10).unwrap();
+        assert_eq!(mic.channels, 1);
+        assert_eq!(source_gain(mic), SourceGain::Full);
+    }
+
+    /// C1-F2: software volumes that appear at full when the stream starts are no change;
+    /// at 10 % they are.
+    #[test]
+    fn soft_volumes_appearing_at_full_are_not_a_change() {
+        let props = |soft: &str| {
+            format!(r#"{{"volume": 1.0, "mute": false, "channelVolumes": [1.0, 1.0]{soft}}}"#)
+        };
+        let expect = [(10, true)];
+        let routes = mic_graph(Some(2), &props("")).card_routes_of(&expect);
+        let now = |soft| Settable::new(Some(mic_graph(Some(2), &props(soft))), false);
+        let full = now(r#", "softVolumes": [1.0, 1.0]"#);
+        let r = recheck_streams_for(&full, 4242, &expect, &routes, true);
+        assert!(r.is_ok(), "{r:?}");
+        let low = now(r#", "softVolumes": [0.1, 0.1]"#);
+        assert!(recheck_streams_for(&low, 4242, &expect, &routes, true).is_err());
     }
 
     /// A fake server showing `graph`; `set_unity` really sets the stream
