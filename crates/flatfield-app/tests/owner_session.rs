@@ -981,6 +981,57 @@ fn owner_session_export() {
                         curve.name()
                     ));
                 }
+                // The peak above is the preset's response before its limiter; what plays
+                // is after it: each test program's true peak there, at the written gain.
+                let s = solved.for_curve(curve).expect("curve solved");
+                let speaker = flatfield_app::export_step::measured_speaker(&s.freqs, &s.regions)
+                    .expect("measured spots");
+                let corr = flatfield_dsp::correction::Correction {
+                    preamp_db: 0.0,
+                    ..ex.realization(&profile.id)
+                        .expect("realized")
+                        .correction
+                        .clone()
+                };
+                let fq = flatfield_dsp::response::log_grid(10.0, 21_600.0, 48);
+                let eq = flatfield_dsp::volume::Eq {
+                    gain_db: (0..corr.channels.len())
+                        .map(|c| corr.response_db(c, 48_000.0, &fq))
+                        .collect(),
+                    freqs_hz: fq,
+                };
+                let g = flatfield_dsp::volume::output_gain(
+                    &eq,
+                    written_hp,
+                    &speaker,
+                    flatfield_export::LIMITER_THRESHOLD_DB,
+                    48_000.0,
+                );
+                let after = g
+                    .programs
+                    .iter()
+                    .map(|p| p.true_peak_db)
+                    .fold(f64::MIN, f64::max);
+                let busy = g
+                    .programs
+                    .iter()
+                    .map(|p| p.work.active_share)
+                    .fold(0.0, f64::max);
+                println!(
+                    "AFTER LIMITER {} / {}: gain {:+.2} dB, before the limiter {peak:+.3} dB, \
+                     after it {after:+.3} dBTP, limiting at most {:.3}% of samples",
+                    profile.id,
+                    curve.name(),
+                    g.limited_db,
+                    100.0 * busy
+                );
+                if after > 0.0 {
+                    failures.push(format!(
+                        "{} / {}: {after:+.3} dBTP after the limiter",
+                        profile.id,
+                        curve.name()
+                    ));
+                }
             }
             if !flatfield_export::has_limiter(profile.format) && peak > 0.0 {
                 failures.push(format!(

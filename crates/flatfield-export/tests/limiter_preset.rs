@@ -150,7 +150,9 @@ fn preset_holds_eq_high_pass_then_limiter() {
         (l["attack"].as_f64(), l["lookahead"].as_f64()),
         (Some(5.0), Some(5.0))
     );
-    assert_eq!(l["release"], 20.0);
+    // LSP runs at most twice the lookahead; the file says what runs.
+    assert_eq!(l["release"], 10.0);
+    assert!(l["release"].as_f64() <= Some(2.0 * l["lookahead"].as_f64().unwrap()));
     assert_eq!(l["stereo-link"], 100.0);
     assert_eq!(l["oversampling"], "True Peak/24 bit");
     assert_eq!(l["gain-boost"], false);

@@ -2556,7 +2556,7 @@ fn proof_6_golden_limiter_settings() {
         assert_eq!(lim["oversampling"].as_str(), Some(LIMITER_OVERSAMPLING));
         assert_eq!(lim["attack"].as_f64(), Some(5.0));
         assert_eq!(lim["lookahead"].as_f64(), Some(5.0));
-        assert_eq!(lim["release"].as_f64(), Some(20.0));
+        assert_eq!(lim["release"].as_f64(), Some(10.0));
         assert_eq!(lim["stereo-link"].as_f64(), Some(100.0));
         assert_eq!(lim["gain-boost"].as_bool(), Some(false));
         assert_eq!(lim["alr"].as_bool(), Some(false));
@@ -2597,10 +2597,13 @@ fn proof_6_golden_limiter_settings() {
 
     // Golden numeric pin for deterministic synthetic laptop, cleaner, and bandlimited fixtures
     // (realized with Engine::EasyEffects and opposing-speaker pair balancing).
-    assert_eq!(laptop.ee.correction.preamp_db, -3.80);
+    // -3.80 dB before full pair matching was held to "never worse than no correction"
+    // (SOLVER-2): matched fully this pair ends at 6.98 dB from the curve against 6.90
+    // uncorrected; matched partly at 6.63 dB, for 0.25 dB of volume.
+    assert_eq!(laptop.ee.correction.preamp_db, -4.05);
     assert_eq!(
         laptop.ee_json["output"]["equalizer#0"]["input-gain"].as_f64(),
-        Some(-4.4211)
+        Some(-4.6711)
     );
     // Switching only glibc's FMA dispatch changes which of two nearly tied
     // filter fits wins for this speaker. Check the precise gain pair for the
@@ -2619,12 +2622,11 @@ fn proof_6_golden_limiter_settings() {
             .iter()
             .all(|program| program.within_rule())
     };
-    let (preamp, input) = if safe(-9.65) {
-        (-9.65, -10.0265)
-    } else {
-        assert!(safe(-9.75));
-        (-9.75, -10.1265)
-    };
+    // -9.65 or -9.75 dB before lifts under 20 Hz were held to the edge's limit,
+    // tapered (SOLVER-1): no headroom spent where nothing is heard, 0.9 dB louder for
+    // 0.04 dB more distance from the curve (0.86 -> 0.90 dB).
+    let (preamp, input) = (-8.85, -9.2265);
+    assert!(safe(preamp));
     assert!(!safe(preamp + flatfield_dsp::volume::STEP_DB));
     assert_eq!(cleaner.ee.correction.preamp_db, preamp);
     assert_eq!(

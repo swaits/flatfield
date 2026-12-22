@@ -1202,14 +1202,22 @@ fn written_gain_holds_full_scale_at_every_rate() {
 /// never lets the solver write past them.
 #[test]
 fn pipewire_profile_stays_inside_what_pipewire_plays() {
-    let p = builtin_profiles()
+    // The convolver files are made from the same correction as PipeWire's.
+    for p in builtin_profiles()
         .into_iter()
-        .find(|p| p.format == FormatId::Pipewire)
-        .expect("a PipeWire profile");
-    assert!(p.constraints.q_max <= 10.0, "q_max {}", p.constraints.q_max);
-    assert!(
-        p.constraints.gain_max_db <= 20.0,
-        "gain_max_db {}",
-        p.constraints.gain_max_db
-    );
+        .filter(|p| matches!(p.format, FormatId::Pipewire | FormatId::Convolver))
+    {
+        assert!(
+            p.constraints.q_max <= 10.0,
+            "{} q_max {}",
+            p.id,
+            p.constraints.q_max
+        );
+        assert!(
+            p.constraints.gain_max_db <= 20.0,
+            "{} gain_max_db {}",
+            p.id,
+            p.constraints.gain_max_db
+        );
+    }
 }

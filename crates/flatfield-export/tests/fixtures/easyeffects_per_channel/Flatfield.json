@@ -120,7 +120,7 @@
       "mode": "Herm Thin",
       "output-gain": 0.0,
       "oversampling": "True Peak/24 bit",
-      "release": 20.0,
+      "release": 10.0,
       "sidechain-preamp": 0.0,
       "sidechain-type": "Internal",
       "stereo-link": 100.0,

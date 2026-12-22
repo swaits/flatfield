@@ -771,10 +771,13 @@ fn band(lo: f64, hi: f64) -> Vec<usize> {
 /// the quieter one), else nothing, so the two files must match outright.
 fn gain_apart_db(s: &Saved, t: &Saved, fails: &mut Vec<String>) -> f64 {
     let limiter = |x: &Saved| flatfield_export::has_limiter(x.profile.format);
-    if limiter(s) == limiter(t) {
-        return 0.0;
-    }
+    // Output gain is not the correction: a convolver file is sized at its own rate, a
+    // filter list at every rate it may play at, so two formats with the same limits may
+    // differ in level, never in shape.
     let apart = s.correction.preamp_db - t.correction.preamp_db;
+    if limiter(s) == limiter(t) {
+        return apart;
+    }
     if (limiter(s) && apart < -1e-9) || (limiter(t) && apart > 1e-9) {
         fails.push(format!(
             "{} and {}: the format with the limiter is {apart:+.2} dB off, quieter",
