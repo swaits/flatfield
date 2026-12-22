@@ -735,15 +735,15 @@ fn whole_path_every_rail_item_and_primary_button() {
     assert_eq!(st(&h), Screen::Review);
     step_until(&mut h, |s| !s.is_solving() && s.solved_review().is_some());
     h.step();
-    // The summary is Review's one session number, in the words every screen uses.
-    let (before, after) = h.state().solved_review().unwrap().session_miss();
+    // The verdict is Review's one session number, at the top of the page.
+    let solved = h.state().solved_review().unwrap().clone();
+    let (_, after) = solved.session_miss();
     assert!(
-        h.query_by_label(&format!(
-            "Across your 3 spots: {}.",
-            flatfield_app::chart::miss_words(before, after)
-        ))
-        .is_some()
+        solved
+            .summary_sentence
+            .starts_with(&format!("Within {after:.1} dB of "))
     );
+    assert!(h.query_by_label(&solved.summary_sentence).is_some());
 
     // Every Review button: the one Advanced disclosure, then the channel mode
     // choices (in plain words) and everything else it holds.
